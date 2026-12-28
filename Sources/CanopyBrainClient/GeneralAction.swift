@@ -64,6 +64,7 @@ package struct ActionConfirmation: Equatable, Sendable {
     package var renameTo: String?
     /// Show the native Mail plan in full, including the exact preservation count.
     package var mailPlan = false
+    package var mailUpdate = false
     package var everyday = false
 
     package struct Picture: Equatable, Sendable {

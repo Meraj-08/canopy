@@ -144,6 +144,33 @@ final class EditReviewPanel {
         return answer == true && current() && !Task.isCancelled
     }
 
+    func reviewMailUpdate(_ request: ActionConfirmation, deadline: ContinuousClock.Instant,
+                          pointer: @MainActor (Int?) -> any ApprovalWait,
+                          current: @MainActor () -> Bool) async -> MailUpdateAnswer {
+        guard .now < deadline else { return .expired }
+        guard canPresentAction, current(), let card = ApprovalCard.native(request),
+              case .mailUpdate = card.situation else { return .withdrawn }
+        let host = ApprovalPanel()
+        cardPanel = host
+        defer { if cardPanel === host { dismiss() } }
+        var answer: ApprovalAnswer?
+        host.present(card, deadline: deadline, beforeShowing: { number in
+            self.pointer = pointer(number)
+            return true
+        }) { answer = $0 }
+        while cardPanel === host, answer == nil, !Task.isCancelled, .now < deadline, current() {
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+        guard .now < deadline else { return .expired }
+        guard cardPanel === host, !Task.isCancelled, current() else { return .withdrawn }
+        switch answer {
+        case .checked: return .acknowledged
+        case .declined: return .declined
+        case .expired: return .expired
+        default: return .withdrawn
+        }
+    }
+
     func confirmAction(_ request: ActionConfirmation, notice: String? = nil,
                        pointer: @MainActor (Int?) -> any ApprovalWait,
                        current: @MainActor () -> Bool) async -> Bool {

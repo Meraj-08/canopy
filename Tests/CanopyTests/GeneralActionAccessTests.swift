@@ -353,6 +353,29 @@ struct GeneralActionAccessTests {
         }
     }
 
+    @Test func changedMailCardOnlyAcknowledgesTheUpdatedPlan() throws {
+        let plan = "Account “Work” · Mailbox “Inbox”\nKeep the newest 5 of 9. Archive 4 messages."
+        let request = ActionConfirmation(app: "Mail", title: "Mail changed", detail: plan, reason: "", mailUpdate: true)
+        let card = try #require(ApprovalCard.native(request))
+        #expect(card.title == "Mail changed. Previous approval canceled.")
+        #expect(card.details.contains(.text(ApprovalText.exact(plan), title: "Updated scope and plan")))
+        #expect(card.warnings.contains { $0.contains("Start a new request") })
+        #expect(card.yes == "Got it" && card.no == "Cancel" && card.yesAnswer == .checked)
+        let now = ContinuousClock.now
+        let wait = Wait()
+        var allowed: Bool?
+        EditReviewPanel.resolve(card.yesAnswer, pointer: wait, requiresRest: true,
+                                deadline: now + .seconds(1)) { allowed = $0 }
+        #expect(allowed == false && !wait.waiting)
+        var time = now
+        var answer: ApprovalAnswer?
+        let session = ApprovalSession(card, deadline: now + .seconds(1), now: { time }) { answer = $0 }
+        session.read(length: 10, seenTo: 10, visible: 10)
+        time = now + .seconds(1)
+        session.sayYes(.realClick)
+        #expect(answer == .expired)
+    }
+
     @Test func mailPlanIsShownInFullForOneApproval() throws {
         let plan = "Account “Work” · Mailbox “Inbox”\nKeep newest 5 of 8. Archive rows 2, 5, 7."
         let request = ActionConfirmation(app: "Mail", title: "Archive 3 selected messages?",

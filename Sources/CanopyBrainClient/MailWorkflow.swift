@@ -12,6 +12,10 @@ package struct MailArchiveCounts: Equatable, Sendable {
     }
 }
 
+package enum MailUpdateAnswer: Sendable {
+    case acknowledged, declined, expired, withdrawn
+}
+
 /// Reconstructed from the signed fields for every command. Archive also needs
 /// the current task's one-use local review and its own approval.
 struct MailRequest {
@@ -83,7 +87,7 @@ struct MailRequest {
 /// including the actual selected AX rows and the exact native command to press.
 @MainActor
 struct MailWorkflow<Handle: Hashable> {
-    struct Message: Equatable {
+    struct Message: Hashable {
         let row: Handle
         let header: String
         let received: Date?
@@ -213,6 +217,46 @@ struct MailWorkflow<Handle: Hashable> {
         }
     }
 
+    private struct InvalidPlan: Error {
+        let reason: String
+        init(_ reason: String) { self.reason = reason }
+    }
+
+    private static func archivePlan(_ messages: [Message], matches: [Message], keep: Int,
+                                    scope: String) -> Result<([Handle], String), InvalidPlan> {
+        let identities = matches.compactMap(\.identity)
+        guard identities.count == matches.count else {
+            return .failure(InvalidPlan("Mail needs a readable received date for each match. Review the message list again."))
+        }
+        guard Set(identities).count == matches.count else {
+            return .failure(InvalidPlan("Some matching messages have the same header and received date. Review them in Mail."))
+        }
+        guard matches.count > keep else {
+            return .failure(InvalidPlan("No older matching messages to archive. Nothing was sent."))
+        }
+        guard matches.count - keep <= SelectionReading<Handle>.limit else {
+            return .failure(InvalidPlan("Mail can archive at most 16 matching messages per review."))
+        }
+        let ordered = matches.sorted { $0.received! > $1.received! }
+        guard keep == 0 || ordered[keep - 1].received != ordered[keep].received else {
+            return .failure(InvalidPlan("The newest messages tie at the cutoff. Nothing was sent."))
+        }
+        let older = Set(ordered.dropFirst(keep).map(\.row))
+        let targets = messages.filter { older.contains($0.row) }
+        let rows = targets.map(\.row)
+        let positions = messages.indices.filter { older.contains(messages[$0].row) }
+            .map { String($0 + 1) }.joined(separator: ", ")
+        let preview = targets.map {
+            ActionConfirmation.quoted($0.header, limit: .max) + " · " +
+                $0.received!.formatted(date: .abbreviated, time: .standard)
+        }
+        let preservation = keep == 0 ? "Keep none" : "Keep the newest \(keep)"
+        let summary = ([scope,
+            "\(preservation) of \(matches.count). Archive \(rows.count) messages. Archive rows \(positions). No deletion."] +
+            preview).joined(separator: "\n")
+        return .success((rows, summary))
+    }
+
     let snapshot: (MailRequest, Scope?) -> Snapshot?
     let write: (Write) -> GeneralAction.Delivery
     let selectionReady: () -> Bool
@@ -222,10 +266,13 @@ struct MailWorkflow<Handle: Hashable> {
     let makeHold: (Write, Handle?) -> () -> DesktopResult?
     let liveMailbox: (Handle, Handle?) -> (account: String, mailbox: String)?
     let readSelectedRows: (Handle) -> [Handle]?
+    /// A new complete read after the hold and live selection checks, before commitWrite.
+    let finalEvidence: (MailRequest, Scope?) -> Snapshot?
 
     func run(_ action: DesktopAction, grant: UUID, authority: LiveExecutionAuthority, repeated: Bool,
              pace: CursorSpeedPreset, sleep: (Duration) async throws -> Void,
              review: (String, String) -> ((String) async -> Bool)?,
+             update: (ActionConfirmation, ContinuousClock.Instant) async -> MailUpdateAnswer = { _, _ in .withdrawn },
              risk: () -> ActionRisk, timing: GeneralAction.Timing = .init()) async -> DesktopResult {
         let reviewed = reviewState.take()
         let reviewGeneration = reviewState.generation
@@ -273,12 +320,20 @@ struct MailWorkflow<Handle: Hashable> {
             guard current(), grounded(), authority.activeRevision == revision, !Task.isCancelled else { return nil }
             return searchCurrent() ? snapshot(request, search?.scope) : nil
         }
+        var changedList: Snapshot?
         func matchesReview(_ fresh: Snapshot) -> Bool {
-            before.selection.matches(fresh.selection) && fresh == before
+            if fresh.messages != before.messages { changedList = fresh }
+            return before.selection.matches(fresh.selection) && fresh == before
         }
         func stable() -> Bool {
-            currentSnapshot().map(matchesReview) == true
+            guard let fresh = currentSnapshot() else { return false }
+            // A layout-only change while the initial card is open still blocks
+            // input. It does not establish a new set of messages to review.
+            if fresh.messages != before.messages, Set(fresh.messages) == Set(before.messages) { return false }
+            return matchesReview(fresh)
         }
+        let archiveScope = detail + " · Current list headers containing " + scope[2]
+
         let input: Write
         let title, plan, evidence: String
         let verified: (Snapshot) -> Bool
@@ -345,13 +400,6 @@ struct MailWorkflow<Handle: Hashable> {
             let binding = ReviewedMail(grant: grant, revision: revision, session: session,
                 requestedAccount: request.account, requestedMailbox: request.mailbox, requestedQuery: request.query,
                 scope: mailScope, query: query, keep: request.keep, messages: before.messages)
-            let identities = matches.compactMap(\.identity)
-            guard identities.count == matches.count else {
-                return .refused("Mail needs a readable received date for each match. Review the message list again.")
-            }
-            guard Set(identities).count == matches.count else {
-                return .refused("Some matching messages have the same header and received date. Review them in Mail.")
-            }
             if request.operation == .archive {
                 guard let reviewed else {
                     return .refused("Review the messages before archiving." + selectionNotice)
@@ -360,30 +408,13 @@ struct MailWorkflow<Handle: Hashable> {
                     return reviewAgain("Mail messages or settings changed.")
                 }
             }
-            guard matches.count > request.keep else {
-                return .refused("No older matching messages to archive. Nothing was sent.")
+            let rows: [Handle]
+            switch Self.archivePlan(before.messages, matches: matches, keep: request.keep, scope: archiveScope) {
+            case .success(let selection): (rows, plan) = selection
+            case .failure(let error): return .refused(error.reason)
             }
-            guard matches.count - request.keep <= SelectionReading<Handle>.limit else {
-                return .refused("Mail can archive at most 16 matching messages per review.")
-            }
-            let ordered = matches.sorted { $0.received! > $1.received! }
-            guard request.keep == 0 || ordered[request.keep - 1].received != ordered[request.keep].received else {
-                return .refused("The newest messages tie at the cutoff. Nothing was sent.")
-            }
-            let older = Set(ordered.dropFirst(request.keep).map(\.row))
-            let targets = before.messages.filter { older.contains($0.row) }
-            let rows = targets.map(\.row)
+            let older = Set(rows)
             let remaining = before.messages.filter { !older.contains($0.row) }
-            let positions = before.messages.indices.filter { older.contains(before.messages[$0].row) }
-                .map { String($0 + 1) }.joined(separator: ", ")
-            let preview = targets.map {
-                ActionConfirmation.quoted($0.header, limit: .max) + " · " +
-                    $0.received!.formatted(date: .abbreviated, time: .standard)
-            }
-            let preservation = request.keep == 0 ? "Keep none" : "Keep the newest \(request.keep)"
-            plan = ([detail + " · Current list headers containing " + scope[2],
-                "\(preservation) of \(matches.count). Archive \(rows.count) messages. Archive rows \(positions). No deletion."] +
-                preview).joined(separator: "\n")
             if request.operation == .prepare {
                 prepared = binding
                 title = "Select \(rows.count) for archive? This may mark them read."
@@ -409,13 +440,20 @@ struct MailWorkflow<Handle: Hashable> {
         default: nil
         }
         let hold = makeHold(input, menuScope)
+        let confirmation = review(title, plan)
+        var approved = false
         var prior: Snapshot?
         var result = await GeneralAction.perform(action, authority: authority, risk: decision, repeated: repeated,
-            pace: pace, sleep: sleep, confirm: review(title, plan),
+            pace: pace, sleep: sleep, confirm: confirmation.map { ask in
+                { reason in
+                    approved = await ask(reason)
+                    return approved
+                }
+            },
             selectionMatches: stable, selectionReady: selectionReady,
             current: current, recheck: risk, requireVerification: true, grounded: grounded,
             precommit: {
-                guard let fresh = currentSnapshot(), current(), grounded(), fresh == before else {
+                guard let fresh = currentSnapshot(), current(), grounded(), matchesReview(fresh) else {
                     return .refused("Mail changed. Nothing was sent.", refresh: true)
                 }
                 if let refusal = hold() { return refusal }
@@ -425,13 +463,25 @@ struct MailWorkflow<Handle: Hashable> {
                       readSelectedRows(before.sidebar) == [before.mailboxRow] else {
                     return .refused("Mail changed. Nothing was sent.", refresh: true)
                 }
+                var liveSelection = selected
                 if request.operation == .archive {
-                    guard let rows = readSelectedRows(before.list), !rows.isEmpty,
-                          rows.count == selected.count, Set(rows) == Set(selected) else {
-                        return .refused("Mail changed. Nothing was sent.", refresh: true)
+                    guard let rows = readSelectedRows(before.list) else {
+                        return .refused("Mail changed. Nothing was sent.")
+                    }
+                    liveSelection = rows
+                }
+                if request.operation == .prepare || request.operation == .archive {
+                    // Equality binds the ordered list (including nonmatches), dates, headers,
+                    // handles, command, scope and selection. The signed query and keep count
+                    // therefore still yield the reviewed split. AX cannot lock rows until input.
+                    guard selectionReady(), current(), grounded(), searchCurrent(), reviewState.generation == reviewGeneration,
+                          let last = finalEvidence(request, search?.scope), matchesReview(last),
+                          liveSelection.count == selected.count, Set(liveSelection) == Set(selected),
+                          current(), grounded(), !Task.isCancelled else {
+                        return .refused("Mail changed. Nothing was sent.")
                     }
                 }
-                guard searchCurrent(), before.selection.matches(fresh.selection), reviewState.generation == reviewGeneration else {
+                guard searchCurrent(), reviewState.generation == reviewGeneration else {
                     return .refused("Mail changed. Nothing was sent.", refresh: true)
                 }
                 if let reviewed, request.operation == .archive, .now >= reviewed.deadline {
@@ -450,10 +500,57 @@ struct MailWorkflow<Handle: Hashable> {
             }, evidence: evidence, timing: timing)
         if !result.ok, result.dispatchCertainty == .notSent,
            request.operation == .prepare || request.operation == .archive {
+            // The old command is spent even if the user accepts this updated plan.
+            // Only a new prepare followed by its own archive approval can send input.
+            if approved, let changed = changedList {
+                func reviewCurrent() -> Bool {
+                    guard reviewState.generation == reviewGeneration, searchCurrent(),
+                          authority.activeRevision == revision, !authority.hasUnresolvedWrite,
+                          !Task.isCancelled, current(), grounded(), selectionReady(), risk() == decision,
+                          let permit = action.permit, permit.expiresAt > Date().timeIntervalSince1970 else { return false }
+                    return request.operation != .archive || reviewed.map { .now < $0.deadline } == true
+                }
+                guard reviewCurrent(), changed.account == before.account, changed.mailbox == before.mailbox,
+                      changed.window == before.window, changed.sidebar == before.sidebar,
+                      changed.mailboxRow == before.mailboxRow, changed.list == before.list,
+                      changed.selected != nil, changed.messages.allSatisfy(\.safeHeader) else {
+                    return reviewAgain(result.message)
+                }
+                let updated = changed.messages.filter { $0.header.range(of: query, options: .caseInsensitive) != nil }
+                guard case .success(let (_, summary)) = Self.archivePlan(
+                    changed.messages, matches: updated, keep: request.keep, scope: archiveScope),
+                      currentSnapshot() == changed, reviewCurrent(), let permit = action.permit else {
+                    return reviewAgain(result.message)
+                }
+                let now = ContinuousClock.now
+                let permitEnd = now + .seconds(permit.expiresAt - Date().timeIntervalSince1970)
+                let deadline = min(permitEnd, now + .seconds(30),
+                                   request.operation == .archive ? reviewed?.deadline ?? permitEnd : permitEnd)
+                let notice = ActionConfirmation(app: "Mail", title: "Mail changed. Previous approval canceled.",
+                    detail: summary, reason: "Start a new request to review the updated selection.", mailUpdate: true)
+                let answer = await update(notice, deadline)
+                guard !Task.isCancelled, authority.activeRevision == revision else {
+                    return reviewAgain("Mail review stopped. Nothing was sent.")
+                }
+                if .now >= deadline || permit.expiresAt <= Date().timeIntervalSince1970 {
+                    return reviewAgain("Mail review expired. Nothing was sent.")
+                }
+                switch answer {
+                case .withdrawn: return reviewAgain("Mail review stopped. Nothing was sent.")
+                case .declined: return reviewAgain("Updated Mail plan declined. Nothing was sent.")
+                case .expired: return reviewAgain("Mail review expired. Nothing was sent.")
+                case .acknowledged: break
+                }
+                guard reviewCurrent(), currentSnapshot() == changed, reviewCurrent() else {
+                    return reviewAgain("Mail changed again. Nothing was sent.")
+                }
+                return reviewAgain(result.message, refresh: result.retryable)
+            }
             return reviewAgain(result.message, refresh: result.retryable)
         }
         if let prepared, result.ok, result.verified, !result.partialChange,
-           result.dispatchCertainty == .observedEffect, authority.activeRevision == revision, !Task.isCancelled {
+           result.dispatchCertainty == .observedEffect, reviewState.generation == reviewGeneration,
+           authority.activeRevision == revision, !Task.isCancelled {
             reviewState.remember(prepared)
         }
         if request.operation == .archive, result.ok, result.verified, !result.partialChange,

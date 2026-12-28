@@ -21,6 +21,7 @@ extension ApprovalCard {
             return (ApprovalText.line(agent).map(ApprovalText.quoted) ?? "Another app") + " wants Canopy to do this"
         }
         switch situation {
+        case .mailUpdate: return "Mail changed. Previous approval canceled."
         case .password: return "Pip doesn’t type passwords"
         case .checkFirst: return "Check \(ApprovalText.line(app).map(ApprovalText.short) ?? "the app") first"
         default: break
@@ -64,6 +65,7 @@ extension ApprovalCard {
         case .steps(let list): "Do these \(list.steps.count) steps"
         case .rename(let old, let new): "Rename \(named(old, "this")) to \(named(new, "an empty name"))"
         case .everyday: "Allow this action"
+        case .mailUpdate: "Review the updated Mail plan"
         case .mail: "Allow this Mail step"
         case .position: "Click here"
         case .unclear, .password, .request, .checkFirst: "Press " + named(control?.name, "this button")
@@ -75,7 +77,7 @@ extension ApprovalCard {
         let name = ApprovalText.line(app).map(ApprovalText.short)
         let title = ApprovalText.line(window).map(ApprovalText.short)
         switch situation {
-        case .mail, .checkFirst: return nil
+        case .mail, .mailUpdate, .checkFirst: return nil
         case .steps, .request:
             let parts = [name, title].compactMap { $0 }
             return parts.isEmpty ? nil : parts.joined(separator: " · ")
@@ -105,6 +107,7 @@ extension ApprovalCard {
         case .type(_, let isPrivate): if !isPrivate { lines.append(Self.othersMaySee) }
         case .steps(let list): if list.steps.contains(where: \.mayBeSeen) { lines.append(Self.othersMaySee) }
         case .unclear: lines.append("Pip isn’t sure what it does.")
+        case .mailUpdate: lines.append("Nothing was sent. Start a new request to review the selection and approve Archive separately.")
         case .checkFirst: lines.append("An earlier task may have changed something there.")
         case .rename, .position, .request, .mail, .everyday: break
         }
@@ -175,6 +178,8 @@ extension ApprovalCard {
         case .everyday(let step, let text):
             rest = [.text(ApprovalText.exact(step), title: "Action")]
             if let text { rest.append(.text(ApprovalText.exact(text), title: "Text")) }
+        case .mailUpdate(let plan):
+            rest = [.text(ApprovalText.exact(plan), title: "Updated scope and plan")]
         case .mail(let step, let plan):
             add("Mail", step)
             rest = [.text(ApprovalText.exact(plan), title: "Scope and plan")]
@@ -209,20 +214,24 @@ extension ApprovalCard {
 
     var yes: String {
         switch situation {
+        case .mailUpdate: "Got it"
         case .password: "Continue"
         case .checkFirst: "I checked, continue"
         default: "Allow once"
         }
     }
 
-    var no: String { situation == .checkFirst ? "Not now" : "Don’t allow" }
+    var no: String {
+        if case .mailUpdate = situation { return "Cancel" }
+        return situation == .checkFirst ? "Not now" : "Don’t allow"
+    }
 
     /// What the yes button means. Continuing after a sign-in or a look at an
     /// app allows no step.
     var yesAnswer: ApprovalAnswer {
         switch situation {
         case .password: .signedIn
-        case .checkFirst: .checked
+        case .checkFirst, .mailUpdate: .checked
         default: .allowed
         }
     }
