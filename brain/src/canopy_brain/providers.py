@@ -1525,8 +1525,9 @@ class ModelRouter:
     async def prepare_plan_lines(
         self, *, prompt: str, system: str, frame_jpeg: bytes | None,
         role: str = "planner", timeout_s: float = 45.0, on_submit: Callable[[str], None] | None = None,
+        check_current: Callable[[], None] | None = None,
     ) -> AsyncGenerator[tuple[str, str, float], None]:
-        """Resolve switches in the calling task before choosing a streaming or batch consumer."""
+        """Resolve switches before planning. check_current runs before every send, including retries."""
         self.last_timing = None
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("Planner timeout must be finite and positive")
@@ -1550,11 +1551,13 @@ class ModelRouter:
                 entry = _RATES.get(primary.full_name)
                 if not entry or not entry.vision:
                     raise ImageRouteError()
-        return self._prepared_lines(prompt, system, frame_jpeg, role, on_submit, deadline, snapshot, self.adapters)
+        return self._prepared_lines(prompt, system, frame_jpeg, role, on_submit, deadline, snapshot, self.adapters,
+                                    check_current)
 
     async def _prepared_lines(
         self, prompt: str, system: str, frame_jpeg: bytes | None, role: str,
         on_submit: Callable[[str], None] | None, deadline: float, snapshot: object, adapters: list[BaseAdapter],
+        check_current: Callable[[], None] | None,
     ) -> AsyncGenerator[tuple[str, str, float], None]:
         loop = asyncio.get_running_loop()
         self.budget.check_before_call()
@@ -1662,6 +1665,8 @@ class ModelRouter:
 
             def check_prompt_guards() -> None:
                 check_turn()
+                if check_current is not None:
+                    check_current()
                 self._validate_adapter(adapter)
                 if self.subscription_snapshot and self.subscription_snapshot() != snapshot:
                     raise EgressViolation("The authorized observation changed during provider discovery.")
