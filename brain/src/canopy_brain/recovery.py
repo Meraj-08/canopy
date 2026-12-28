@@ -1181,7 +1181,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     history, results, receipts = [], [], []
     prepared_mail = None
     mail_goal = _masked_goal(goal)
-    mail_clauses = _clauses(goal)
+    mail_clauses, live_mail, mail_example = mail.route_goal(goal, session.active_app)
     task.steps = task_steps(goal)
     assignments, exhaustive = field_assignments(goal)
     edits_by_clause = {edit.clause: edit for edit in assignments}
@@ -1445,6 +1445,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     session.telemetry.begin(session, active_turn_ctx["attempt_id"])
                 if session.stopped or task.status == "stopped":
                     return finish("stopped", "Stopped")
+                if mail_example and session.active_app == mail.APP and not resuming:
+                    return finish("blocked", mail_example)
                 if reason := user_handoff(session, goal):
                     return finish("handoff", reason)
                 if (browser := browser_request(goal)) and browser[0] == "copy":
@@ -1542,7 +1544,15 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 turn = _LiveTurn(session, snapshot_ready_ns, goal)
                 try:
                     # Only a complete, allowlisted Drive sequence can bypass inference.
-                    if (activation and len(activation[0]) > 1 and mode.value == "drive"
+                    if live_mail:
+                        if app != mail.APP or mode.value != "drive" or not session.general_act or redactions:
+                            return finish("blocked", "Open a readable mailbox in Mail with Drive enabled.")
+                        used, latency = "local:mail", 0.0
+                        if cursor == len(task.steps):
+                            cmd = parse_command('done "Mail result verified"')
+                        else:
+                            cmd = Command(K.MAIL, "mail", live_mail.arguments(prepared_mail is not None))
+                    elif (activation and len(activation[0]) > 1 and mode.value == "drive"
                             and activation[1] == activation[0][-1] and cursor < len(activation[0])):
                         used, latency = "local:activation", 0.0
                         cmd = parse_command(f'open "{activation[0][cursor]}"')
@@ -1775,15 +1785,20 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if cmd.kind == K.MAIL:
                     operation = cmd.args["operation"]
                     literals = [m[0][1:-1] for m in _QUOTED.finditer(goal)]
-                    if operation in {"read", "search", "prepare", "archive"}:
+                    if live_mail:
+                        if used != "local:mail" or cmd.args != live_mail.arguments(prepared_mail is not None):
+                            return finish("blocked", "Check the Mail request again.")
+                    elif operation in {"read", "search", "prepare", "archive"}:
                         clauses = [part for part in mail_clauses if not requested_app(part)]
                         if "\ufffc" in goal or not mail.matches_scope(clauses, literals, cmd.args):
                             return finish("blocked", mail.scope_refusal(mail_goal))
                     elif "\ufffc" in goal or not mail.matches_organization(mail_clauses, literals, cmd.args):
                         return finish("blocked", "Name one Mail category or Smart Mailbox for this change.")
                 if cmd.kind == K.MAIL and cmd.args["operation"] in {"prepare", "archive"}:
-                    keep = mail.requested_keep(clauses[0])
-                    if keep is not None and keep != cmd.args["count"]:
+                    keep = live_mail.keep if live_mail else mail.requested_keep(clauses[0])
+                    if keep is None or (not live_mail and keep == 0 and not mail.explicit_all(clauses[0])):
+                        return finish("blocked", mail.scope_refusal(mail_goal, wrong_count=True))
+                    if keep != cmd.args["count"]:
                         return finish("blocked", mail.scope_refusal(mail_goal, wrong_count=True))
                     if (cmd.args["operation"] == "archive" and prepared_mail is not None
                             and prepared_mail != mail.archive_scope(cmd.args)):
@@ -2100,7 +2115,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             minimized or selected or moved or (verified and cmd.kind == K.DISPLAY_FOCUS))):
                     return finish("stale", "Authorized target changed after dispatch")
                 if not result["ok"]:
-                    if not (cmd.kind not in REVIEWED_GESTURES and fresh and result.get("status") not in ("timeout", "stopped")
+                    if live_mail or not (cmd.kind not in REVIEWED_GESTURES and fresh and result.get("status") not in ("timeout", "stopped")
                             and result.get("dispatch_certainty") == DispatchCertainty.NOT_SENT
                             and result.get("retryable") and rejected < 2 and
                             (session.active_app, session.mode, session.scope_id) == (app, mode, scope)):

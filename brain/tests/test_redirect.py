@@ -158,6 +158,9 @@ class RedirectTests(GeneralActFixture):
     async def test_negative_mail_search_uses_scope_or_destination(self):
         for app, change in [
             (MAIL, "search for groceries"),
+            (MAIL, "search for groceries in Notes"),
+            ("com.apple.finder", "Work खाते के Updates में PR खोजो"),
+            ("com.apple.finder", "open Notes then search for PR in Inbox of account Work"),
             ("com.apple.finder", "open Notes then open Mail then search for groceries"),
             ("com.apple.finder", 'find "PR" in "Inbox" of account "Work"'),
             ("com.apple.Notes", 'read selected headers matching "PR" in "Inbox" of account "Work"'),
@@ -189,6 +192,23 @@ class RedirectTests(GeneralActFixture):
                         self.assertFalse(self.commands)
                         self.s.router.stream_plan.assert_not_awaited()
                         self.assertEqual(saved[0].text, GOAL)
+
+    async def test_negative_unquoted_mail_and_last_count_edits_never_open_mail(self):
+        app = "com.apple.TextEdit"
+        for cue, operation, count in [
+            ("no", "archive messages matching PR", "keep the last five"),
+            ("नहीं", "PR से मेल खाते संदेश आर्काइव करो", "आखिरी पाँच रखो"),
+            ("nahi", "PR se matching messages archive karo", "last paanch rakho"),
+        ]:
+            for change in (operation, count):
+                with self.subTest(cue=cue, change=change):
+                    self.setUp()
+                    saved = self.saved("press Tab", app)
+                    self.verified_open(app)
+                    outcome = await self.s.resume_task(saved, f"{cue}, open Mail then {change}")
+                    self.assertEqual(outcome["task"]["status"], "blocked")
+                    self.assertFalse(self.commands)
+                    self.s.router.stream_plan.assert_not_awaited()
 
     async def test_negative_cue_survives_saved_goal_and_fresh_submission(self):
         app = "com.apple.TextEdit"
@@ -233,6 +253,19 @@ class RedirectTests(GeneralActFixture):
                 await self.s.resume_task(saved, "नहीं, " + change)
                 self.s.router.stream_plan.assert_not_awaited()
                 self.assertFalse(self.commands)
+
+    async def test_live_count_change_requires_new_selection_with_same_scope(self):
+        saved = self.saved("archive messages matching PR in Inbox of account Work keep the last two")
+        self.outcomes = [(verified("Inspected"), [], MAIL, 41),
+                         (verified("Mail selection verified 3, kept 5") | {"approved": True}, [], MAIL, 41),
+                         (verified("Mail archive verified 3, kept 5") | {"approved": True}, [], MAIL, 41)]
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["complete"], 1))
+        result = await self.s.resume_task(saved, "Instead, keep the last five")
+        self.assertEqual(result["task"]["status"], "completed", result["task"]["summary"])
+        self.assertEqual([c["args"].get("operation") for c in self.commands], [None, "prepare", "archive"])
+        for cmd in self.commands[1:]:
+            self.assertEqual(cmd["args"], dict(operation=cmd["args"]["operation"], count=5, text="PR",
+                                               target="Work", value="Inbox", expect="mail_live", review="required"))
 
     async def test_nested_cue_cannot_drop_scope(self):
         await self.assert_scoped_correction("Instead, actually keep the latest five")
@@ -396,7 +429,7 @@ class MailInterruption(ReviewFixture):
             ("local:fixture", [f"mail prepare {scope} 0"], 1),
             ("local:fixture", [f"mail archive {scope} 0"], 1),
         ])
-        self.post("input.text.append", text="Open Mail then " + GOAL)
+        self.post("input.text.append", text="Open Mail then " + GOAL.replace("archive messages", "archive all messages"))
         await self.read("task.started")
         token = (await self.read("task.progress")).data["id"]
         opened = (await self.read("action.execute")).data
