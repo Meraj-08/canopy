@@ -311,6 +311,9 @@ class CorrectionTests(unittest.TestCase):
             (Kind.QUANTITY, "3,500", ",500"), (Kind.QUANTITY, "3 500", "500"),
             (Kind.QUANTITY, "३/४", "३"), (Kind.QUANTITY, "3-5", "3"),
             (Kind.QUANTITY, "3–5", "5"), (Kind.QUANTITY, "3 – 5", "3"),
+            (Kind.QUANTITY, "3\u00a0/\u00a04", "3"), (Kind.QUANTITY, "3\u2009⁄\u20094", "4"),
+            (Kind.QUANTITY, "3\u202f–\u202f5", "3"), (Kind.QUANTITY, "3\u2009–\u20095", "5"),
+            (Kind.QUANTITY, "3\u00a0–\u00a05", "3"), (Kind.DATE, "10\u202f:\u00a030", "30"),
             (Kind.DATE, "10:30", "10"), (Kind.DATE, "10:30", ":30"),
             (Kind.DATE, "2026-12-31", "12"), (Kind.DATE, "३/४", "४"),
         ]:

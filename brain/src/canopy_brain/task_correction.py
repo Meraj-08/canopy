@@ -89,9 +89,10 @@ def _word(char: str) -> bool:
 # Match numeric spans without interpreting their values. A separator belongs
 # to the span only between numbers, so sentence punctuation remains outside.
 _FIGURES = r"[\d¼½¾⅐-⅞]+"
+_NUMBER_SPACE = r"[ \u00a0\u2009\u202f]"
 _NUMERIC_SPAN = re.compile(
     rf"[+−-]?[.٫．]?{_FIGURES}"
-    rf"(?:(?:[ \u00a0\u2009\u202f]+|[.,'’٫٬，．]| *[/⁄∕:：‐‑–—−-] *){_FIGURES})*"
+    rf"(?:(?:{_NUMBER_SPACE}+|[.,'’٫٬，．]|{_NUMBER_SPACE}*[/⁄∕:：‐‑–—−-]{_NUMBER_SPACE}*){_FIGURES})*"
 )
 
 
