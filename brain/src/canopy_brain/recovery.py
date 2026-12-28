@@ -1349,6 +1349,29 @@ def _record_from_receipt(row: dict, index: int) -> _StepProofRecord:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _WriteWatch:
+    bundle: str
+    snapshot: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class _ToggleWatch:
+    bundle: str
+    literal_id: int | None
+    label: str
+    direction: str
+
+
+@dataclass(frozen=True, slots=True)
+class _WindowWatch:
+    bundle: str
+    action: str
+
+
+_StepWatch = _WriteWatch | _ToggleWatch | _WindowWatch
+
+
 def _match_step_proof(
     steps: list[dict],
     masked_clauses: list[str] | None,
@@ -1358,7 +1381,7 @@ def _match_step_proof(
     *,
     source_app: str | None = None,
     goal: str = "",
-) -> tuple[int, int, bool, tuple[str, str, str] | None] | None:
+) -> tuple[int, int, bool, _StepWatch | None] | None:
     """Verify steps[index] strictly from authoritative Mac AX readback records.
 
     Returns (next_record_idx, records_used, prefix_replayable, watch_key) or None.
@@ -1394,7 +1417,7 @@ def _match_step_proof(
             elif (new_note_idx is not None and rec.action == "type"
                   and rec.evidence == "AX selection replacement matched"
                   and lit_id in rec.matching_literal_ids):
-                return i + 1, 2, False, ("write", bundle, "")
+                return i + 1, 2, False, _WriteWatch(bundle)
             elif new_note_idx is not None and rec.action in ("type", "ax_set"):
                 new_note_idx = None
         return None
@@ -1427,7 +1450,7 @@ def _match_step_proof(
             elif (typed_idx is not None and rec.action == "press"
                   and rec.keys in ("return", "enter")
                   and rec.evidence in folder_commits):
-                return i + 1, 3, False, ("write", bundle, "")
+                return i + 1, 3, False, _WriteWatch(bundle)
             elif rec.action in ("type", "ax_set"):
                 typed_idx = None
             elif rec.evidence in folder_commits:
@@ -1452,7 +1475,7 @@ def _match_step_proof(
                     and lit_id in rec.matching_literal_ids
                     and has_independent_readback_evidence(rec.evidence, rec.evidence_source)):
                 used = i - start_idx + 1
-                return i + 1, used, used == 1 and verb != "append", ("write", bundle, "")
+                return i + 1, used, used == 1 and verb != "append", _WriteWatch(bundle)
         return None
 
     # 4. Checkbox / toggle control state change bound to exact control target and transition direction.
@@ -1489,8 +1512,7 @@ def _match_step_proof(
                 if reverted:
                     return None
                 used = i - start_idx + 1
-                key_target = f"lit:{lit_id}" if lit_id is not None else clean_target.casefold()
-                return i + 1, used, used == 1, ("toggle", bundle, f"{key_target}|{rec.evidence}")
+                return i + 1, used, used == 1, _ToggleWatch(bundle, lit_id, clean_target, rec.evidence)
         return None
 
     # An inverse menu title or changed checkmark has no final direction.
@@ -1503,11 +1525,12 @@ def _match_step_proof(
         if bundle is None or (source_app is not None and bundle != source_app):
             return None
         verb = m["verb"].lower()
-        want_ev = "AX minimized state matched" if verb == "minimize" else "AX position and size matched"
+        wanted = (("AX minimized state matched",) if verb == "minimize" else
+                  ("AX position and size matched", "AX position and size matched; Undo unavailable"))
         for i in range(start_idx, len(records)):
             rec = records[i]
             if (rec.action == verb and rec.before == bundle and rec.after == bundle
-                    and rec.evidence == want_ev
+                    and rec.evidence in wanted
                     and has_independent_readback_evidence(rec.evidence, rec.evidence_source)):
                 contradicted = any(
                     later.after == bundle and later.action in ("minimize", "maximize", "move_window")
@@ -1517,7 +1540,7 @@ def _match_step_proof(
                 if contradicted:
                     return None
                 used = i - start_idx + 1
-                return i + 1, used, used == 1, ("window", bundle, verb)
+                return i + 1, used, used == 1, _WindowWatch(bundle, verb)
         return None
 
     return None
@@ -1535,21 +1558,15 @@ def _next_open_step_index(steps: list[dict], cursor: int, after_bundle: str) -> 
     return None
 
 
-def _contradicts_watched(watch_key: tuple[str, str, str], rec: _StepProofRecord) -> bool:
-    kind, bundle, detail = watch_key
-    if rec.after != bundle:
+def _contradicts_watched(watch: _StepWatch, rec: _StepProofRecord) -> bool:
+    if rec.after != watch.bundle:
         return False
-    if kind == "toggle":
-        if rec.action not in ("ax_press", "click") or rec.evidence not in _TOGGLE_EVIDENCES:
-            return False
-        target_spec, orig_ev = detail.split("|", 1)
-        if rec.evidence == orig_ev:
-            return False
-        if target_spec.startswith("lit:"):
-            return int(target_spec[4:]) in rec.control_literal_ids
-        return _toggle_target_matches(rec, None, target_spec)
-    if kind == "window":
-        return rec.action in ("minimize", "maximize", "move_window") and rec.action != detail
+    if isinstance(watch, _ToggleWatch):
+        return (rec.action in ("ax_press", "click") and rec.evidence in _TOGGLE_EVIDENCES
+                and rec.evidence != watch.direction
+                and _toggle_target_matches(rec, watch.literal_id, watch.label))
+    if isinstance(watch, _WindowWatch):
+        return rec.action in ("minimize", "maximize", "move_window") and rec.action != watch.action
     return False
 
 
@@ -1607,7 +1624,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     step_masks = _masked_step_clauses(goal, task.steps)
     verified_records: list[_StepProofRecord] = []
     proven_record_idx = 0
-    watched_steps: dict[int, tuple[str, str, str]] = {}
+    watched_steps: dict[int, _StepWatch] = {}
     assignments, exhaustive = field_assignments(goal)
     edits_by_clause = {edit.clause: edit for edit in assignments}
     focus_bindings = {}
@@ -1650,10 +1667,12 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             # A localized destination may not resolve here. In that case no
             # watched write can be excluded from the possible destination.
             affected.add(_resolve_step_app(command.args.get("dest_app")))
-        for idx, (effect, target, snapshot) in list(watched_steps.items()):
-            if snapshot and preserved and snapshot in preserved:
+        for idx, watch in list(watched_steps.items()):
+            if not isinstance(watch, _WriteWatch) or idx >= prior_cursor:
                 continue
-            if idx < prior_cursor and effect == "write" and (None in affected or target in affected):
+            if watch.snapshot and preserved and watch.snapshot in preserved:
+                continue
+            if None in affected or watch.bundle in affected:
                 task.steps[idx].update(done=False, state="skipped")
                 task.resumable = False
                 del watched_steps[idx]
@@ -1678,7 +1697,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         watched_steps[cursor] = proof[3]
                     matched_prefix = True
             if matched_prefix and row.get("action") in ("type", "ax_set"):
-                watched_steps[cursor] = ("write", row["before"], "")
+                watched_steps[cursor] = _WriteWatch(row["before"])
             if not matched_prefix:
                 task.resumable = False
                 task.status = "blocked"
@@ -2859,7 +2878,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                 new_cursor = account(task.steps, cursor, receipts[-1])
                                 if new_cursor > cursor:
                                     if verified and text_step:
-                                        watched_steps[new_cursor - 1] = ("write", app, "")
+                                        watched_steps[new_cursor - 1] = _WriteWatch(app)
                                     cursor = new_cursor
                                     if verified:
                                         proven_record_idx = len(verified_records)
@@ -2899,7 +2918,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                    == (edit_target.role, edit_target.label, edit_target.frame)]
                         written = cmd.args["text" if cmd.kind == K.TYPE else "value"]
                         if len(matches) == 1 and written and (matches[0].value_preview or "").endswith(written):
-                            watched_steps[prior_cursor] = ("write", app, editor_snapshot(matches[0]))
+                            watched_steps[prior_cursor] = _WriteWatch(app, editor_snapshot(matches[0]))
                     # AX_SET replaces a field. Typing over visible text also
                     # needs a preserved prefix, even when the next clause advances.
                     if (verified and cmd.kind not in disruptive_actions

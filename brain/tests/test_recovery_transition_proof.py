@@ -183,6 +183,62 @@ class TransitionStepProofUnitTests(unittest.TestCase):
 class TransitionStepProofExecutionTests(GeneralActFixture):
     """End-to-end live-loop tests exercising BrainSession + run_live_plan."""
 
+    async def test_chrome_distinct_field_edits(self):
+        self.s.active_app = "com.google.Chrome"
+        name = button(1, "Name", role="AXTextField")
+        city = replace(button(2, "City", role="AXTextField"), frame=(1, 30, 100, 20))
+        self.s.update_elements([name, city])
+        filled = replace(name, value_preview="Ada")
+        task = await self.run_goal(
+            ['ax_set #1 "Ada"', 'ax_set #2 "Paris"', "open TextEdit", 'done "Finished"', "complete"],
+            [(verified("AX field value matched"), [filled, city]),
+             (verified("AX field value matched"), [filled, replace(city, value_preview="Paris")]),
+             (verified("Foreground app verified"), [], TEXTEDIT)],
+            'Enter "Ada", then set "City" to "Paris", then open TextEdit.')
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual([s["state"] for s in task["steps"]], ["verified"] * 3)
+
+    async def test_plain_reminder_label_is_not_a_literal_id(self):
+        self.s.active_app = REMINDERS
+        controls = [checkbox(1, "lit:priority"), checkbox(2, "Pack")]
+        self.s.update_elements(controls)
+        task = await self.run_goal(
+            ["ax_press #1", "ax_press #2", "open Notes", 'done "Finished"', "complete"],
+            [(verified("AX control changed from 0 to 1"), controls),
+             (verified("AX control changed from 1 to 0"), controls),
+             (verified("Foreground app verified"), [], NOTES)],
+            "Tick off lit:priority in Reminders, then untick Pack in Reminders, then open Notes.")
+        self.assertEqual(task["status"], "completed", task)
+
+    async def test_literal_looking_plain_label_still_detects_reversal(self):
+        self.s.active_app = REMINDERS
+        controls = [checkbox(1, "lit:0")]
+        self.s.update_elements(controls)
+        task = await self.run_goal(
+            ["ax_press #1", "ax_press #1", "ax_press #1", "open Notes", 'done "Finished"', "complete"],
+            [(verified("AX control changed from 0 to 1"), controls),
+             (verified("AX control changed from 1 to 0"), controls),
+             (verified("Foreground app verified"), [], NOTES)],
+            "Tick off lit:0 in Reminders, then open Notes.")
+        self.assertEqual(task["status"], "unverified", task)
+        self.assertEqual(task["steps"][0]["state"], "skipped")
+
+    async def test_maximize_geometry_independent_of_undo(self):
+        for evidence, status in (
+            ("AX position and size matched", "completed"),
+            ("AX position and size matched; Undo unavailable", "completed"),
+            ("Undo unavailable", "unverified"),
+        ):
+            with self.subTest(evidence=evidence):
+                self.setUp()
+                task = await self.run_goal(
+                    ["open Safari", "maximize Safari", "open Notes", 'done "Finished"', "complete"],
+                    [(verified("Foreground app verified"), [], SAFARI, 11),
+                     (verified(evidence), [], SAFARI, 11),
+                     (verified("Foreground app verified"), [], NOTES)],
+                    "Open Safari and maximize it, then open Notes.")
+                self.assertEqual(task["status"], status, task)
+
     async def test_unique_button_review_without_screen_sharing(self):
         self.s.local_only = False
         self.s.router.specs = [ProviderSpec("openai", "fixture")]
