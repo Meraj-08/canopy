@@ -7,8 +7,9 @@ Evidence must come from the owner, not the planner. Today's receipts lack
 some bindings and Swift supplies no correlated drain proof. Leave them absent.
 Retire the run on replan or correction. Never rebuild receipts from plan results.
 Only the independent receipt sequence establishes order. Journal timestamps
-cannot prove order, but a clock reversal requires inspection. Change counts
-are only a veto for unexplained churn in the dedicated synthetic store.
+cannot prove order, but a clock reversal requires inspection. Never clone a
+live run with dataclasses.replace: that creates a new run without the old
+Stop or effect fences. Only use a dedicated synthetic journal connection.
 The owner still has to attest completeness independently.
 """
 from __future__ import annotations
@@ -23,22 +24,25 @@ from .task_correction import Correction, Decision, Intent, reconcile
 from .task_plan import Node, Result, TaskPlan
 
 
-def _writes(records) -> int:
-    """Expected SQLite changes under the isolated process_command protocol.
+def _deletion_fence(db: sqlite3.Connection, *, install: bool = False) -> tuple[int, int]:
+    """One connection-local scalar, no action data or persistent schema changes.
 
-    Intent is inserted once. Blocked ends before dispatch. Otherwise dispatch
-    precedes the outcome, and explicit reconciliation adds one more update.
-    Reject other write patterns rather than infer missing commands.
+    The trigger also sees deletes by forget_hidden_receipt. Track TEMP schema
+    changes so losing and reinstalling the trigger cannot reset a live fence.
+    Call under the journal lock. Other connections are covered by data_version.
     """
-    total = 0
-    for record in records:
-        if record.status == JournalStatus.INTENT:
-            total += 1
-        elif record.status in (JournalStatus.DISPATCHED, JournalStatus.BLOCKED):
-            total += 2
-        else:
-            total += 3 + (record.reason == "reconciled")
-    return total
+    if install:
+        db.execute("CREATE TEMP TABLE IF NOT EXISTS pause_deletions AS SELECT 0 AS n")
+        db.execute("""
+            CREATE TEMP TRIGGER IF NOT EXISTS pause_count_delete
+            AFTER DELETE ON main.action_journal
+            BEGIN UPDATE pause_deletions SET n = n + 1; END
+        """)
+    version = db.execute("PRAGMA temp.schema_version").fetchone()[0]
+    (count,), = db.execute("SELECT n FROM temp.pause_deletions")
+    if type(count) is not int or count < 0:
+        raise ValueError("Invalid deletion counter")
+    return version, count
 
 
 @dataclass
@@ -49,8 +53,7 @@ class _RunState:
     consumed: bool = False
     observed: set[str] = field(default_factory=set)
     incomplete: bool = False
-    initial_changes: int = 0
-    initial_weight: int = 0
+    deletion_fence: tuple[int, int] | None = None
     data_version: int = 0
 
 
@@ -77,8 +80,7 @@ class Run:
                 if initial:
                     db = self.journal._conn
                     self._state.data_version = db.execute("PRAGMA data_version").fetchone()[0]
-                    self._state.initial_changes = db.total_changes
-                    self._state.initial_weight = _writes(self.journal._records("1", ()))
+                    self._state.deletion_fence = _deletion_fence(db, install=True)
                 records = self.journal.unresolved()
         except (sqlite3.Error, OSError, ValueError, TypeError):
             with self._state.lock:
@@ -169,10 +171,14 @@ def _journal_gap(run: Run, rows: tuple[Receipt, ...]) -> Outcome | None:
                 return Outcome.UNKNOWN
             records = journal._records("1", ())
             state = run._state
-            changes = journal._conn.total_changes - state.initial_changes
+            fence = _deletion_fence(journal._conn)
             version = journal._conn.execute("PRAGMA data_version").fetchone()[0]
             if version != state.data_version or journal.generation != run.generation:
                 return Outcome.UNKNOWN
+            if state.deletion_fence is None or fence[0] != state.deletion_fence[0]:
+                return Outcome.UNKNOWN
+            if fence[1] != state.deletion_fence[1]:
+                return Outcome.GAP
             expected = {}
             for row in rows:
                 if not _name(row.target_app):
@@ -208,13 +214,6 @@ def _journal_gap(run: Run, rows: tuple[Receipt, ...]) -> Outcome | None:
     if any(a > b for a, b in zip(times, times[1:])):
         return Outcome.GAP
 
-    # A row created AND released before the first Wait leaves no ID to
-    # compare. Check aggregate changes against the surviving transitions.
-    # One same-state update cannot create and delete a row, and disappearance
-    # of any previously unresolved ID is independently fenced above.
-    delta = _writes(records) - state.initial_weight
-    if changes < 0 or (changes != delta and (changes, delta) != (1, 0)):
-        return Outcome.GAP
     return None
 
 

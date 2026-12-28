@@ -238,3 +238,38 @@ class SnapshotTests(unittest.TestCase):
         for i in range(5):
             self.write(str(i), Status.NOT_SENT)
         self.assertEqual(self.decide(), Outcome.GAP)
+
+    def test_direct_not_sent_without_deletion(self):
+        key = self.write("direct", Status.INTENT, "mail")
+        self.assertTrue(self.db.mark(key, Status.NOT_SENT))
+        self.assertEqual(self.decide(), Outcome.RECHECK)
+
+    def test_short_transitions_cannot_hide_mail_deletion(self):
+        for released, start, count, settle in [
+            (Status.UNCERTAIN, Status.INTENT, 4, self.db.mark),
+            (Status.UNCERTAIN, Status.DISPATCHED, 4, self.db.reconcile),
+            (Status.INTENT, Status.INTENT, 2, self.db.mark),
+            (Status.INTENT, Status.INTENT, 1, self.db.reconcile),
+        ]:
+            with self.subTest(released=released, start=start, count=count):
+                run = replace(self.run)
+                self.owner = PauseOwner(run)
+                self.assertTrue(self.db.release_checked(self.write("late", released, "mail")))
+                for i in range(count):
+                    key = self.write(f"{start}-{count}-{i}", start, "mail")
+                    self.assertTrue(settle(key, Status.NOT_SENT))
+                self.assertEqual(self.decide(receipts=tuple(replace(r, run=run) for r in self.rows)), Outcome.GAP)
+
+    def test_lost_trigger_blocks_even_after_reinstallation(self):
+        self.db._conn.execute("DROP TRIGGER temp.pause_count_delete")
+        self.assertEqual(self.decide(), Outcome.UNKNOWN)
+        replace(self.run)  # another synthetic run reinstalls the trigger
+        self.assertEqual(self.decide(), Outcome.UNKNOWN)
+
+    def test_deletion_counter_only_lives_in_temp(self):
+        db = self.db._conn
+        self.assertEqual(db.execute("SELECT count(*) FROM main.sqlite_schema WHERE name LIKE 'pause_%'").fetchone(),
+                         (0,))
+        for i in range(3):
+            self.assertTrue(self.db.release_checked(self.write(str(i), Status.UNCERTAIN, "mail")))
+        self.assertEqual(db.execute("SELECT * FROM temp.pause_deletions").fetchall(), [(3,)])
