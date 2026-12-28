@@ -1051,7 +1051,7 @@ public struct LocalObservationTracker: Sendable {
     private var ownActionStartedAt: Double?
     private var deferredOwnActionNotice: Bool = false
     private var requiresRereadAfterMissedEvents: Bool = false
-    private var requiresFrameAfterDelayedMove = false
+    private var requiresReplacementFrame = false
     private var gridResetAXCutoff: Double?
     private var minimumEvidenceTimestamp: Double?
     private var boundAt: Double?
@@ -1273,7 +1273,7 @@ public struct LocalObservationTracker: Sendable {
         if isHeld {
             return makeState(.invalidated, pairingOverride: .unknown, reason: .captureHeld)
         }
-        if requiresRereadAfterMissedEvents || requiresFrameAfterDelayedMove {
+        if requiresRereadAfterMissedEvents || requiresReplacementFrame {
             return makeState(.invalidated, pairingOverride: .unknown, reason: .staleGeneration)
         }
         if let startedAt = ownActionStartedAt {
@@ -1430,7 +1430,7 @@ public struct LocalObservationTracker: Sendable {
         }
 
         lastFrameIdentity = sample.identity
-        requiresFrameAfterDelayedMove = false
+        requiresReplacementFrame = false
         latestEvidenceReceivedAt = max(latestEvidenceReceivedAt ?? now, now)
 
         if baselineLuma.isEmpty || gridWidth != sample.gridWidth || gridHeight != sample.gridHeight {
@@ -1444,7 +1444,8 @@ public struct LocalObservationTracker: Sendable {
             if discardedChange {
                 // The reset frame is usable, but cannot confirm or refute the old grid's pixels.
                 // Fence AX alone so a static screen need not produce another frame.
-                gridResetAXCutoff = max(gridResetAXCutoff ?? now, now)
+                // A regressed delivery cannot make the discarded AX sample eligible again.
+                gridResetAXCutoff = max(gridResetAXCutoff ?? now, latestEvidenceReceivedAt ?? now)
                 lastAXIdentity = nil
                 requiresRereadAfterMissedEvents = true
                 axRechecksRequestedCount += 1
@@ -2052,7 +2053,6 @@ public struct LocalObservationTracker: Sendable {
                 }
                 if let boundAt = self.boundAt, event.timestamp < boundAt {
                     // The scope and samples may predate this move. Keep the stream's tuple.
-                    requiresFrameAfterDelayedMove = true
                     requireFreshWindowEvidence(now: now)
                     axRechecksRequestedCount += 1
                     return decision(
@@ -2152,6 +2152,8 @@ public struct LocalObservationTracker: Sendable {
     }
 
     private mutating func requireFreshWindowEvidence(now: Double) {
+        // An AX-only notice must not release the outstanding frame requirement.
+        requiresReplacementFrame = true
         // A malformed or regressing delivery clock cannot erase the bind or the
         // latest accepted read.
         if let receivedAt = latestEvidenceReceivedAt {

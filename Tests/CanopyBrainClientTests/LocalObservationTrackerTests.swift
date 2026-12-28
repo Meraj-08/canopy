@@ -642,6 +642,16 @@ struct LocalObservationTrackerTests {
                 luma: Array(repeating: v, count: 1024)
             )
         }
+        var regressed = tGrid
+        regressed.ingestAXSnapshot(ax(5, 10.25), now: 10.25)
+        regressed.ingestFrame(big(3, 10.18, 30), now: 10.20)
+        regressed.ingestAXSnapshot(ax(5, 10.25), now: 10.26)
+        #expect(regressed.lastAXIdentity == nil)
+        #expect(!regressed.freshness(now: 10.26).freshForRereadOnly)
+        regressed.ingestAXSnapshot(ax(5, 10.27), now: 10.27)
+        let recovered = regressed.freshness(now: 10.28)
+        #expect(recovered.freshForRereadOnly && recovered.pairing == .paired)
+
         var unchanged = bound()
         unchanged.ingestFrame(big(2, 10.1, 30), now: 10.1)
         #expect(unchanged.freshness(now: 10.11).freshForRereadOnly)
@@ -807,6 +817,34 @@ struct LocalObservationTrackerTests {
             _ = t.ingestFrame(makeFrame(seq: 1, generation: 5, layoutRevision: 2, timestamp: 10.01, luma: flatGrid(30)), now: 10.01)
             _ = t.ingestAXSnapshot(ax(5, 10.02), now: 10.02)
             return t
+        }
+
+        var plain = LocalObservationTracker()
+        plain.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10)
+        plain.ingestAXSnapshot(ax(5, 10.02), now: 10.02)
+        #expect(plain.freshness(now: 10.03).freshForRereadOnly)
+
+        for axFirst in [true, false] {
+            var missed = boundFresh()
+            missed.ingestWindowEvent(ev(.eventsCoalescedOrMissed, 10.05), now: 10.05)
+            missed.ingestWindowEvent(ev(.axLayoutChanged, 10.06), now: 10.06)
+            let replacement = makeFrame(seq: 3, generation: 5, layoutRevision: 2, timestamp: 10.1, luma: flatGrid(30))
+            if axFirst {
+                missed.ingestAXSnapshot(ax(5, 10.1), now: 10.1)
+                missed.ingestFrame(makeFrame(seq: 2, generation: 5, layoutRevision: 2, timestamp: 10.05,
+                                             luma: flatGrid(30)), now: 10.11)
+            } else {
+                missed.ingestFrame(replacement, now: 10.1)
+                missed.ingestAXSnapshot(ax(5, 10.05), now: 10.11)
+            }
+            #expect(!missed.freshness(now: 10.11).freshForRereadOnly)
+            if axFirst {
+                missed.ingestFrame(replacement, now: 10.12)
+            } else {
+                missed.ingestAXSnapshot(ax(5, 10.12), now: 10.12)
+            }
+            let recovered = missed.freshness(now: 10.13)
+            #expect(recovered.freshForRereadOnly && recovered.pairing == .paired)
         }
 
         // Exact O1 item 14 repro: late intermediate move (ts=9.8) predating current bind (now=10.0).
