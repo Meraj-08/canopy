@@ -281,6 +281,10 @@ extension LiveSessionController {
         pipWatch.beforeCommand(action.kind, destination: executor.observedTarget)
         let result: DesktopResult
         if superseded {
+            // No input ran. The replacement observation below must start after
+            // this rejected plan, with both a new picture and a new AX read.
+            if let actionProbe { windowStream?.retireSupersededPlan(actionProbe) }
+            latestSelectedLocalFrame = nil
             result = .pictureChanged
         } else {
             if !manipulationPointer {

@@ -1240,6 +1240,12 @@ package final class WindowFrameStream {
         !closed && generation == probe.generation && layoutRevision == probe.layoutRevision && output?.cache.stopped != true
     }
 
+    package func retireSupersededPlan(_ probe: WindowPlanProbe) {
+        guard owns(probe), hasPixelConflict(with: probe) else { return }
+        latestRead = nil
+        localObservation.discardEvidence(through: LocalWindowObservation.now)
+    }
+
     package func allowsPlan(_ probe: WindowPlanProbe) -> Bool {
         guard consentIsCurrent, owns(probe) else { return false }
         return !hasPixelConflict(with: probe)

@@ -780,6 +780,29 @@ struct LocalWindowObservationTests {
         #expect(stream.localObservationFreshness.invalidationReason == .scopeRevoked)
     }
 
+    @Test func retiringSupersededPlanRequiresNewPictureAndRead() async throws {
+        let window = SuppliedWindow()
+        let stream = window.stream()
+        defer { stream.close() }
+        let output = try start(window, stream)
+        let scan = DesktopObservation(bundleID: window.target.bundle, elements: [])
+        let base = try await publish(output, pixels(0))
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: base)
+        try #require(stream.hasFreshLocalPair)
+        let probe = WindowPlanProbe(base, layoutRevision: stream.currentLayoutRevision)
+        let change = try await publish(output, pixels(200))
+        let priorRead = stream.beginLocalAXRead()
+        stream.retireSupersededPlan(probe)
+        stream.finishLocalAXRead(scan, read: priorRead, frame: change)
+        #expect(!stream.isAuthorizedForDelivery(base))
+        #expect(!stream.isAuthorizedForDelivery(change))
+        let fresh = try await publish(output, pixels(255))
+        #expect(!stream.hasFreshLocalPair)
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: fresh)
+        #expect(stream.selectLocalFrame(fresh)?.frameSeq == fresh.seq)
+        #expect(stream.selectLocalFrame(fresh) == nil)
+    }
+
     @Test func advisoryNoticeCannotCoverLaterOrExternalChanges() throws {
         let window = SuppliedWindow()
         let stream = window.stream()
