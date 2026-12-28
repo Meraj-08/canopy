@@ -625,6 +625,12 @@ class AppExplorationTests(unittest.TestCase):
         self.assertEqual(last_adv.action, ObservationAction.NONE)
         self.assertTrue(last_adv.is_terminal)
 
+        # Malformed non-string screen_text.status raises documented ValueError (never TypeError).
+        for bad_st in ({"status": []}, {"status": {}}, {"status": 123}, {"status": True}, {"status": None}, []):
+            with self.subTest(bad_st=bad_st):
+                with self.assertRaises(ValueError):
+                    observation_from_wire({**wire, "screen_text": bad_st}, observation_id=4)
+
     def test_challenge_regex_parity_with_recovery(self):
         samples = [
             "Please complete the CAPTCHA",
@@ -938,6 +944,52 @@ class ScreenReadingIntegrationTests(unittest.TestCase):
         undistinct_twin = _el(18, "AXButton", "Save", ambiguous=True, same_label=SameLabel(2, 2, "Footer", False))
         twin_tiers = rank_controls_for_context([distinct_twin, undistinct_twin])
         self.assertEqual(twin_tiers, [2, 5])
+
+    def test_text_budget_enforced_before_scans_with_exact_multibyte_and_role_bounds(self):
+        from unittest.mock import patch
+        from canopy_brain import app_exploration
+
+        app_name = "com.example.App"
+        role = "AXStaticText"
+        base_bytes = len(app_name.encode("utf-8")) + len(role.encode("utf-8"))
+        budget = ExplorationBudget(max_text_bytes=1024)
+
+        # Exact boundary passes (ASCII + multibyte UTF-8).
+        rem = 1024 - base_bytes
+        exact_ascii = "a" * rem
+        adv_ok = BoundedAppExplorer(budget=budget).step(_obs(1, (_el(1, role, exact_ascii),), app=app_name))
+        self.assertNotEqual(adv_ok.reason, "observation_text_too_large")
+
+        # 1 byte over boundary (via multibyte char: 3 UTF-8 bytes vs 1 codepoint) stops before scans.
+        mb = "क"  # 3 bytes in UTF-8
+        mb_count = (rem // 3) + 1
+        with patch.object(app_exploration, "_has_challenge", side_effect=AssertionError("must not scan")), \
+             patch.object(app_exploration._PRIVACY, "scrub_label", side_effect=AssertionError("must not scrub")), \
+             patch.object(app_exploration._GUARD, "scan_fragments", side_effect=AssertionError("must not guard")):
+            adv_mb = BoundedAppExplorer(budget=budget).step(_obs(1, (_el(1, role, mb * mb_count),), app=app_name))
+            self.assertEqual(adv_mb.status, ExplorationStatus.STOP_SENSITIVE)
+            self.assertEqual(adv_mb.reason, "observation_text_too_large")
+
+            # Oversized role string alone also stops before scans.
+            adv_role = BoundedAppExplorer(budget=budget).step(_obs(1, (_el(1, "R" * 1025, ""),), app=app_name))
+            self.assertEqual(adv_role.status, ExplorationStatus.STOP_SENSITIVE)
+            self.assertEqual(adv_role.reason, "observation_text_too_large")
+
+    def test_matched_controls_break_relevance_ties_with_context_tiers(self):
+        # 30 rows retained -> limit=130 controls. 130 Project buttons + late Project Toolbar
+        # all tie for goal "Project"; Project Toolbar (Tier 1) must be kept in screen order.
+        class _S:
+            def __init__(self, els):
+                self.elements = {e.ref: e for e in els}
+
+        rows = [_el(i, "AXRow", f"Row {i}") for i in range(1, 35)]
+        buttons = [_el(100 + i, "AXButton", f"Project {i}") for i in range(1, 131)]
+        toolbar = _el(300, "AXToolbar", "Project Toolbar")
+        sel = screen_reading.select(_S([*rows, *buttons, toolbar]), "Project")
+        self.assertEqual(len(sel.rows), 30)
+        self.assertEqual(len(sel.controls), 130)
+        self.assertIn(300, {e.ref for e in sel.controls})
+        self.assertEqual([e.ref for e in sel.controls], sorted(e.ref for e in sel.controls))
 
     def test_partial_relevance_scores_remain_strictly_ordered(self):
         elements = [

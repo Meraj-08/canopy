@@ -481,6 +481,48 @@ def _collect_untrusted_fragments(obs: Observation) -> tuple[list[str], list[str]
     return labels, area, contexts, combined, total_bytes
 
 
+def _exceeds_text_budget(obs: Observation, max_text_bytes: int) -> bool:
+    """Incrementally bound total UTF-8 text bytes before normalization or scanning.
+
+    Checks ``len(text)`` (a lower bound on UTF-8 byte length) and ASCII fast-path
+    before encoding so oversized strings never trigger large allocations or scans.
+    """
+    total = 0
+
+    def add(value: object) -> bool:
+        nonlocal total
+        if not isinstance(value, str) or not value:
+            return False
+        if total + len(value) > max_text_bytes:
+            return True
+        if value.isascii():
+            total += len(value)
+        else:
+            total += len(value.encode("utf-8", errors="ignore"))
+        return total > max_text_bytes
+
+    if add(obs.app) or add(obs.transient_layer):
+        return True
+    for e in obs.elements:
+        if e.secure:
+            continue
+        context = e.same_label.context if e.same_label else None
+        if add(e.role) or add(e.label) or add(e.detail) or add(e.value_preview) or add(context):
+            return True
+    for sel in obs.selections:
+        if add(sel.label):
+            return True
+        for item in sel.items:
+            for text in item.text:
+                if add(text):
+                    return True
+    if obs.screen_text:
+        for line in obs.screen_text.lines:
+            if add(line):
+                return True
+    return False
+
+
 def _sensitive_reason(obs: Observation, max_text_bytes: int) -> str | None:
     if obs.binding.has_secure_control:
         return "secure_control"
@@ -767,7 +809,15 @@ def observation_from_wire(
     scan_status = scan if isinstance(scan, str) and scan in _VALID_SCAN_STATUSES else None
     layer = data.get("transient_layer")
     transient_layer = layer if isinstance(layer, str) and layer.startswith("AX") else None
-    screen_text = ScreenText.from_wire(data.get("screen_text")) if "screen_text" in data else None
+    screen_text: ScreenText | None = None
+    if "screen_text" in data:
+        raw_screen_text = data.get("screen_text")
+        if isinstance(raw_screen_text, Mapping):
+            if "status" in raw_screen_text and not isinstance(raw_screen_text["status"], str):
+                raise ValueError("screen_text.status must be a string")
+            screen_text = ScreenText.from_wire(raw_screen_text)
+        elif raw_screen_text is not None:
+            raise ValueError("screen_text must be a mapping or None")
     selections = Selection.list_from_wire(data.get("selections")) if "selections" in data else ()
 
     return Observation(
@@ -1169,6 +1219,16 @@ class BoundedAppExplorer:
                 return self._reject("invalid_elements", obs_id=obs_id, capture_gen=cap_gen)
             if any(not isinstance(e, AXElement) for e in observation.elements):
                 return self._reject("invalid_element_type", obs_id=obs_id, capture_gen=cap_gen)
+
+            # Enforce total text byte budget (incl. roles, labels, values, lines) before
+            # normalization, challenge regex, privacy scrubbing, or injection scanning.
+            if _exceeds_text_budget(observation, self._budget.max_text_bytes):
+                return self._terminate(
+                    ExplorationStatus.STOP_SENSITIVE,
+                    "observation_text_too_large",
+                    obs_id=obs_id,
+                    capture_gen=cap_gen,
+                )
 
             extra_texts: list[str] = []
             if observation.transient_layer:

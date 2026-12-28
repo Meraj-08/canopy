@@ -132,16 +132,16 @@ def select(session: BrainSession, goal: str) -> Selection:
     ) -> list[AXElement]:
         scored = [(fit.score(e.label, e.detail) + (1000 if e.focused or e.selected else 0), i)
                   for i, e in enumerate(items)]
-        ranked = sorted(scored, key=lambda pair: (-pair[0], pair[1]))
+        if tiers is not None:
+            # Break relevance ties (both matched and unmatched) using context tiers:
+            # dialogs/permission cues and distinct landmarks ahead of disabled/ambiguous filler.
+            ranked = sorted(scored, key=lambda pair: (-pair[0], tiers[pair[1]], pair[1]))
+        else:
+            ranked = sorted(scored, key=lambda pair: (-pair[0], pair[1]))
         # "Invoice 187" also shares a word with every other invoice. Those only fill up.
         top = max((score for score, _ in ranked if score < 1000), default=0)
         matched = [i for score, i in ranked if score and score * 2 >= top][:limit]
-        others_scored = [(score, i) for score, i in ranked if not (score and score * 2 >= top)]
-        if tiers is not None:
-            # Among equal relevance scores, prefer dialogs/permission cues and distinct
-            # structural landmarks while demoting disabled and ambiguous filler.
-            others_scored.sort(key=lambda pair: (-pair[0], tiers[pair[1]], pair[1]))
-        others = [i for _, i in others_scored]
+        others = [i for score, i in ranked if not (score and score * 2 >= top)]
         others = others[:max(0, min(unmatched, limit - len(matched)))]
         return [items[i] for i in sorted(matched + others)]
 
