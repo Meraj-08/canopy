@@ -42,8 +42,8 @@ struct DocumentBlankness: Equatable, Sendable {
             self.expires = expires
         }
 
-        func matches(sessionID: String?, commandID: String?) -> Bool {
-            .now < expires && sessionID == before.origin.sessionID && commandID == self.commandID
+        func matches(sessionID: String?, commandID: String?, now: ContinuousClock.Instant = .now) -> Bool {
+            now < expires && sessionID == before.origin.sessionID && commandID == self.commandID
         }
 
         /// A reference is meaningful only inside its scan. The executor must

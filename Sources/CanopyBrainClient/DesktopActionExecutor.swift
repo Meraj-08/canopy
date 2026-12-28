@@ -133,6 +133,14 @@ public struct DesktopObservation: Sendable {
     // Kept separate from AX elements and approval state.
     fileprivate(set) var documentBlankness: DocumentBlankness?
 
+    #if DEBUG
+    func withSyntheticBlankness(_ evidence: DocumentBlankness) -> Self {
+        var copy = self
+        copy.documentBlankness = evidence
+        return copy
+    }
+    #endif
+
     init(bundleID: String, elements: [AXElementSnapshot], scopeID: UUID = UUID(),
          scanStatus: String = AXScanStatus.complete.rawValue, layer: String? = nil,
          reading: ScreenReading = .off, selections: [AXSelection] = []) {

@@ -37,6 +37,15 @@ struct DocumentBlanknessTests {
         #expect(!matches(window(), revision: nil))
     }
 
+    @Test func refusalStopsMatchingAtExactExpiry() throws {
+        let end = deadline
+        let refusal = try #require(DocumentBlankness.Refusal(before: scan(), taskID: "task", commandID: "edit",
+                                                            expires: end, result: .pictureChanged))
+        #expect(refusal.matches(sessionID: "session", commandID: "edit", now: end - .nanoseconds(1)))
+        #expect(!refusal.matches(sessionID: "session", commandID: "edit", now: end))
+        #expect(!refusal.matches(sessionID: "session", commandID: "edit", now: end + .nanoseconds(1)))
+    }
+
     @Test func freshRefIsBoundToTheNativeEditor() throws {
         let before = scan(generation: 4, ref: 2)
         let refusal = try #require(DocumentBlankness.Refusal(before: before, taskID: "task", commandID: "edit",

@@ -1,0 +1,165 @@
+import Foundation
+import Testing
+@testable import CanopyBrainClient
+
+#if DEBUG
+/// Real authenticated transport and edit lease. No AX, application or input driver.
+@Suite(.serialized)
+struct DocumentBlanknessLoopbackTests {
+    private static let python = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"]
+    private let app = "com.apple.TextEdit"
+
+    @Test(.enabled(if: python != nil, "Requires the brain test environment"),
+          arguments: ["valid", "replay", "expired", "late", "moved", "resized"])
+    func reviewedRefusal(_ scenario: String) async throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let scratch = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let token = BrainProcessManager.generateOwnerToken()
+        let server = Process()
+        let output = Pipe()
+        server.standardOutput = output
+        server.currentDirectoryURL = scratch
+        server.environment = ["HOME": scratch.path, "CANOPY_OWNER_TOKEN": token,
+                              "PYTHONPATH": root.appending(path: "brain/src").path]
+        server.executableURL = URL(fileURLWithPath: try #require(Self.python))
+        server.arguments = ["-B", "-s", root.appending(path: "brain/tests/document_blankness_loopback.py").path, scenario]
+        try server.run()
+        defer {
+            if server.isRunning { server.terminate() }
+            server.waitUntilExit()
+        }
+        let line = String(decoding: output.fileHandleForReading.availableData, as: UTF8.self)
+        let port = try #require(UInt16(line.trimmingCharacters(in: .whitespacesAndNewlines)))
+        let url = try #require(URL(string: "ws://127.0.0.1:\(port)/v1/session"))
+        let gate = LiveExecutionAuthority(mode: .drive)
+        let admitted = gate.admit(startMonitor: { { true } })
+        try #require(admitted)
+        let client = BrainConnection(url: url, ownerToken: token, authority: gate)
+        try await client.connect(mode: .drive, driveConsent: true, reportTaskStarts: true,
+                                 localOnly: true, integrationMode: .canopyUsesPlanner)
+        try await exercise(client, gate, token, scenario)
+        #expect(gate.lastWriteTimestamp == nil)
+        await client.stopAndDisconnect(preservingTask: true)
+        server.waitUntilExit()
+        let trace = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(server.terminationStatus == 0, "\(trace)")
+    }
+
+    private func exercise(_ client: BrainConnection, _ gate: LiveExecutionAuthority,
+                          _ token: String, _ scenario: String) async throws {
+        let revision = try #require(gate.activeRevision)
+        let session = await client.sessionID
+        let sid = try #require(session)
+        let task = UUID()
+        let scope = UUID()
+        let prior = WindowCaptureScope(pid: 101, bundle: app, windowID: 43,
+                                       bounds: CGRect(x: 0, y: 0, width: 500, height: 400))
+        func observation(_ ref: Int) -> DesktopObservation {
+            let field = AXElementSnapshot(ref: ref, role: "AXTextArea", label: "Draft",
+                                          frame: [0, 0, 800, 500], focused: true)
+            return DesktopObservation(bundleID: app, elements: [field], scopeID: ref == 1 ? UUID() : scope)
+        }
+        let identity = AXEditorIdentity(pid: 101, scope: scope, window: 43, field: 9, focus: 9,
+                                        selection: NSRange(location: 0, length: 0), text: "")
+        var origin: DocumentBlankness.Origin?
+        var lease: AXEditLease<Int>?
+        var permits = LocalPermitGuard()
+        let binding = CaptureGrantBinding(captureGeneration: 6, windowID: 43)
+        let events = await client.eventStream()
+        try await client.sendAXElements([], activeApp: "com.apple.finder")
+        try await client.sendTextRequest("Open TextEdit, create a new blank document, and type Canopy test.")
+        var delayed: (DesktopObservation, String)?
+        let fresh = CaptureGrantBinding(captureGeneration: 7, windowID: 43)
+        func refuse(_ scan: DesktopObservation, _ command: String) async throws {
+            try await client.sendAXElements(scan.elements, activeApp: app, after: command,
+                                            binding: fresh, observation: scan)
+            try await client.sendActionResult(id: command, result: .pictureChanged)
+        }
+        var errors = 0
+        for await event in events {
+            switch event.lifecycleEvent {
+            case .execute(let action) where action.kind == "open" || action.kind == "new_document":
+                let created = action.kind == "new_document"
+                if created {
+                    origin = .init(sessionID: sid, localTaskID: task, revision: revision, creationID: action.id,
+                                   scopeID: scope, windowID: 43)
+                }
+                let scan = observation(created ? 2 : 1)
+                try await client.sendAXElements(scan.elements, activeApp: app, after: action.id,
+                                                binding: .init(captureGeneration: created ? 4 : 3,
+                                                               windowID: created ? 43 : 42), observation: scan)
+                let evidence = created ? "AX verified a new focused blank unsaved TextEdit document"
+                                       : "Frontmost application verified: com.apple.TextEdit"
+                try await client.sendActionResult(id: action.id, result: .success(evidence))
+            case .review(let review):
+                let source = try #require(origin)
+                let resolved = WindowCaptureScope(pid: 101, bundle: app, windowID: 43,
+                    bounds: CGRect(x: scenario == "moved" ? 1 : 0, y: 0,
+                                   width: scenario == "resized" ? 501 : 500, height: 400))
+                var candidate = AXEditLease(review: review, identity: identity, expires: .now + .seconds(10))
+                let same = source.matchesReview(prior: prior, resolved: resolved, scope: scope,
+                                                task: task, revision: revision)
+                let approved = same && candidate.approve(review, current: identity)
+                #expect(approved == (scenario != "moved" && scenario != "resized"))
+                if approved { lease = candidate }
+                try await client.replyToReview(review, approval: approved ? observation(2) : nil,
+                                               binding: binding, revision: revision, deadline: candidate.expires)
+            case .execute(let action):
+                let source = try #require(origin)
+                let approved = try #require(lease)
+                lease = nil
+                try #require(action.kind == "type")
+                try #require(approved.permits(action, mode: .drive, bundle: app, current: identity))
+                #expect(!approved.permits(action, mode: .drive, bundle: app, current: identity, now: approved.expires))
+                func authorize() -> Bool {
+                    permits.authorize(action, ownerToken: token, sessionID: sid, bundleID: app,
+                                      now: Date().timeIntervalSince1970, binding: binding, authority: gate)
+                }
+                try #require(authorize())
+                #expect(!authorize())
+                let before = DocumentBlankness.Scan(origin: source, binding: UUID(), generation: 6, fieldRef: 2)
+                let after = DocumentBlankness.Scan(origin: source, binding: UUID(), generation: 7, fieldRef: 3)
+                let refusal = try #require(DocumentBlankness.Refusal(before: before, taskID: approved.review.taskID,
+                    commandID: action.id, expires: approved.expires, result: .pictureChanged))
+                let current = observation(3)
+                let editor = try #require(current.focusedEditor)
+                let evidence = refusal.checked(in: after) {
+                    NewDocumentPolicy.blankEditor(role: editor.role, enabled: editor.enabled, sensitive: editor.secure,
+                                                  writable: true, text: "", selection: identity.selection)
+                }
+                let scan = current.withSyntheticBlankness(try #require(evidence)).selecting([])
+                if scenario == "late" {
+                    try await client.sendActionResult(id: action.id, result: .pictureChanged)
+                } else {
+                    try await refuse(scan, action.id)
+                }
+                if scenario == "replay" || scenario == "late" { delayed = (scan, action.id) }
+            case .taskUpdated(let status, _):
+                // Without a fresh scan recovery returns the original action failure.
+                let expected = switch scenario {
+                case "moved", "resized": "declined"
+                case "late": "failed"
+                default: "blocked"
+                }
+                #expect(status == expected)
+                guard let (scan, command) = delayed else { return }
+                if scenario == "late" {
+                    try await client.sendAXElements(scan.elements, activeApp: app, after: command,
+                                                    binding: fresh, observation: scan)
+                } else {
+                    try await refuse(scan, command)
+                }
+            case .error(let reason):
+                try #require(delayed != nil, "\(reason)")
+                errors += 1
+                if errors == (scenario == "late" ? 1 : 2) { return }
+            default: break
+            }
+        }
+        Issue.record("Connection closed before settlement")
+    }
+}
+#endif
