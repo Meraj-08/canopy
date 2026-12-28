@@ -295,10 +295,16 @@ class JournalPrivacy(unittest.IsolatedAsyncioTestCase):
                 if app == "com.apple.finder":
                     s.elements = {i: AXElement(i, "AXButton", "Next", (0, 0, 10, 10)) for i in (1, 2)}
                 for line in lines:
-                    if app == "com.apple.mail":
+                    if app == "com.figma.Desktop":
+                        accepted.update(verified=True, dispatch_certainty="observed_effect",
+                                        evidence="I saw the drawing along the sent path.")
+                    elif app == "com.apple.mail":
                         accepted.update(verified=True, dispatch_certainty="observed_effect",
                                         evidence="Mail selection verified 3, kept 5" if "prepare" in line
                                         else "Mail archive verified 3, kept 5")
+                    else:
+                        accepted.update(verified=False, dispatch_certainty="dispatched",
+                                        change_observed=True, evidence="Sent")
                     result = await s.process_command(parse_command(line))
                     self.assertTrue(result["ok"], result)
 
@@ -327,6 +333,7 @@ class JournalPrivacy(unittest.IsolatedAsyncioTestCase):
         sid = (await read("session.created")).session
         session = self.brain.sessions[sid]
         observe(session, "com.figma.Desktop")
+        session.scope_id = "00000000-0000-0000-0000-000000000001"
         session.enable_general_act()
 
         plans = iter([plan, 'done "Finished"'])
@@ -399,9 +406,13 @@ class JournalPrivacy(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(first["cmd_id"], second["cmd_id"])
         self.assertEqual(second["kind"], "canvas")
         self.assertEqual(second["args"]["points"], "30,40;200,230")
-        fresh.update_elements(list(fresh.elements.values()), window_id=700)
-        finish("action.result", cmd_id=second["cmd_id"], ok=True, verified=False, evidence="Sent",
-               dispatch_certainty="dispatched", change_observed=True)
+        finish("ax.elements", active_app="com.figma.Desktop", window_id=700, scope_id=fresh.scope_id,
+               display_id=102, display_scale=2.0, capture_generation=fresh.capture_generation,
+               media_requirement="ax_sufficient", scan_status="complete",
+               screen_authorized=True, window_shared=True, elements=[],
+               cmd_id=second["cmd_id"])
+        finish("action.result", cmd_id=second["cmd_id"], ok=True, verified=True, approved=True,
+               evidence="I saw the drawing along the sent path.", dispatch_certainty="observed_effect")
         task = (await next_event("task.updated")).data["task"]
         self.assertEqual(task["commands_dispatched"], 1)
         await next_event("budget.update")
