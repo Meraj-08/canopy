@@ -25,7 +25,8 @@ class RuntimeOwnerTests(ReviewFixture):
     payload = '[[],[["app","Notes",[]],["text","Thursday",[1]]]]'
     paired = False
 
-    async def park(self, *, probe=None, plain_action=False, binding_error=False, editor=False):
+    async def park(self, *, probe=None, plain_action=False, binding_error=False, editor=False,
+                   before_pause=False):
         target = dict(active_app="com.apple.Notes", window_id=42, elements=[], scan_status="complete",
                       scope_id="11111111-1111-1111-1111-111111111111")
         if editor:
@@ -91,6 +92,8 @@ class RuntimeOwnerTests(ReviewFixture):
             self.assertIsNone(self.session._verified_command)
         elif probe:
             observed = self.plan.observe(1, task.verified_prefix, cmd_id=action["cmd_id"])
+        if before_pause:
+            return task
         if probe:
             self.assertEqual(len(observed.results), 1)
             probe(task, observed)

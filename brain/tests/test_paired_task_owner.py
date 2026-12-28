@@ -2,6 +2,7 @@
 from unittest.mock import patch
 from uuid import UUID
 
+from canopy_brain.commands import parse_command
 from canopy_brain.task_correction import Intent
 from canopy_brain.task_references import ReferenceEvidence
 from dataclasses import replace
@@ -14,6 +15,56 @@ else:
 
 class PairedOwnerTests(runtime.RuntimeOwnerTests):
     paired = True
+
+    async def bound_task(self):
+        task = await self.park(editor=True, before_pause=True)
+        self.assertIsNotNone(self.session._task_lifecycle)
+        self.assertIs(self.session._plan_observation.task, task)
+        return task
+
+    async def blocked_command(self, task):
+        # Refuse before dispatch so no downstream cleanup can mask stale state.
+        with patch.object(self.session.privacy, "scrub_area", return_value=("", True)):
+            result = await self.session.process_command(parse_command('type "Friday"'), task=task)
+        self.assertEqual(result["status"], "blocked")
+        self.assertTrue(self.outgoing.empty())
+
+    async def test_command_admission_closes_lifecycle_even_on_refusal(self):
+        task = await self.bound_task()
+        binding = self.session._plan_observation
+        lifecycle = self.session._task_lifecycle
+        with patch.object(lifecycle, "close", wraps=lifecycle.close) as close:
+            await self.blocked_command(task)
+            close.assert_called_once()
+        self.assertIsNone(self.session._task_lifecycle)
+        self.assertIs(self.session._plan_observation, binding)
+
+    async def test_changed_window_drops_binding_before_command_refusal(self):
+        task = await self.bound_task()
+        self.session.observed_window_id += 1
+        await self.blocked_command(task)
+        self.assertIsNone(self.session._plan_observation)
+
+    async def test_stop_all_drops_binding_before_disconnect(self):
+        await self.bound_task()
+        disconnect = self.session.router.close_connections
+
+        def check_disconnect():
+            self.assertIsNone(self.session._task_lifecycle)
+            self.assertIsNone(self.session._plan_observation)
+            return disconnect()
+
+        with patch.object(self.session.router, "close_connections", side_effect=check_disconnect) as close:
+            self.session.stop_all()
+            close.assert_called_once()
+
+    async def test_duplicate_notification_rejects_longer_owner_prefix(self):
+        task = await self.bound_task()
+        plan = self.session._plan_observation.plan
+        task.verified_prefix.append(task.verified_prefix[0].copy())
+        self.session.observe_task_plan(task, plan, 1)
+        self.assertIsNone(self.session._plan_observation)
+        self.assertIsNone(self.session._task_lifecycle)
 
     async def test_stale_revision_cannot_rebind(self):
         def probe(task, observed):
