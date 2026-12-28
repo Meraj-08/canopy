@@ -434,6 +434,37 @@ struct LocalWindowObservationTests {
         #expect(window.lookups == 0)
     }
 
+    @Test(arguments: [false, true])
+    func expiryRetiresOnlyTheOriginalPublication(newerAlreadyPublished: Bool) async throws {
+        let window = SuppliedWindow()
+        let stream = window.stream()
+        defer { stream.close() }
+        let output = try start(window, stream)
+        let scan = DesktopObservation(bundleID: window.target.bundle, elements: [])
+        let first = try await publish(output, pixels(0))
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: first)
+        try #require(stream.hasFreshLocalPair)
+        try await Task.sleep(for: .milliseconds(1650))
+        if !newerAlreadyPublished { stream.retireExpiredFrame(first) }
+        let next: CapturedObservationFrame
+        if newerAlreadyPublished {
+            let context = try #require(CGContext(data: nil, width: 64, height: 48, bitsPerComponent: 8,
+                                                 bytesPerRow: 256, space: CGColorSpaceCreateDeviceRGB(),
+                                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            let image = try #require(context.makeImage())
+            stream.syntheticStill = { image }
+            next = try #require(try await stream.frame())
+            #expect(next.sample == first.sample)
+        } else {
+            next = try await publish(output, pixels(255))
+        }
+        let read = stream.beginLocalAXRead()
+        stream.retireExpiredFrame(first)
+        stream.finishLocalAXRead(scan, read: read, frame: next)
+        #expect(stream.hasFreshLocalPair)
+        #expect(stream.localObservationFreshness.frameIdentity?.frameSeq == next.seq)
+    }
+
     @Test func existingStillCanPairWithoutAnotherCapture() async throws {
         let window = SuppliedWindow()
         let stream = window.stream()

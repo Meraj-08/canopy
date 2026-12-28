@@ -70,6 +70,12 @@ final class LocalWindowObservation {
         discardEvidence(through: Self.now)
     }
 
+    func discardPublication(sequence: UInt32) -> Bool {
+        guard let published, published.sequence == sequence else { return false }
+        discardEvidence(through: published.time)
+        return true
+    }
+
     /// A watch can be retired while a scan is running. Use its retirement time
     /// so a newer capture already in the encoder remains eligible.
     func discardEvidence(through stamp: Double) {

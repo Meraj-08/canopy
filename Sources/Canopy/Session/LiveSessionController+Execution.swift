@@ -151,11 +151,28 @@ extension LiveSessionController {
         pendingApproval = nil
         conversation?.pending(id: action.id, review: false, kind: action.kind)
         let localGoal = !external && !lastGoalText.isEmpty
-        let superseded = visualPlanSuperseded(action)
+        let recovery = inspectionOnly
+        if let recovery {
+            guard let stream = windowStream, recovery.matches(stream),
+                  recovery.binding == executor.currentCaptureBinding,
+                  action.permit?.frameSeq == Int(recovery.sequence), executor.observedTarget == stream.target,
+                  screenCaptureEnabled, picturesAllowed, !executor.hasSensitiveContent,
+                  !executor.captureHeld, !executor.scopeRevoked, lesson == nil, !action.id.hasPrefix("review-") else {
+                return handOffUnverifiedWindow()
+            }
+        }
+        // Never execute a proposal from an inspection-only picture. The Brain must
+        // issue a new command bound to the verified replacement.
+        let superseded = recovery != nil || visualPlanSuperseded(action)
         guard superseded || validateVisualPlan() else { return }
         if let frameProbe, action.permit?.frameSeq != Int(frameProbe.sequence) {
             emergencyStop(reason: "Action does not match the shared frame", interrupted: true)
             return
+        }
+        if recoveredObservation, !superseded, ["ax_press", "click"].contains(action.kind) {
+            guard let ref = action.element, executor.recoveredButtonIsCurrent(ref) else {
+                return handOffUnverifiedWindow()
+            }
         }
         if action.kind == "lesson_press" || lesson != nil {
             guard activeMode == .drive, driveLessonEnabled, grant != nil,
@@ -385,7 +402,7 @@ extension LiveSessionController {
             let lookAgain = refreshPicture || (hadPicture && result.canLookAgain && !executor.captureHeld)
             try await observeTarget(on: conn, target: target,
                                     allowWindowChange: result.verified && (action.kind == "minimize" || displayFocus),
-                                    after: action.id, capture: canCapture || lookAgain, frameSince: cutoff)
+                                    after: action.id, capture: canCapture || lookAgain, frameSince: cutoff, recovering: recovery)
             guard connection === conn, generation == actionGeneration, currentTurn === conversation,
                   authority === gate, gate?.activeRevision == revision,
                   !Task.isCancelled else { return await reconcile() }

@@ -20,10 +20,31 @@ extension LiveSessionController {
         overlayController.update(annotations: [], companion: companion)
     }
 
+    /// A recovery can replace one observation, never the command or its grant.
+    struct InspectionIdentity {
+        let streamID: ObjectIdentifier
+        let generation, layout, consent: UInt64
+        let sequence: UInt32
+        let scope: WindowCaptureScope
+        let surface: UUID
+        let binding: CaptureGrantBinding
+
+        @MainActor func matches(_ stream: WindowFrameStream) -> Bool {
+            ObjectIdentifier(stream) == streamID && stream.currentGeneration == generation &&
+                stream.currentLayoutRevision == layout && stream.consentRevision == consent && stream.consentIsCurrent
+        }
+    }
+
+    func handOffUnverifiedWindow() {
+        emergencyStop(reason: "Pip couldn’t verify a fresh view. Check the window and finish this step yourself.",
+                      interrupted: true)
+    }
+
     func observeTarget(on conn: BrainConnection, target: DesktopTarget?, allowWindowChange: Bool = false,
                                after actionID: String? = nil, voiceQuery: String? = nil,
                                capture: Bool = true, frameSince: Double = 0, routed: Bool = false,
-                               continuity: ContinuityScope.Observation = .ordinary) async throws {
+                               continuity: ContinuityScope.Observation = .ordinary,
+                               recovering: InspectionIdentity? = nil, replacingExpired: Bool = false) async throws {
         guard hudVisible != false, connection === conn, let executor,
               let gate = conn.authority, let turn = gate.activeRevision else { throw CancellationError() }
         guard !stopIfSharingWithdrawn() else { throw CancellationError() }
@@ -32,7 +53,7 @@ extension LiveSessionController {
             executor.clearNewDocumentBinding()
         }
         frameProbe = nil
-        observationGeneration &+= 1
+        if !replacingExpired { observationGeneration &+= 1 }
         let observationID = observationGeneration
         let mediaID = mediaGeneration
         overlayController.clearGuidance()
@@ -69,6 +90,16 @@ extension LiveSessionController {
                   windowStream === stream, observationID == observationGeneration,
                   mediaID == mediaGeneration else { throw CancellationError() }
         }
+        if let recovering {
+            guard let stream, recovering.matches(stream), executor.currentCaptureBinding == recovering.binding, let selected,
+                  selected.seq > recovering.sequence, selected.scope == recovering.scope,
+                  mediaRequirement == .imageRequired, picturesAllowed, !executor.hasSensitiveContent,
+                  !executor.captureHeld, !executor.scopeRevoked else {
+                handOffUnverifiedWindow()
+                throw CancellationError()
+            }
+            executor.resetVisualHold()
+        }
         // A lesson points at known controls and has no use for the rest of the window.
         executor.readsText = paragraph == nil && paragraphEdit == nil && !scoped &&
             lesson == nil && readsScreenText(sharesWindow: sharesWindow)
@@ -100,6 +131,10 @@ extension LiveSessionController {
             return
         }
         guard gate.activeRevision == turn else { throw CancellationError() }
+        if let recovering, rawObservation.scopeID != recovering.surface || observed != target {
+            handOffUnverifiedWindow()
+            throw CancellationError()
+        }
         if scoped {
             guard observed == target, backgroundStepIsCurrent(observed), !executor.hasSensitiveContent else {
                 throw BrainProtocolError.invalidEnvelope("Background window unavailable")
@@ -276,6 +311,54 @@ extension LiveSessionController {
         guard captureIsCurrent() else { throw CancellationError() }
 
         let scope = executor.captureScope()
+        if selected == nil, stream?.consentIsCurrent == true, scope != nil, !executor.hasSensitiveContent {
+            handOffUnverifiedWindow()
+            throw CancellationError()
+        }
+        func expired(_ frame: CapturedObservationFrame) -> Bool {
+            let age = frame.freshness()
+            return age.ageSeconds > age.maxAgeSeconds
+        }
+        func identityFor(_ frame: CapturedObservationFrame, stream: WindowFrameStream) -> InspectionIdentity {
+            InspectionIdentity(streamID: ObjectIdentifier(stream), generation: frame.captureGeneration,
+                               layout: stream.currentLayoutRevision, consent: stream.consentRevision,
+                               sequence: frame.seq, scope: frame.scope, surface: rawObservation.scopeID,
+                               binding: executor.currentCaptureBinding)
+        }
+        func replaceExpired(_ frame: CapturedObservationFrame, stream: WindowFrameStream,
+                            identity: InspectionIdentity, sentMetadata: Bool) async throws {
+            guard captureIsCurrent(), windowStream === stream else { throw CancellationError() }
+            frameProbe = nil
+            latestSelectedLocalFrame = nil
+            // Never resend a command-tagged observation or a voice reply.
+            guard recovering == nil, actionID == nil, voiceQuery == nil, !taskStarted, lesson == nil,
+                  !routed, !allowWindowChange, !executor.hasSensitiveContent, !executor.captureHeld,
+                  !executor.scopeRevoked, !stream.hasPendingLocalNotice, identity.matches(stream),
+                  executor.currentCaptureBinding == identity.binding else {
+                handOffUnverifiedWindow()
+                throw CancellationError()
+            }
+            stream.retireExpiredFrame(frame)
+            executor.holdForVisualInspection()
+            if sentMetadata {
+                guard await retireObservation(on: conn) else { throw CancellationError() }
+            }
+            guard captureIsCurrent(), windowStream === stream else { throw CancellationError() }
+            guard identity.matches(stream), executor.currentCaptureBinding == identity.binding,
+                  !stream.hasPendingLocalNotice else {
+                handOffUnverifiedWindow()
+                throw CancellationError()
+            }
+            return try await observeTarget(on: conn, target: target, frameSince: frame.timestamp.nextUp,
+                                           continuity: continuity, recovering: identity, replacingExpired: true)
+        }
+        if let frame = selected, let stream, stream.target == observed, let scope,
+           scope.invalidationReason(comparedTo: frame.scope) == nil,
+           !WindowCaptureScope.containsSecureControl(in: rawObservation.elements), expired(frame) {
+            if let localRead { stream.discardLocalAXRead(localRead) }
+            return try await replaceExpired(frame, stream: stream, identity: identityFor(frame, stream: stream),
+                                            sentMetadata: false)
+        }
         var advisory: ObservationFreshnessState?
         var priorActionNotice = false
         if let frame = selected, let stream, stream.target == observed, let scope,
@@ -297,6 +380,10 @@ extension LiveSessionController {
                     if hardStop {
                         try await refuseSharedWindow()
                         return
+                    }
+                    if recovering != nil {
+                        handOffUnverifiedWindow()
+                        throw CancellationError()
                     }
                     // The first picture of an action's effect can arrive before the
                     // visual change settles. Deliver verification without granting input.
@@ -325,6 +412,7 @@ extension LiveSessionController {
                 frameProbe = WindowPlanProbe(frame, layoutRevision: layout)
             }
             let binding = executor.currentCaptureBinding
+            let identity = identityFor(frame, stream: stream)
             let sent = releasingSelections()
             if let voiceQuery {
                 try await conn.replyToVoiceQuery(
@@ -348,6 +436,9 @@ extension LiveSessionController {
                     observation: sent, lesson: try evidence()
                 )
             }
+            if expired(frame) {
+                return try await replaceExpired(frame, stream: stream, identity: identity, sentMetadata: true)
+            }
             guard captureIsCurrent(), windowStream === stream,
                   advisory == nil ? executor.captureScope() == scope
                       : executor.advisoryScopeIsCurrent(scope, stream: stream),
@@ -366,6 +457,8 @@ extension LiveSessionController {
                 }
                 throw CancellationError()
             }
+            inspectionOnly = advisory == nil ? nil : identity
+            recoveredObservation = recovering != nil
             readGate.pictureSent()
             try await conn.sendScreenFrame(jpeg: frame.jpeg, seq: frame.seq, timestamp: frame.timestamp)
         } else {

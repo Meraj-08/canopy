@@ -626,6 +626,24 @@ public final class DesktopActionExecutor {
         }
     }
 
+    /// Recovery does not carry forward a target from an incomplete scan.
+    /// Check the new plan's button against its own complete scan and native hit test.
+    package func recoveredButtonIsCurrent(_ ref: Int) -> Bool {
+        guard let revision = referenceRevision else { return false }
+        return (try? withReferenceScan(revision) { _, scan, frame in
+            self.buttonHit(ref, in: scan, scope: frame.scope)
+        }) == true
+    }
+
+    private func buttonHit(_ ref: Int, in scan: DesktopObservation, scope: WindowCaptureScope) -> Bool {
+        let matches = scan.elements.filter { $0.ref == ref }
+        guard matches.count == 1, let item = matches.first, item.enabled,
+              item.ambiguous != true, !item.secure, item.frame.count == 4,
+              item.frame.allSatisfy(\.isFinite), item.frame[2] > 0, item.frame[3] > 0 else { return false }
+        let rect = CGRect(x: item.frame[0], y: item.frame[1], width: item.frame[2], height: item.frame[3])
+        return scope.bounds.contains(rect) && referenceHit(ref, at: CGPoint(x: rect.midX, y: rect.midY))
+    }
+
     /// Identifies the observation that a later picture belongs to.
     package var visualScopeID: UUID? { visualFrame?.1 == captureGeneration ? lastObservation?.scopeID : nil }
 
@@ -682,6 +700,7 @@ public final class DesktopActionExecutor {
         var observation: DesktopObservation
         var sensitive = false
         var hitTest: (@MainActor (Int, CGPoint) -> Bool)?
+        var reviewPress: (@MainActor (DesktopAction) async -> Bool)?
         /// Takes the place of the final input, once the permit, grant and authority have allowed it.
         var press: (@MainActor (DesktopAction) async -> DesktopResult)?
     }
@@ -2522,7 +2541,33 @@ public final class DesktopActionExecutor {
         }
         #if DEBUG
         if let synthetic {
-            guard route == .button, let press = synthetic.press, authority.commitWrite() else {
+            guard route == .button, let press = synthetic.press else { return .refused("No synthetic input") }
+            if let review = synthetic.reviewPress {
+                guard let ref = action.element, let (frame, generation) = visualFrame,
+                      let stream = visualStream, let scan = lastObservation else {
+                    return .refused("Missing synthetic button")
+                }
+                let identity = binding
+                var effect = GeneralAction.Effect.none
+                return await GeneralAction.perform(action, authority: authority, risk: .ask("Review button"),
+                    confirm: { _ in await review(action) },
+                    current: {
+                        self.observationCurrent(identity) && generation == self.captureGeneration &&
+                            stream.matches(frame, exactRevision: true)
+                    }, recheck: { .ask("Review button") },
+                    ready: {
+                        guard let controls = self.currentControls(), !controls.sensitive,
+                              Self.describesSameControls(scan, controls.observation) else { return false }
+                        return self.buttonHit(ref, in: scan, scope: frame.scope)
+                    },
+                    write: {
+                        self.visualFrame = nil
+                        let result = await press(action)
+                        if result.verified { effect = .verified(result.message) }
+                        return .delivered
+                    }, effect: { effect }, evidence: "Synthetic button")
+            }
+            guard authority.commitWrite() else {
                 return .refused("No synthetic input")
             }
             visualFrame = nil

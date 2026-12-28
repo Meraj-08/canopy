@@ -119,7 +119,7 @@ struct ContinuousVisionSessionTests {
         }
 
         /// Start the task the way the app does: observe, ask, then follow the Brain's events.
-        func start() async throws {
+        func start(inspectionOnly: Bool = false) async throws {
             let connection = try #require(session.connection)
             try await show(20)
             session.isRunning = true
@@ -140,6 +140,7 @@ struct ContinuousVisionSessionTests {
                     await session.handleServerEvent(event)
                 }
             }
+            if inspectionOnly { return }
             try await until("the task starts") { self.session.taskStarted }
             // A press takes over the picture, and a scripted one can begin before this look.
             #expect(session.visionPump?.isActive == true || session.nativeActionPending)
@@ -223,6 +224,115 @@ struct ContinuousVisionSessionTests {
         }
     }
 
+    @Test(.enabled(if: python != nil), arguments: ["complete", "truncated", "changedScope", "covered", "denied", "coveredAfterReview"])
+    func inspectionRequiresNewCommandAndFreshTarget(_ mode: String) async throws {
+        try await withFixture(replies: ["ax_press #1", "ax_press #1"]) { f in
+            let complete = try #require(f.executor.syntheticWindow?.observation)
+            f.executor.syntheticWindow?.observation = DesktopObservation(
+                bundleID: complete.bundleID, elements: complete.elements, scopeID: complete.scopeID, scanStatus: "truncated")
+            var commands = [DesktopAction]()
+            var hits = [Int]()
+            var reviewed = [String]()
+            f.executor.syntheticWindow?.reviewPress = { action in
+                reviewed.append(action.id)
+                return mode != "denied"
+            }
+            f.executor.syntheticWindow?.hitTest = { ref, _ in
+                hits.append(ref)
+                return mode != "covered" && (mode != "coveredAfterReview" || reviewed.isEmpty)
+            }
+            f.beforeAction = { [unowned f] action in
+                commands.append(action)
+                if commands.count == 1 {
+                    #expect(f.executor.visualScopeID == nil && f.session.frameProbe == nil)
+                    #expect(f.pressed.isEmpty)
+                    if mode == "changedScope" {
+                        f.executor.syntheticWindow?.observation = DesktopObservation(
+                            bundleID: complete.bundleID, elements: complete.elements, scopeID: UUID())
+                    } else if mode != "truncated" {
+                        f.executor.syntheticWindow?.observation = complete
+                    }
+                }
+            }
+            try await f.start(inspectionOnly: true)
+            try await f.until("one verified replacement or an explicit handoff") {
+                try !f.session.isRunning || f.log().filter { $0.type == "action.result" }.count == 2
+            }
+            let results = try f.log().filter { $0.type == "action.result" }
+            if mode == "complete" {
+                try #require(commands.count == 2)
+                #expect(commands[0].id != commands[1].id)
+                #expect(try #require(commands[1].permit?.frameSeq) > #require(commands[0].permit?.frameSeq))
+                #expect(results.map(\.ok) == [false, true])
+                #expect(f.pressed.map(\.id) == [commands[1].id])
+                #expect(reviewed == [commands[1].id])
+                #expect(hits == [1, 1])
+                #expect(f.session.isRunning)
+            } else if mode == "denied" || mode == "coveredAfterReview" {
+                try #require(commands.count == 2)
+                #expect(reviewed == [commands[1].id])
+                #expect(f.pressed.isEmpty)
+                #expect(results.map(\.ok) == [false, false])
+            } else {
+                #expect(reviewed.isEmpty)
+                #expect(!f.session.isRunning && f.session.statusLine.contains("finish this step yourself"))
+                #expect(commands.count == (mode == "covered" ? 2 : 1))
+                #expect(hits == (mode == "covered" ? [1] : []))
+                #expect(f.pressed.isEmpty)
+                #expect(f.session.frameProbe == nil && f.executor.visualScopeID == nil)
+            }
+        }
+    }
+
+    @Test(.enabled(if: python != nil))
+    func repeatedSkewHandsOffWithoutActing() async throws {
+        try await withFixture { f in
+            let connection = try #require(f.session.connection)
+            try await f.show(20)
+            f.session.isRunning = true
+            try await Task.sleep(for: .milliseconds(950))
+            try await f.session.observeTarget(on: connection, target: f.target)
+            let recovery = try #require(f.session.inspectionOnly)
+            let newer = try #require(try await f.stream.frame(since: Date().timeIntervalSince1970))
+            #expect(newer.seq > recovery.sequence)
+            try await Task.sleep(for: .milliseconds(950))
+            await #expect(throws: CancellationError.self) {
+                try await f.session.observeTarget(on: connection, target: f.target, recovering: recovery)
+            }
+            #expect(f.session.statusLine.contains("finish this step yourself"))
+            #expect(try f.pictures().count == 1)
+            #expect(f.session.frameProbe == nil && f.executor.visualScopeID == nil && f.pressed.isEmpty)
+        }
+    }
+
+    @Test(.enabled(if: python != nil), arguments: [false, true])
+    func expiredPictureUsesOnlyFreshFallbackOrHandsOff(replacement: Bool) async throws {
+        try await withFixture { f in
+            let connection = try #require(f.session.connection)
+            try await f.show(20)
+            let initial = try #require(f.stream.latest())
+            if !replacement { f.stream.syntheticStill = { nil } }
+            try await Task.sleep(for: .milliseconds(1650))
+            f.session.isRunning = true
+            if replacement {
+                try await f.session.observeTarget(on: connection, target: f.target)
+                try await f.until("the replacement reaches the receiver") { try f.pictures().count == 1 }
+                let seq = try #require(f.session.frameProbe?.sequence)
+                #expect(seq > initial.seq)
+                #expect(try f.log().filter { $0.picture != nil }.compactMap(\.seq) == [seq])
+                #expect(f.stream.hasFreshLocalPair)
+            } else {
+                await #expect(throws: CancellationError.self) {
+                    try await f.session.observeTarget(on: connection, target: f.target)
+                }
+                #expect(f.session.statusLine.contains("finish this step yourself"))
+                #expect(f.session.frameProbe == nil && f.executor.visualScopeID == nil)
+                #expect(try f.pictures().isEmpty)
+            }
+            #expect(f.pressed.isEmpty)
+        }
+    }
+
     @Test(.enabled(if: python != nil), arguments: ["truncated", "ambiguous", "skew"])
     func advisoryPictureSurvivesConnectedSendAndRequiresFreshRead(_ mode: String) async throws {
         try await withFixture { f in
@@ -255,11 +365,11 @@ struct ContinuousVisionSessionTests {
         }
     }
 
-    @Test(.enabled(if: python != nil), arguments: [false, true])
-    func postActionChangeDeliversVerificationWithoutReusingStaleInput(quarterOnly: Bool) async throws {
+    @Test(.enabled(if: python != nil), arguments: ["stable", "full", "quarter"])
+    func postActionChangeDeliversVerificationWithoutReusingStaleInput(_ mode: String) async throws {
         try await withFixture(replies: ["ax_press #1"]) { f in
             f.duringPress = { [unowned f] in
-                do { try await f.show(200, streamCallback: false, quarterOnly: quarterOnly) }
+                do { try await f.show(mode == "stable" ? 20 : 200, streamCallback: false, quarterOnly: mode == "quarter") }
                 catch { Issue.record(error) }
             }
             try await f.start()
@@ -273,6 +383,11 @@ struct ContinuousVisionSessionTests {
             #expect(try f.pictures().count == 2)
             #expect(f.session.isRunning && f.stream.isStreaming && f.session.authority?.isActive == true)
             #expect(f.pressed.count == 1)
+            if mode == "stable" {
+                #expect(f.session.frameProbe != nil && f.executor.visualScopeID != nil)
+                #expect(f.stream.hasFreshLocalPair)
+                return
+            }
             #expect(f.session.lastLocalObservationRejection == .staleGeneration)
             #expect(f.session.selectedLocalFrameCount == 1 && f.session.latestSelectedLocalFrame == nil)
             #expect(f.session.frameProbe == nil && f.executor.visualScopeID == nil)

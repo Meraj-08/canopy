@@ -546,7 +546,7 @@ package final class WindowFrameStream {
     private var restart: Task<Void, Never>?
     private(set) var generation: UInt64 = 0
     private var layoutRevision: UInt64 = 0
-    private(set) var consentRevision: UInt64 = 0
+    package private(set) var consentRevision: UInt64 = 0
     private var sequence: UInt32 = 0
     private var closed = false
     private let localObservation = LocalWindowObservation()
@@ -1238,6 +1238,15 @@ package final class WindowFrameStream {
     /// before the first JPEG from the new generation has been published.
     package func owns(_ probe: WindowPlanProbe) -> Bool {
         !closed && generation == probe.generation && layoutRevision == probe.layoutRevision && output?.cache.stopped != true
+    }
+
+    /// Drop the expired baseline before asking for a new pair. A later
+    /// publication may already have arrived during the metadata send.
+    package func retireExpiredFrame(_ frame: CapturedObservationFrame) {
+        let age = frame.freshness()
+        guard age.ageSeconds > age.maxAgeSeconds, frame.captureGeneration == generation,
+              frame.scope == pinned, localObservation.discardPublication(sequence: frame.seq) else { return }
+        latestRead = nil
     }
 
     package func retireSupersededPlan(_ probe: WindowPlanProbe) {
