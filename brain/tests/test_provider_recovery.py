@@ -257,14 +257,22 @@ class ProviderRecoveryTests(unittest.IsolatedAsyncioTestCase):
             (httpx.ConnectError, "http11.send_request_body.complete"),
             (httpx.PoolTimeout, "http2.send_request_headers.started"),
         ):
-            for record in (False, True):
-                with self.subTest(error=error, event=event, record=record):
+            confirmed = event == "http11.send_request_body.complete"
+            cases = [(False, False), (True, False)]
+            if confirmed and error is httpx.ReadError:
+                cases.append((True, True))
+            for record, change_route in cases:
+                with self.subTest(error=error, event=event, record=record, change_route=change_route):
                     requests, audit = [], []
 
                     async def handle(request):
                         requests.append(request)
+                        if len(requests) > 1:
+                            raise httpx.ConnectError("retry failed", request=request)
                         if event:
                             await request.extensions["trace"](event, {})
+                        if change_route:
+                            router.adapters = router.adapters[::-1]
                         raise error("lost connection", request=request)
 
                     router = ModelRouter(
@@ -276,7 +284,7 @@ class ProviderRecoveryTests(unittest.IsolatedAsyncioTestCase):
                         router.usage_plan.set(capture)
                     with patch.object(type(router.adapters[0]), "_keeps_connection",
                                       new_callable=PropertyMock, return_value=True):
-                        with self.assertRaises(RuntimeError):
+                        with self.assertRaises(EgressViolation if change_route else RuntimeError):
                             await router.collect_plan(
                                 router.stream_plan_lines(prompt="hello", on_submit=audit.append)
                             )
@@ -284,7 +292,6 @@ class ProviderRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(audit, ["openai:test"])
                     self.assertEqual([r.status for r in router.budget.reservations], ["failed_pending"])
                     if record:
-                        confirmed = event == "http11.send_request_body.complete"
                         self.assertEqual(capture.complete, confirmed)
                         self.assertEqual(len(capture.calls), int(confirmed))
 
