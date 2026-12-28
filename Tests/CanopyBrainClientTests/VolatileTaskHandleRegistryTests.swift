@@ -727,6 +727,45 @@ extension VolatileTaskHandleRegistryTests {
         }
     }
 
+    @Test func supersededCandidateCannotPurgeDifferentWinner() async {
+        let root = nativeAnchor(), candidate = nativeAnchor(id: UUID()), winner = nativeAnchor(id: copyAnchorID)
+        let allowed = fullConsent()
+        let sensitive = nativeAnchor(id: candidate.anchorID, sensitive: true)
+        let mismatched = nativeAnchor(id: UUID())
+        for (parent, suspended) in [(nil as String?, "b"), ("a", "a"), ("a", "b")] {
+            for stale in [nil, mismatched, sensitive] {
+                let registry = copyRegistry()
+                let read: VolatileTaskHandleRegistry.FakeAnchorResolver = { request in
+                    .init(observedSource: request.source, observedActiveScope: request.context.scope,
+                          observedAnchor: request.cmdID == "a" ? root : winner, consent: allowed)
+                }
+                let original = await registry.issue(cmdID: "a", anchor: root, resolve: read)
+                let loser = await registry.issue(cmdID: "b", parent: parent, anchor: candidate) { request in
+                    guard request.cmdID == suspended else { return try await read(request) }
+                    let committed = await registry.issue(cmdID: "b", parent: parent, anchor: winner, resolve: read)
+                    #expect(committed.value != nil)
+                    return .init(observedSource: request.source, observedActiveScope: request.context.scope,
+                                 observedAnchor: stale, consent: allowed)
+                }
+                if stale?.sensitive == true {
+                    #expect(registry.isPurged && loser.failureReason == .excludedOrSecureContent)
+                } else {
+                    #expect(loser.value == nil && !registry.isPurged)
+                    #expect(await registry.resolve(cmdID: "a", resolve: read).value == original.value)
+                    #expect(await registry.resolve(cmdID: "b", resolve: read).value != nil)
+                }
+            }
+        }
+        for stale in [nil, mismatched] {
+            let registry = copyRegistry()
+            let current = await registry.issue(cmdID: "b", anchor: candidate) { request in
+                .init(observedSource: request.source, observedActiveScope: request.context.scope,
+                      observedAnchor: stale, consent: allowed)
+            }
+            #expect(current.failureReason == .anchorMissingOrMismatched && registry.isPurged)
+        }
+    }
+
     @Test func currentIssueFailurePurgesAndCancellationAllowsRetry() async {
         struct TransportError: Error {}
         let anchor = nativeAnchor()

@@ -954,7 +954,8 @@ public final class VolatileTaskHandleRegistry {
         let appOK = observation.consent.appPermissionGranted
         let company = SharingCompany(providerSpec: source.provider)
         let providerOK = company == observation.consent.sharingCompany && observation.consent.providerConsentGranted
-        if observation.consent.excludedBundle || observation.consent.privateOrSecureWindow {
+        if observation.consent.excludedBundle || observation.consent.privateOrSecureWindow ||
+            observation.observedAnchor?.sensitive == true {
             let evidence = VolatileReferenceEvidence.denied(
                 .excludedOrSecureContent,
                 appPermission: appOK,
@@ -990,6 +991,10 @@ public final class VolatileTaskHandleRegistry {
             purge(reason: .providerConsentDenied)
             return .fail(.providerConsentDenied, evidence: evidence)
         }
+
+        // Privacy denials apply even when another issuance has won. The
+        // remaining checks describe only this attempt's candidate or parent.
+        guard !superseded else { return .fail(.duplicateCommandOrHandle) }
 
         // Both source and active scopes must be complete and match.
         guard observation.observedSource == source,
@@ -1058,15 +1063,6 @@ public final class VolatileTaskHandleRegistry {
             )
             purge(reason: .anchorMissingOrMismatched)
             return .fail(.anchorMissingOrMismatched, evidence: evidence)
-        }
-        if observed.sensitive {
-            let evidence = VolatileReferenceEvidence.denied(
-                .excludedOrSecureContent,
-                appPermission: appOK,
-                providerConsent: providerOK
-            )
-            purge(reason: .excludedOrSecureContent)
-            return .fail(.excludedOrSecureContent, evidence: evidence)
         }
         guard observed.ancestryIDs == anchor.ancestryIDs else {
             let evidence = VolatileReferenceEvidence.denied(
