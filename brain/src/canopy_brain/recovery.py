@@ -2213,10 +2213,11 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     task.resumable = previously_safe
                     if plan:
                         plan = replace(plan, obstacle=Obstacle.REJECTED)
-                    if general and text_step and (plan or turn.plan):
+                    # A plain edit can inherit a prior plan without targeting a node.
+                    if general and text_step and turn.plan and turn.node is not None:
                         rejection = None
                         if (before_edit and not sent and not unproven and not session.pending_effect
-                                and not resuming and plan and turn.plan and turn.node is not None
+                                and not resuming and plan
                                 and plan.plan_revision == turn.plan.plan_revision
                                 and len(receipts) == len(plan.results)
                                 and before_edit == _retry_identity(session, session.elements.get(edit_target.ref))):

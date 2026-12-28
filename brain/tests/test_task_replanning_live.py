@@ -55,6 +55,22 @@ class AmberTests(GeneralActFixture):
                 self.assertEqual(task["commands_verified"], 3)
                 self.assertEqual(task["status"], "handoff")
 
+    async def test_plain_edit_after_planned_open_can_retry_clean_refusal(self):
+        field = button(42, "Body", "AXTextArea", focused=True)
+        window = ("com.apple.TextEdit", 51)
+        payload = json.dumps([[], [["app", "TextEdit", []], ["text", "23 amber tiles", [1]]]])
+        edit = 'type "23 amber tiles"'
+        task = await self.run_goal(
+            [f"plan 1 {payload} :: open TextEdit", edit, edit, 'say "Check the field"'],
+            [(verified("Foreground app verified"), [field], *window),
+             (refused("Moved", retryable=True), [field], *window),
+             (verified("AX selection replacement matched"), [field], *window)],
+            'Open TextEdit then put "23 amber tiles" in Body')
+        self.assertEqual([c["kind"] for c in self.commands], ["open", "type", "type"], task)
+        self.assertEqual(self.commands[1]["args"], self.commands[2]["args"])
+        self.assertEqual(task["commands_verified"], 2)
+        self.assertIsNone(self.s.pending_effect)
+
     async def test_no_alternative_without_owner_proof_even_for_same_literal(self):
         for goal in GOALS:
             for literal in ("23 amber tiles", "31 amber tiles"):
