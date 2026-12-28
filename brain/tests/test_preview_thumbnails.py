@@ -1,6 +1,12 @@
 """Synthetic command-bound Preview sidebar proof through BrainSession.run_task."""
 from __future__ import annotations
 
+from unittest.mock import patch
+
+from canopy_brain.commands import Command, CommandKind
+from canopy_brain.dispatch import DispatchCertainty
+from canopy_brain.recovery import _preserves_preview_sidebar, _same_preview_target
+
 if __package__:
     from .test_general_act import GeneralActFixture, button, refused, verified
 else:
@@ -38,6 +44,49 @@ class PreviewThumbnailTests(GeneralActFixture):
                 self.assertEqual([s["state"] for s in task["steps"]], states, task)
                 self.assertEqual(task["status"], "completed" if all(s == "verified" for s in states) else "unverified")
                 self.assertEqual([c["kind"] for c in self.commands], ["open", "menu", "type", "press", "open", "menu"])
+
+    def test_page_typing_requires_digits_and_observed_replacement(self):
+        matched = "AX selection replacement matched"
+        observed = DispatchCertainty.OBSERVED_EFFECT
+        for text, evidence, certainty, expected in (
+            ("42", matched, observed, True),
+            ("4x", matched, observed, False),
+            ("42", "AX focus matched", observed, False),
+            ("42", matched, DispatchCertainty.DISPATCHED, False),
+        ):
+            with self.subTest(text=text, evidence=evidence, certainty=certainty):
+                command = Command(CommandKind.TYPE, f'type "{text}"', {"text": text})
+                result = dict(ok=True, status="verified", evidence=evidence, dispatch_certainty=certainty)
+                self.assertEqual(_preserves_preview_sidebar(command, result, page_focused=True), expected)
+
+    async def test_verified_tab_cannot_rebind_after_unrelated_target_change(self):
+        for window, scope in ((52, "1"), (51, "2")):
+            with self.subTest(window=window, scope=scope):
+                self.setUp()
+                tab = button(1, "Slides.pdf", "AXTab")
+                self.s.scope_id = "1" * 36
+
+                async def rotate(raw):
+                    if len(self.commands) == 1:
+                        self.s.scope_id = "3" * 36
+                    await self.native(raw)
+
+                # Simulate stale saved identity only at rebind. A real target
+                # switch during progress would stop before the tab command.
+                def compare(saved, observed):
+                    if len(self.commands) == 2 and observed == (51, "1" * 36):
+                        saved = (window, scope * 36)
+                    return _same_preview_target(saved, observed)
+
+                self.s.desktop.send = rotate
+                with patch("canopy_brain.recovery._same_preview_target", side_effect=compare):
+                    task = await self.run_goal(
+                        ["open Preview", "ax_press #1", MENU, *DONE],
+                        [(verified("Foreground app verified"), [tab], PREVIEW, 51),
+                         (verified("AX tab selected"), [], PREVIEW, 51)],
+                        'Open Preview, select tab "Slides.pdf", then show Thumbnails.')
+                self.assertEqual(task["status"], "stale", task)
+                self.assertEqual([c["kind"] for c in self.commands], ["open", "ax_press"])
 
     async def test_verified_tab_rotates_scope_before_thumbnails(self):
         tab = button(1, "Slides.pdf", "AXTab")
