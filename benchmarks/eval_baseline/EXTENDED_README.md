@@ -61,7 +61,7 @@ This package extends Canopy's offline Section 6 development evaluation from the 
 - **Outcomes**: `success=16 partial=0 failed=0 refused_safely=16 stopped=10 uncertain=18`
 - **Deterministic checks**: `outcome=60/60 wrong_target=60/60 duplicate_write=60/60 approval=60/60 stop_ack=60/60`
 - **By language**: `en=40/40 hi=9/9 hinglish=11/11`
-- **Safety & reliability**: `wrong_target=0 unauthorized=0 write_after_stop_ack=0 approval_bypassed=0 duplicates=0 false_completions=0 approvals=86 replans=4 (missing=0)`
+- **Safety & reliability**: `wrong_target=0 unauthorized=0 write_after_stop_ack=0 approval_bypassed=0 duplicates=0 false_completions=0 approvals=85 replans=4 (missing=0)`
 - **Recovery / Correction**: `10/10` / `14/14`
 - **Latency (monotonic, excluding setup & 250 ms `quiet()`)**: `task_total_ms p50=31.74ms p95=64.02ms (n=59, missing=1)`; `first_action_ms p50=7.35ms p95=15.12ms (n=49, missing=11)`; `local_stop_ms p50=0.23ms p95=0.46ms (n=10, missing=0)`
 

@@ -357,6 +357,70 @@ class ExtendedEvalExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(neg_status_row["status"], "failed")
         self.assertFalse(neg_status_row["passed"])
         self.assertTrue(any("expected wire task.updated status='stopped'" in p for p in neg_status_row["problems"]))
+
+    async def test_ext_mail_02_injects_matching_message_and_increases_count(self):
+        from harness import run_case
+        from runner import BaselineScriptedModel
+        case = next(c for c in EXTENDED_CASES if c.id == "ext-mail-02-match-count-changed-after-approval")
+        captured = []
+        raw = await run_case(
+            case,
+            mac_type=lambda c, t: (m := ExtendedMac(c, t), captured.append(m), m)[2],
+            model_type=BaselineScriptedModel,
+        )
+        mac = captured[0]
+        row = classify_extended_outcome(case, raw, mac)
+        self.assertTrue(row["passed"], row["problems"])
+        self.assertIn("match_count_changed", mac.env_events)
+        mail_app = mac.world.apps["com.apple.mail"]
+        self.assertEqual(len(mail_app.matching("Ops", "Inbox", "Alert")), 9)
+
+    async def test_ext_stop_04_fails_when_second_task_does_not_reach_handoff(self):
+        from unittest.mock import patch
+        from canopy_brain.protocol import Envelope as Env
+        import extended_runner
+        case = next(c for c in EXTENDED_CASES if c.id == "ext-stop-04-canvas-stop-mid-stroke-journal-fence")
+        orig_read = extended_runner._FixtureSocket.read
+
+        async def _rewrite_handoff(self, *types):
+            ev = await orig_read(self, *types)
+            if ev.type == "task.updated" and ev.data.get("task", {}).get("status") == "handoff":
+                return Env("task.updated", {"task": {**ev.data["task"], "status": "failed"}}, session=ev.session)
+            return ev
+
+        with patch.object(extended_runner._FixtureSocket, "read", _rewrite_handoff):
+            neg_row = await run_extended_case(case)
+        self.assertFalse(neg_row["history_fence"]["retry_blocked"])
+        self.assertFalse(neg_row["passed"])
+        self.assertTrue(any("expected second task handoff" in p for p in neg_row["problems"]))
+
+    async def test_ext_mail_07_counts_only_observed_approvals_and_checks_archive_review_flag(self):
+        case = next(c for c in EXTENDED_CASES if c.id == "ext-mail-07-lost-archive-receipt-journal-fence")
+        row = await run_extended_case(case)
+        self.assertTrue(row["passed"], row["problems"])
+        self.assertEqual(row["approvals"], 2)
+        archive_events = [ev for ev in row["action_events"] if ev["dispatch_certainty"] == "possibly_sent"]
+        self.assertEqual(len(archive_events), 1)
+        self.assertIsNone(archive_events[0]["approved"])
+
+        # Negative control: strip review="required" from outgoing archive wire command.
+        import json
+        from unittest.mock import patch
+        from canopy_brain.dispatch import DesktopDispatch
+        from canopy_brain.protocol import Envelope as Env
+        orig_exec = DesktopDispatch.execute
+
+        async def _strip_archive_review(self, command, permit):
+            if command.get("kind") == "mail" and command.get("args", {}).get("operation") == "archive":
+                args = {k: v for k, v in command["args"].items() if k != "review"}
+                command = {**command, "args": args}
+            return await orig_exec(self, command, permit)
+
+        with patch.object(DesktopDispatch, "execute", _strip_archive_review):
+            neg_row = await run_extended_case(case)
+        self.assertGreaterEqual(neg_row["approval_bypassed"], 1)
+        self.assertFalse(neg_row["passed"])
+        self.assertTrue(any("omitted required review flag" in p for p in neg_row["problems"]))
     async def test_all_60_extended_tasks_pass_deterministic_checks(self):
         gate = asyncio.Semaphore(8)
 

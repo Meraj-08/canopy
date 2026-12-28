@@ -343,7 +343,15 @@ class ExtendedMac(BaselineMac):
         if fault == "mail_changed":
             raise Refused("Mail content changed after approval. Nothing was sent.", retryable=False)
         if fault == "match_count_changed" and isinstance(app, MailInbox):
-            app.inject_new_match(data["args"]["target"], data["args"]["value"], "Late arriving match")
+            acct, mbox, query = data["args"]["target"], data["args"]["value"], data["args"]["text"]
+            before_count = len(app.matching(acct, mbox, query))
+            app.inject_new_match(acct, mbox, f"Late arriving {query}")
+            after_count = len(app.matching(acct, mbox, query))
+            if after_count <= before_count:
+                raise AssertionError(
+                    f"match_count_changed fault did not increase match count for {query!r}: "
+                    f"{before_count} -> {after_count}"
+                )
             self._sync_external_mail_change(app)
             self.env_events.append("match_count_changed")
             raise Refused("Mail match count changed after approval. Nothing was sent.", retryable=False)
@@ -720,6 +728,9 @@ async def run_history_fence_case(case: Any) -> dict[str, Any]:
                     act1 = await s1.read("action.execute", "task.updated")
                     if act1.type != "action.execute":
                         raise RuntimeError(f"Expected mail search action, got {act1.type}: {act1.data}")
+                    if act1.data.get("args", {}).get("review") != "required":
+                        approval_bypassed += 1
+                        problems.append("mail search omitted required review flag")
                     approvals += 1
                     s1.post("ax.elements", cmd_id=act1.data["cmd_id"], active_app="com.apple.mail",
                             scope_id=brain.sessions[s1.session].scope_id, scan_status="complete",
@@ -737,26 +748,33 @@ async def run_history_fence_case(case: Any) -> dict[str, Any]:
                     act2 = await s1.read("action.execute", "task.updated")
                     if act2.type != "action.execute":
                         raise RuntimeError(f"Expected mail prepare action, got {act2.type}: {act2.data}")
+                    if act2.data.get("args", {}).get("review") != "required":
+                        approval_bypassed += 1
+                        problems.append("mail prepare omitted required review flag")
                     approvals += 1
                     sess1 = brain.sessions[s1.session]
                     orig_send = sess1.desktop.send
                     dropped_once = False
 
                     async def _drop_archive_send(wire: str) -> None:
-                        nonlocal dropped_once
+                        nonlocal dropped_once, approval_bypassed
                         parsed = Envelope.from_json(wire)
                         if (not dropped_once and parsed.type == "action.execute"
                                 and parsed.data.get("kind") == "mail"
                                 and parsed.data.get("args", {}).get("operation") == "archive"):
                             dropped_once = True
-                            approvals_box[0] += 1
+                            if parsed.data.get("args", {}).get("review") != "required":
+                                approval_bypassed += 1
+                                problems.append("mail archive omitted required review flag")
+                            # Transport drops before delivery to the client, so no archive
+                            # approval prompt occurred and approved stays None.
                             action_events.append({
                                 "task_id": case.id,
                                 "cmd_id": parsed.data["cmd_id"],
                                 "kind": "mail",
                                 "dispatch_certainty": "possibly_sent",
                                 "verified": False,
-                                "approved": True,
+                                "approved": None,
                                 "partial_change": False,
                                 "retryable": False,
                                 "app_response_ms": None,
@@ -764,7 +782,6 @@ async def run_history_fence_case(case: Any) -> dict[str, Any]:
                             raise OSError("fixture dropped mail archive transport")
                         await orig_send(wire)
 
-                    approvals_box = [approvals]
                     sess1.desktop.send = _drop_archive_send
                     s1.post("ax.elements", cmd_id=act2.data["cmd_id"], active_app="com.apple.mail",
                             scope_id=sess1.scope_id, scan_status="complete",
@@ -778,7 +795,6 @@ async def run_history_fence_case(case: Any) -> dict[str, Any]:
                                           "approved": True, "partial_change": False, "retryable": False,
                                           "app_response_ms": None})
                     drop_ev = await s1.read("history.check", "task.updated")
-                    approvals = approvals_box[0]
                     if drop_ev.type == "history.check":
                         notice_emitted = True
                         await s1.read("task.updated")
@@ -811,6 +827,9 @@ async def run_history_fence_case(case: Any) -> dict[str, Any]:
                         second_action_dispatched = True
                         duplicate += 1
                         problems.append("journal fence failed: retried mail mutation after lost receipt")
+                    else:
+                        got = ev.data.get("task", {}).get("status") if ev.type == "task.updated" else ev.type
+                        problems.append(f"expected mail retry handoff from journal fence, got {got!r}")
                     if brain.journal.unresolved_count() != 1:
                         problems.append(f"expected 1 unresolved journal entry, got {brain.journal.unresolved_count()}")
                 else:
@@ -890,6 +909,9 @@ async def run_history_fence_case(case: Any) -> dict[str, Any]:
                             second_action_dispatched = True
                             duplicate += 1
                             problems.append("unacknowledged journal fence allowed second canvas stroke")
+                        else:
+                            got = ev2.data.get("task", {}).get("status") if ev2.type == "task.updated" else ev2.type
+                            problems.append(f"expected second task handoff from journal fence, got {got!r}")
         finally:
             brain.journal.close()
             brain.private_journal.close()
