@@ -33,7 +33,14 @@ extension LiveSessionController {
 
     func emergencyStop(reason: String = "Stopped (Esc×2)", interrupted: Bool = false, takeover: Bool = false,
                        preservingCorrection: Bool = false, unresolvedEffect: Bool = false,
-                       transportLost: Bool = false) {
+                       transportLost: Bool = false, stopInputMs: Double? = nil,
+                       stopInputClockOrigin: String = ResponseTiming.clockOrigin) {
+        let stopEntryMs = ResponseTiming.uptimeMs()
+        let wasActiveForStop = isRunning || taskStarted || currentTurn != nil || nativeActionPending ||
+            liveEnabled || authority?.isActive == true || correctionPhase != .idle
+        let shouldRecordStopTiming = takeover || stopInputMs != nil ||
+            (wasActiveForStop && !interrupted && !preservingCorrection &&
+             (reason.hasPrefix("Stopped") || reason.hasPrefix("Emergency Stop") || reason.hasPrefix("Background queue stopped")))
         clearParagraphAndPoints()
         executor?.clearReferences()
         restartRecoveryOffer = nil
@@ -160,6 +167,12 @@ extension LiveSessionController {
             closeSessionSocket(preservingTask: pausedTask != nil)
         }
         connectionState = .stopped
+        if shouldRecordStopTiming {
+            responseTiming.recordStop(
+                inputMs: stopInputMs ?? stopEntryMs,
+                inputClockOrigin: stopInputClockOrigin
+            )
+        }
     }
 
     func shutdownOnQuit() {

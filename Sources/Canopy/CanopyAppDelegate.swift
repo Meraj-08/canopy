@@ -297,11 +297,14 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func openTelemetry() {
         if telemetryWindow == nil {
+            telemetry.bind(to: liveSession)
             telemetryWindow = makeWindow("Activity details", content: TelemetryDashboardView(model: telemetry) {
-                [weak self] in self?.liveSession.emergencyStop()
+                [weak self] in
+                let inputMs = ResponseTiming.uptimeMs()
+                self?.liveSession.emergencyStop(reason: "Stopped", stopInputMs: inputMs)
             })
         }
-        telemetry.responseTimes = liveSession.responseTiming.samples()
+        telemetry.responseTimes = liveSession.responseTiming.samples(includeCoreEmpty: true)
         telemetry.watchLines = liveSession.pipWatch.tally.lines
         telemetry.syncFromLiveSession(spentUSD: liveSession.spentUSD, maxUSD: liveSession.maxUSD,
                                       redactionCount: liveSession.redactionCount)

@@ -427,4 +427,54 @@ struct CanopyDiagnosticsTests {
         #expect(untrustedMeta.bundleIdentifier == "unknown")
         #expect(untrustedMeta.appVersion == "unknown")
     }
+
+    @Test func diagnosticsSurfaceConnectsBoundedProductionTimingAndKeepsSupportReportClean() throws {
+        let domain = "CanopyDiagnosticsTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.setHUDVisible(true)
+
+        // Before any run, core Stop and First Visual Feedback rows are exposed as explicit missing/empty data.
+        let initial = CanopyDiagnosticsModel.snapshot(
+            liveSession: session, defaults: defaults, permissions: permissions()
+        )
+        #expect(initial.timingMetrics.count == 4)
+        #expect(initial.timingClockOrigin == ProductionTimingLedger.macUptimeClockOrigin)
+        #expect(initial.timingCapacity == ResponseTiming.limit)
+        #expect(initial.timingMetrics.allSatisfy { !$0.hasMeasurements && $0.sampleCount == 0 && $0.summary == "No measurements · n=0" })
+
+        // Run a real submission + Stop with private content in the goal.
+        let sensitive = "Review confidential merger memo for Meraj"
+        #expect(session.sendCommand(sensitive, mode: .dryRun))
+        session.emergencyStop(reason: "Stopped")
+
+        let after = CanopyDiagnosticsModel.snapshot(
+            liveSession: session, defaults: defaults, permissions: permissions()
+        )
+        let stopAck = try #require(after.timingMetrics.first { $0.id == ResponseTiming.Metric.stopAcknowledgement.key })
+        let stopPres = try #require(after.timingMetrics.first { $0.id == ResponseTiming.Metric.stopPresentation.key })
+        let fbAck = try #require(after.timingMetrics.first { $0.id == ResponseTiming.Metric.firstFeedbackAcknowledgement.key })
+        let fbPres = try #require(after.timingMetrics.first { $0.id == ResponseTiming.Metric.firstFeedback.key })
+
+        #expect(stopAck.sampleCount == 1 && stopAck.p95Ms != nil && stopAck.withinBudget == true)
+        #expect(stopAck.stage == .inputToAcknowledgement)
+        #expect(stopAck.summary.contains("p95 "))
+        #expect(stopAck.summary.contains("target <150 ms (met)"))
+        #expect(stopAck.summary.contains("n=1"))
+
+        #expect(stopPres.sampleCount == 0 && stopPres.missingCount == 1 && stopPres.p95Ms == nil)
+        #expect(stopPres.stage == .inputToPresentation)
+        #expect(stopPres.summary == "No measurements · n=0 · missing=1")
+
+        #expect(fbAck.sampleCount == 1 && fbAck.p95Ms != nil)
+        #expect(fbPres.sampleCount == 0 && fbPres.missingCount == 1 && fbPres.p95Ms == nil)
+
+        // Privacy: neither timing metrics nor supportReport ever leak goal text.
+        let allTimingText = after.timingMetrics.map { "\($0.label) \($0.summary)" }.joined(separator: "\n")
+        for forbidden in ["confidential", "merger", "Meraj", "memo"] {
+            #expect(!allTimingText.lowercased().contains(forbidden.lowercased()))
+            #expect(!after.supportReport.lowercased().contains(forbidden.lowercased()))
+        }
+    }
 }

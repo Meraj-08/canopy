@@ -73,8 +73,9 @@ struct PanelConnection {
         case .keepWaiting, .editRequest, .dismissAppChoice, .chooseApp, .speak, .stopSpeaking:
             break
         case .stop:
+            let inputMs = ResponseTiming.uptimeMs()
             pending = true
-            session.emergencyStop(reason: "Stopped")
+            session.emergencyStop(reason: "Stopped", stopInputMs: inputMs)
         case .continueTask:
             // A paused lesson is still running, so an ordinary Resume command is refused.
             if session.lessonPaused {
@@ -87,7 +88,8 @@ struct PanelConnection {
             }
         case .endTask:
             if session.isRunning || session.correctionPhase != .idle {
-                session.emergencyStop(reason: "Stopped")
+                let inputMs = ResponseTiming.uptimeMs()
+                session.emergencyStop(reason: "Stopped", stopInputMs: inputMs)
             } else {
                 session.discardPausedTask()
             }

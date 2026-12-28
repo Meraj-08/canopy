@@ -563,6 +563,11 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         return Self.frontWindow(at: point, rows: rows, overlays: lock.withLock { $0.overlayIDs })
     }
 
+    static func eventUptimeMs(_ event: CGEvent, deliveredMs: UInt64) -> UInt64 {
+        let stamp = event.timestamp / 1_000_000
+        return (stamp > 0 && stamp <= deliveredMs) ? stamp : deliveredMs
+    }
+
     func receive(_ type: CGEventType, _ event: CGEvent,
                  deliveredMs: UInt64 = HumanTakeoverDetector.monotonicMs(), hitTest: ((CGPoint) -> Int64?)? = nil) {
         let tag = event.getIntegerValueField(.eventSourceUserData)
@@ -572,9 +577,8 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         case .mouseMoved:
             // Measure gaps in the input stream, not scheduler gaps. During
             // approval, count rest only from delivery of the latest motion.
-            let stamp = event.timestamp / 1_000_000
             observeMotion(to: event.location, userDataTag: tag,
-                          eventMs: stamp == 0 ? deliveredMs : min(stamp, deliveredMs),
+                          eventMs: Self.eventUptimeMs(event, deliveredMs: deliveredMs),
                           deliveredMs: deliveredMs)
         case .leftMouseUp, .rightMouseUp, .otherMouseUp:
             // Releasing a drag over the target can drop something into it.
@@ -584,7 +588,8 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
                 return state.pressElsewhere
             }
             if dropped {
-                _ = observePointerAction(at: event.location, reviewTarget: nil, userDataTag: tag, nowMs: Self.monotonicMs())
+                _ = observePointerAction(at: event.location, reviewTarget: nil, userDataTag: tag,
+                                         nowMs: Self.eventUptimeMs(event, deliveredMs: deliveredMs))
             }
         case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel,
              .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
@@ -595,7 +600,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
                 guard tag != state.config.injectedEventMagicTag, state.scope != .everything, !pressed,
                       coasting || (type != .scrollWheel && state.pressElsewhere) else { return false }
                 // Still going to the window where it started.
-                state.lastInputMs = max(state.lastInputMs ?? 0, Self.monotonicMs())
+                state.lastInputMs = max(state.lastInputMs ?? 0, deliveredMs)
                 state.lastCursorPoint = location
                 return true
             }
@@ -606,10 +611,12 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
                 let window = event.getIntegerValueField(.mouseEventWindowUnderMousePointer)
                 target = window > 0 ? window : (hitTest ?? windowAt)(event.location)
             }
-            _ = observePointerAction(at: event.location, reviewTarget: target, pressed: pressed, userDataTag: tag, nowMs: Self.monotonicMs())
+            _ = observePointerAction(at: event.location, reviewTarget: target, pressed: pressed, userDataTag: tag,
+                                     nowMs: Self.eventUptimeMs(event, deliveredMs: deliveredMs))
         case .keyDown:
             observeKeyDown(keyCode: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)),
-                           flags: event.flags, userDataTag: tag)
+                           flags: event.flags, userDataTag: tag,
+                           nowMs: Self.eventUptimeMs(event, deliveredMs: deliveredMs))
         default:
             break
         }

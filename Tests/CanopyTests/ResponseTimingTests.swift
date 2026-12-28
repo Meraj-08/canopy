@@ -7,26 +7,51 @@ import Testing
 struct ResponseTimingTests {
     @MainActor private final class Bench {
         var now = 1000.0
-        var commits: [@MainActor () -> Void] = []
-        lazy var timing = ResponseTiming(clock: { [unowned self] in now },
-                                         afterCommit: { [unowned self] in commits.append($0) })
+        var presentations: [@MainActor (Double?, String) -> Void] = []
+        lazy var timing = ResponseTiming(
+            clock: { [unowned self] in now },
+            afterPresentation: { [unowned self] in presentations.append($0) }
+        )
 
-        func commit() {
-            let waiting = commits
-            commits = []
-            waiting.forEach { $0() }
+        func present(at timestamp: Double? = nil, clockOrigin: String = ResponseTiming.clockOrigin) {
+            let waiting = presentations
+            presentations = []
+            let stamp = timestamp ?? now
+            waiting.forEach { $0(stamp, clockOrigin) }
         }
 
-        func sample(_ metric: ResponseTiming.Metric) -> TelemetryClockSample? {
-            timing.samples().first { $0.label == metric.label }
+        func unpresented() {
+            let waiting = presentations
+            presentations = []
+            waiting.forEach { $0(nil, ResponseTiming.clockOrigin) }
+        }
+
+        func sample(_ metric: ResponseTiming.Metric, includeEmpty: Bool = false) -> TelemetryClockSample? {
+            timing.sample(for: metric, includeEmpty: includeEmpty)
         }
     }
 
-    @Test func measuresEachMomentFromTheRequest() throws {
+    @Test func measuresInputAckAndTruePresentationSeparately() throws {
         let bench = Bench()
-        bench.timing.begin(at: 990)
+        bench.timing.begin(at: 990, acknowledged: false)
+        bench.now = 1005
+        bench.timing.acknowledgeFeedback()
+        // Acknowledgement is available immediately; presentation is not claimed before display sync.
+        let ack = try #require(bench.sample(.firstFeedbackAcknowledgement))
+        #expect(ack.p50Ms == 15 && ack.p95Ms == 15)
+        #expect(ack.stage == .inputToAcknowledgement)
+        #expect(ack.withinBudget == nil) // Acknowledgement never claims the visible presentation target.
+        #expect(bench.sample(.firstFeedback) == nil)
+
         bench.now = 1100
-        bench.commit()
+        bench.present()
+        // Presentation is published immediately without waiting for task finish.
+        let presented = try #require(bench.sample(.firstFeedback))
+        #expect(presented.p50Ms == 110 && presented.p95Ms == 110)
+        #expect(presented.stage == .inputToPresentation)
+        #expect(presented.budgetMs == 300 && presented.strictBudget == true)
+        #expect(presented.withinBudget == true)
+
         bench.now = 1500
         bench.timing.acted(kind: "scroll", verified: false) // Sent, but nothing proved it.
         bench.timing.acted(kind: "type", verified: true)    // Not reversible.
@@ -36,49 +61,152 @@ struct ResponseTimingTests {
         bench.timing.acted(kind: "open", verified: true)    // Only the first counts.
         bench.now = 3990
         bench.timing.finish(answered: true)
-        #expect(bench.sample(.firstFeedback)?.p50Ms == 110)
-        #expect(bench.sample(.firstFeedback)?.withinBudget == true)
         #expect(bench.sample(.firstAction)?.p50Ms == 1010)
         #expect(bench.sample(.firstAction)?.withinBudget == true)
         #expect(bench.sample(.response)?.p50Ms == 3000)
         #expect(bench.sample(.response)?.withinBudget == nil)
-        #expect(bench.sample(.takeover) == nil)
+        #expect(bench.sample(.stopAcknowledgement) == nil)
+        #expect(bench.sample(.stopPresentation) == nil)
     }
 
     @Test func missingIsNeverZeroAndAStoppedTaskHasNoResponse() throws {
         let bench = Bench()
-        bench.timing.begin()
+        bench.timing.begin(at: 1000, acknowledged: false)
         bench.timing.finish(answered: false)
-        bench.commit() // Too late: that task is over.
-        for metric in [ResponseTiming.Metric.firstFeedback, .firstAction, .response] {
+        bench.present() // Too late: that task is over.
+        for metric in [
+            ResponseTiming.Metric.firstFeedbackAcknowledgement,
+            .firstFeedback,
+            .firstAction,
+            .response
+        ] {
             let sample = try #require(bench.sample(metric))
-            #expect(sample.p50Ms == nil && sample.sampleCount == 0 && sample.missingCount == 1)
-            #expect(sample.withinBudget == nil && sample.plainText == "Not measured (1)")
+            #expect(sample.p50Ms == nil && sample.p95Ms == nil)
+            #expect(sample.sampleCount == 0 && sample.missingCount == 1)
+            #expect(sample.withinBudget == nil)
+            #expect(sample.plainText == "No measurements · n=0 · missing=1")
         }
         bench.timing.finish(answered: true) // Nothing is running.
         #expect(bench.sample(.response)?.missingCount == 1)
     }
 
-    @Test func aMissedTargetSaysSo() throws {
+    @Test func unpresentedVisibleFeedbackStaysMissingRatherThanFabricatingTiming() throws {
         let bench = Bench()
-        bench.timing.begin()
-        bench.now += 201
-        bench.commit()
-        bench.timing.finish(answered: true)
-        let sample = try #require(bench.sample(.firstFeedback))
-        #expect(sample.withinBudget == false)
-        #expect(sample.plainText == "201 ms typical, 201 ms slowest 5% · target 200 ms, missed · 1 measured")
+        bench.timing.begin(at: 995, acknowledged: false)
+        bench.now = 1005
+        bench.timing.acknowledgeFeedback()
+        bench.unpresented() // Headless or no visible window: no true display presentation.
+
+        let ack = try #require(bench.sample(.firstFeedbackAcknowledgement))
+        #expect(ack.p95Ms == 10 && ack.sampleCount == 1 && ack.missingCount == 0)
+
+        let presented = try #require(bench.sample(.firstFeedback))
+        #expect(presented.p50Ms == nil && presented.p95Ms == nil)
+        #expect(presented.sampleCount == 0 && presented.missingCount == 1)
+        #expect(presented.withinBudget == nil)
     }
 
-    @Test func takeoverRunsFromTheInputEventToTheScreen() throws {
+    @Test func firstVisibleFeedbackStrict300MsTargetEvaluatesBoundaryAccurately() throws {
         let bench = Bench()
+        bench.timing.begin(at: 1000)
+        bench.now = 1299
+        bench.present()
+        bench.timing.finish(answered: true)
+        let met = try #require(bench.sample(.firstFeedback))
+        #expect(met.p95Ms == 299 && met.withinBudget == true)
+        #expect(met.plainText == "p95 299.0 ms · p50 299.0 ms · target <300 ms (met) · n=1")
+
+        // Adding a 300 ms presentation misses strict <300 ms.
+        bench.now = 2000
+        bench.timing.begin(at: 2000)
+        bench.now = 2300
+        bench.present()
+        bench.timing.finish(answered: true)
+        let missed = try #require(bench.sample(.firstFeedback))
+        #expect(missed.p95Ms == 300 && missed.withinBudget == false)
+        #expect(missed.plainText == "p95 300.0 ms · p50 299.0 ms · target <300 ms (missed) · n=2")
+    }
+
+    @Test func stopDistinguishesInputAckAndPresentationWithStrict150MsTarget() throws {
+        let bench = Bench()
+        bench.now = 1015
         bench.timing.takenOver(inputMs: 960)
-        bench.now = 1005
-        bench.commit()
-        #expect(bench.sample(.takeover)?.p50Ms == 45)
-        bench.timing.takenOver(inputMs: 9_000) // A stamp from the future proves nothing.
-        bench.commit()
-        #expect(bench.sample(.takeover)?.sampleCount == 1 && bench.sample(.takeover)?.missingCount == 1)
+        // Ack is recorded immediately at 55 ms (<150 ms); presentation waits for display sync.
+        let ack = try #require(bench.sample(.stopAcknowledgement))
+        #expect(ack.p95Ms == 55 && ack.withinBudget == true && ack.stage == .inputToAcknowledgement)
+        #expect(bench.sample(.stopPresentation) == nil)
+
+        bench.now = 1095
+        bench.present()
+        let presented = try #require(bench.sample(.stopPresentation))
+        #expect(presented.p95Ms == 135 && presented.withinBudget == true && presented.stage == .inputToPresentation)
+        #expect(presented.plainText == "p95 135.0 ms · p50 135.0 ms · target <150 ms (met) · n=1")
+
+        // A future input stamp or mismatched clock origin stays missing, never zero.
+        bench.now = 2000
+        bench.timing.takenOver(inputMs: 9_000)
+        bench.present()
+        #expect(bench.timing.outOfOrderCount >= 1)
+        let afterFuture = try #require(bench.sample(.stopPresentation))
+        #expect(afterFuture.sampleCount == 1 && afterFuture.missingCount == 1)
+
+        bench.timing.recordStop(inputMs: 1950, inputClockOrigin: "wall.clock")
+        bench.present()
+        #expect(bench.timing.clockMismatchCount >= 1)
+        let afterMixed = try #require(bench.sample(.stopPresentation))
+        #expect(afterMixed.sampleCount == 1 && afterMixed.missingCount == 2)
+
+        // Exact 150 ms misses strict <150 ms target.
+        bench.now = 3150
+        bench.timing.recordStop(inputMs: 3000)
+        bench.present()
+        let missedAck = try #require(bench.sample(.stopAcknowledgement))
+        #expect(missedAck.p95Ms == 150 && missedAck.withinBudget == false)
+        let missedPres = try #require(bench.sample(.stopPresentation))
+        #expect(missedPres.p95Ms == 150 && missedPres.withinBudget == false)
+    }
+
+    @Test func presentationPrecedingAckOrFromDifferentClockIsRejectedAsMissing() throws {
+        let bench = Bench()
+        bench.now = 1050
+        bench.timing.recordStop(inputMs: 1000)
+        // Presentation timestamp earlier than ack (1040 < 1050) is physically impossible -> missing.
+        bench.present(at: 1040)
+        let inverted = try #require(bench.sample(.stopPresentation))
+        #expect(inverted.sampleCount == 0 && inverted.missingCount == 1)
+        #expect(bench.timing.outOfOrderCount == 1)
+
+        // Presentation timestamp from a different clock origin is rejected -> missing.
+        bench.now = 2050
+        bench.timing.recordStop(inputMs: 2000)
+        bench.present(at: 2070, clockOrigin: "provider.remote")
+        let mismatched = try #require(bench.sample(.stopPresentation))
+        #expect(mismatched.sampleCount == 0 && mismatched.missingCount == 2)
+        #expect(bench.timing.clockMismatchCount == 1)
+    }
+
+    @Test func comparesDeterministicSamplesAndMissingData() throws {
+        let bench = Bench()
+        for duration in [40.0, 90.0, 140.0] {
+            bench.now = 1000 + duration
+            bench.timing.recordStop(inputMs: 1000)
+            bench.present(at: 1000 + duration)
+        }
+        // Two stops without visible presentation add to missingCount without distorting percentiles.
+        bench.now = 2020
+        bench.timing.recordStop(inputMs: 2000)
+        bench.unpresented()
+        bench.now = 3030
+        bench.timing.recordStop(inputMs: 3000)
+        bench.unpresented()
+
+        let stopPres = try #require(bench.sample(.stopPresentation))
+        #expect(stopPres.sampleCount == 3)
+        #expect(stopPres.missingCount == 2)
+        #expect(stopPres.p50Ms == 90.0)
+        #expect(stopPres.p95Ms == 140.0)
+        #expect(stopPres.withinBudget == true)
+        #expect(stopPres.plainText == "p95 140.0 ms · p50 90.0 ms · target <150 ms (met) · n=3 · missing=2")
     }
 
     @Test func keepsOnlyRecentNumbersAndClearsWithHistory() throws {
@@ -90,9 +218,10 @@ struct ResponseTimingTests {
             now += 1
             timing.finish(answered: true)
         }
-        #expect(timing.samples().first { $0.label == ResponseTiming.Metric.response.label }?.sampleCount == ResponseTiming.limit)
+        #expect(timing.sample(for: .response)?.sampleCount == ResponseTiming.limit)
         center.post(name: .runHistoryCleared, object: nil)
         #expect(timing.samples().isEmpty)
+        #expect(timing.samples(includeCoreEmpty: true).allSatisfy { $0.sampleCount == 0 && $0.missingCount == 0 })
     }
 
     @Test func theDetectorAndTheTimerShareOneClock() {
@@ -100,8 +229,9 @@ struct ResponseTimingTests {
         #expect(abs(ResponseTiming.uptimeMs() - detector) < 1000)
     }
 
-    /// A real task through the real session: a stop is recorded, with no invented total.
-    @Test func theSessionRecordsATask() throws {
+    /// Real session path through submission and Stop: measures acknowledgement, refuses to fabricate
+    /// headless screen presentation, leaves stopped response missing, and never leaks task content.
+    @Test func theSessionRecordsSubmissionStopAndKeepsHeadlessPresentationMissing() throws {
         let domain = UUID().uuidString
         let defaults = UserDefaults(suiteName: domain)!
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(domain)
@@ -112,11 +242,39 @@ struct ResponseTimingTests {
         let session = LiveSessionController(defaults: defaults, foreground: { nil },
                                             conversations: ConversationStore(fileURL: file))
         session.setHUDVisible(true)
-        #expect(session.sendCommand("Read the opening hours", mode: .dryRun))
-        #expect(session.responseTiming.samples().isEmpty)
-        session.emergencyStop(reason: "Stopped")
-        let samples = session.responseTiming.samples()
-        #expect(samples.first { $0.label == ResponseTiming.Metric.response.label }?.missingCount == 1)
+        // Idle mode switch should not pollute Stop timing.
+        session.selectMode(.guide)
+        #expect(session.responseTiming.sample(for: .stopAcknowledgement) == nil)
+
+        let privateGoal = "Read private payroll report for Meraj"
+        #expect(session.sendCommand(privateGoal, mode: .dryRun))
+
+        // First feedback ack is recorded immediately; headless presentation is honestly missing.
+        let fbAck = try #require(session.responseTiming.sample(for: .firstFeedbackAcknowledgement))
+        #expect(fbAck.sampleCount == 1 && fbAck.p95Ms != nil)
+        let fbPres = try #require(session.responseTiming.sample(for: .firstFeedback))
+        #expect(fbPres.sampleCount == 0 && fbPres.missingCount == 1)
+
+        // Explicit Stop through PanelConnection records Stop ack (<150ms) and headless Stop presentation as missing.
+        let panel = PanelConnection(
+            session: session, stopPending: false, mode: .guide,
+            openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {}
+        )
+        _ = panel.perform(.stop)
+
+        let stopAck = try #require(session.responseTiming.sample(for: .stopAcknowledgement))
+        #expect(stopAck.sampleCount == 1)
+        #expect(stopAck.withinBudget == true)
+        let stopPres = try #require(session.responseTiming.sample(for: .stopPresentation))
+        #expect(stopPres.sampleCount == 0 && stopPres.missingCount == 1)
+        #expect(session.responseTiming.sample(for: .response)?.missingCount == 1)
+
+        // Privacy check: zero task words or secrets ever appear in timing output.
+        let rendered = session.responseTiming.samples(includeCoreEmpty: true)
+            .map { "\($0.label) \($0.plainText) \($0.provenanceSummary)" }
+            .joined(separator: "\n")
+        #expect(!rendered.contains("payroll"))
+        #expect(!rendered.contains("Meraj"))
     }
 
     @Test func measuresTimeToFirstReversibleActionFromSpeechStart() throws {

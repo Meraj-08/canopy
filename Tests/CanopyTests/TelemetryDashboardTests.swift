@@ -472,4 +472,52 @@ struct TelemetryDashboardTests {
         try await Task.sleep(for: .milliseconds(120))
         #expect(try archive.list().isEmpty)
     }
+
+    @Test func dashboardLiveBindsResponseTimingAndTaskActivityWithVisibleP95AndCounts() throws {
+        let directory = directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let domain = "TelemetryDashboardTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.setHUDVisible(true)
+        let model = TelemetryDashboardModel(archive: ReceiptArchive(directory: directory))
+        model.bind(to: session)
+
+        #expect(!model.isTaskActive)
+        #expect(model.responseTimes.count == 4)
+        #expect(model.responseTimes.allSatisfy { !$0.hasMeasurements && $0.plainText == "No measurements · n=0" })
+
+        #expect(session.sendCommand("Summarize this page", mode: .dryRun))
+        #expect(model.isTaskActive)
+
+        session.emergencyStop(reason: "Stopped")
+        #expect(!model.isTaskActive)
+
+        let stopAck = try #require(model.responseTimes.first { $0.label == ResponseTiming.Metric.stopAcknowledgement.label })
+        #expect(stopAck.sampleCount == 1 && stopAck.p95Ms != nil && stopAck.withinBudget == true)
+        #expect(stopAck.plainText.contains("p95 "))
+        #expect(stopAck.plainText.contains("target <150 ms (met)"))
+        #expect(stopAck.plainText.contains("n=1"))
+
+        let stopPres = try #require(model.responseTimes.first { $0.label == ResponseTiming.Metric.stopPresentation.label })
+        #expect(stopPres.sampleCount == 0 && stopPres.missingCount == 1)
+        #expect(stopPres.plainText == "No measurements · n=0 · missing=1")
+
+        // Verify the view renders cleanly with live timing rows in both appearances.
+        for scheme in [ColorScheme.light, .dark] {
+            let host = NSHostingView(rootView: TelemetryDashboardView(model: model)
+                .frame(width: 600, height: 820)
+                .background(Color(nsColor: .windowBackgroundColor))
+                .environment(\.colorScheme, scheme))
+            host.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+            host.frame = CGRect(x: 0, y: 0, width: 600, height: 820)
+            host.layoutSubtreeIfNeeded()
+            let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: rep)
+            let image = try #require(rep.cgImage)
+            #expect(image.width >= 600)
+        }
+    }
 }

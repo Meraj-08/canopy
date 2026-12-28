@@ -142,4 +142,84 @@ import Testing
         )
         #expect(provider.displayLatency == "No measurements")
     }
+
+    @Test func productionTimingLedgerEnforcesSingleClockBoundsAndStrictTargets() throws {
+        let stopAck = BoundedTimingMetricSpec(
+            key: "stop_ack",
+            label: "Stop (input → acknowledged)",
+            stage: .inputToAcknowledgement,
+            budgetMs: 150,
+            strictBudget: true
+        )
+        let firstFeedback = BoundedTimingMetricSpec(
+            key: "first_feedback",
+            label: "First visible feedback (input → presented)",
+            stage: .inputToPresentation,
+            budgetMs: 300,
+            strictBudget: true
+        )
+        var ledger = ProductionTimingLedger(capacity: 3, metrics: [stopAck, firstFeedback])
+
+        // Empty state reports explicit zero-measurement provenance without inventing numbers.
+        let empty = try #require(ledger.sample(for: stopAck.key, includeEmpty: true))
+        #expect(!empty.hasMeasurements)
+        #expect(empty.p50Ms == nil && empty.p95Ms == nil && empty.withinBudget == nil)
+        #expect(empty.diagnosticSummary == "No measurements · n=0")
+
+        // Deterministic samples + strict <150ms boundary check (149.9 met, 150.0 missed).
+        #expect(ledger.recordSpan(metric: stopAck.key, startMs: 1000, endMs: 1050) == 50.0)
+        #expect(ledger.recordSpan(metric: stopAck.key, startMs: 2000, endMs: 2149.9) == 149.9)
+        let met = try #require(ledger.sample(for: stopAck.key))
+        #expect(met.p50Ms == 50.0)
+        #expect(met.p95Ms == 149.9)
+        #expect(met.withinBudget == true)
+        #expect(met.sampleCount == 2 && met.missingCount == 0)
+        #expect(met.diagnosticSummary.contains("p95 149.9 ms"))
+        #expect(met.diagnosticSummary.contains("target <150 ms (met)"))
+        #expect(met.diagnosticSummary.contains("n=2"))
+
+        // Adding exact 150.0 ms misses strict <150 ms target.
+        #expect(ledger.recordSpan(metric: stopAck.key, startMs: 3000, endMs: 3150.0) == 150.0)
+        let missed = try #require(ledger.sample(for: stopAck.key))
+        #expect(missed.p95Ms == 150.0)
+        #expect(missed.withinBudget == false)
+        #expect(missed.diagnosticSummary.contains("target <150 ms (missed)"))
+
+        // Bounded ring eviction drops oldest entry when capacity (3) is exceeded.
+        #expect(ledger.recordSpan(metric: stopAck.key, startMs: 4000, endMs: 4040.0) == 40.0)
+        let bounded = try #require(ledger.sample(for: stopAck.key))
+        #expect(bounded.sampleCount == 3)
+        #expect(bounded.p50Ms == 149.9)
+        #expect(bounded.p95Ms == 150.0)
+
+        // Mixed clock origin, inverted timestamps, and non-finite inputs stay missing, never 0.
+        #expect(ledger.recordSpan(metric: firstFeedback.key, startMs: 100, endMs: 200, startClockOrigin: "wall.clock") == nil)
+        #expect(ledger.recordSpan(metric: firstFeedback.key, startMs: 500, endMs: 400) == nil)
+        #expect(ledger.recordSpan(metric: firstFeedback.key, startMs: .nan, endMs: 500) == nil)
+        #expect(ledger.clockMismatchCount == 1)
+        #expect(ledger.outOfOrderCount == 1)
+
+        let missingOnly = try #require(ledger.sample(for: firstFeedback.key))
+        #expect(!missingOnly.hasMeasurements)
+        #expect(missingOnly.p50Ms == nil && missingOnly.p95Ms == nil && missingOnly.withinBudget == nil)
+        #expect(missingOnly.sampleCount == 0 && missingOnly.missingCount == 3)
+        #expect(missingOnly.diagnosticSummary == "No measurements · n=0 · missing=3")
+
+        // Adding deterministic valid samples alongside missing data preserves both counts.
+        #expect(ledger.recordSpan(metric: firstFeedback.key, startMs: 1000, endMs: 1299.5) == 299.5)
+        let mixed = try #require(ledger.sample(for: firstFeedback.key))
+        #expect(mixed.sampleCount == 1 && mixed.missingCount == 2) // bounded to 3
+        #expect(mixed.p95Ms == 299.5 && mixed.withinBudget == true)
+        #expect(mixed.diagnosticSummary.contains("target <300 ms (met)"))
+        #expect(mixed.diagnosticSummary.contains("n=1 · missing=2"))
+    }
+
+    @Test func doubleEscapeEventTimestampValidationNeverMixesWallClock() {
+        let nowMs = 50_000.0
+        #expect(LiveCGEventDriver.validatedEventInputMs(eventTimestampSeconds: 49.95, nowMs: nowMs) == 49_950.0)
+        // Future or wall-clock-scale timestamps (> nowMs) and non-positive values fall back safely to nowMs.
+        #expect(LiveCGEventDriver.validatedEventInputMs(eventTimestampSeconds: 1_766_200_000, nowMs: nowMs) == nowMs)
+        #expect(LiveCGEventDriver.validatedEventInputMs(eventTimestampSeconds: 0, nowMs: nowMs) == nowMs)
+        #expect(LiveCGEventDriver.validatedEventInputMs(eventTimestampSeconds: .nan, nowMs: nowMs) == nowMs)
+    }
 }
