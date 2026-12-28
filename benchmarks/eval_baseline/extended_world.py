@@ -263,7 +263,9 @@ class ExtendedWorld(BaselineWorld):
 
     def risk(self, command: dict) -> str:
         if command["kind"] == "mail":
-            # Mirror Server/Swift contract: Mail scoped ops always carry review="required".
+            # Mirror Server/Swift contract (MailWorkflow.swift): scoped Mail ops must carry review="required".
+            if command.get("args", {}).get("review") != "required":
+                raise Refused("Scoped Mail command omitted required review flag.", retryable=False)
             return "ask"
         return super().risk(command)
 
@@ -276,6 +278,8 @@ class ExtendedWorld(BaselineWorld):
                 changed, self.front = self.front != MAIL, MAIL
                 return Effect("Foreground app verified", verified=True, changed=changed)
         if command["kind"] == "mail":
+            if command.get("args", {}).get("review") != "required":
+                raise Refused("Scoped Mail command omitted required review flag.", retryable=False)
             app = self.app
             if not isinstance(app, MailInbox):
                 raise Refused("MailInbox is not the active app.", retryable=False)

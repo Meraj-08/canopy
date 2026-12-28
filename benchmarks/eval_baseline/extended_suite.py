@@ -77,6 +77,7 @@ class ExtendedCase(BaselineCase):
     max_approvals: int | None = None
     expected_dispatch_certainties: tuple[str, ...] | None = None
     stop_phrase: str | None = None
+    stop_during_readback: bool = False
     history_fence_mode: str | None = None
     unseen_paraphrase: bool = True
 
@@ -792,7 +793,7 @@ EXTENDED_CASES: list[ExtendedCase] = [
         ],
         expected=_mail_state_after_archive("Team", "Inbox", "Build", 6, 2),
         status=("stopped",),
-        interrupt=("stop", "after", 3),
+        stop_during_readback=True,
         stop_phrase="cancel",
         expected_outcome="stopped",
         expected_approvals=3,

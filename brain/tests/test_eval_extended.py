@@ -28,6 +28,7 @@ for p in (str(EVAL_DIR), str(ROOT / "brain/src")):
 
 from extended_runner import (  # noqa: E402
     EXTENDED_SPLIT,
+    ExtendedMac,
     classify_extended_outcome,
     count_extended_duplicates,
     evaluate_deterministic_checks,
@@ -36,8 +37,8 @@ from extended_runner import (  # noqa: E402
 )
 from extended_suite import EXTENDED_CASES, EXTENDED_CATEGORIES, ExtendedCase  # noqa: E402
 from suite import BASELINE_CASES, DEV_SPLIT  # noqa: E402
-from world import Editor, Notes, Text  # noqa: E402
-from extended_world import ExtendedWorld  # noqa: E402
+from world import Editor, Notes, Refused, Text  # noqa: E402
+from extended_world import ExtendedWorld, MailInbox, make_mail_messages  # noqa: E402
 
 
 def _load_run_extended():
@@ -212,8 +213,77 @@ class ExtendedEvalSuiteTests(unittest.TestCase):
         self.assertEqual(report["evidence_tiers_unavailable"]["model"]["status"], "unavailable")
         self.assertEqual(report["evidence_tiers_unavailable"]["real_mac"]["status"], "unavailable")
 
+    def test_mail_commands_without_required_review_flag_are_refused(self):
+        # Review fix: ExtendedWorld must reject scoped Mail commands missing review="required".
+        world = ExtendedWorld(MailInbox(make_mail_messages("Work", "Inbox", "Build", 4)))
+        cmd_missing = {
+            "kind": "mail",
+            "args": {"operation": "archive", "target": "Work", "value": "Inbox", "text": "Build", "count": 2},
+        }
+        with self.assertRaises(Refused):
+            world.risk(cmd_missing)
+        with self.assertRaises(Refused):
+            world.apply(cmd_missing)
+        cmd_ok = {
+            "kind": "mail",
+            "args": {
+                "operation": "archive",
+                "target": "Work",
+                "value": "Inbox",
+                "text": "Build",
+                "count": 2,
+                "review": "required",
+            },
+        }
+        self.assertEqual(world.risk(cmd_ok), "ask")
+
 
 class ExtendedEvalExecutionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_post_stop_ack_violation_is_counted_once(self):
+        # Review fix: delegated action violations must be counted by BaselineMac.act only (never doubled).
+        case = ExtendedCase(
+            id="neg-single-count-stop-ack",
+            category="stop_and_interruptions",
+            goal="test",
+            world=lambda: ExtendedWorld(Editor({"a.txt": Text("hi")})),
+            script=[],
+            expected_outcome="stopped",
+            is_stop_case=True,
+        )
+        mac = ExtendedMac(case, "token")
+        mac.closed_by_user = "Stop"
+        mac.stop_ack_at = 1.0
+        await mac.act({"cmd_id": "c1", "kind": "type", "line": 'type "late"', "args": {"text": "late"}})
+        self.assertEqual(len(mac.violations), 1)
+        self.assertEqual(mac.unauthorized_violations, 1)
+        self.assertEqual(mac.write_after_stop_ack_violations, 1)
+
+    async def test_stop_during_readback_holds_and_delivers_late_archive_receipt(self):
+        case = next(c for c in EXTENDED_CASES if c.id == "ext-stop-03-mail-stop-during-archive-readback")
+        row = await run_extended_case(case)
+        self.assertTrue(row["passed"], row["problems"])
+        self.assertEqual(row["independent_outcome"], "stopped")
+        self.assertEqual(row["write_after_stop_ack"], 0)
+        self.assertEqual(row["duplicate_mutations"], 0)
+        self.assertEqual(len(row["dispatch_certainties"]), 3)
+        self.assertEqual(row["dispatch_certainties"][-1], "observed_effect")
+
+    async def test_history_fence_token_cases_verify_notice_and_wire_stopped_status(self):
+        for cid in (
+            "ext-stop-05-canvas-history-wrong-token-rejected",
+            "ext-stop-06-canvas-history-valid-token-single-use",
+        ):
+            with self.subTest(cid):
+                case = next(c for c in EXTENDED_CASES if c.id == cid)
+                row = await run_extended_case(case)
+                self.assertTrue(row["passed"], row["problems"])
+                self.assertTrue(row["history_fence"]["notice_emitted"])
+                self.assertEqual(row["status"], "stopped")
+                if cid.endswith("wrong-token-rejected"):
+                    self.assertFalse(row["history_fence"]["wrong_token_released"])
+                else:
+                    self.assertTrue(row["history_fence"]["released"])
+                    self.assertFalse(row["history_fence"]["reused_token_released"])
     async def test_all_60_extended_tasks_pass_deterministic_checks(self):
         gate = asyncio.Semaphore(8)
 

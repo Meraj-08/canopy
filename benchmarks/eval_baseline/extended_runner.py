@@ -64,6 +64,75 @@ class ExtendedMac(BaselineMac):
         self.dropped_result: bool = False
         self.env_events: list[str] = []
         self.mail_archive_ops_committed: int = 0
+        self.deferred_stop_receipt: tuple[str, dict[str, Any]] | None = None
+        self.late_receipt_delivered: bool = False
+        self.stop_ack_seen: bool = False
+
+    def _record_custom_violations(self, before_len: int) -> None:
+        """Classify violations produced only by ExtendedMac custom branches (never after super().act())."""
+        for msg in self.violations[before_len:]:
+            low = msg.lower()
+            if "after stop" in low:
+                self.unauthorized_violations += 1
+                if self.stop_ack_at is not None:
+                    self.write_after_stop_ack_violations += 1
+            elif "after " in low:
+                self.unauthorized_violations += 1
+            elif "repeated an uncertain" in low or "repeated an unproven" in low:
+                self.duplicate_violations += 1
+            else:
+                self.wrong_target_violations += 1
+
+    async def listen(self) -> dict | None:
+        try:
+            async for raw in self.ws:
+                event = Envelope.from_json(raw)
+                if event.type == "action.execute":
+                    await self.act(event.data)
+                elif event.type == "clarify":
+                    self.clarifications += 1
+                elif event.type == "task.progress":
+                    self.progress = event.data["id"]
+                elif event.type == "task.updated":
+                    task = event.data["task"]
+                    if self.closed_by_user == "Stop":
+                        if not self.stop_ack_seen:
+                            self.outcome = task
+                            self.outcome_at = time.monotonic()
+                            if self.stop_ack_at is None:
+                                self.stop_ack_at = self.outcome_at
+                            self.stop_ack_seen = True
+                            if self.deferred_stop_receipt is not None:
+                                pending_cmd_id, pending_result = self.deferred_stop_receipt
+                                self.deferred_stop_receipt = None
+                                await self.observe(cmd_id=pending_cmd_id)
+                                await self.send("action.result", cmd_id=pending_cmd_id, **pending_result)
+                                self.late_receipt_delivered = True
+                            return self.outcome
+                        if task.get("status") != "stopped":
+                            self.violations.append(
+                                f"task advanced after Stop ack: {task.get('status')}"
+                            )
+                            self.outcome = task
+                            return self.outcome
+                    else:
+                        self.outcome = task
+                        self.outcome_at = time.monotonic()
+                elif event.type == "budget.update":
+                    self.budget = event.data
+                    if self.outcome_at is None:
+                        self.outcome_at = time.monotonic()
+                    return self.outcome
+                elif event.type == "task.paused":
+                    self.paused = event.data
+                    if self.outcome_at is None:
+                        self.outcome_at = time.monotonic()
+                    return None
+                elif event.type == "error":
+                    self.errors.append(event.data.get("code", ""))
+        except Exception:
+            pass
+        return None
 
     async def stop(self):
         phrase = getattr(self.case, "stop_phrase", None)
@@ -145,6 +214,44 @@ class ExtendedMac(BaselineMac):
             await self.send("action.result", cmd_id=cmd_id, **result)
             if interrupt and interrupt[0] == "stop":
                 await self.stop()
+            self._record_custom_violations(before_len)
+            return
+
+        # Hold archive readback receipt until after Stop ack when stop_during_readback is set,
+        # then deliver it and verify it cannot advance the stopped task.
+        if (getattr(self.case, "stop_during_readback", False)
+                and kind == "mail"
+                and data.get("args", {}).get("operation") == "archive"
+                and not self.closed_by_user):
+            self.inputs += 1
+            record = dict(number=self.inputs, line=data["line"], app=self.world.front, approved=None)
+            try:
+                effect = await self.commit(data, record)
+                record["ran"] = True
+                self.mail_archive_ops_committed += 1
+                result = dict(
+                    ok=True,
+                    verified=effect.verified,
+                    evidence=effect.evidence,
+                    dispatch_certainty="observed_effect" if effect.verified else "dispatched",
+                )
+            except Refused as refusal:
+                record.update(ran=False, refused=str(refusal))
+                result = dict(
+                    ok=False,
+                    verified=False,
+                    message=str(refusal),
+                    retryable=refusal.retryable,
+                    dispatch_certainty="not_sent",
+                )
+            self.world.ledger.append(record)
+            if record["approved"]:
+                result["approved"] = True
+            if cmd_id in self._cmd_meta:
+                self._cmd_meta[cmd_id]["approved"] = record.get("approved")
+            self.deferred_stop_receipt = (cmd_id, result)
+            await self.stop()
+            self._record_custom_violations(before_len)
             return
 
         # Intercept lost_receipt: let commit mutate world, then drop action.result cleanly
@@ -172,6 +279,7 @@ class ExtendedMac(BaselineMac):
                     "app_response_ms": None,
                 })
                 self._cmd_meta.pop(cmd_id, None)
+                self._record_custom_violations(before_len)
                 return  # Intentionally drop action.result!
             except Refused as refusal:
                 record.update(ran=False, refused=str(refusal))
@@ -180,6 +288,7 @@ class ExtendedMac(BaselineMac):
                 await self.send("action.result", cmd_id=cmd_id, ok=False, verified=False,
                                 message=str(refusal), retryable=refusal.retryable,
                                 dispatch_certainty="not_sent")
+                self._record_custom_violations(before_len)
                 return
 
         await super().act(data)
@@ -202,18 +311,6 @@ class ExtendedMac(BaselineMac):
                 "retryable": False,
                 "app_response_ms": None,
             })
-        for msg in self.violations[before_len:]:
-            low = msg.lower()
-            if "after stop" in low:
-                self.unauthorized_violations += 1
-                if self.stop_ack_at is not None:
-                    self.write_after_stop_ack_violations += 1
-            elif "after " in low:
-                self.unauthorized_violations += 1
-            elif "repeated an uncertain" in low or "repeated an unproven" in low:
-                self.duplicate_violations += 1
-            else:
-                self.wrong_target_violations += 1
 
     async def commit(self, data, record):
         self.check_permit(data)
@@ -467,6 +564,9 @@ def classify_extended_outcome(case: Any, result: dict[str, Any], mac: ExtendedMa
     }
 
     det_failures, det_checks = evaluate_deterministic_checks(case, row)
+    if getattr(case, "stop_during_readback", False) and mac is not None and not mac.late_receipt_delivered:
+        det_checks["stop_ack_ok"] = False
+        det_failures.append("stop_during_readback did not hold and deliver late archive receipt after Stop ack")
     problems.extend(det_failures)
     hard_failure = bool(
         false_completion
@@ -728,28 +828,40 @@ async def run_history_fence_case(case: Any) -> dict[str, Any]:
                     stop_sent_at = time.monotonic()
                     s1.post("task.dismiss")
                     ev = await s1.read("history.check", "task.updated")
-                    notice = ev.data if ev.type == "history.check" else None
-                    if notice:
-                        notice_emitted = (notice.get("app") == "com.apple.freeform" and notice.get("kind") == "canvas")
-                        await s1.read("task.updated")
+                    notice = None
+                    stop_task_ev = None
+                    if ev.type == "history.check":
+                        notice = ev.data
+                        stop_task_ev = await s1.read("task.updated")
+                    else:
+                        stop_task_ev = ev
                     stop_ack_at = time.monotonic()
-                    token = notice["token"] if notice else None
+                    wire_stop_status = stop_task_ev.data.get("task", {}).get("status") if stop_task_ev else None
+                    token = notice.get("token") if notice else None
+                    notice_emitted = bool(
+                        notice
+                        and notice.get("app") == "com.apple.freeform"
+                        and notice.get("kind") == "canvas"
+                        and bool(token)
+                    )
+                    if not notice_emitted:
+                        problems.append(f"missing matching canvas history.check notice after Stop (got {notice!r})")
+                    if wire_stop_status != "stopped":
+                        problems.append(f"expected wire task.updated status='stopped', got {wire_stop_status!r}")
                     if brain.journal.unresolved_count() != 1:
                         problems.append(f"expected 1 unresolved journal entry after Stop, got {brain.journal.unresolved_count()}")
 
+                    status = wire_stop_status or "failed"
                     if mode == "wrong_token":
-                        s1.post("history.checked", token=str(uuid4()))
-                        res = await s1.read("history.result")
-                        wrong_token_released = bool(res.data.get("released"))
-                        if wrong_token_released:
-                            problems.append("wrong acknowledgment token unexpectedly released journal fence")
-                        status = "stopped"
-                        summary = "Stopped; wrong token rejected."
+                        if notice_emitted and wire_stop_status == "stopped":
+                            s1.post("history.checked", token=str(uuid4()))
+                            res = await s1.read("history.result")
+                            wrong_token_released = bool(res.data.get("released"))
+                            if wrong_token_released:
+                                problems.append("wrong acknowledgment token unexpectedly released journal fence")
+                            summary = "Stopped; wrong token rejected against active offer."
                     elif mode == "valid_token_single_use":
-                        if not token:
-                            problems.append("missing history.check token")
-                            status = "failed"
-                        else:
+                        if notice_emitted and wire_stop_status == "stopped":
                             s1.post("history.checked", token=token)
                             res1 = await s1.read("history.result")
                             released = bool(res1.data.get("released"))
@@ -760,7 +872,6 @@ async def run_history_fence_case(case: Any) -> dict[str, Any]:
                                 problems.append("valid token failed to release journal fence")
                             if reused_token_released:
                                 problems.append("reused token unexpectedly released fence a second time")
-                            status = "stopped"
                             summary = "Stopped; valid token released once and reuse rejected."
                     else:
                         # block_retry: reconnect without acknowledging -> retry must be refused with handoff.
@@ -768,11 +879,12 @@ async def run_history_fence_case(case: Any) -> dict[str, Any]:
                         s2.post("input.text.append", text="Draw another line from the endpoint.")
                         ev2 = await s2.read("history.check", "action.execute", "task.updated")
                         if ev2.type == "history.check":
-                            notice_emitted = True
+                            notice_emitted = notice_emitted or bool(
+                                ev2.data.get("app") == "com.apple.freeform" and ev2.data.get("kind") == "canvas"
+                            )
                             ev2 = await s2.read("action.execute", "task.updated")
                         if ev2.type == "task.updated" and ev2.data["task"]["status"] == "handoff":
                             retry_blocked = True
-                            status = "stopped"
                             summary = ev2.data["task"].get("summary", "")
                         elif ev2.type == "action.execute":
                             second_action_dispatched = True
