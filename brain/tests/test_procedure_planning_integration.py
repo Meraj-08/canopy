@@ -1204,6 +1204,7 @@ assert not loaded, f"Forbidden runtime modules imported: {{loaded}}"
                 )
                 session.active_app = "com.apple.Safari"
                 session.desktop = DesktopDispatch(session.session_id, fail_sender, 5)
+                session.journal = journal
 
                 for action in Action:
                     turn = _LiveTurn(session, 0, f"Weekly report for {TARGET_WEEK.isoformat()}")
