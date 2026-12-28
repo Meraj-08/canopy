@@ -1357,11 +1357,12 @@ public final class LiveCGEventDriver {
     }
 
     /// Validates an `NSEvent.timestamp` (uptime seconds) against the current monotonic uptime clock.
-    /// Rejects non-finite, non-positive, or future timestamps instead of mixing clocks.
-    nonisolated public static func validatedEventInputMs(eventTimestampSeconds: TimeInterval, nowMs: Double) -> Double {
+    /// Rejects non-finite, non-positive, or future timestamps by returning `nil` instead of
+    /// mixing clocks or inventing a handler-entry timestamp.
+    nonisolated public static func validatedEventInputMs(eventTimestampSeconds: TimeInterval, nowMs: Double) -> Double? {
         let candidateMs = eventTimestampSeconds * 1_000.0
         guard candidateMs.isFinite, candidateMs > 0, nowMs.isFinite, candidateMs <= nowMs else {
-            return nowMs
+            return nil
         }
         return candidateMs
     }
@@ -1372,10 +1373,11 @@ public final class LiveCGEventDriver {
     }
 
     /// Installs global + local macOS Esc×2 kill-switch monitors and delivers the validated
-    /// monotonic uptime input timestamp (ms) of the triggering second Escape key press.
+    /// monotonic uptime input timestamp (ms) of the triggering second Escape key press,
+    /// or `nil` when the event did not carry a valid monotonic timestamp.
     public func installDoubleEscapeMonitor(
         windowSeconds: TimeInterval = 1.0,
-        onTriggerWithInputMs: @escaping @MainActor (Double) -> Void
+        onTriggerWithInputMs: @escaping @MainActor (Double?) -> Void
     ) {
         removeEscapeMonitors()
         let windowMs = max(0, windowSeconds * 1_000.0)

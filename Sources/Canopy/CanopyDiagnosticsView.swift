@@ -125,7 +125,7 @@ private struct CanopyDiagnosticsContent: View {
                     }
 
                     section("Response & Stop timing") {
-                        Text("Bounded to the last \(snapshot.timingCapacity) samples per metric on one monotonic clock (\(snapshot.timingClockOrigin)). Acknowledgement and true screen presentation are reported separately; missing data stays unmeasured, never zero. No task text, app names, or content.")
+                        Text("Bounded to the last \(snapshot.timingCapacity) samples per metric on one monotonic clock (\(snapshot.timingClockOrigin)). Acknowledgement and display-sync presentation estimates (Core Animation commit + next display link on a registered feedback window; not proof of pixels on screen) are reported separately; missing data stays unmeasured, never zero. No task text, app names, or content.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)

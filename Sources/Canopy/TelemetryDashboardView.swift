@@ -162,7 +162,7 @@ public struct TelemetryDashboardView: View {
             Text("Response & Stop timing since Canopy opened")
                 .font(.headline)
                 .foregroundStyle(Look.primary)
-            Text("Bounded to last \(model.timingCapacity) samples per metric (\(model.timingClockOrigin)). Missing data stays unmeasured, never zero.")
+            Text("Bounded to last \(model.timingCapacity) samples per metric (\(model.timingClockOrigin)). Display-sync timings are CA commit + display-link estimates; missing data stays unmeasured, never zero.")
                 .font(.caption)
                 .foregroundStyle(Look.secondary)
             ForEach(model.responseTimes) { sample in

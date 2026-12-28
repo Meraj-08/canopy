@@ -28,7 +28,8 @@ extension LiveSessionController {
             guard mode == .background, notes == nil, requiredReviewTarget == nil, resuming == nil,
                   backgroundDestinations.contains(where: { $0.target == routedTarget }) else { return false }
         }
-        let arrived = ResponseTiming.uptimeMs()
+        let arrived = typed ? (ResponseTiming.currentUserInputEventMs() ?? ResponseTiming.uptimeMs()) : ResponseTiming.uptimeMs()
+        let typedStopInputMs = typed ? ResponseTiming.currentUserInputEventMs() : nil
         guard admitRequest(text) else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if notes == nil, resuming == nil, requiredReviewTarget == nil {
@@ -43,7 +44,7 @@ extension LiveSessionController {
                 if !correctionControlAvailable(trimmed) { emergencyStop(reason: "Starting a new request.") }
             }
             if paragraph != nil || paragraphReceipt != nil || paragraphEdit != nil, CommandIntentParser.isBareStop(trimmed) {
-                emergencyStop(reason: "Stopped", stopInputMs: arrived)
+                emergencyStop(reason: "Stopped", stopTiming: .init(inputMs: typedStopInputMs))
                 return true
             }
             if routedTarget == nil, spokenPoints == nil, mode == .drive, let intent = ParagraphIntent(trimmed),
@@ -63,7 +64,7 @@ extension LiveSessionController {
                 emergencyStop(reason: "Stopped. Select the paragraph again.")
                 return true
             }
-            switch handleLiveCorrection(trimmed, mode: mode, arrivedMs: arrived) {
+            switch handleLiveCorrection(trimmed, mode: mode, stopInputMs: typedStopInputMs) {
             case .handled: return true
             case .reviewDraft: return false
             case .unrecognized: break
@@ -80,7 +81,7 @@ extension LiveSessionController {
            let watch = WatchSubmission.classify(trimmed, mode: mode) {
             switch watch {
             case .stopAll:
-                emergencyStop(reason: "Stopped", stopInputMs: arrived)
+                emergencyStop(reason: "Stopped", stopTiming: .init(inputMs: typedStopInputMs))
             case .stopWatch:
                 pipWatch.dismiss()
             case .explain(let message):

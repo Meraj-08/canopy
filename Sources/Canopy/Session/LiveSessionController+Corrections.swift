@@ -117,8 +117,7 @@ extension LiveSessionController {
     }
 
     func handleLiveCorrection(_ text: String, mode: BrainExecutionMode,
-                              spoken: Bool = false, arrivedMs: Double? = nil) -> LiveCorrectionHandling {
-        let stopInput = arrivedMs ?? ResponseTiming.uptimeMs()
+                              spoken: Bool = false, stopInputMs: Double? = nil) -> LiveCorrectionHandling {
         if !spoken, !SpokenInterrupt.matches(text), !CommandIntentParser.isBareStop(text),
            let handled = handleTypedStrokeRevision(text, mode: mode) {
             return handled
@@ -129,17 +128,17 @@ extension LiveSessionController {
         }
         if backgroundSchedule.running {
             emergencyStop(reason: "Background queue stopped. Review the last app before continuing.",
-                          stopInputMs: stopInput)
+                          stopTiming: command == .stop ? .init(inputMs: spoken ? nil : stopInputMs) : nil)
             return .handled
         }
         if conversations.isPrivate || progressPrivate {
             emergencyStop(reason: "Stopped. Start a new request in Private mode.",
-                          stopInputMs: stopInput)
+                          stopTiming: command == .stop ? .init(inputMs: spoken ? nil : stopInputMs) : nil)
             return .handled
         }
         switch command {
         case .stop:
-            emergencyStop(reason: "Stopped", stopInputMs: stopInput)
+            emergencyStop(reason: "Stopped", stopTiming: .init(inputMs: spoken ? nil : stopInputMs))
         case .pause, .revise:
             if case .revise(let correction) = command {
                 guard admitRequest(correction) else { return .handled }

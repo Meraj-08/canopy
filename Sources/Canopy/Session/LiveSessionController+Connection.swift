@@ -326,7 +326,7 @@ extension LiveSessionController {
                     : event.inTargetApp ? "Pip stopped because you used the app it was working in."
                     : event.kind == .doubleEscape ? "Stopped (Esc×2)" : "Pip stopped because you took over.",
                     takeover: event.kind != .monitorUnavailable,
-                    stopInputMs: event.kind != .monitorUnavailable ? Double(event.timestampMs) : nil)
+                    stopTiming: event.kind != .monitorUnavailable ? .init(inputMs: Double(event.timestampMs)) : nil)
             }
         } : nil
         detector?.arm(initialCursor: CGEvent(source: nil)?.location)
@@ -510,7 +510,7 @@ extension LiveSessionController {
 
         if mode != .drive && defaults === UserDefaults.standard {
             inputDriver.installDoubleEscapeMonitor { [weak self] inputMs in
-                self?.emergencyStop(reason: "Emergency Stop (Esc×2)", stopInputMs: inputMs)
+                self?.emergencyStop(reason: "Emergency Stop (Esc×2)", stopTiming: .init(inputMs: inputMs))
             }
         }
 

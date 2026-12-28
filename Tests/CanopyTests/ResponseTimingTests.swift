@@ -1,7 +1,17 @@
+import AppKit
 import CanopyBrainClient
 import Foundation
 import Testing
 @testable import Canopy
+
+@MainActor
+private final class MockVisibleWindow: NSWindow {
+    var mockVisible = true
+    var mockOccluded = false
+
+    override var isVisible: Bool { mockVisible }
+    override var occlusionState: NSWindow.OcclusionState { mockOccluded ? [] : [.visible] }
+}
 
 @MainActor
 struct ResponseTimingTests {
@@ -10,7 +20,7 @@ struct ResponseTimingTests {
         var presentations: [@MainActor (Double?, String) -> Void] = []
         lazy var timing = ResponseTiming(
             clock: { [unowned self] in now },
-            afterPresentation: { [unowned self] in presentations.append($0) }
+            afterPresentationSimple: { [unowned self] in presentations.append($0) }
         )
 
         func present(at timestamp: Double? = nil, clockOrigin: String = ResponseTiming.clockOrigin) {
@@ -229,8 +239,144 @@ struct ResponseTimingTests {
         #expect(abs(ResponseTiming.uptimeMs() - detector) < 1000)
     }
 
-    /// Real session path through submission and Stop: measures acknowledgement, refuses to fabricate
-    /// headless screen presentation, leaves stopped response missing, and never leaks task content.
+    @Test func unrelatedVisibleWindowNeverQualifiesForPresentation() throws {
+        var now = 1000.0
+        let timing = ResponseTiming(clock: { now })
+
+        // An unrelated visible window (e.g., MenuBarExtra status item or Settings) is NOT registered.
+        let unrelated = MockVisibleWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        #expect(unrelated.isVisible && unrelated.occlusionState.contains(.visible))
+        #expect(timing.presentationWindow(for: nil) == nil)
+        #expect(timing.presentationWindow(for: .assistantPanel) == nil)
+
+        // Default production presentation probe ignores unrelated windows and records missing, never fabricated timing.
+        now = 1020
+        timing.recordStop(inputMs: 1000)
+        let stopAck = try #require(timing.sample(for: .stopAcknowledgement))
+        #expect(stopAck.sampleCount == 1 && stopAck.p95Ms == 20)
+        let stopPres = try #require(timing.sample(for: .stopPresentation))
+        #expect(stopPres.sampleCount == 0 && stopPres.missingCount == 1 && stopPres.p95Ms == nil)
+
+        // Registering one surface does not satisfy a request scoped to a different surface.
+        let dashboardWindow = MockVisibleWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 420),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        timing.registerPresentationWindow(dashboardWindow, for: .telemetryDashboard)
+        #expect(timing.presentationWindow(for: .workspace) == nil)
+        #expect(timing.presentationWindow(for: .telemetryDashboard) === dashboardWindow)
+        #expect(timing.presentationWindow(for: nil) === dashboardWindow)
+
+        // Unregistering or occluding removes eligibility immediately.
+        dashboardWindow.mockOccluded = true
+        #expect(timing.presentationWindow(for: .telemetryDashboard) == nil)
+        dashboardWindow.mockOccluded = false
+        timing.registerPresentationWindow(nil, for: .telemetryDashboard)
+        #expect(timing.presentationWindow(for: .telemetryDashboard) == nil)
+    }
+
+    @Test func synchronousBlockedTurnCanStillRecordDisplaySyncPresentation() throws {
+        let bench = Bench()
+        bench.timing.begin(at: 1000, acknowledged: false)
+        bench.now = 1005
+        bench.timing.acknowledgeFeedback()
+        // Blocked turn finishes synchronously on the same run-loop turn right after publishing its feedback.
+        bench.timing.finish(answered: true)
+        bench.now = 1025
+        bench.present()
+        let presented = try #require(bench.sample(.firstFeedback))
+        #expect(presented.sampleCount == 1 && presented.missingCount == 0)
+        #expect(presented.p95Ms == 25 && presented.withinBudget == true)
+    }
+
+    @Test func currentUserInputEventMsValidatesFreshMouseAndKeyEventsOnly() throws {
+        let nowMs = 50_000.0
+        let freshClick = try #require(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 49.98,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        #expect(ResponseTiming.currentUserInputEventMs(event: freshClick, nowMs: nowMs) == 49_980.0)
+
+        let staleClick = try #require(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 40.0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 1
+        ))
+        #expect(ResponseTiming.currentUserInputEventMs(event: staleClick, nowMs: nowMs) == nil)
+
+        let mouseMoved = try #require(NSEvent.mouseEvent(
+            with: .mouseMoved,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 49.99,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 3,
+            clickCount: 0,
+            pressure: 0
+        ))
+        #expect(ResponseTiming.currentUserInputEventMs(event: mouseMoved, nowMs: nowMs) == nil)
+        #expect(ResponseTiming.currentUserInputEventMs(event: nil, nowMs: nowMs) == nil)
+    }
+
+    @Test func nonUserStopsAndMissingInputUserStopsNeverInventTiming() throws {
+        let domain = UUID().uuidString
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.setHUDVisible(true)
+
+        // Non-user stops must NEVER create Stop timing rows (even if reason starts with "Stopped" or takeover is true).
+        for nonUser in [
+            ("Stopped because app notes are no longer available", false),
+            ("Stopped to switch to Watch", false),
+            ("Stopped for a model change.", false),
+            ("Stopped (Esc×2)", false),
+            ("Queue stopped because a selected app came to the front.", true)
+        ] {
+            #expect(session.sendCommand("Read opening hours", mode: .dryRun))
+            session.emergencyStop(reason: nonUser.0, takeover: nonUser.1)
+        }
+        #expect(session.responseTiming.sample(for: .stopAcknowledgement) == nil)
+        #expect(session.responseTiming.sample(for: .stopPresentation) == nil)
+
+        // Programmatic user Stop via PanelConnection without a real NSApp.currentEvent must stay missing (never ~0ms).
+        #expect(session.sendCommand("Read opening hours", mode: .dryRun))
+        let panel = PanelConnection(
+            session: session, stopPending: false, mode: .guide,
+            openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {},
+            presentationSurface: .assistantPanel
+        )
+        _ = panel.perform(.stop)
+        let stopAck = try #require(session.responseTiming.sample(for: .stopAcknowledgement))
+        #expect(stopAck.sampleCount == 0 && stopAck.missingCount == 1 && stopAck.p95Ms == nil)
+        let stopPres = try #require(session.responseTiming.sample(for: .stopPresentation))
+        #expect(stopPres.sampleCount == 0 && stopPres.missingCount == 1 && stopPres.p95Ms == nil)
+    }
+
+    /// Real session path through submission and Stop: measures acknowledgement when a real
+    /// input timestamp is present, refuses to fabricate headless presentation, leaves stopped
+    /// response missing, and never leaks task content.
     @Test func theSessionRecordsSubmissionStopAndKeepsHeadlessPresentationMissing() throws {
         let domain = UUID().uuidString
         let defaults = UserDefaults(suiteName: domain)!
@@ -255,12 +401,9 @@ struct ResponseTimingTests {
         let fbPres = try #require(session.responseTiming.sample(for: .firstFeedback))
         #expect(fbPres.sampleCount == 0 && fbPres.missingCount == 1)
 
-        // Explicit Stop through PanelConnection records Stop ack (<150ms) and headless Stop presentation as missing.
-        let panel = PanelConnection(
-            session: session, stopPending: false, mode: .guide,
-            openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {}
-        )
-        _ = panel.perform(.stop)
+        // Explicit user Stop with a real monotonic input timestamp records Stop ack (<150ms) and headless presentation as missing.
+        let stopInput = ResponseTiming.uptimeMs()
+        session.emergencyStop(reason: "Stopped", stopTiming: .init(inputMs: stopInput, surface: .assistantPanel))
 
         let stopAck = try #require(session.responseTiming.sample(for: .stopAcknowledgement))
         #expect(stopAck.sampleCount == 1)

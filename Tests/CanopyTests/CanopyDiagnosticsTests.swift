@@ -444,10 +444,13 @@ struct CanopyDiagnosticsTests {
         #expect(initial.timingCapacity == ResponseTiming.limit)
         #expect(initial.timingMetrics.allSatisfy { !$0.hasMeasurements && $0.sampleCount == 0 && $0.summary == "No measurements · n=0" })
 
-        // Run a real submission + Stop with private content in the goal.
+        // Run a real submission + explicit user Stop with a monotonic input timestamp and private content in the goal.
         let sensitive = "Review confidential merger memo for Meraj"
         #expect(session.sendCommand(sensitive, mode: .dryRun))
-        session.emergencyStop(reason: "Stopped")
+        session.emergencyStop(
+            reason: "Stopped",
+            stopTiming: .init(inputMs: ResponseTiming.uptimeMs(), surface: .assistantPanel)
+        )
 
         let after = CanopyDiagnosticsModel.snapshot(
             liveSession: session, defaults: defaults, permissions: permissions()

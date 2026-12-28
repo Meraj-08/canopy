@@ -15,6 +15,7 @@ struct PanelConnection {
     var closePanel: () -> Void
     var holdToTalk = true
     var listening = false
+    var presentationSurface: ResponseTiming.PresentationSurface? = nil
 
     var state: PanelState {
         var state = PanelState()
@@ -73,9 +74,12 @@ struct PanelConnection {
         case .keepWaiting, .editRequest, .dismissAppChoice, .chooseApp, .speak, .stopSpeaking:
             break
         case .stop:
-            let inputMs = ResponseTiming.uptimeMs()
+            let inputMs = ResponseTiming.currentUserInputEventMs()
             pending = true
-            session.emergencyStop(reason: "Stopped", stopInputMs: inputMs)
+            session.emergencyStop(
+                reason: "Stopped",
+                stopTiming: .init(inputMs: inputMs, surface: presentationSurface)
+            )
         case .continueTask:
             // A paused lesson is still running, so an ordinary Resume command is refused.
             if session.lessonPaused {
@@ -88,8 +92,11 @@ struct PanelConnection {
             }
         case .endTask:
             if session.isRunning || session.correctionPhase != .idle {
-                let inputMs = ResponseTiming.uptimeMs()
-                session.emergencyStop(reason: "Stopped", stopInputMs: inputMs)
+                let inputMs = ResponseTiming.currentUserInputEventMs()
+                session.emergencyStop(
+                    reason: "Stopped",
+                    stopTiming: .init(inputMs: inputMs, surface: presentationSurface)
+                )
             } else {
                 session.discardPausedTask()
             }
@@ -387,7 +394,8 @@ struct ConnectedCommandPanel: View {
     private var connection: PanelConnection {
         PanelConnection(session: session, stopPending: stopPending, mode: panelMode.wrappedValue, openPip: openPip,
                         openHistory: openHistory, openSettings: openSettings, hidePip: hidePip, closePanel: closePanel,
-                        holdToTalk: holdToTalk, listening: talk.listening || session.reviewedVoice.isActive)
+                        holdToTalk: holdToTalk, listening: talk.listening || session.reviewedVoice.isActive,
+                        presentationSurface: .assistantPanel)
     }
 
     private func apply(_ action: PanelAction) {

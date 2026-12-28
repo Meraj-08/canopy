@@ -301,7 +301,7 @@ public struct TelemetryAttemptRecord: Sendable, Equatable {
 }
 
 /// Distinguishes the exact boundary pair a sample measures so acknowledgement
-/// is never presented as true screen presentation.
+/// is never presented as display-sync presentation.
 public enum TelemetryTimingStage: String, Codable, Sendable, Equatable {
     case inputToAcknowledgement = "input_to_acknowledgement"
     case inputToPresentation = "input_to_presentation"
@@ -311,7 +311,7 @@ public enum TelemetryTimingStage: String, Codable, Sendable, Equatable {
     public var title: String {
         switch self {
         case .inputToAcknowledgement: "Input → Acknowledgement"
-        case .inputToPresentation: "Input → Presentation"
+        case .inputToPresentation: "Input → Display Sync"
         case .inputToAction: "Input → Verified Action"
         case .endToEnd: "End-to-End"
         }

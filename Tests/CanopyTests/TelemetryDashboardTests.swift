@@ -492,7 +492,10 @@ struct TelemetryDashboardTests {
         #expect(session.sendCommand("Summarize this page", mode: .dryRun))
         #expect(model.isTaskActive)
 
-        session.emergencyStop(reason: "Stopped")
+        session.emergencyStop(
+            reason: "Stopped",
+            stopTiming: .init(inputMs: ResponseTiming.uptimeMs(), surface: .telemetryDashboard)
+        )
         #expect(!model.isTaskActive)
 
         let stopAck = try #require(model.responseTimes.first { $0.label == ResponseTiming.Metric.stopAcknowledgement.label })

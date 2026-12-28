@@ -6,14 +6,45 @@ import QuartzCore
 
 /// How quickly Pip stops and answers, measured on one monotonic uptime clock (`mac.uptime_monotonic`)
 /// and kept in a bounded, content-free in-memory ring buffer. Never stores words, goals, app IDs,
-/// endpoints, or window content. Distinguishes input, acknowledgement, and true display presentation;
-/// what was not measured or not visibly presented stays missing (`nil`), never zero.
+/// endpoints, or window content. Distinguishes input, acknowledgement, and display-sync presentation
+/// (Core Animation commit + next display link on a registered feedback surface); what was not
+/// measured or had no eligible visible surface stays missing (`nil`), never zero.
 @MainActor
 final class ResponseTiming: ObservableObject {
     nonisolated static let clockOrigin = ProductionTimingLedger.macUptimeClockOrigin
     nonisolated static let stopBudgetMs: Double = 150
     nonisolated static let firstFeedbackBudgetMs: Double = 300
     nonisolated static let limit = 200
+    nonisolated static let presentationTimeoutSeconds: TimeInterval = 2.0
+    nonisolated static let eventFreshnessMs: Double = 5_000.0
+
+    /// Canopy surfaces that actually render task feedback and stopped states.
+    /// Unrelated windows (MenuBarExtra status items, Settings, arbitrary panels) are never registered.
+    enum PresentationSurface: Hashable, Sendable {
+        case assistantPanel
+        case workspace
+        case telemetryDashboard
+        case onboarding
+    }
+
+    /// Explicit user-Stop timing context passed only by actual user Stop callers.
+    /// If `inputMs` is `nil` (no real monotonic input timestamp available), the Stop
+    /// measurement stays honestly missing rather than inventing handler-entry time.
+    struct StopTimingContext: Sendable {
+        let inputMs: Double?
+        let inputClockOrigin: String
+        let surface: PresentationSurface?
+
+        init(
+            inputMs: Double?,
+            inputClockOrigin: String = ResponseTiming.clockOrigin,
+            surface: PresentationSurface? = nil
+        ) {
+            self.inputMs = inputMs
+            self.inputClockOrigin = inputClockOrigin
+            self.surface = surface
+        }
+    }
 
     enum Metric: String, CaseIterable {
         case stopAcknowledgement = "stop_acknowledgement"
@@ -29,9 +60,9 @@ final class ResponseTiming: ObservableObject {
         var label: String {
             switch self {
             case .stopAcknowledgement: "Stop (input → acknowledged)"
-            case .stopPresentation: "Stop (input → presented)"
+            case .stopPresentation: "Stop (input → display sync)"
             case .firstFeedbackAcknowledgement: "First feedback (input → acknowledged)"
-            case .firstFeedback: "First visible feedback (input → presented)"
+            case .firstFeedback: "First visible feedback (input → display sync)"
             case .firstAction: "First reversible step"
             case .firstReversibleFromSpeech: "Speech start → First reversible step"
             case .response: "Whole response"
@@ -51,9 +82,9 @@ final class ResponseTiming: ObservableObject {
             }
         }
 
-        /// Targets: Stop <150 ms, First visible feedback (true presentation) <300 ms,
-        /// First reversible step <=1500 ms. Acknowledgement for first feedback has no
-        /// presentation target so acknowledgement can never be mistaken for visible presentation.
+        /// Targets: Stop <150 ms, First visible feedback (display sync after CA commit) <300 ms,
+        /// First reversible step <=1500 ms. Acknowledgement for first feedback has no presentation
+        /// target so acknowledgement can never be mistaken for visible presentation.
         var budgetMs: Double? {
             switch self {
             case .stopAcknowledgement, .stopPresentation: ResponseTiming.stopBudgetMs
@@ -90,10 +121,13 @@ final class ResponseTiming: ObservableObject {
         ]
     }
 
-    /// Invokes `completion(presentedMs, clockOrigin)` ONLY when true display presentation
-    /// completes on a visible Canopy surface, or `completion(nil, clockOrigin)` when no
-    /// visible surface exists (so presentation remains honestly missing).
-    typealias PresentationProbe = @MainActor (@escaping @MainActor (Double?, String) -> Void) -> Void
+    /// Invokes `completion(presentedMs, clockOrigin)` when the target surface completes a
+    /// Core Animation commit + next display-link callback, or `completion(nil, clockOrigin)`
+    /// when no eligible registered visible surface exists (or the display link times out).
+    typealias PresentationProbe = @MainActor (
+        _ surface: PresentationSurface?,
+        _ completion: @escaping @MainActor (Double?, String) -> Void
+    ) -> Void
 
     /// Steps that lose nothing and that the user can put back. Opening an app counts.
     /// A press or a menu item is left out: its kind does not say what it did.
@@ -109,12 +143,27 @@ final class ResponseTiming: ObservableObject {
         var actionMs: Double?
     }
 
+    private struct PendingFeedback {
+        let id: UUID
+        let inputMs: Double
+        let inputClockOrigin: String
+        let ackMs: Double
+        let ackClockOrigin: String
+    }
+
+    private final class WeakWindowBox {
+        weak var window: NSWindow?
+        init(_ window: NSWindow?) { self.window = window }
+    }
+
     @Published private(set) var revision = 0
 
     private let clock: () -> Double
-    private let afterPresentation: PresentationProbe
+    private var customPresentationProbe: PresentationProbe?
+    private var registeredSurfaces: [PresentationSurface: WeakWindowBox] = [:]
     private var ledger: ProductionTimingLedger
     private var turn: Turn?
+    private var settledFeedbackPendingPresentation: PendingFeedback?
     private var speechStartMs: Double?
     private var speechStartClockOrigin: String = ResponseTiming.clockOrigin
     private var speechActionMs: Double?
@@ -126,13 +175,36 @@ final class ResponseTiming: ObservableObject {
         Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000.0
     }
 
+    /// Returns the validated monotonic uptime timestamp (ms) of a fresh user input `NSEvent`
+    /// (mouse or keyboard) on `mac.uptime_monotonic`. Returns `nil` when no real input event
+    /// is available or when the event timestamp is stale, non-positive, non-finite, or in the future.
+    static func currentUserInputEventMs(
+        event: NSEvent? = NSApp?.currentEvent,
+        nowMs: Double = ResponseTiming.uptimeMs()
+    ) -> Double? {
+        guard let event else { return nil }
+        switch event.type {
+        case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+             .otherMouseDown, .otherMouseUp, .keyDown, .keyUp:
+            break
+        default:
+            return nil
+        }
+        let eventMs = event.timestamp * 1_000.0
+        guard eventMs.isFinite, eventMs > 0, nowMs.isFinite,
+              eventMs <= nowMs, (nowMs - eventMs) <= eventFreshnessMs else {
+            return nil
+        }
+        return eventMs
+    }
+
     init(
         clock: @escaping () -> Double = ResponseTiming.uptimeMs,
-        afterPresentation: @escaping PresentationProbe = ResponseTiming.afterNextPresentation,
+        afterPresentation: PresentationProbe? = nil,
         center: NotificationCenter = .default
     ) {
         self.clock = clock
-        self.afterPresentation = afterPresentation
+        self.customPresentationProbe = afterPresentation
         self.ledger = ProductionTimingLedger(
             clockOrigin: Self.clockOrigin,
             route: "this Mac",
@@ -144,6 +216,19 @@ final class ResponseTiming: ObservableObject {
         }
     }
 
+    /// Convenience initializer for deterministic tests providing a simple surface-agnostic probe.
+    convenience init(
+        clock: @escaping () -> Double = ResponseTiming.uptimeMs,
+        afterPresentationSimple: @escaping @MainActor (@escaping @MainActor (Double?, String) -> Void) -> Void,
+        center: NotificationCenter = .default
+    ) {
+        self.init(
+            clock: clock,
+            afterPresentation: { _, completion in afterPresentationSimple(completion) },
+            center: center
+        )
+    }
+
     /// Compatibility initializer for deterministic tests providing a simple post-commit hook
     /// on the same monotonic `clock`.
     convenience init(
@@ -153,7 +238,7 @@ final class ResponseTiming: ObservableObject {
     ) {
         self.init(
             clock: clock,
-            afterPresentation: { completion in
+            afterPresentation: { _, completion in
                 afterCommit { completion(clock(), ResponseTiming.clockOrigin) }
             },
             center: center
@@ -163,9 +248,45 @@ final class ResponseTiming: ObservableObject {
     var clockMismatchCount: Int { ledger.clockMismatchCount }
     var outOfOrderCount: Int { ledger.outOfOrderCount }
 
+    /// Registers or unregisters a real Canopy window that displays feedback/Stop state.
+    /// Unrelated windows (MenuBarExtra status windows, Settings, etc.) are never registered.
+    func registerPresentationWindow(_ window: NSWindow?, for surface: PresentationSurface) {
+        if let window {
+            registeredSurfaces[surface] = WeakWindowBox(window)
+        } else {
+            registeredSurfaces.removeValue(forKey: surface)
+        }
+    }
+
+    /// Resolves the eligible visible, unoccluded window for `surface`.
+    /// When `surface` is specified, only that registered surface qualifies; when `nil`,
+    /// only explicitly registered feedback surfaces qualify (never arbitrary `NSApp.windows`).
+    func presentationWindow(for surface: PresentationSurface?) -> NSWindow? {
+        func isEligible(_ window: NSWindow?) -> NSWindow? {
+            guard let window,
+                  window.isVisible,
+                  window.occlusionState.contains(.visible),
+                  !window.frame.isEmpty else {
+                return nil
+            }
+            return window
+        }
+        if let surface {
+            return isEligible(registeredSurfaces[surface]?.window)
+        }
+        let priority: [PresentationSurface] = [.assistantPanel, .workspace, .telemetryDashboard, .onboarding]
+        for candidate in priority {
+            if let window = isEligible(registeredSurfaces[candidate]?.window) {
+                return window
+            }
+        }
+        return nil
+    }
+
     func clear() {
         clearGeneration &+= 1
         turn = nil
+        settledFeedbackPendingPresentation = nil
         speechStartMs = nil
         speechActionMs = nil
         ledger.clear()
@@ -187,22 +308,33 @@ final class ResponseTiming: ObservableObject {
     func begin(
         at start: Double? = nil,
         clockOrigin: String = ResponseTiming.clockOrigin,
-        acknowledged: Bool = true
+        acknowledged: Bool = true,
+        surface: PresentationSurface? = nil
     ) {
         if let previous = turn {
             finalizeUnrecordedFeedback(for: previous)
+        }
+        if settledFeedbackPendingPresentation != nil {
+            settledFeedbackPendingPresentation = nil
+            ledger.recordMissing(metric: Metric.firstFeedback.key)
+            revision &+= 1
         }
         let id = UUID()
         let inputMs = start ?? clock()
         turn = Turn(id: id, inputMs: inputMs, inputClockOrigin: clockOrigin)
         if acknowledged {
-            acknowledgeFeedback()
+            acknowledgeFeedback(surface: surface)
         }
     }
 
     /// Marks that the turn's first visible feedback state has been synchronously committed
-    /// on the main actor (acknowledgement) and schedules true display presentation measurement.
-    func acknowledgeFeedback(at ackMs: Double? = nil, clockOrigin: String = ResponseTiming.clockOrigin) {
+    /// on the main actor (acknowledgement) and schedules display-sync presentation measurement
+    /// on the eligible registered feedback surface.
+    func acknowledgeFeedback(
+        at ackMs: Double? = nil,
+        clockOrigin: String = ResponseTiming.clockOrigin,
+        surface: PresentationSurface? = nil
+    ) {
         guard var current = turn, !current.ackRecorded else { return }
         let acknowledged = ackMs ?? clock()
         current.ackMs = acknowledged
@@ -220,21 +352,34 @@ final class ResponseTiming: ObservableObject {
 
         let turnID = current.id
         let gen = clearGeneration
-        afterPresentation { [weak self] presentedMs, presentedClockOrigin in
-            guard let self, self.clearGeneration == gen,
-                  var active = self.turn, active.id == turnID, !active.feedbackRecorded else { return }
-            active.feedbackRecorded = true
-            self.turn = active
-            self.recordPresentationSpan(
-                metric: .firstFeedback,
-                inputMs: active.inputMs,
-                inputClockOrigin: active.inputClockOrigin,
-                ackMs: acknowledged,
-                ackClockOrigin: clockOrigin,
-                presentedMs: presentedMs,
-                presentedClockOrigin: presentedClockOrigin
-            )
-            self.revision &+= 1
+        observePresentation(for: surface) { [weak self] presentedMs, presentedClockOrigin in
+            guard let self, self.clearGeneration == gen else { return }
+            if var active = self.turn, active.id == turnID, !active.feedbackRecorded {
+                active.feedbackRecorded = true
+                self.turn = active
+                self.recordPresentationSpan(
+                    metric: .firstFeedback,
+                    inputMs: active.inputMs,
+                    inputClockOrigin: active.inputClockOrigin,
+                    ackMs: acknowledged,
+                    ackClockOrigin: clockOrigin,
+                    presentedMs: presentedMs,
+                    presentedClockOrigin: presentedClockOrigin
+                )
+                self.revision &+= 1
+            } else if let pending = self.settledFeedbackPendingPresentation, pending.id == turnID {
+                self.settledFeedbackPendingPresentation = nil
+                self.recordPresentationSpan(
+                    metric: .firstFeedback,
+                    inputMs: pending.inputMs,
+                    inputClockOrigin: pending.inputClockOrigin,
+                    ackMs: pending.ackMs,
+                    ackClockOrigin: pending.ackClockOrigin,
+                    presentedMs: presentedMs,
+                    presentedClockOrigin: presentedClockOrigin
+                )
+                self.revision &+= 1
+            }
         }
     }
 
@@ -250,11 +395,24 @@ final class ResponseTiming: ObservableObject {
     }
 
     /// A stopped task gave no response, so its total stays missing.
+    /// When `answered == true` (including synchronous blocked/refused replies whose feedback
+    /// state was just published) and feedback acknowledgement already scheduled display sync,
+    /// allow that in-flight presentation callback to settle instead of prematurely marking missing.
     func finish(answered: Bool) {
         var changed = false
         if let turn {
             self.turn = nil
-            finalizeUnrecordedFeedback(for: turn)
+            if answered, turn.ackRecorded, !turn.feedbackRecorded, let ackMs = turn.ackMs {
+                settledFeedbackPendingPresentation = PendingFeedback(
+                    id: turn.id,
+                    inputMs: turn.inputMs,
+                    inputClockOrigin: turn.inputClockOrigin,
+                    ackMs: ackMs,
+                    ackClockOrigin: Self.clockOrigin
+                )
+            } else {
+                finalizeUnrecordedFeedback(for: turn)
+            }
             if let actionMs = turn.actionMs {
                 _ = ledger.recordSpan(
                     metric: Metric.firstAction.key,
@@ -322,13 +480,16 @@ final class ResponseTiming: ObservableObject {
         revision &+= 1
     }
 
-    /// Records a Stop event from monotonic `inputMs` through synchronous acknowledgement
-    /// (authority revoked + held inputs released + session stopped) and true display presentation.
+    /// Records a user Stop event from validated monotonic `inputMs` through synchronous
+    /// acknowledgement (authority revoked + held inputs released + session stopped) and
+    /// display-sync presentation on the eligible registered surface.
+    /// If `inputMs` is `nil` or invalid, both ack and presentation stay honestly missing.
     func recordStop(
         inputMs: Double?,
         ackMs: Double? = nil,
         inputClockOrigin: String = ResponseTiming.clockOrigin,
-        ackClockOrigin: String = ResponseTiming.clockOrigin
+        ackClockOrigin: String = ResponseTiming.clockOrigin,
+        surface: PresentationSurface? = nil
     ) {
         let acknowledged = ackMs ?? clock()
         let validatedInput = inputMs.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
@@ -343,7 +504,7 @@ final class ResponseTiming: ObservableObject {
 
         let gen = clearGeneration
         var settled = false
-        afterPresentation { [weak self] presentedMs, presentedClockOrigin in
+        observePresentation(for: surface) { [weak self] presentedMs, presentedClockOrigin in
             guard let self, self.clearGeneration == gen, !settled else { return }
             settled = true
             self.recordPresentationSpan(
@@ -360,8 +521,8 @@ final class ResponseTiming: ObservableObject {
     }
 
     /// Convenience entry for physical takeover input timestamps (monotonic uptime ms).
-    func takenOver(inputMs input: UInt64, ackMs: Double? = nil) {
-        recordStop(inputMs: input > 0 ? Double(input) : nil, ackMs: ackMs)
+    func takenOver(inputMs input: UInt64, ackMs: Double? = nil, surface: PresentationSurface? = nil) {
+        recordStop(inputMs: input > 0 ? Double(input) : nil, ackMs: ackMs, surface: surface)
     }
 
     func sample(for metric: Metric, includeEmpty: Bool = false) -> TelemetryClockSample? {
@@ -394,6 +555,27 @@ final class ResponseTiming: ObservableObject {
         if !turn.feedbackRecorded {
             ledger.recordMissing(metric: Metric.firstFeedback.key)
         }
+    }
+
+    private func observePresentation(
+        for surface: PresentationSurface?,
+        completion: @escaping @MainActor (Double?, String) -> Void
+    ) {
+        if let customPresentationProbe {
+            customPresentationProbe(surface, completion)
+            return
+        }
+        guard let visibleWindow = presentationWindow(for: surface) else {
+            completion(nil, Self.clockOrigin)
+            return
+        }
+        OneShotDisplayPresentation.schedule(
+            on: visibleWindow,
+            clock: clock,
+            clockOrigin: Self.clockOrigin,
+            timeoutSeconds: Self.presentationTimeoutSeconds,
+            completion: completion
+        )
     }
 
     private func recordPresentationSpan(
@@ -438,30 +620,6 @@ final class ResponseTiming: ObservableObject {
             endClockOrigin: presentedClockOrigin
         )
     }
-
-    /// Observes true display presentation ONLY when a visible, unoccluded Canopy window exists:
-    /// waits for Core Animation's implicit commit (`beforeWaiting` order 2,000,001), then hooks
-    /// the window's `CADisplayLink` for the next display refresh. When no visible Canopy window
-    /// exists (e.g. headless runs or hidden HUD), reports `nil` so presentation stays honestly missing.
-    static func afterNextPresentation(_ completion: @escaping @MainActor (Double?, String) -> Void) {
-        guard let visibleWindow = visiblePresentationWindow() else {
-            completion(nil, clockOrigin)
-            return
-        }
-        OneShotDisplayPresentation.schedule(
-            on: visibleWindow,
-            clock: uptimeMs,
-            clockOrigin: clockOrigin,
-            completion: completion
-        )
-    }
-
-    private static func visiblePresentationWindow() -> NSWindow? {
-        guard let app = NSApp else { return nil }
-        return app.windows.first { window in
-            window.isVisible && window.occlusionState.contains(.visible) && !window.frame.isEmpty
-        }
-    }
 }
 
 @MainActor
@@ -470,6 +628,7 @@ private final class OneShotDisplayPresentation: NSObject {
     private var link: CADisplayLink?
     private weak var window: NSWindow?
     private var closeObserver: NSObjectProtocol?
+    private var timeoutTask: Task<Void, Never>?
     private var clock: (() -> Double)?
     private var clockOrigin: String = ResponseTiming.clockOrigin
     private var completion: (@MainActor (Double?, String) -> Void)?
@@ -478,6 +637,7 @@ private final class OneShotDisplayPresentation: NSObject {
         on window: NSWindow,
         clock: @escaping () -> Double,
         clockOrigin: String,
+        timeoutSeconds: TimeInterval,
         completion: @escaping @MainActor (Double?, String) -> Void
     ) {
         let token = OneShotDisplayPresentation()
@@ -494,6 +654,18 @@ private final class OneShotDisplayPresentation: NSObject {
             queue: .main
         ) { _ in
             MainActor.assumeIsolated { token.finish(presentedMs: nil) }
+        }
+
+        // Bounded timeout so a sleeping display or stalled display link cannot leak the token
+        // or leave a presentation row silently unrecorded.
+        let clampedSeconds = max(0.05, timeoutSeconds)
+        token.timeoutTask = Task { @MainActor [weak token] in
+            do {
+                try await Task.sleep(for: .milliseconds(Int64(clampedSeconds * 1_000.0)))
+            } catch {
+                return
+            }
+            token?.finish(presentedMs: nil)
         }
 
         let observer = CFRunLoopObserverCreateWithHandler(
@@ -528,6 +700,8 @@ private final class OneShotDisplayPresentation: NSObject {
     private func finish(presentedMs: Double?) {
         guard let callback = completion else { return }
         completion = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
         link?.invalidate()
         link = nil
         if let closeObserver {

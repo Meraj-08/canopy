@@ -190,6 +190,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         window.delegate = self
         window.center()
         workspaceWindow = window
+        liveSession.responseTiming.registerPresentationWindow(window, for: .workspace)
         return window
     }
 
@@ -214,6 +215,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         window.setContentSize(Theme.Size.onboarding)
         window.center()
         setupWindow = window
+        liveSession.responseTiming.registerPresentationWindow(window, for: .onboarding)
         return window
     }
 
@@ -239,6 +241,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         guard window === setupWindow else { return }
         setupWindow = nil
+        liveSession.responseTiming.registerPresentationWindow(nil, for: .onboarding)
         if window.isVisible { showPipIfWanted() }
     }
 
@@ -300,9 +303,13 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             telemetry.bind(to: liveSession)
             telemetryWindow = makeWindow("Activity details", content: TelemetryDashboardView(model: telemetry) {
                 [weak self] in
-                let inputMs = ResponseTiming.uptimeMs()
-                self?.liveSession.emergencyStop(reason: "Stopped", stopInputMs: inputMs)
+                let inputMs = ResponseTiming.currentUserInputEventMs()
+                self?.liveSession.emergencyStop(
+                    reason: "Stopped",
+                    stopTiming: .init(inputMs: inputMs, surface: .telemetryDashboard)
+                )
             })
+            liveSession.responseTiming.registerPresentationWindow(telemetryWindow, for: .telemetryDashboard)
         }
         telemetry.responseTimes = liveSession.responseTiming.samples(includeCoreEmpty: true)
         telemetry.watchLines = liveSession.pipWatch.tally.lines

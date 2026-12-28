@@ -1,4 +1,5 @@
-import CanopyBrainClient
+@testable import CanopyBrainClient
+import CoreGraphics
 import Foundation
 import Testing
 
@@ -217,9 +218,81 @@ import Testing
     @Test func doubleEscapeEventTimestampValidationNeverMixesWallClock() {
         let nowMs = 50_000.0
         #expect(LiveCGEventDriver.validatedEventInputMs(eventTimestampSeconds: 49.95, nowMs: nowMs) == 49_950.0)
-        // Future or wall-clock-scale timestamps (> nowMs) and non-positive values fall back safely to nowMs.
-        #expect(LiveCGEventDriver.validatedEventInputMs(eventTimestampSeconds: 1_766_200_000, nowMs: nowMs) == nowMs)
-        #expect(LiveCGEventDriver.validatedEventInputMs(eventTimestampSeconds: 0, nowMs: nowMs) == nowMs)
-        #expect(LiveCGEventDriver.validatedEventInputMs(eventTimestampSeconds: .nan, nowMs: nowMs) == nowMs)
+        // Future or wall-clock-scale timestamps (> nowMs) and non-positive values return nil instead of inventing handler time.
+        #expect(LiveCGEventDriver.validatedEventInputMs(eventTimestampSeconds: 1_766_200_000, nowMs: nowMs) == nil)
+        #expect(LiveCGEventDriver.validatedEventInputMs(eventTimestampSeconds: 0, nowMs: nowMs) == nil)
+        #expect(LiveCGEventDriver.validatedEventInputMs(eventTimestampSeconds: .nan, nowMs: nowMs) == nil)
+    }
+
+    @Test func lateDeliveredPointerOrKeyDoesNotShortenClaimInputQuietWait() throws {
+        let detector = HumanTakeoverDetector(
+            probe: TouchProbe(
+                frontmostPID: { 99 },
+                windows: {
+                    [[
+                        kCGWindowOwnerPID as String: NSNumber(value: 99),
+                        kCGWindowLayer as String: NSNumber(value: 0),
+                        kCGWindowBounds as String: [
+                            "X": 0.0, "Y": 0.0, "Width": 500.0, "Height": 500.0
+                        ]
+                    ]]
+                }
+            ),
+            onTakeover: { _ in }
+        )
+        detector.arm()
+        detector.watch(.app(42))
+
+        // Event timestamp is 500 ms earlier than delivery; quiet wait must run from delivery time (5000), not event time (4500).
+        let click = try #require(CGEvent(
+            mouseEventSource: nil,
+            mouseType: .leftMouseDown,
+            mouseCursorPosition: CGPoint(x: 20, y: 20),
+            mouseButton: .left
+        ))
+        click.timestamp = 4_500 * 1_000_000
+        detector.receive(.leftMouseDown, click, deliveredMs: 5_000)
+
+        // Release mouse outside target so pressElsewhere clears, then verify quiet window uses deliveredMs.
+        let up = try #require(CGEvent(
+            mouseEventSource: nil,
+            mouseType: .leftMouseUp,
+            mouseCursorPosition: CGPoint(x: 20, y: 20),
+            mouseButton: .left
+        ))
+        up.timestamp = 4_510 * 1_000_000
+        detector.receive(.leftMouseUp, up, deliveredMs: 5_005)
+
+        // At 5100 ms: 600 ms since event time, but only 95 ms since delivery -> must NOT claim input yet.
+        #expect(!detector.claimInput(quietMs: 300, nowMs: 5_100))
+        // At 5305 ms: 300 ms since delivery -> may now claim input.
+        #expect(detector.claimInput(quietMs: 300, nowMs: 5_305))
+
+        // Same guarantee for late-delivered key presses in another app.
+        detector.watch(.app(42))
+        let key = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true))
+        key.timestamp = 5_500 * 1_000_000
+        detector.receive(.keyDown, key, deliveredMs: 6_000)
+        #expect(!detector.claimInput(quietMs: 300, nowMs: 6_100))
+        #expect(detector.claimInput(quietMs: 300, nowMs: 6_300))
+    }
+
+    @Test func escapeTwiceUsesDeliveredMsEvenWhenSecondEventTimestampPrecedesFirstDelivery() throws {
+        let detector = HumanTakeoverDetector { _ in }
+        // First Escape has timestamp == 0 (falls back to deliveredMs = 1000).
+        let first = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: true))
+        first.timestamp = 0
+        detector.receive(.keyDown, first, deliveredMs: 1_000)
+        #expect(detector.recentTakeoverEvents.isEmpty)
+
+        // Second Escape arrives at deliveredMs = 1050, with hardware timestamp 990 ms (< 1000 ms).
+        // Esc×2 decision must use deliveredMs (1050 - 1000 = 50 ms <= 600 ms), while carrying event time (990 ms).
+        let second = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: true))
+        second.timestamp = 990 * 1_000_000
+        detector.receive(.keyDown, second, deliveredMs: 1_050)
+
+        let event = try #require(detector.recentTakeoverEvents.last)
+        #expect(event.kind == .doubleEscape)
+        #expect(event.timestampMs == 990)
     }
 }
