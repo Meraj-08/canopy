@@ -5,12 +5,13 @@ import Testing
 
 @MainActor
 struct PlannerModelCatalogTests {
-    @Test func catalogShowsClaudePolicyAndOffersOnlyCodexSignIn() throws {
+    @Test func catalogExplainsClaudeIsolationAndOmitsSignIn() throws {
         let catalog = PlannerModelCatalog()
         let claude = try #require(catalog.providers.first { $0.id == "claude-code" })
         #expect(!claude.canSignIn)
         #expect(claude.models.isEmpty)
         let policy = try #require(catalog.status(for: claude.id))
+        #expect(policy.contains("only Canopy tools"))
         #expect(policy.contains("Anthropic"))
         #expect(policy.contains("API key"))
         #expect(policy.contains("MCP"))

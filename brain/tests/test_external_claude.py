@@ -272,6 +272,18 @@ def _make_fake_acp_script(tmp: Path, *, behavior: str = "normal") -> tuple[Path,
 
 
 class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
+    def test_handoff_does_not_inherit_plan_tokens_or_api_keys(self):
+        class Environment(dict):
+            def __getitem__(self, name):
+                if name != "PATH":
+                    raise AssertionError("Read credential " + name)
+                return super().__getitem__(name)
+
+        env = Environment(PATH="/bin", ANTHROPIC_API_KEY="fixture", ANTHROPIC_AUTH_TOKEN="fixture",
+                          CLAUDE_CODE_OAUTH_TOKEN="fixture", CANOPY_MCP_TOKEN="fixture")
+        self.assertEqual(set(mod.build_external_agent_env(base_env=env)), {"PATH"})
+
+
     async def test_opt_in_disabled_by_default_blocks_login_and_acp_without_spawning(self):
         with (
             patch("asyncio.create_subprocess_exec") as mock_exec,

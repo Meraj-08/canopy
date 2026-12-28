@@ -137,7 +137,11 @@ The launcher stores a reusable token at `~/.config/canopy/claude-mcp.token` with
 
 ## Run Claude Code as an external agent
 
-Claude Code integration is an optional developer feature under Advanced. Install your own [Claude Code CLI](https://code.claude.com/docs/en/cli-reference) and [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) (CLI 2.1.327 or later). Canopy launches the adapter with `CLAUDE_CODE_EXECUTABLE` set to the local CLI. To select specific executables, set `CANOPY_CLAUDE_EXECUTABLE` and `CANOPY_CLAUDE_ACP_COMMAND` to absolute paths in the app's environment.
+**Settings → Models** keeps Claude Code disabled for typed and spoken tasks. Canopy has verified a restricted tool set with a fake provider, but the test sandbox cannot use your existing Claude Code sign-in. Canopy never uses that sign-in to run its own planner. The Anthropic API connection requires a separately supplied API key.
+
+**Advanced → External tools** offers a separate, personal handoff in development builds. Claude Code can use its own tools, settings and permissions in that workspace. Sign in directly in Claude Code, then refresh the sheet. When using a plan, [usage shares your Claude Code limits](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan). Canopy cannot check or cap extra usage if enabled. Distribution or hosting requires an applicable [Anthropic commercial agreement](https://code.claude.com/docs/en/legal-and-compliance). Release builds disable the sheet’s integration unless compiled with `CANOPY_ENABLE_CLAUDE_CODE`. That flag never enables the Models route.
+
+Install your own [Claude Code CLI](https://code.claude.com/docs/en/cli-reference) and [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) (CLI 2.1.327 or later). Canopy launches the adapter with `CLAUDE_CODE_EXECUTABLE` set to the local CLI. To select specific executables, set `CANOPY_CLAUDE_EXECUTABLE` and `CANOPY_CLAUDE_ACP_COMMAND` to absolute paths in the app's environment.
 
 For a local readiness check from the project root, run the following with the virtual environment active:
 

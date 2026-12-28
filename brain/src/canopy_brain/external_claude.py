@@ -252,9 +252,10 @@ def build_external_agent_env(
     """Build a child env preserving native Claude auth while excluding Canopy secrets."""
     source = os.environ if base_env is None else base_env
     env = {
-        key: value
-        for key, value in source.items()
-        if not key.startswith("CANOPY_")
+        key: source[key]
+        for key in source
+        if not key.startswith(("CANOPY_", "ANTHROPIC_", "CLAUDE_CODE_OAUTH_TOKEN"))
+        and key != "CLAUDE_CODE_API_KEY_HELPER"
         and key not in {"PYTHONPATH", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"}
     }
     path_parts: list[str] = []

@@ -27,7 +27,7 @@ final class PlannerModelCatalog: ObservableObject {
         .init(id: "grok-acp", title: "Grok", isLocal: false, canSignIn: false, unavailableReason: "Canopy can’t confirm that Grok’s tools are off."),
         .init(
             id: "claude-code", title: "Claude Code", isLocal: false, canSignIn: false,
-            unavailableReason: "Subscription unavailable under Anthropic’s policy. Use a Claude Console API key in Settings, or connect Claude Code as an external agent over MCP."
+            unavailableReason: "Canopy can’t verify Claude Code plan sign-in with only Canopy tools enabled. Use an Anthropic API key for the planner. External MCP handoff has separate permissions."
         ),
     ]
 
