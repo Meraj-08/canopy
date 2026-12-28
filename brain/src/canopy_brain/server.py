@@ -404,10 +404,11 @@ _STROKE_CONTROL_TAIL = re.compile(
 # Release only complete ordinary phrases. A pause with an explanation or
 # correction must still hold the next command if the drawing just finished.
 _STROKE_ORDINARY = re.compile(
-    r"(?:please[, ]+)?(?:(?:just )?wait (?:for (?:me|the (?:next )?bus)|until tomorrow|here|"
-    r"a little longer|a minute for me)|hold on tight|pause (?:that song|music)|"
+    r"(?:please[, ]+)?(?:(?:just )?wait (?:for (?:me|the (?:next )?bus)|until tomorrow|here(?: for me)?|"
+    r"a little longer|a minute for me)|hold on tight|"
+    r"pause (?:(?:the|that|this|my) )?(?:music|song|video|podcast)|"
     r"hang on (?:tight|to (?:it|this|that|(?:the|my|your) [a-z]+))|"
-    r"wait[,.:!—–।-]+ *(?:stop by tomorrow|hold on tight|say stop))", re.I,
+    r"wait[,.:!—–।-]+ *(?:stop by tomorrow|hold on tight|say stop))(?:[, ]+please)?", re.I,
 )
 
 

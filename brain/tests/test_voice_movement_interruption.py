@@ -151,7 +151,9 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
                    "please wait until I finish typing", "wait until I tell you to continue",
                    "wait until it finishes loading", "wait until tomorrow when I am ready",
                    "hang on, wrong window", "just wait until I finish", "thodi der ruko, galat hai",
-                   "hang on to the rope until I check")
+                   "hang on to the rope until I check", "wait for me, please, wrong window",
+                   "pause the music, actually move left", "wait for me to finish, please",
+                   "pause the drawing, please, I need to check")
         for phrase in phrases:
             for early in (True, False):
                 with self.subTest(phrase=phrase, early=early):
@@ -250,6 +252,9 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
         for phrase in ("please wait until tomorrow", "wait here", "wait a little longer",
                        "wait for the next bus", "pause music", "hold on tight!",
                        "wait a minute for me", "pause that song", "wait, stop by tomorrow",
+                       "wait for me, please", "just wait for me please!", "please wait here for me",
+                       "wait for the bus, please", "hold on tight please", "pause the music",
+                       "please pause the song", "pause my music, please", "pause that video",
                        "wait, hold on tight", "wait, say stop", 'wait, "stop"'):
             for check in (self.check_early_release, self.check_late_release):
                 with self.subTest(phrase=phrase, check=check.__name__):
