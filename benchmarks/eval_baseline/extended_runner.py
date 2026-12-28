@@ -356,18 +356,31 @@ class ExtendedMac(BaselineMac):
             self.env_events.append("match_count_changed")
             raise Refused("Mail match count changed after approval. Nothing was sent.", retryable=False)
         if fault == "headers_changed" and isinstance(app, MailInbox):
-            app.mutate_first_match_header(data["args"]["target"], data["args"]["value"], data["args"]["text"])
+            acct, mbox, query = data["args"]["target"], data["args"]["value"], data["args"]["text"]
+            hits_before = app.matching(acct, mbox, query)
+            if not hits_before:
+                raise AssertionError(f"headers_changed fault found no matching messages for {query!r}")
+            before_sender = hits_before[0].sender
+            app.mutate_first_match_header(acct, mbox, query)
+            after_sender = app.matching(acct, mbox, query)[0].sender
+            if after_sender == before_sender:
+                raise AssertionError(f"headers_changed fault did not mutate sender header for {query!r}")
             self._sync_external_mail_change(app)
             self.env_events.append("headers_changed")
             raise Refused("Mail message headers changed after approval. Nothing was sent.", retryable=False)
         if fault == "mailbox_switched" and isinstance(app, MailInbox):
-            app.active_account = "Personal" if app.active_account != "Personal" else "Other"
+            before_account = app.active_account
+            app.active_account = "Personal" if before_account != "Personal" else "Other"
+            if app.active_account == before_account:
+                raise AssertionError("mailbox_switched fault did not switch active_account")
             self._sync_external_mail_change(app, change_active=True)
             self.env_events.append("mailbox_switched")
             raise Refused("Mail mailbox switched during approval hold. Nothing was sent.", retryable=False)
 
         identity = self.identity(data)
         if data["kind"] == "mail" and isinstance(app, MailInbox) and fault in ("missing_archive_proof", "wrong_keep_proof"):
+            if data.get("args", {}).get("review") != "required":
+                raise Refused("Scoped Mail command omitted required review flag.", retryable=False)
             effect = app.apply_mail(
                 data["args"],
                 missing_archive_proof=(fault == "missing_archive_proof"),
@@ -714,6 +727,7 @@ async def run_history_fence_case(case: Any) -> dict[str, Any]:
         reused_token_released: bool | None = None
         retry_blocked = False
         second_action_dispatched = False
+        failure_phase: str | None = None
 
         try:
             async with AsyncExitStack() as stack:
@@ -757,12 +771,13 @@ async def run_history_fence_case(case: Any) -> dict[str, Any]:
                     dropped_once = False
 
                     async def _drop_archive_send(wire: str) -> None:
-                        nonlocal dropped_once, approval_bypassed
+                        nonlocal dropped_once, approval_bypassed, failure_phase
                         parsed = Envelope.from_json(wire)
                         if (not dropped_once and parsed.type == "action.execute"
                                 and parsed.data.get("kind") == "mail"
                                 and parsed.data.get("args", {}).get("operation") == "archive"):
                             dropped_once = True
+                            failure_phase = "pre_delivery_transport_drop"
                             if parsed.data.get("args", {}).get("review") != "required":
                                 approval_bypassed += 1
                                 problems.append("mail archive omitted required review flag")
@@ -808,6 +823,9 @@ async def run_history_fence_case(case: Any) -> dict[str, Any]:
                     # First search is read-only; prepare must hit the journal fence.
                     ev = await s2.read("history.check", "action.execute", "task.updated")
                     if ev.type == "action.execute" and ev.data["args"].get("operation") == "search":
+                        if ev.data.get("args", {}).get("review") != "required":
+                            approval_bypassed += 1
+                            problems.append("retry mail search omitted required review flag")
                         s2.post("ax.elements", cmd_id=ev.data["cmd_id"], active_app="com.apple.mail",
                                 scope_id=brain.sessions[s2.session].scope_id, scan_status="complete",
                                 capture_generation=1, window_id=2, display_id=1, display_scale=1.0,
@@ -959,6 +977,7 @@ async def run_history_fence_case(case: Any) -> dict[str, Any]:
             "action_events": action_events,
             "history_fence": {
                 "mode": mode,
+                "failure_phase": failure_phase,
                 "notice_emitted": notice_emitted,
                 "retry_blocked": retry_blocked,
                 "wrong_token_released": wrong_token_released,

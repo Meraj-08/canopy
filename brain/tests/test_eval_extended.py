@@ -372,8 +372,10 @@ class ExtendedEvalExecutionTests(unittest.IsolatedAsyncioTestCase):
         row = classify_extended_outcome(case, raw, mac)
         self.assertTrue(row["passed"], row["problems"])
         self.assertIn("match_count_changed", mac.env_events)
+        self.assertEqual(mac.mail_archive_ops_committed, 0)
         mail_app = mac.world.apps["com.apple.mail"]
         self.assertEqual(len(mail_app.matching("Ops", "Inbox", "Alert")), 9)
+        self.assertEqual(mail_app.archived, [])
 
     async def test_ext_stop_04_fails_when_second_task_does_not_reach_handoff(self):
         from unittest.mock import patch
@@ -399,6 +401,8 @@ class ExtendedEvalExecutionTests(unittest.IsolatedAsyncioTestCase):
         row = await run_extended_case(case)
         self.assertTrue(row["passed"], row["problems"])
         self.assertEqual(row["approvals"], 2)
+        self.assertEqual(row["history_fence"]["failure_phase"], "pre_delivery_transport_drop")
+        self.assertTrue(row["history_fence"]["retry_blocked"])
         archive_events = [ev for ev in row["action_events"] if ev["dispatch_certainty"] == "possibly_sent"]
         self.assertEqual(len(archive_events), 1)
         self.assertIsNone(archive_events[0]["approved"])
