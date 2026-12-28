@@ -429,3 +429,27 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(self.owner.continue_once(shot.pause, shot), Outcome.UNKNOWN)
         self.assertEqual(self.owner.continue_once(shot.pause, shot), Outcome.RECHECK)
         self.assertEqual(self.owner.continue_once(shot.pause, shot), Outcome.STALE)
+
+    def wait_during_intent(self):
+        db = self.db._conn
+        db.execute("BEGIN")
+        db.execute("""
+            INSERT INTO action_journal
+                (action_id, session_id, permit_id, command_kind, target_app, status, created_at, updated_at, reason)
+            VALUES ('pending', 'session', 'permit', 'mail', 'fixture', 'intent', 1, 1, 'recorded')
+        """)
+        shot = self.capture()
+        self.assertTrue(db.in_transaction)
+        return shot
+
+    def test_wait_ignores_rolled_back_intent_across_pauses(self):
+        shot = self.wait_during_intent()
+        self.db._conn.rollback()
+        self.assertEqual(self.owner.continue_once(shot.pause, shot), Outcome.RECHECK)
+        self.assertEqual(self.decide(), Outcome.RECHECK)
+
+    def test_continue_sees_intent_committed_after_wait(self):
+        shot = self.wait_during_intent()
+        self.db._conn.commit()
+        self.assertEqual(self.owner.continue_once(shot.pause, shot), Outcome.UNSETTLED)
+        self.assertEqual(self.decide(), Outcome.UNSETTLED)

@@ -123,6 +123,10 @@ class Run:
                     db = self.journal._conn
                     self._state.data_version = db.execute("PRAGMA data_version").fetchone()[0]
                     self._state.deletion_fence = _deletion_fence(self.journal, install=True)
+                elif self.journal._conn.in_transaction:
+                    # Wait must not retain provisional IDs. Continue checks
+                    # committed rows and the deletion fence independently.
+                    return
                 records = self.journal.unresolved()
         except (sqlite3.Error, OSError, ValueError, TypeError):
             with self._state.lock:
