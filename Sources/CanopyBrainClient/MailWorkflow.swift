@@ -222,6 +222,41 @@ struct MailWorkflow<Handle: Hashable> {
         init(_ reason: String) { self.reason = reason }
     }
 
+    private static func archivePlan(_ messages: [Message], matches: [Message], keep: Int,
+                                    scope: String) -> Result<([Handle], String), InvalidPlan> {
+        let identities = matches.compactMap(\.identity)
+        guard identities.count == matches.count else {
+            return .failure(InvalidPlan("Mail needs a readable received date for each match. Review the message list again."))
+        }
+        guard Set(identities).count == matches.count else {
+            return .failure(InvalidPlan("Some matching messages have the same header and received date. Review them in Mail."))
+        }
+        guard matches.count > keep else {
+            return .failure(InvalidPlan("No older matching messages to archive. Nothing was sent."))
+        }
+        guard matches.count - keep <= SelectionReading<Handle>.limit else {
+            return .failure(InvalidPlan("Mail can archive at most 16 matching messages per review."))
+        }
+        let ordered = matches.sorted { $0.received! > $1.received! }
+        guard keep == 0 || ordered[keep - 1].received != ordered[keep].received else {
+            return .failure(InvalidPlan("The newest messages tie at the cutoff. Nothing was sent."))
+        }
+        let older = Set(ordered.dropFirst(keep).map(\.row))
+        let targets = messages.filter { older.contains($0.row) }
+        let rows = targets.map(\.row)
+        let positions = messages.indices.filter { older.contains(messages[$0].row) }
+            .map { String($0 + 1) }.joined(separator: ", ")
+        let preview = targets.map {
+            ActionConfirmation.quoted($0.header, limit: .max) + " · " +
+                $0.received!.formatted(date: .abbreviated, time: .standard)
+        }
+        let preservation = keep == 0 ? "Keep none" : "Keep the newest \(keep)"
+        let summary = ([scope,
+            "\(preservation) of \(matches.count). Archive \(rows.count) messages. Archive rows \(positions). No deletion."] +
+            preview).joined(separator: "\n")
+        return .success((rows, summary))
+    }
+
     let snapshot: (MailRequest, Scope?) -> Snapshot?
     let write: (Write) -> GeneralAction.Delivery
     let selectionReady: () -> Bool
@@ -297,39 +332,7 @@ struct MailWorkflow<Handle: Hashable> {
             if fresh.messages != before.messages, Set(fresh.messages) == Set(before.messages) { return false }
             return matchesReview(fresh)
         }
-        func archivePlan(_ messages: [Message], matches: [Message]) throws(InvalidPlan) -> ([Handle], String) {
-            let identities = matches.compactMap(\.identity)
-            guard identities.count == matches.count else {
-                throw InvalidPlan("Mail needs a readable received date for each match. Review the message list again.")
-            }
-            guard Set(identities).count == matches.count else {
-                throw InvalidPlan("Some matching messages have the same header and received date. Review them in Mail.")
-            }
-            guard matches.count > request.keep else {
-                throw InvalidPlan("No older matching messages to archive. Nothing was sent.")
-            }
-            guard matches.count - request.keep <= SelectionReading<Handle>.limit else {
-                throw InvalidPlan("Mail can archive at most 16 matching messages per review.")
-            }
-            let ordered = matches.sorted { $0.received! > $1.received! }
-            guard request.keep == 0 || ordered[request.keep - 1].received != ordered[request.keep].received else {
-                throw InvalidPlan("The newest messages tie at the cutoff. Nothing was sent.")
-            }
-            let older = Set(ordered.dropFirst(request.keep).map(\.row))
-            let targets = messages.filter { older.contains($0.row) }
-            let rows = targets.map(\.row)
-            let positions = messages.indices.filter { older.contains(messages[$0].row) }
-                .map { String($0 + 1) }.joined(separator: ", ")
-            let preview = targets.map {
-                ActionConfirmation.quoted($0.header, limit: .max) + " · " +
-                    $0.received!.formatted(date: .abbreviated, time: .standard)
-            }
-            let preservation = request.keep == 0 ? "Keep none" : "Keep the newest \(request.keep)"
-            let summary = ([detail + " · Current list headers containing " + scope[2],
-                "\(preservation) of \(matches.count). Archive \(rows.count) messages. Archive rows \(positions). No deletion."] +
-                preview).joined(separator: "\n")
-            return (rows, summary)
-        }
+        let archiveScope = detail + " · Current list headers containing " + scope[2]
 
         let input: Write
         let title, plan, evidence: String
@@ -406,10 +409,9 @@ struct MailWorkflow<Handle: Hashable> {
                 }
             }
             let rows: [Handle]
-            do {
-                (rows, plan) = try archivePlan(before.messages, matches: matches)
-            } catch {
-                return .refused(error.reason)
+            switch Self.archivePlan(before.messages, matches: matches, keep: request.keep, scope: archiveScope) {
+            case .success(let selection): (rows, plan) = selection
+            case .failure(let error): return .refused(error.reason)
             }
             let older = Set(rows)
             let remaining = before.messages.filter { !older.contains($0.row) }
@@ -515,7 +517,8 @@ struct MailWorkflow<Handle: Hashable> {
                     return reviewAgain(result.message)
                 }
                 let updated = changed.messages.filter { $0.header.range(of: query, options: .caseInsensitive) != nil }
-                guard let (_, summary) = try? archivePlan(changed.messages, matches: updated),
+                guard case .success(let (_, summary)) = Self.archivePlan(
+                    changed.messages, matches: updated, keep: request.keep, scope: archiveScope),
                       currentSnapshot() == changed, reviewCurrent(), let permit = action.permit else {
                     return reviewAgain(result.message)
                 }
