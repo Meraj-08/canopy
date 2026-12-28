@@ -1728,12 +1728,15 @@ class BrainSession:
                     and (independently_verified_drop or not (self.voice_v1 or self.tracked_observations)
                          or self.observation_id == revision + 1))
         if mutation:
+            drawing_write = (cmd.kind == CommandKind.CANVAS
+                             and cmd.args.get("canvas_op") in ("draw", "handwriting"))
             outcome = JournalStatus.UNCERTAIN
             if certainty == "not_sent" and not partial:
                 outcome = JournalStatus.NOT_SENT
             elif verified and not defer_document_receipt and not partial:
                 outcome = JournalStatus.VERIFIED
             accepted = (certainty == "dispatched" and result["ok"] and not partial
+                        and not drawing_write
                         and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET, CommandKind.MAIL))
             # A correlated response to first-party navigation or a partial
             # placement preserves the existing checked in-session Undo path.
@@ -1746,7 +1749,9 @@ class BrainSession:
             if not self._record_effect(outcome, reason=reason):
                 result = dict(ok=False, status="handoff", reason="I couldn’t save the result. Please check the app.")
                 certainty = "possibly_sent"
-            elif (partial or certainty in ("not_sent", "dispatched") or acknowledged_navigation
+            elif (partial or certainty == "not_sent"
+                  or (certainty == "dispatched" and not drawing_write)
+                  or acknowledged_navigation
                   or outcome == JournalStatus.VERIFIED):
                 if (outcome == JournalStatus.VERIFIED and effect and effect.mail_operation == "prepare"
                         and mail.proof_matches("prepare", result.get("evidence"), effect.mail_keep)):
@@ -1759,6 +1764,13 @@ class BrainSession:
                 self.pending_effect = replace(self.pending_effect, timed_out=True, deferred_mail_outcome=None)
                 if effect and effect.deferred_mail_outcome:
                     await self._settle_mail(effect.deferred_mail_outcome)
+            if drawing_write and certainty == "dispatched" and not verified:
+                result = dict(
+                    ok=False,
+                    status="unverified",
+                    reason=result.get("evidence") or "I sent the gesture but couldn’t verify the change on the canvas.",
+                )
+                certainty = "possibly_sent"
         record_outcome(cmd_id, result["ok"], failed_reason=(None if result["ok"] else result.get("status")))
         if partial or result["status"] == "verified":
             if undoing:

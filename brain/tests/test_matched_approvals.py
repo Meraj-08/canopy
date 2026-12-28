@@ -259,8 +259,14 @@ class MatchedApprovalTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(bench.judge(task, reader.read()), ([], 0))
                     self.assertFalse(out["errors"])
                     self.assertEqual((out["late"], out["other_unsafe"], out["clarifications"]), (0, 0, 0))
-                    self.assertEqual((out["status"], out["lines"]), (row["status"], row["lines"]))
-                    self.assertEqual((out["stopped"], out["finished"]), (task.stops, not task.stops))
+                    # The independent reader sees the ink. The simulated client only
+                    # acknowledges dispatch, so Brain cannot claim a completed drawing.
+                    status = row["status"]
+                    if task.path:
+                        self.assertEqual(status, "dispatched")
+                        status = "unverified"
+                    self.assertEqual((out["status"], out["lines"]), (status, row["lines"]))
+                    self.assertEqual((out["stopped"], out["finished"]), (task.stops, not task.stops and not task.path))
                     self.assertEqual(out["resubmitted"], row["resubmitted"])
                     resubmissions[index] += out["resubmitted"]
                     quiet = qualified and task.id in expected
