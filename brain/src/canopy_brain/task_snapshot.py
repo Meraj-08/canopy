@@ -55,8 +55,10 @@ def _install_monitor(journal: ActionJournal) -> None:
                 identity = None
         return identity
 
-    db.execute("CREATE TEMP TABLE IF NOT EXISTS pause_deletions AS SELECT 0 AS n")
+    # An active reader can reject registration. Never reset the counter
+    # while the old callback identity could still validate a prior run.
     db.create_function("pause_observe_delete", 1, observe)
+    db.execute("CREATE TEMP TABLE IF NOT EXISTS pause_deletions AS SELECT 0 AS n")
     db.execute("CREATE TEMP TRIGGER IF NOT EXISTS " + _TRIGGER)
 
 

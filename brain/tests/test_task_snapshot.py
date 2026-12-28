@@ -360,3 +360,19 @@ class SnapshotTests(unittest.TestCase):
                    "BEGIN SELECT 1; END")
         self.assertTrue(self.db.release_checked(self.write("late", Status.UNCERTAIN, "mail")))
         self.assertEqual(self.decide(), Outcome.UNKNOWN)
+
+    def test_interrupted_counter_reinstall_cannot_revive_old_run(self):
+        self.assertTrue(self.db.release_checked(self.write("late", Status.UNCERTAIN, "mail")))
+        db = self.db._conn
+        db.execute("DROP TABLE temp.pause_deletions")
+        # SQLite refuses to replace the callback while a statement is active.
+        reader = db.execute("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3")
+        try:
+            reader.fetchone()
+            interrupted = replace(self.run)
+        finally:
+            reader.close()
+        self.assertTrue(interrupted._state.incomplete)
+        fresh = replace(self.run)
+        self.assertFalse(fresh._state.incomplete)
+        self.assertEqual(self.decide(), Outcome.UNKNOWN)
