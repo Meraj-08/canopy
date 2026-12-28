@@ -14,6 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from enum import StrEnum
 import json
+import re
 import unicodedata
 
 from .task_plan import ConstraintKind, TaskPlan
@@ -85,6 +86,15 @@ def _word(char: str) -> bool:
     return char.isalnum() or char in "_\u200c\u200d" or unicodedata.category(char).startswith("M")
 
 
+# Match numeric spans without interpreting their values. A separator belongs
+# to the span only between numbers, so sentence punctuation remains outside.
+_FIGURES = r"[\d¼½¾⅐-⅞]+"
+_NUMERIC_SPAN = re.compile(
+    rf"[+−-]?[.٫．]?{_FIGURES}"
+    rf"(?:(?:[ \u00a0\u2009\u202f]+|[.,'’٫٬，．]| *[/⁄∕:：‐‑–—−-] *){_FIGURES})*"
+)
+
+
 def _unique_span(text: str, phrase: str, kind: ConstraintKind) -> tuple[int, int] | None:
     start = text.find(phrase)
     end = start + len(phrase)
@@ -94,17 +104,11 @@ def _unique_span(text: str, phrase: str, kind: ConstraintKind) -> tuple[int, int
     if ((start and _word(text[start - 1]) and _word(phrase[0]))
             or (end < len(text) and _word(text[end]) and _word(phrase[-1]))):
         return None
-    if kind == ConstraintKind.QUANTITY:
-        # Decimal and grouping marks join digits, unlike sentence punctuation.
-        separators = ".,'’٫٬，． \u00a0\u2009\u202f"
-        if start and phrase[0].isdecimal():
-            left = text[start - 1]
-            if (left in "+-−" or (left in separators and start >= 2 and text[start - 2].isdecimal())
-                    or (left in ".٫" and (start == 1 or text[start - 2].isspace()))):
+    if kind in (ConstraintKind.QUANTITY, ConstraintKind.DATE):
+        for number in _NUMERIC_SPAN.finditer(text):
+            left, right = number.span()
+            if left < start < right or left < end < right:
                 return None
-        if (phrase[-1].isdecimal() and end + 1 < len(text)
-                and text[end] in separators and text[end + 1].isdecimal()):
-            return None
     return start, end
 
 

@@ -301,3 +301,52 @@ class CorrectionTests(unittest.TestCase):
         self.assertEqual(completed.affected, (1, 2))
         self.assertEqual(completed.decision, Decision.INSPECT)
         self.assertIsNone(completed.proposal)
+
+    def test_numeric_excerpts_cover_entire_quantity_or_date(self):
+        for kind, token, fragment in [
+            (Kind.QUANTITY, "3/4", "3"), (Kind.QUANTITY, "3/4", "4"),
+            (Kind.QUANTITY, "3⁄4", "3"), (Kind.QUANTITY, "3 ½", "½"),
+            (Kind.QUANTITY, "3 ½", "3"), (Kind.QUANTITY, "3½", "3"),
+            (Kind.QUANTITY, "3.5", ".5"), (Kind.QUANTITY, "3.5", "3."),
+            (Kind.QUANTITY, "3,500", ",500"), (Kind.QUANTITY, "3 500", "500"),
+            (Kind.QUANTITY, "३/४", "३"), (Kind.QUANTITY, "3-5", "3"),
+            (Kind.QUANTITY, "3–5", "5"), (Kind.QUANTITY, "3 – 5", "3"),
+            (Kind.DATE, "10:30", "10"), (Kind.DATE, "10:30", ":30"),
+            (Kind.DATE, "2026-12-31", "12"), (Kind.DATE, "३/४", "४"),
+        ]:
+            with self.subTest(token=token, fragment=fragment):
+                for source, old, target, new in [(token, fragment, "8", "8"),
+                                                  ("8", "8", token, fragment),
+                                                  ("8", "8", token, token),
+                                                  (token, token, "8", "8")]:
+                    goal = f"Use {source}"
+                    plan = graph(goal, [[kind, old]], [["text", goal, []]])
+                    request = Correction("task", 1, f"Use {target}.", (Edit(kind, old, new),))
+                    result = self.advise(request, plan)
+                    if old == source and new == target:
+                        self.assertEqual(result.proposal.goal, f"Use {target}")
+                    else:
+                        self.assertEqual(result.decision, Decision.CLARIFY)
+                        self.assertIsNone(result.proposal)
+
+    def test_same_goal_rebinding_invalidates_owner_and_completed_descendant(self):
+        goal = "use red dark blue now"
+        plan = graph(goal, [["preference", "red"], ["preference", "dark blue"]],
+                     [["control", "use red dark blue", []], ["control", "now", [1]]])
+        request = Correction("task", 1, "red dark, blue",
+                             (Edit(Kind.PREFERENCE, "red", "red dark"),
+                              Edit(Kind.PREFERENCE, "dark blue", "blue")))
+        result = self.advise(request, plan)
+        self.assertEqual(result.affected, (1, 2))
+        self.assertTrue(result.purge_references)
+        self.assertEqual((result.proposal.goal, result.proposal.steps), (plan.goal, plan.steps))
+        receipts = []
+        for index, step in enumerate(plan.steps, 1):
+            receipts.append(dict(action="click", evidence="AX button pressed"))
+            plan = plan.observe(index, receipts, step.objective, cmd_id=f"done{index}")
+        self.assertEqual(len(plan.results), 2)
+        completed = self.advise(request, plan)
+        self.assertEqual(completed.decision, Decision.INSPECT)
+        self.assertEqual(completed.affected, (1, 2))
+        self.assertTrue(completed.purge_references)
+        self.assertIsNone(completed.proposal)
