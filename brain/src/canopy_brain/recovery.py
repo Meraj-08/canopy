@@ -244,7 +244,10 @@ _PERMISSION_SENTENCE = re.compile(
     r"(?:"
     r"\b(?:"
     r"would like to send (?:you )?(?:push )?notifications?\b|"
-    rf"would like to (?:control|access|record|use|read|write|find)\b.{{0,30}}?\b{_SYSTEM_OBJECT}\b|"
+    # Keep the resource adjacent to its verb or an explicit permission phrase.
+    r"would like to find (?:and connect to )?(?:nearby )?devices?\b|"
+    r"would like to (?:control|access(?: to| data from)?|record|use|read(?: from)?|write(?: to)?|find) "
+    rf"{_SYSTEM_OBJECT}\b|"
     r"ask app not to track\b|"
     r"installer is trying to install (?:new )?software\b|"
     r"wants? to make changes\b.{0,40}\b(?:password|touch id|allow)\b|"

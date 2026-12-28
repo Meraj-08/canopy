@@ -407,13 +407,26 @@ class InlinePermissionHandoffTests(GeneralActFixture):
         self.assertFalse(permission_prompt_visible(self.s.elements))
         self.assertIsNone(user_handoff(self.s, "Open System Settings"))
 
-    async def test_mail_reply_with_ordinary_send_preview(self):
-        for item in ("draft", "photos.", "files."):
-            with self.subTest(item=item):
+    def test_permission_resource_phrases(self):
+        for phrase in (
+            "access your camera", "read from the clipboard", "write to your files",
+            "record your screen", "use the microphone", "find and connect to nearby devices",
+            "access data from other apps", "access to your photos",
+        ):
+            with self.subTest(phrase=phrase):
+                self._setup_window([button(1, f"App would like to {phrase}"), button(2, "Cancel")])
+                self.assertTrue(permission_prompt_visible(self.s.elements))
+
+    async def test_mail_reply_with_ordinary_preview(self):
+        for phrase in (
+            "send you the draft", "send you the photos.", "send you the files.",
+            "read the draft. Photos attached.", "read the draft with photos attached.",
+        ):
+            with self.subTest(phrase=phrase):
                 self.setUp()
                 riya = [
                     button(1, "Reply", "AXButton"),
-                    button(2, f"Riya would like to send you the {item}", "AXButton"),
+                    button(2, f"Riya would like to {phrase}", "AXButton"),
                 ]
                 self._setup_window(riya)
                 self.s.active_app = "com.apple.mail"
