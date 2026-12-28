@@ -454,7 +454,7 @@ extension LiveSessionController {
             try await conn.sendLaterFrame(frame, replacing: probe.sequence, scopeID: scopeID,
                                           binding: executor.currentCaptureBinding) {
                 !self.stopIfSharingWithdrawn() && isCurrent() && stream.consentIsCurrent &&
-                    !stream.hasPendingLocalNotice && stream.isCurrent(frame) && stream.owns(probe)
+                    !stream.hasPendingLocalNotice && stream.isAuthorizedForDelivery(frame) && stream.owns(probe)
             }
         }, bind: { [weak self] frame in
             guard let self, isCurrent(), executor.replaceVisualFrame(with: frame, stream: stream) else { return false }

@@ -726,5 +726,32 @@ struct LocalWindowObservationTests {
         watch.note(.layout, sourcePID: 42)
         #expect(stream.hasPendingLocalNotice)
         #expect(!stream.hasFreshLocalPair)
+        #expect(!stream.isAuthorizedForDelivery(f1))
+    }
+
+    @Test func transientFrameSettlingDuringMetadataAwaitBlocksJPEGDelivery() async throws {
+        let window = SuppliedWindow()
+        let stream = window.stream()
+        defer { stream.close() }
+        let output = try start(window, stream)
+        let scan = DesktopObservation(bundleID: window.target.bundle, elements: [])
+
+        let f1 = try await publish(output, pixels(0))
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: f1)
+        try #require(stream.hasFreshLocalPair)
+        #expect(stream.selectLocalFrame(f1)?.frameSeq == f1.seq)
+        #expect(stream.isAuthorizedForDelivery(f1))
+
+        // Transient single-frame change is eligible before metadata await (< 0.35s).
+        let f2 = try await publish(output, pixels(255))
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: f2)
+        #expect(stream.isAuthorizedForDelivery(f2))
+        // Non-consuming check remains true while still within settle window.
+        #expect(stream.isAuthorizedForDelivery(f2))
+
+        // Simulate metadata suspension crossing the 350ms settle cutoff (410ms).
+        try await Task.sleep(for: .milliseconds(410))
+        #expect(!stream.isAuthorizedForDelivery(f2))
+        #expect(!stream.hasFreshLocalPair)
     }
 }

@@ -699,6 +699,38 @@ package final class WindowFrameStream {
         localObservation.markUnsettledDelivered(frame, revision: layoutRevision)
     }
 
+    /// Non-consuming revalidation at the JPEG send boundary: enforces consent,
+    /// pending/discarded notices, supersession, hard reset reasons, and either
+    /// a fresh AX-paired frame or an unsettled single-frame change still within
+    /// the 350 ms settle window. Never promotes settled/stale evidence by elapsed time.
+    package func isAuthorizedForDelivery(_ frame: CapturedObservationFrame,
+                                         privacyAllowed: Bool = true) -> Bool {
+        applyDiscardedNotice()
+        guard !closed, authorized(), windows.permitted(), consentIsCurrent else {
+            localObservation.reset(.consentRevoked)
+            return false
+        }
+        guard !hasPendingLocalNotice,
+              output?.cache.supersedes(frame) == false,
+              isCurrent(frame) else { return false }
+        let freshness = localObservation.currentFreshness()
+        if freshness.invalidationReason == .scopeRevoked
+            || freshness.invalidationReason == .secureControlDetected
+            || freshness.invalidationReason == .captureHeld {
+            return false
+        }
+        if localObservation.isFresh(sequence: frame.seq) {
+            return true
+        }
+        return localObservation.allowFreshUnsettledSingleFrame(
+            frame,
+            revision: layoutRevision,
+            consentRevision: consentRevision,
+            consentIsCurrent: true,
+            privacyAllowed: privacyAllowed
+        )
+    }
+
     package var localObservationFreshness: ObservationFreshnessState {
         localObservation.currentFreshness()
     }
