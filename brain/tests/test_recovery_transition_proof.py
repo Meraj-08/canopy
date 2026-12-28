@@ -762,6 +762,46 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
                 self.assertFalse(task["steps"][-1]["done"], task)
                 self.assertEqual([c["kind"] for c in self.commands].count("type"), 1)
 
+    async def test_return_commit_keeps_only_matching_verified_typing(self):
+        reminder = "AX reminder item matched"
+        for app, key, evidence, status in (
+            (REMINDERS, "return", reminder, "completed"),
+            ("com.apple.finder", "return", "AX renamed item matched", "completed"),
+            (TEXTEDIT, "return", "AX newline insertion matched", "completed"),
+            (REMINDERS, "return", "AX renamed item matched", "unverified"),
+            (REMINDERS, "return", "AX tab selected", "unverified"),
+            (REMINDERS, "delete", reminder, "unverified"),
+            (REMINDERS, "cmd+z", "AX undo matched", "unverified"),
+        ):
+            with self.subTest(app=app, key=key, evidence=evidence):
+                self.setUp()
+                self.s.active_app = app
+                label = "New Reminder" if app == REMINDERS else "New"
+                self.s.update_elements([button(1, label)], window_id=41)
+                field = editor(2, "Title")
+                task = await self.run_goal(
+                    ["ax_press #1", 'type "Buy soap"', f"press {key}", 'done "Finished"', "complete"],
+                    [(verified("AX new item editor focused"), [field], app, 41),
+                     (verified("AX selection replacement matched"), [field], app, 41),
+                     (verified(evidence), [field] if app == TEXTEDIT else [], app, 41)],
+                    f'Press "{label}", then type "Buy soap".')
+                self.assertEqual(task["status"], status, task)
+                self.assertEqual(task["steps"][-1]["done"], status == "completed")
+                self.assertEqual([c["kind"] for c in self.commands], ["ax_press", "type", "press"])
+
+    async def test_return_commit_newline_cannot_reuse_save_stamp(self):
+        field = editor(1, "Body")
+        self.s.active_app = TEXTEDIT
+        self.s.update_elements([field], window_id=41)
+        task = await self.run_goal(
+            ['type "Ready"', "press return", "press cmd+s"],
+            [(dict(verified("AX selection replacement matched"), edit_stamp="a" * 64), [field], TEXTEDIT, 41),
+             (verified("AX newline insertion matched"), [field], TEXTEDIT, 41)],
+            'First type "Ready", then save.')
+        self.assertEqual(task["status"], "stale", task)
+        self.assertEqual(task["steps"][0]["state"], "verified")
+        self.assertEqual([c["args"].get("keys") for c in self.commands], [None, "return"])
+
     async def test_final_append_cannot_pass_with_replaced_document(self):
         before = replace(editor(1, ""), value_preview="Log: ")
         task = await self.run_goal(

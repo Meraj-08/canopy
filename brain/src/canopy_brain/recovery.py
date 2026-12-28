@@ -1535,6 +1535,7 @@ class _WriteWatch:
     snapshot: str = ""
     document: str = ""
     stamp: str = ""
+    return_target: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1887,8 +1888,17 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if field.frame != current.frame and usable_editor(field)
                 and identities[field.role, field.label, field.frame] == 1}
 
+    def return_target() -> str:
+        # A Return can commit only the immediately preceding focused write.
+        focused = [e for e in session.elements.values() if e.focused]
+        if len(focused) != 1 or current_editor(focused[0]) is not focused[0]:
+            return ""
+        field = focused[0]
+        return fingerprint((len(receipts), session.active_app, session.scope_id, session.observed_window_id,
+                            field.role, field.label, field.frame, field.value_preview))
+
     def invalidate_prior_writes(bundle: str, command: Command, prior_cursor: int,
-                                preserved: set[str] | None = None) -> None:
+                                preserved: set[str] | None = None, committed: str = "") -> None:
         """Retire possibly erased writes unless a distinct editor still proves them."""
         if command.kind not in disruptive_actions and command.kind not in (
                 K.TYPE, K.AX_SET, K.PRESS, K.UNDO, K.MENU, K.AX_PRESS, K.CLICK,
@@ -1903,6 +1913,14 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             affected.add(_resolve_step_app(command.args.get("dest_app")))
         for idx, watch in list(watched_steps.items()):
             if not isinstance(watch, _WriteWatch) or idx >= prior_cursor:
+                continue
+            if committed and watch.return_target == committed:
+                # The editor closed or changed. Never reuse its pre-Return save stamp.
+                watched_steps[idx] = _WriteWatch(bundle)
+                if idx < len(task.verified_prefix):
+                    task.verified_prefix[idx].pop("edit_stamp", None)
+                    task.verified_prefix[idx].pop("edit_document", None)
+                task.resumable = False
                 continue
             if watch.snapshot and preserved and watch.snapshot in preserved:
                 continue
@@ -2851,6 +2869,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     notify_plan(turn.plan if turn.node is not None else None)
                 before_edit = (_retry_identity(session, edit_target)
                                if general and text_step and turn.plan and turn.node is not None else None)
+                returning = return_target() if cmd.kind == K.PRESS and cmd.args.get("keys") == "return" else ""
                 result = await session.process_command(
                     cmd, provider_name=used, task=task, trace_context=active_turn_ctx,
                     live_turn=turn if turn.risk else None,
@@ -3245,7 +3264,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         if field and written and (field.value_preview is None or field.value_preview.endswith(written)):
                             watched_steps[prior_cursor] = _WriteWatch(
                                 app, editor_snapshot(field), save_document() if field.focused else "",
-                                edit_receipt.get("edit_stamp", ""))
+                                edit_receipt.get("edit_stamp", ""),
+                                return_target() if field.focused and cmd.kind == K.TYPE else "")
                         for index, watch in watched_steps.items():
                             if (isinstance(watch, _WriteWatch) and watch.stamp and watch.document
                                     and not watch.stamp.startswith("untitled:") and index < len(task.verified_prefix)):
@@ -3254,16 +3274,23 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     # A saved-state flag alone says nothing about the text on disk.
                     exact_save = (saving and save_target and safe == "Saved document matched exact text"
                                   and save_stamp == edit_receipt.get("edit_stamp") and save_target == save_document())
+                    committed = ""
+                    if (verified and returning and app == session.active_app
+                            and has_independent_readback_evidence(safe, rec.evidence_source)
+                            and (safe == "AX newline insertion matched"
+                                 or (app == "com.apple.reminders" and safe == "AX reminder item matched")
+                                 or (app == "com.apple.finder" and safe == "AX renamed item matched"))):
+                        committed = returning
                     # AX_SET replaces a field. Typing over visible text also
                     # needs a preserved prefix, even when the next clause advances.
                     if (verified and not exact_save and cmd.kind not in disruptive_actions
-                            and (cursor != prior_cursor + 1 or cmd.kind == K.AX_SET
+                            and (committed or cursor != prior_cursor + 1 or cmd.kind == K.AX_SET
                                  or (cmd.kind == K.TYPE and edit_target and edit_target.value_preview
                                      and not rec.appended and not continued_typing))):
                         preserved = None
                         if untouched and cursor == prior_cursor + 1:
                             preserved = untouched & other_editors(edit_target)
-                        invalidate_prior_writes(app, cmd, prior_cursor, preserved)
+                        invalidate_prior_writes(app, cmd, prior_cursor, preserved, committed)
                     if verified and turn.plan and turn.node is not None:
                         clause = (task.steps[prior_cursor]["request"] if cursor == prior_cursor + 1
                                   and task.steps[prior_cursor]["state"] == "verified" else None)
