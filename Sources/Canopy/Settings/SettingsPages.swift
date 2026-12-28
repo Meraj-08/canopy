@@ -320,12 +320,14 @@ extension SettingsScreen {
     }
 
     @ViewBuilder var advanced: some View {
-        CardSection("For developers and problem solving") {
-            ToggleRow("Let other AI tools use Canopy", isOn: $content.externalTools)
-            if content.externalTools {
-                RowDivider()
-                SettingRow("Claude Code and MCP", detail: "Pair a local tool, then check its access.") {
-                    Button("Show setup steps") { send(.configureTools) }
+        if ClaudeExternalAgentController.available {
+            CardSection("For developers and problem solving") {
+                ToggleRow("Let other AI tools use Canopy", isOn: $content.externalTools)
+                if content.externalTools {
+                    RowDivider()
+                    SettingRow("Claude Code and MCP", detail: "Pair a local tool, then check its access.") {
+                        Button("Show setup steps") { send(.configureTools) }
+                    }
                 }
             }
         }
