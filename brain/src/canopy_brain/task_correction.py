@@ -1,8 +1,9 @@
 """Advisory reconciliation for a single paused task. No dispatch or approval.
 
 The caller owns interruption, privacy screening, language interpretation and
-the authoritative snapshot. Retire old approvals and purge TaskReferences on
-a current interruption, even when clarification is needed. Ignore stale advice.
+the authoritative snapshot. Retire approvals on every current interruption.
+Purge TaskReferences on Stop or correction, even for clarification. Wait
+suspends use until fresh validation of the unchanged task. Ignore stale advice.
 A proposal requires a fresh target check, normal review and goal check. Never pass it
 directly to resume_task or treat a delayed acknowledgement as a fresh snapshot.
 Discard speculative registry projections and reviewed selections. Only a verified
@@ -76,7 +77,10 @@ class Advice:
 
     @property
     def purge_references(self) -> bool:
-        return self.decision != Decision.STALE
+        # Only plain Continue rechecks an unchanged plan (no affected nodes).
+        if self.decision == Decision.RECHECK and not self.affected:
+            return False
+        return self.decision not in (Decision.STALE, Decision.PAUSE)
 
 
 def _word(char: str) -> bool:
@@ -186,8 +190,11 @@ def reconcile(task_id: str, plan: TaskPlan, request: Correction, *,
     """Require an explicit owner snapshot. Never settle outstanding IDs here.
 
     Supply the full task receipt count, including work outside the graph.
-    Never derive it from plan.results. Include every unresolved effect in
-    outstanding, even without a node, receipt or revision.
+    Count each settled journal effect without a receipt (e.g. late Mail)
+    as an extra row or keep it in outstanding. Never derive the count from
+    plan.results. Include every unresolved effect and native stopped-write
+    fence in outstanding, even without a node, receipt or revision. Journal
+    settlement alone cannot clear a native fence.
 
     A stale or unbound in-flight command might have changed the same desktop.
     Freeze the entire run until its owner reconciles it, including on revisions
@@ -214,7 +221,7 @@ def reconcile(task_id: str, plan: TaskPlan, request: Correction, *,
     if not isinstance(request.text, str) or not request.text.strip():
         return Advice(Decision.CLARIFY)
     if request.intent == Intent.CONTINUE and request.edits == ():
-        return Advice(Decision.RECHECK, proposal=replace(plan, plan_revision=plan.plan_revision + 1))
+        return Advice(Decision.RECHECK, proposal=plan)
     if request.intent != Intent.EDIT:
         return Advice(Decision.CLARIFY)
     return _amend(plan, request)

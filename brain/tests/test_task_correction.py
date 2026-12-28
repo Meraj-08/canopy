@@ -119,8 +119,9 @@ class CorrectionTests(unittest.TestCase):
         result = self.advise(Correction("task", 1, "Continue from there", intent=Intent.CONTINUE))
         self.assertEqual(result.decision, Decision.RECHECK)
         self.assertEqual(result.proposal.goal, self.plan.goal)
-        self.assertEqual(result.proposal.plan_revision, 2)
-        self.assertTrue(result.invalidate_approvals and result.purge_references)
+        self.assertIs(result.proposal, self.plan)
+        self.assertTrue(result.invalidate_approvals)
+        self.assertFalse(result.purge_references)
 
     def test_late_verified_effect_requires_owner_reconciliation_then_inspection(self):
         pending = (Outstanding("paint", 3, 1),)
@@ -193,7 +194,8 @@ class CorrectionTests(unittest.TestCase):
             self.assertEqual(result.sent, (2,))
             self.assertEqual(result.outstanding, pending)
             self.assertIsNone(result.proposal)
-            self.assertTrue(result.invalidate_approvals and result.purge_references)
+            self.assertTrue(result.invalidate_approvals)
+            self.assertEqual(result.purge_references, intent != Intent.PAUSE)
 
     def test_joiner_cannot_split_hindi_word(self):
         for joiner in ("\u200c", "\u200d"):
@@ -229,3 +231,28 @@ class CorrectionTests(unittest.TestCase):
         self.assertEqual(self.advise(request, plan).proposal.goal, f"blue {a} {b}")
         oversized = replace(request, text="green", edits=(Edit(Kind.PREFERENCE, "dark", "green"),))
         self.assertEqual(self.advise(oversized, plan).decision, Decision.CLARIFY)
+
+    def test_wait_then_ambiguous_window_change_purges_dormant_references(self):
+        wait = self.advise(Correction("task", 1, "Wait", intent=Intent.PAUSE))
+        self.assertEqual(wait.decision, Decision.PAUSE)
+        self.assertFalse(wait.purge_references)
+        self.assertTrue(wait.invalidate_approvals)
+        change = self.advise(Correction("task", 1, "Use the other window"))
+        self.assertEqual(change.decision, Decision.CLARIFY)
+        self.assertTrue(change.purge_references)
+        self.assertIsNone(change.proposal)
+
+    def test_hindi_byte_limit_counts_utf8_after_relative_change(self):
+        def payload(padding):
+            return json.dumps([[["preference", "नीचे"]], [["text", "नीचे", []],
+                               ["text", padding, [1]]]], ensure_ascii=False, separators=(",", ":"))
+
+        padding = "क" * 80
+        padding += "x" * (319 - len(payload(padding).encode()))
+        self.assertEqual(len(payload(padding).encode()), 319)
+        plan = TaskPlan.parse(f"नीचे {padding}", payload(padding))
+        request = Correction("task", 1, "नहीं, इसे थोड़ा ऊपर करो।",
+                             (Edit(Kind.PREFERENCE, "नीचे", "ऊपर"),))
+        self.assertEqual(self.advise(request, plan).proposal.goal, f"ऊपर {padding}")
+        longer = replace(request, edits=(Edit(Kind.PREFERENCE, "नीचे", "थोड़ा ऊपर"),))
+        self.assertEqual(self.advise(longer, plan).decision, Decision.CLARIFY)
