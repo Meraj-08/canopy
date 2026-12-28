@@ -2387,7 +2387,9 @@ public final class DesktopActionExecutor {
                                         askAboutTwin: askAboutTwin, authority: authority, requestedView: view, localRequest: localRequest)
         var result = authority.endCommand(dispatched)
         // endCommand distinguishes pre-write failures from committed, uncertain input.
-        // WindowPlacement owns recording an inverse or popping a verified restoration.
+        if action.kind == "move_window", action.args.position == "undo" {
+            result = windowHistory.settleRestore(action, sessionID: sessionID, result: result)
+        }
         let placement = action.kind == "move_window" || action.kind == "maximize"
         let retainedPlacement = placement && (result.settledPartial ||
             (result.verified && result.dispatchCertainty == .observedEffect))

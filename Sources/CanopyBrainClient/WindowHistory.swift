@@ -109,6 +109,7 @@ import ApplicationServices
     private(set) var displayChanged = false
     private var changes: [Change] = []
     private var selected = false
+    private var restoredCommand: String?
     private(set) var busy = false
     var hasRecordedPlacement: Bool { !changes.isEmpty }
 
@@ -128,7 +129,7 @@ import ApplicationServices
     }
 
     func begin() -> Bool {
-        guard !busy else { return false }
+        guard !busy, restoredCommand == nil else { return false }
         busy = true
         selected = false
         displayChanged = false
@@ -181,6 +182,7 @@ import ApplicationServices
     }
 
     func invalidate() {
+        restoredCommand = nil
         changes.removeAll()
         selected = false
     }
@@ -197,6 +199,35 @@ import ApplicationServices
             return false
         }
         return true
+    }
+
+    // The AX readback precedes endCommand's final Stop check. Hold the selected
+    // entry until that same command settles, even across finish().
+    func verifyRestore(_ action: DesktopAction, sessionID: String, actual: CGRect,
+                       windowID: UInt32, authority: LiveExecutionAuthority) -> DesktopResult {
+        guard busy, selected, restoredCommand == nil, let change = changes.last,
+              change.originID == action.args.value, change.sessionID == sessionID,
+              change.original == actual, change.before.windowID == windowID,
+              displaysUnchanged(), let revision = authority.activeRevision,
+              authority.allowsCommittedWrite(revision: revision, commandID: action.id) else {
+            invalidate()
+            return .failure("Restored window or command could not be verified.")
+        }
+        restoredCommand = action.id
+        return .success("AX original window position and size restored")
+    }
+
+    func settleRestore(_ action: DesktopAction, sessionID: String, result: DesktopResult) -> DesktopResult {
+        if result.dispatchCertainty == .notSent && restoredCommand == nil { return result }
+        guard result.ok, result.verified, result.dispatchCertainty == .observedEffect,
+              restoredCommand == action.id, let change = changes.last,
+              change.originID == action.args.value, change.sessionID == sessionID else {
+            invalidate()
+            return .failure("Undo could not be confirmed. Check the window.")
+        }
+        restoredCommand = nil
+        changes.removeLast()
+        return result
     }
 
     // Called only after WindowPlacement verifies the original frame by AX read-back.
