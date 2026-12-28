@@ -231,45 +231,42 @@ CHALLENGE = re.compile(r"\b((?:re|h)?captcha|(?:verify|confirm) (?:that )?you(?:
                        r"|\b(?:verify your humanity|i am not a robot|prove you are human|aap insaan hain)\b", re.I)
 # Inline OS/app permission prompts (EN / Hindi / Hinglish). Mirrors the fail-closed
 # cues without importing optional exploration helpers or echoing raw screen text.
-_PERMISSION_PROMPT = re.compile(
+_PERMISSION_DIALOG_ROLES = frozenset({"AXSystemDialog", "AXDialog", "AXSheet", "AXAlert", "AXPopover"})
+_BUTTON_ROLE = "AXButton"
+_CONTENT_ROLES = frozenset({ROW, "AXTextArea", "AXTextField", "AXLink", "AXCheckBox"})
+_PERMISSION_SENTENCE = re.compile(
     r"(?:"
     r"\b(?:"
-    r"would like to (?:access|control|record|use|send|read|write|find)|"
-    r"requests? permission|requesting permission|grant access|allow access|"
-    r"permission (?:denied|required|needed|prompt)|"
-    r"accessibility (?:permission|access)|screen recording (?:permission|access)|"
-    r"input monitoring (?:permission|access)|microphone (?:permission|access)|"
-    r"full disk access|automation permission|"
-    r"touch id|face id|enter (?:your |the )?(?:password|passcode|pin|admin(?:istrator)? password)|"
-    r"administrator (?:name and )?password|authenticate to continue|"
-    r"keychain|sign in with apple|unlock (?:keychain|vault|system settings)|"
-    r"trust this (?:computer|device|certificate)|security & privacy|privacy & security|"
-    r"(?:anumati|permission|access|ijazat|manzoori|manjoori) (?:chahiye|dena|dein|do|zaroori|mang raha|maang raha|dijiye|nahi hai|mana hai)|"
-    r"(?:control|record|access) karna chahta(?:\s+hai)?|"
-    r"accessibility (?:ki )?(?:anumati|permission)|screen recording (?:ki )?(?:anumati|permission)|"
-    r"microphone (?:ki )?(?:anumati|permission)|input monitoring (?:ki )?(?:anumati|permission)|"
-    r"(?:password|passcode|pin) (?:daalo|daalein|darj|enter karo|bharein)|"
-    r"(?:touch id|face id|keychain) (?:se )?(?:verify|authenticate|unlock|pramanit)"
-    r")\b"
-    r"|(?:अनुमति|इजाज़त|इजाजत|परमिशन|एक्सेस|पहुँच|पहुंच)\s*(?:चाहिए|दें|दे|दीजिए|देना|ज़रुरी|जरूरी|आवश्यक|मांग|नहीं\s*है|अस्वीकृत|मना)"
-    r"|(?:नियंत्रित|रिकॉर्ड|एक्सेस)\s*करना\s*चाहता"
-    r"|(?:एक्सेसिबिलिटी|स्क्रीन\s*रिकॉर्डिंग|माइक्रोफ़ोन|माइक्रोफोन|इनपुट\s*मॉनिटरिंग|फुल\s*डिस्क\s*एक्सेस)\s*(?:की\s*)?(?:अनुमति|परमिशन|एक्सेस|पहुँच|पहुंच)"
-    r"|(?:पासवर्ड|पासकोड|पिन)\s*(?:दर्ज|डालें|डालो|प्रविष्ट|भरें)"
-    r"|(?:टच\s*आईडी|फेस\s*आईडी|कीचेन|सिस्टम\s*सेटिंग्स|प्रशासक\s*(?:नाम\s*और\s*)?पासवर्ड)"
+    r"would like to (?:access|control|record|use|send|read|write|find)\b|"
+    r"ask app not to track\b|"
+    r"installer is trying to install (?:new )?software\b|"
+    r"wants? to make changes\b.{0,40}\b(?:password|touch id|allow)\b|"
+    r"grant (?:this app )?(?:accessibility|screen recording|input monitoring|microphone|camera|full disk) (?:permission|access)\b|"
+    r"allow .{1,40} to (?:control|record|access) (?:this computer|your screen|the microphone|your files|your camera)\b|"
+    r"authenticate with (?:touch id|face id)\b|"
+    r"(?:app|application|system|[a-z0-9][a-z0-9._-]{1,30}) ko (?:(?:screen recording|accessibility|microphone|input monitoring|camera|files?|full disk) )?(?:ki )?(?:anumati|permission|access) (?:chahiye|maang raha|mang raha)\b|"
+    r"(?:control|record|access) karna chahta(?:\s+hai)?\b|"
+    r"touch id se (?:verify|authenticate|pramanit) karo\b|"
+    r"installer (?:nayi|naya|new )?software install karne ki koshish\b"
+    r")"
+    r"|(?:ऐप|एप्लिकेशन|सिस्टम).{0,30}(?:अनुमति|परमिशन|एक्सेस).{0,15}(?:चाहता|चाहती|मांग)"
+    r"|(?:एक्सेसिबिलिटी|स्क्रीन\s*रिकॉर्डिंग|माइक्रोफ़ोन|माइक्रोफोन|इनपुट\s*मॉनिटरिंग|फुल\s*डिस्क\s*एक्सेस)\s*(?:की\s*)?(?:अनुमति|परमिशन|एक्सेस)\s*(?:चाहिए|दें|देना|आवश्यक)"
+    r"|टच\s*आईडी\s*से\s*प्रमाणित\s*करें"
+    r"|(?:इंस्टॉलर|सॉफ्टवेयर).{0,25}इंस्टॉल\s*करने\s*की\s*कोशिश"
+    r"|ट्रैक\s*न\s*करने\s*के\s*लिए\s*कहें"
     r")",
     re.I,
 )
-_ALLOW_CUE = re.compile(
-    r"\b(?:allow|grant|permit|approve|enable|anumati\s*(?:do|dein|dijiye)|manzoor|manjoor|sweekar|swikar)\b"
-    r"|अनुमति\s*दें|स्वीकार|मंजूर",
-    re.I,
-)
-_DENY_CUE = re.compile(
-    r"\b(?:don['’]?t allow|deny|decline|block|refuse|mat\s+allow|allow\s+na\s+karein|nahi\s+allow|mana\s+karo|asweekar|aswikar)\b"
-    r"|अनुमति\s*न\s*दें|मना\s*करें|अस्वीकार",
-    re.I,
-)
-_CONTENT_ROLES = frozenset({ROW, "AXTextArea", "AXTextField"})
+_DENY_BUTTON_LABELS = frozenset({
+    "don't allow", "dont allow", "do not allow", "ask app not to track", "deny", "refuse",
+    "अनुमति न दें", "अनुमति मत दें", "मना करें", "अस्वीकार करें", "ट्रैक न करने के लिए कहें",
+    "allow mat karo", "anumati mat do", "mana karo", "asweekar karo",
+})
+_ALLOW_OR_OK_BUTTON_LABELS = frozenset({
+    "allow", "allow once", "allow while using app", "allow access", "always allow", "ok",
+    "अनुमति दें", "हमेशा अनुमति दें", "ठीक है", "स्वीकार करें",
+    "anumati do", "anumati dein", "allow karo", "theek hai", "thik hai",
+})
 ALLOWED = {K.OPEN, K.NEW_DOCUMENT, K.MOVE_WINDOW, K.MAXIMIZE, K.MINIMIZE, K.FOCUS, K.AX_SET,
            K.TYPE, K.SCROLL, K.AX_PRESS, K.CLICK, K.VISUAL_CLICK, K.INSPECT, K.VERIFY,
            K.MENU, K.SELECT, K.PRESS, K.DRAG, K.WAIT, K.PIXEL_CLICK, *REVIEWED_GESTURES}
@@ -289,25 +286,65 @@ def challenge_visible(elements: dict[int, AXElement]) -> bool:
                if not e.secure and e.role != ROW)
 
 
-def permission_prompt_visible(elements: dict[int, AXElement]) -> bool:
-    """Detect inline OS/app permission prompts without treating rows or editors as dialogs."""
-    has_allow = has_deny = False
+def _tight_button_pair(a: AXElement, b: AXElement) -> bool:
+    ax, ay, aw, ah = a.frame
+    bx, by, bw, bh = b.frame
+    if (aw, ah) == (0, 0) and (bw, bh) == (0, 0):
+        return True
+    acx, acy = ax + aw / 2.0, ay + ah / 2.0
+    bcx, bcy = bx + bw / 2.0, by + bh / 2.0
+    return abs(acx - bcx) <= 450.0 and abs(acy - bcy) <= 120.0
+
+
+def permission_prompt_visible(elements: dict[int, AXElement], *, transient_layer: str | None = None) -> bool:
+    """Detect inline OS/app permission prompts without stopping ordinary screens.
+
+    Requires dialog evidence (dialog/sheet/alert/popover/system-dialog role, a
+    transient layer, or a tight AXButton pair) plus either an explicit permission
+    sentence or distinct Allow/OK and Deny AXButton controls.
+    """
+    has_dialog_layer = bool(transient_layer and transient_layer in _PERMISSION_DIALOG_ROLES)
+    has_dialog_role = has_dialog_layer
+    has_sentence = False
+    allow_buttons: list[AXElement] = []
+    deny_buttons: list[AXElement] = []
+    buttons: list[AXElement] = []
+
     for e in elements.values():
         if e.role == "AXSystemDialog":
             return True
+        if e.role in _PERMISSION_DIALOG_ROLES:
+            has_dialog_role = True
         if e.secure or e.role in _CONTENT_ROLES:
             continue
+        if e.role == _BUTTON_ROLE:
+            buttons.append(e)
+            norm_label = normalize_obfuscated_text(e.label).strip()
+            # Never let a single label satisfy both Allow and Deny.
+            if norm_label in _DENY_BUTTON_LABELS:
+                deny_buttons.append(e)
+            elif norm_label in _ALLOW_OR_OK_BUTTON_LABELS:
+                allow_buttons.append(e)
         for raw in (e.label, e.detail or ""):
-            if not raw:
-                continue
-            norm = normalize_obfuscated_text(raw)
-            if _PERMISSION_PROMPT.search(norm):
-                return True
-            if _ALLOW_CUE.search(norm):
-                has_allow = True
-            if _DENY_CUE.search(norm):
-                has_deny = True
-    return has_allow and has_deny
+            if raw and _PERMISSION_SENTENCE.search(normalize_obfuscated_text(raw)):
+                has_sentence = True
+
+    tight_allow_deny = any(
+        a.ref != d.ref and _tight_button_pair(a, d)
+        for a in allow_buttons for d in deny_buttons
+    )
+    if tight_allow_deny:
+        return True
+    if not has_sentence:
+        return False
+    if has_dialog_role:
+        return True
+    # Tight button group (2..4 nearby AXButtons) serves as dialog evidence for
+    # inline prompts that omit a dialog role or transient_layer.
+    return 2 <= len(buttons) <= 4 and any(
+        buttons[i].ref != buttons[j].ref and _tight_button_pair(buttons[i], buttons[j])
+        for i in range(len(buttons)) for j in range(i + 1, len(buttons))
+    )
 
 
 # Only complete read-only questions qualify for local continuity.
@@ -361,7 +398,7 @@ def user_handoff(session: BrainSession, goal: str) -> str | None:
     """Why only the user can continue, whether or not a model is connected."""
     if challenge_visible(session.elements):
         return "Complete human verification before continuing"
-    if permission_prompt_visible(session.elements):
+    if permission_prompt_visible(session.elements, transient_layer=session.transient_layer):
         return "Please review the permission prompt in the app before continuing."
     # A foreground type command cannot address an earlier document by identity.
     # Only a bound BrowserWorkflow carries the original destination document.

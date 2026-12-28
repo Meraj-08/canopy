@@ -69,6 +69,7 @@ class InlinePermissionHandoffTests(GeneralActFixture):
                 [
                     button(1, "Continue", "AXButton"),
                     button(2, "Notes would like to control this computer using accessibility features.", "AXStaticText"),
+                    button(3, "Permission", "AXDialog"),
                 ],
                 "ax_press #1",
             ),
@@ -79,6 +80,31 @@ class InlinePermissionHandoffTests(GeneralActFixture):
                     button(2, "Don't Allow", "AXButton"),
                 ],
                 "ax_press #1",
+            ),
+            (
+                "ask_app_not_to_track_pair",
+                [
+                    button(1, "Ask App Not to Track", "AXButton"),
+                    button(2, "Allow", "AXButton"),
+                ],
+                "ax_press #1",
+            ),
+            (
+                "hindi_deny_and_ok_pair",
+                [
+                    button(1, "अनुमति न दें", "AXButton"),
+                    button(2, "ठीक है", "AXButton"),
+                ],
+                "ax_press #1",
+            ),
+            (
+                "installer_software_dialog",
+                [
+                    button(1, "Installer is trying to install new software.", "AXStaticText"),
+                    button(2, "Cancel", "AXButton"),
+                    button(3, "Install Software", "AXButton"),
+                ],
+                "ax_press #3",
             ),
             (
                 "system_dialog_role_without_transient_layer",
@@ -93,6 +119,7 @@ class InlinePermissionHandoffTests(GeneralActFixture):
                 [
                     button(1, "Cancel", "AXButton"),
                     button(2, "टच आईडी से प्रमाणित करें", "AXStaticText"),
+                    button(3, "Touch ID", "AXDialog"),
                 ],
                 "ax_press #1",
             ),
@@ -101,6 +128,7 @@ class InlinePermissionHandoffTests(GeneralActFixture):
                 [
                     button(1, "Cancel", "AXButton"),
                     button(2, "Touch ID se verify karo", "AXStaticText"),
+                    button(3, "Touch ID", "AXSheet"),
                 ],
                 "ax_press #1",
             ),
@@ -127,6 +155,7 @@ class InlinePermissionHandoffTests(GeneralActFixture):
         after_with_perm = [
             button(1, "Continue", "AXButton"),
             button(2, "App ko screen recording ki anumati chahiye", "AXStaticText"),
+            button(3, "Permission", "AXSheet"),
         ]
         self._setup_window(before)
         task = await self.run_goal(
@@ -183,12 +212,103 @@ class InlinePermissionHandoffTests(GeneralActFixture):
                 ],
                 None,
             ),
+            (
+                "invite_approve_decline_buttons",
+                [
+                    button(1, "Reply", "AXButton"),
+                    button(2, "Approve", "AXButton"),
+                    button(3, "Decline", "AXButton"),
+                ],
+                None,
+            ),
+            (
+                "system_settings_sidebar_links",
+                [
+                    button(1, "Sound", "AXButton"),
+                    button(2, "Privacy & Security", "AXLink"),
+                    button(3, "Touch ID & Passcode", "AXButton"),
+                ],
+                None,
+            ),
+            (
+                "enable_js_and_block_popups",
+                [
+                    button(1, "Enable JavaScript", "AXCheckBox"),
+                    button(2, "Block pop-ups", "AXCheckBox"),
+                ],
+                None,
+            ),
+            (
+                "block_quote_and_enable_grid",
+                [
+                    button(1, "Block quote", "AXButton"),
+                    button(2, "Enable grid", "AXButton"),
+                ],
+                None,
+            ),
+            (
+                "single_dont_allow_notifications_checkbox",
+                [
+                    button(1, "Don't allow notifications", "AXCheckBox"),
+                ],
+                None,
+            ),
+            (
+                "login_password_form",
+                [
+                    button(1, "Enter your password", "AXStaticText"),
+                    AXElement(ref=2, role="AXTextField", label="Password", frame=(10, 40, 200, 30), secure=True),
+                    button(3, "Sign In", "AXButton"),
+                ],
+                None,
+            ),
+            (
+                "how_keychain_works_article",
+                [
+                    button(1, "How Keychain works", "AXStaticText"),
+                    button(2, "Learn more", "AXLink"),
+                ],
+                None,
+            ),
+            (
+                "mail_hr_permission_text",
+                [
+                    button(1, "permission required from HR", "AXStaticText"),
+                    button(2, "Reply", "AXButton"),
+                ],
+                None,
+            ),
+            (
+                "ordinary_ok_cancel_dialog",
+                [
+                    button(1, "OK", "AXButton"),
+                    button(2, "Cancel", "AXButton"),
+                    button(3, "Export complete", "AXSheet"),
+                ],
+                None,
+            ),
+            (
+                "far_apart_allow_deny_buttons_no_dialog",
+                [
+                    AXElement(ref=1, role="AXButton", label="Allow", frame=(10, 10, 80, 30)),
+                    AXElement(ref=2, role="AXButton", label="Don't Allow", frame=(950, 700, 100, 30)),
+                ],
+                None,
+            ),
+            (
+                "standalone_installer_text_no_dialog_evidence",
+                [
+                    button(1, "Installer is trying to install new software.", "AXStaticText"),
+                    button(2, "Open", "AXButton"),
+                ],
+                None,
+            ),
         ]
         for name, elements, layer in cases:
             with self.subTest(name=name):
                 self.setUp()
                 self._setup_window(elements, transient_layer=layer)
-                self.assertFalse(permission_prompt_visible(self.s.elements))
+                self.assertFalse(permission_prompt_visible(self.s.elements, transient_layer=layer))
                 self.assertIsNone(user_handoff(self.s, "Open"))
                 task = await self.run_goal(
                     ['say "Ordinary content"'],
@@ -196,6 +316,19 @@ class InlinePermissionHandoffTests(GeneralActFixture):
                     "Read it",
                 )
                 self.assertNotIn("permission", task["summary"].lower())
+
+    async def test_press_reply_succeeds_on_invite_with_approve_and_decline(self):
+        inv = [button(1, "Reply", "AXButton"), button(2, "Approve", "AXButton"), button(3, "Decline", "AXButton")]
+        self._setup_window(inv)
+        self.s.active_app = "com.apple.mail"
+        task = await self.run_goal(
+            ["ax_press #1", 'say "done"'],
+            [(verified("Pressed"), inv, "com.apple.mail", 51)],
+            "Press Reply",
+        )
+        self.assertEqual([c["kind"] for c in self.commands], ["ax_press"])
+        self.assertEqual(task["status"], "handoff")
+        self.assertEqual(task["summary"], "done")
 
 
 if __name__ == "__main__":
