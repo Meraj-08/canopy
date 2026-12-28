@@ -229,6 +229,47 @@ CHALLENGE = re.compile(r"\b((?:re|h)?captcha|(?:verify|confirm) (?:that )?you(?:
                        r"checking your browser|human verification|security challenge|i['’]m not a robot)\b"
                        r"|आप इंसान हैं|आप मानव हैं|मैं रोबोट नहीं|मानव सत्यापन"
                        r"|\b(?:verify your humanity|i am not a robot|prove you are human|aap insaan hain)\b", re.I)
+# Inline OS/app permission prompts (EN / Hindi / Hinglish). Mirrors the fail-closed
+# cues without importing optional exploration helpers or echoing raw screen text.
+_PERMISSION_PROMPT = re.compile(
+    r"(?:"
+    r"\b(?:"
+    r"would like to (?:access|control|record|use|send|read|write|find)|"
+    r"requests? permission|requesting permission|grant access|allow access|"
+    r"permission (?:denied|required|needed|prompt)|"
+    r"accessibility (?:permission|access)|screen recording (?:permission|access)|"
+    r"input monitoring (?:permission|access)|microphone (?:permission|access)|"
+    r"full disk access|automation permission|"
+    r"touch id|face id|enter (?:your |the )?(?:password|passcode|pin|admin(?:istrator)? password)|"
+    r"administrator (?:name and )?password|authenticate to continue|"
+    r"keychain|sign in with apple|unlock (?:keychain|vault|system settings)|"
+    r"trust this (?:computer|device|certificate)|security & privacy|privacy & security|"
+    r"(?:anumati|permission|access|ijazat|manzoori|manjoori) (?:chahiye|dena|dein|do|zaroori|mang raha|maang raha|dijiye|nahi hai|mana hai)|"
+    r"(?:control|record|access) karna chahta(?:\s+hai)?|"
+    r"accessibility (?:ki )?(?:anumati|permission)|screen recording (?:ki )?(?:anumati|permission)|"
+    r"microphone (?:ki )?(?:anumati|permission)|input monitoring (?:ki )?(?:anumati|permission)|"
+    r"(?:password|passcode|pin) (?:daalo|daalein|darj|enter karo|bharein)|"
+    r"(?:touch id|face id|keychain) (?:se )?(?:verify|authenticate|unlock|pramanit)"
+    r")\b"
+    r"|(?:अनुमति|इजाज़त|इजाजत|परमिशन|एक्सेस|पहुँच|पहुंच)\s*(?:चाहिए|दें|दे|दीजिए|देना|ज़रुरी|जरूरी|आवश्यक|मांग|नहीं\s*है|अस्वीकृत|मना)"
+    r"|(?:नियंत्रित|रिकॉर्ड|एक्सेस)\s*करना\s*चाहता"
+    r"|(?:एक्सेसिबिलिटी|स्क्रीन\s*रिकॉर्डिंग|माइक्रोफ़ोन|माइक्रोफोन|इनपुट\s*मॉनिटरिंग|फुल\s*डिस्क\s*एक्सेस)\s*(?:की\s*)?(?:अनुमति|परमिशन|एक्सेस|पहुँच|पहुंच)"
+    r"|(?:पासवर्ड|पासकोड|पिन)\s*(?:दर्ज|डालें|डालो|प्रविष्ट|भरें)"
+    r"|(?:टच\s*आईडी|फेस\s*आईडी|कीचेन|सिस्टम\s*सेटिंग्स|प्रशासक\s*(?:नाम\s*और\s*)?पासवर्ड)"
+    r")",
+    re.I,
+)
+_ALLOW_CUE = re.compile(
+    r"\b(?:allow|grant|permit|approve|enable|anumati\s*(?:do|dein|dijiye)|manzoor|manjoor|sweekar|swikar)\b"
+    r"|अनुमति\s*दें|स्वीकार|मंजूर",
+    re.I,
+)
+_DENY_CUE = re.compile(
+    r"\b(?:don['’]?t allow|deny|decline|block|refuse|mat\s+allow|allow\s+na\s+karein|nahi\s+allow|mana\s+karo|asweekar|aswikar)\b"
+    r"|अनुमति\s*न\s*दें|मना\s*करें|अस्वीकार",
+    re.I,
+)
+_CONTENT_ROLES = frozenset({ROW, "AXTextArea", "AXTextField"})
 ALLOWED = {K.OPEN, K.NEW_DOCUMENT, K.MOVE_WINDOW, K.MAXIMIZE, K.MINIMIZE, K.FOCUS, K.AX_SET,
            K.TYPE, K.SCROLL, K.AX_PRESS, K.CLICK, K.VISUAL_CLICK, K.INSPECT, K.VERIFY,
            K.MENU, K.SELECT, K.PRESS, K.DRAG, K.WAIT, K.PIXEL_CLICK, *REVIEWED_GESTURES}
@@ -246,6 +287,27 @@ def challenge_visible(elements: dict[int, AXElement]) -> bool:
     # A row is content, such as the subject of a mail. It does not stand in the way.
     return any(CHALLENGE.search(" ".join(e.label.split())) for e in elements.values()
                if not e.secure and e.role != ROW)
+
+
+def permission_prompt_visible(elements: dict[int, AXElement]) -> bool:
+    """Detect inline OS/app permission prompts without treating rows or editors as dialogs."""
+    has_allow = has_deny = False
+    for e in elements.values():
+        if e.role == "AXSystemDialog":
+            return True
+        if e.secure or e.role in _CONTENT_ROLES:
+            continue
+        for raw in (e.label, e.detail or ""):
+            if not raw:
+                continue
+            norm = normalize_obfuscated_text(raw)
+            if _PERMISSION_PROMPT.search(norm):
+                return True
+            if _ALLOW_CUE.search(norm):
+                has_allow = True
+            if _DENY_CUE.search(norm):
+                has_deny = True
+    return has_allow and has_deny
 
 
 # Only complete read-only questions qualify for local continuity.
@@ -299,6 +361,8 @@ def user_handoff(session: BrainSession, goal: str) -> str | None:
     """Why only the user can continue, whether or not a model is connected."""
     if challenge_visible(session.elements):
         return "Complete human verification before continuing"
+    if permission_prompt_visible(session.elements):
+        return "Please review the permission prompt in the app before continuing."
     # A foreground type command cannot address an earlier document by identity.
     # Only a bound BrowserWorkflow carries the original destination document.
     if (browser := browser_request(goal)) and browser[0] == "copy":
