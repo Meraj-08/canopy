@@ -2229,6 +2229,11 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         # an empty preview attests current blankness.
                         return finish("blocked", "The edit was not sent. Check that the original document "
                                       "and field are still open and blank before requesting another edit.")
+                    if bound_edit:
+                        # Unstructured document edits have the same blankness
+                        # requirement, including manually reviewed commands.
+                        return finish("blocked", "The edit was not sent. Check that the original document "
+                                      "is still blank before requesting another edit.")
                     evidence = "Stale control rejected before input. Re-evaluate the new controls."
                     if general:
                         evidence = "No input sent. " + str(result.get("reason") or "")

@@ -171,3 +171,24 @@ class AmberTests(GeneralActFixture):
                     self.assertEqual(advice.route, (K.TYPE,) if decision == Decision.RECHECK else ())
                     self.assertEqual(rejected.ready, (3,))
                     self.assertEqual(len(self.permits), 3)
+
+    async def test_unstructured_new_document_does_not_retry_in_general_act(self):
+        goal = 'Open TextEdit, create a new blank document, and type "23 amber tiles"'
+        field = button(42, "", "AXTextArea", focused=True)
+        app = "com.apple.TextEdit"
+        commands = ('type "23 amber tiles"', 'ax_set #42 "23 amber tiles"')
+        for first, alternative in (commands, commands[::-1]):
+            with self.subTest(first=first):
+                self.setUp()
+                task = await self.run_goal(
+                    ["open TextEdit", "new_document", first, alternative],
+                    [(verified("Foreground app verified"), [button(1)], app, 50),
+                     (verified("AX verified a new focused blank unsaved TextEdit document"), [field], app, 51),
+                     (refused("Moved", retryable=True), [field], app, 51)], goal)
+                self.assertEqual(task["status"], "blocked", task)
+                self.assertIn("blank", task["summary"])
+                self.assertEqual(task["commands_verified"], 2)
+                self.assertEqual(len(self.prompts), 3)
+                self.assertEqual(len(self.permits), 3)
+                self.assertEqual(self.commands[-1]["args"]["expect"], "new_document")
+                self.assertIsNone(self.s.pending_effect)
