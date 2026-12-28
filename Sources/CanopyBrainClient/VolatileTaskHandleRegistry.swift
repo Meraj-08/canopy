@@ -112,6 +112,8 @@ public struct VolatileConsentSnapshot: Sendable, Equatable {
 public struct VolatileFakeWebFramePath: Sendable, Equatable {
     public let areaChainIDs: [UUID]
     public let origins: [String]
+    // Match WebFramePath.Layer byte-for-byte, including path, query and fragment.
+    private let layerURLBytes: [Data]
     public let bounds: [CGRect]
     public let childRootIDs: [UUID]
     public let tabSelections: [UUID: Bool]
@@ -122,6 +124,7 @@ public struct VolatileFakeWebFramePath: Sendable, Equatable {
     public init(
         areaChainIDs: [UUID],
         origins: [String],
+        layerURLs: [String],
         bounds: [CGRect],
         childRootIDs: [UUID],
         tabSelections: [UUID: Bool],
@@ -131,6 +134,7 @@ public struct VolatileFakeWebFramePath: Sendable, Equatable {
     ) {
         self.areaChainIDs = areaChainIDs
         self.origins = origins
+        self.layerURLBytes = layerURLs.map { Data($0.utf8) }
         self.bounds = bounds
         self.childRootIDs = childRootIDs
         self.tabSelections = tabSelections
@@ -143,6 +147,8 @@ public struct VolatileFakeWebFramePath: Sendable, Equatable {
         loaded && !busy && !hidden
             && !areaChainIDs.isEmpty
             && areaChainIDs.count == origins.count
+            && areaChainIDs.count == layerURLBytes.count
+            && layerURLBytes.allSatisfy { !$0.isEmpty }
             && origins.allSatisfy { !$0.isEmpty }
             && bounds.count == areaChainIDs.count
             && bounds.allSatisfy { !$0.isEmpty && !$0.isNull && !$0.isInfinite }
@@ -899,21 +905,31 @@ public final class VolatileTaskHandleRegistry {
             expectedCaptureGeneration: captureGeneration,
             expectedLayoutRevision: layoutRevision
         )
-        let observation: VolatileAnchorObservation?
+        let reply: Result<VolatileAnchorObservation?, Error>
         do {
-            observation = try await resolver(request)
-        } catch is CancellationError {
-            return .fail(.staleValidationDiscarded)
+            reply = .success(try await resolver(request))
         } catch {
-            // Isolate stale failures: only purge if the exact context snapshot is still active.
-            if !Task.isCancelled && isStillCurrent(context) {
-                purge(reason: .staleValidationDiscarded)
-            }
-            return .fail(.staleValidationDiscarded)
+            reply = .failure(error)
         }
 
-        // Post-await owner recheck: discard any positive reply if state rotated during `await`.
+        // A terminal owner decision takes precedence. All snapshots of this
+        // registry share one non-renewing lifetime, even across a surface switch.
+        guard !purged else { return .fail(.staleValidationDiscarded) }
+        if isExpired {
+            purge(reason: .expired)
+            return .fail(.expired)
+        }
         guard !Task.isCancelled, isStillCurrent(context) else {
+            return .fail(.staleValidationDiscarded)
+        }
+        let observation: VolatileAnchorObservation?
+        switch reply {
+        case .success(let value):
+            observation = value
+        case .failure(let error):
+            if !(error is CancellationError) {
+                purge(reason: .staleValidationDiscarded)
+            }
             return .fail(.staleValidationDiscarded)
         }
         guard let observation else {
@@ -1086,7 +1102,6 @@ public final class VolatileTaskHandleRegistry {
     }
 
     private func isStillCurrent(_ context: VolatileReferenceContext) -> Bool {
-        guard !purged, !isExpired else { return false }
         return contextSnapshotID == context.snapshotID
             && grant == context.grant
             && correctionEpoch == context.correctionEpoch

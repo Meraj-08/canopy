@@ -118,6 +118,7 @@ struct VolatileTaskHandleRegistryTests {
         VolatileFakeWebFramePath(
             areaChainIDs: [webAreaID],
             origins: [origin],
+            layerURLs: [origin + "/chart"],
             bounds: [CGRect(x: 0, y: 0, width: 800, height: 600)],
             childRootIDs: [childID ?? webChildID],
             tabSelections: [tabID: tabSelected],
@@ -716,5 +717,77 @@ extension VolatileTaskHandleRegistryTests {
         #expect(cancelled.failureReason == .staleValidationDiscarded)
         let retry = await r.resolve(cmdID: "chart", resolve: read)
         #expect(retry.value == issued.value && !r.isPurged)
+    }
+}
+
+extension VolatileTaskHandleRegistryTests {
+    @Test func sameOriginNavigationRequiresExactURLAtEveryLayer() async {
+        let areas = [webAreaID, UUID()]
+        let roots = [webChildID, UUID()]
+        let origin = "https://example.com"
+        let initial = [origin + "/chart", origin + "/café?view=1#data"]
+        func anchor(_ urls: [String]) -> VolatileFakeAnchor {
+            let path = VolatileFakeWebFramePath(
+                areaChainIDs: areas, origins: [origin, origin], layerURLs: urls,
+                bounds: Array(repeating: CGRect(x: 0, y: 0, width: 800, height: 600), count: 2),
+                childRootIDs: roots, tabSelections: [tabID: true]
+            )
+            return nativeAnchor(kind: .webControl(path))
+        }
+        for urls in [[initial[0]], [initial[0], ""], [origin + "/other", initial[1]], [initial[0], origin + "/other"],
+                     [initial[0], origin + "/café?view=2#data"], [initial[0], origin + "/café?view=1#other"],
+                     [initial[0], origin + "/cafe\u{301}?view=1#data"]] {
+            let r = registry()
+            let original = anchor(initial)
+            let issued = await r.issue(cmdID: "chart", anchor: original, resolve: reading(original))
+            #expect(issued.value != nil)
+            let same = await r.resolve(cmdID: "chart", resolve: reading(anchor(initial)))
+            #expect(same.value == issued.value)
+            let changed = await r.resolve(cmdID: "chart", resolve: reading(anchor(urls)))
+            #expect(changed.failureReason == .webFrameReloadOrDrift)
+            #expect(r.isPurged)
+        }
+    }
+
+    @Test func resolverExpiryPurgesImmediatelyAndPreservesStopAndNewContext() async {
+        enum Reply: CaseIterable, Sendable { case before, boundary, after, failure, cancelled, stop, switched }
+        struct Failed: Error {}
+        let a = nativeAnchor(), read = reading(a), slides = slidesScope, ownerGrant = grant
+        for reply in Reply.allCases {
+            let clock = FakeClock()
+            let r = VolatileTaskHandleRegistry(
+                scope: browserScope, grant: grant, correctionEpoch: 0, approvalEpoch: 0,
+                planRevision: 1, goal: "chart", verifiedResults: ["chart": 1],
+                receipts: ["chart": 1], now: { clock.now() }
+            )!
+            let issued = await r.issue(cmdID: "chart", anchor: a, resolve: read)
+            #expect(issued.value != nil)
+            clock.advance(by: .seconds(120) - .nanoseconds(1))
+            let result = await r.resolve(cmdID: "chart") { request in
+                if reply == .switched {
+                    _ = await r.switchSurface(to: slides, grant: ownerGrant, correctionEpoch: 0)
+                } else if reply == .stop {
+                    await r.stop()
+                }
+                if reply != .before && reply != .switched {
+                    clock.advance(by: .nanoseconds(reply == .after ? 2 : 1))
+                }
+                if reply == .failure { throw Failed() }
+                if reply == .cancelled { throw CancellationError() }
+                return try await read(request)
+            }
+            switch reply {
+            case .before:
+                #expect(result.value == issued.value && !r.isPurged)
+            case .stop:
+                #expect(result.value == nil && r.lastFailureReason == .authorityRevokedOrStopped)
+            case .switched:
+                #expect(result.failureReason == .staleValidationDiscarded)
+                #expect(!r.isPurged && r.entryCount == 1 && r.currentContext.scope == slides)
+            default:
+                #expect(result.failureReason == .expired)
+                #expect(r.lastFailureReason == .expired && r.isPurged && r.entryCount == 0)
+            }
+        }
     }
 }
