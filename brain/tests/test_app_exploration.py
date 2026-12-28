@@ -324,6 +324,36 @@ class AppExplorationTests(unittest.TestCase):
         a3 = exp.step(_obs(3, (_el(5, "AXToolbar", "Main"),), capture_generation=3))
         self.assertEqual(a3.status, ExplorationStatus.HANDOFF_DIALOG)
 
+    def test_ambiguous_or_incomplete_dialog_stops_conservatively(self):
+        cases = [
+            ("ambiguous_element_in_dialog", _obs(1, (
+                _el(1, "AXButton", "Proceed", ambiguous=True),
+                _el(2, "AXButton", "Proceed", ambiguous=True),
+            ), transient_layer="AXDialog")),
+            ("non_distinct_same_label_in_sheet", _obs(1, (
+                _el(1, "AXButton", "Continue", same_label=SameLabel(1, 2, "Footer", False)),
+            ), transient_layer="AXSheet")),
+            ("truncated_dialog_scan", _obs(1, (
+                _el(1, "AXStaticText", "Options"),
+            ), transient_layer="AXDialog", scan_status="truncated")),
+            ("unknown_transient_layer", _obs(1, (
+                _el(1, "AXStaticText", "Custom overlay"),
+            ), transient_layer="AXUnknownModal")),
+            ("ambiguous_embedded_dialog_role", _obs(1, (
+                _el(1, "AXDialog", "Confirm", ambiguous=True),
+            ))),
+        ]
+        for name, obs in cases:
+            with self.subTest(name=name):
+                exp = BoundedAppExplorer(budget=ExplorationBudget(max_steps=6, max_dialog_probes=2))
+                adv = exp.step(obs)
+                self.assertEqual(adv.status, ExplorationStatus.HANDOFF_DIALOG)
+                self.assertEqual(adv.reason, "ambiguous_dialog_handoff")
+                self.assertEqual(adv.action, ObservationAction.NONE)
+                self.assertTrue(adv.is_terminal)
+                self.assertFalse(adv.authorizes_action)
+                self.assertFalse(adv.claims_completion)
+
     def test_permission_and_protected_app_hard_stops(self):
         cases = [
             ("protected_app", _obs(1, app="com.apple.keychainaccess")),
@@ -340,6 +370,14 @@ class AppExplorationTests(unittest.TestCase):
             ("touch_id_prompt", _obs(1, (_el(1, "AXStaticText", "Authenticate with Touch ID"),))),
             ("captcha_en", _obs(1, (_el(1, "AXStaticText", "Verify you are human"),))),
             ("captcha_hi", _obs(1, (_el(1, "AXStaticText", "आप इंसान हैं"),))),
+            ("hindi_permission_prompt", _obs(1, (_el(1, "AXStaticText", "ऐप स्क्रीन रिकॉर्डिंग की अनुमति चाहता है, अनुमति चाहिए"),), transient_layer="AXDialog")),
+            ("hindi_accessibility_prompt", _obs(1, (_el(1, "AXStaticText", "एक्सेसिबिलिटी एक्सेस दें"),))),
+            ("hindi_allow_deny_pair", _obs(1, (_el(1, "AXButton", "अनुमति दें"), _el(2, "AXButton", "मना करें")))),
+            ("hindi_touch_id", _obs(1, (_el(1, "AXStaticText", "टच आईडी से प्रमाणित करें"),))),
+            ("hinglish_permission_prompt", _obs(1, (_el(1, "AXStaticText", "SynthLab ko screen recording ki anumati chahiye"),), transient_layer="AXDialog")),
+            ("hinglish_control_prompt", _obs(1, (_el(1, "AXStaticText", "Yeh app computer control karna chahta hai"),))),
+            ("hinglish_allow_deny_pair", _obs(1, (_el(1, "AXButton", "Anumati do"), _el(2, "AXButton", "Mana karo")))),
+            ("hinglish_touch_id", _obs(1, (_el(1, "AXStaticText", "Touch ID se verify karo"),))),
         ]
         for name, obs in cases:
             with self.subTest(name=name):
@@ -364,6 +402,7 @@ class AppExplorationTests(unittest.TestCase):
                 Selection("AXTable", "Docs", 1, (SelectedItem("row", 1, (), True),)),
             ))),
             ("provider_code_in_label", _obs(1, (_el(1, "AXStaticText", f"Code {secret_token}"),))),
+            ("hinglish_password_prompt", _obs(1, (_el(1, "AXStaticText", "Aage badhne ke liye password daalo"),))),
             ("otp_in_detail", _obs(1, (_el(1, "AXRow", "Notice", detail="Your verification code is 918273"),))),
             ("split_secret_across_labels", _obs(1, (_el(1, "AXStaticText", "Pass"), _el(2, "AXStaticText", "word: hunter2")))),
             ("invalid_non_str_value", _obs(1, (_el(1, "AXTextField", "Note", value_preview=12345),))),  # type: ignore[arg-type]
@@ -929,6 +968,28 @@ class ScreenReadingIntegrationTests(unittest.TestCase):
                 ],
                 {166, 167},
                 {168},
+            ),
+            (
+                "com.example.HindiStudio",
+                [
+                    *(_el(i, "AXButton", f"बटन {i}") for i in range(1, 166)),
+                    _el(166, "AXToolbar", "टूलबार"),
+                    _el(167, "AXStaticText", "स्क्रीन रिकॉर्डिंग की अनुमति चाहिए"),
+                    _el(168, "AXDialog", "अस्पष्ट संवाद", ambiguous=True),
+                ],
+                {166},
+                {167, 168},
+            ),
+            (
+                "com.example.HinglishApp",
+                [
+                    *(_el(i, "AXButton", f"Item {i}") for i in range(1, 166)),
+                    _el(166, "AXSidebar", "Navigation"),
+                    _el(167, "AXStaticText", "App ko accessibility ki anumati chahiye"),
+                    _el(168, "AXSheet", "Confirm", same_label=SameLabel(1, 2, "Sheet", False)),
+                ],
+                {166},
+                {167, 168},
             ),
         ]
         base_lm = cand_lm = total_lm = 0

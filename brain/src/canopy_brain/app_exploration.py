@@ -48,9 +48,10 @@ _CHALLENGE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Clear permission, consent, OS trust, or authentication dialog cues.
+# Clear permission, consent, OS trust, or authentication dialog cues (EN / Hindi / Hinglish).
 _PERMISSION_PROMPT_RE = re.compile(
-    r"\b("
+    r"("
+    r"\b(?:"
     r"would like to (?:access|control|record|use|send|read|write|find)|"
     r"requests? permission|requesting permission|grant access|allow access|"
     r"permission (?:denied|required|needed|prompt)|"
@@ -60,12 +61,34 @@ _PERMISSION_PROMPT_RE = re.compile(
     r"touch id|face id|enter (?:your |the )?(?:password|passcode|pin|admin(?:istrator)? password)|"
     r"administrator (?:name and )?password|authenticate to continue|"
     r"keychain|sign in with apple|unlock (?:keychain|vault|system settings)|"
-    r"trust this (?:computer|device|certificate)|security & privacy|privacy & security"
-    r")\b",
+    r"trust this (?:computer|device|certificate)|security & privacy|privacy & security|"
+    # Hinglish (Latin) permission & auth cues
+    r"(?:anumati|permission|access|ijazat|manzoori|manjoori) (?:chahiye|dena|dein|do|zaroori|mang raha|maang raha|dijiye|nahi hai|mana hai)|"
+    r"(?:control|record|access) karna chahta(?:\s+hai)?|"
+    r"accessibility (?:ki )?(?:anumati|permission)|screen recording (?:ki )?(?:anumati|permission)|"
+    r"microphone (?:ki )?(?:anumati|permission)|input monitoring (?:ki )?(?:anumati|permission)|"
+    r"(?:password|passcode|pin) (?:daalo|daalein|darj|enter karo|bharein)|"
+    r"(?:touch id|face id|keychain) (?:se )?(?:verify|authenticate|unlock|pramanit)"
+    r")\b"
+    # Hindi (Devanagari) permission & auth cues
+    r"|(?:अनुमति|इजाज़त|इजाजत|परमिशन|एक्सेस|पहुँच|पहुंच)\s*(?:चाहिए|दें|दे|दीजिए|देना|ज़रुरी|जरूरी|आवश्यक|मांग|नहीं\s*है|अस्वीकृत|मना)|"
+    r"(?:नियंत्रित|रिकॉर्ड|एक्सेस)\s*करना\s*चाहता|"
+    r"(?:एक्सेसिबिलिटी|स्क्रीन\s*रिकॉर्डिंग|माइक्रोफ़ोन|माइक्रोफोन|इनपुट\s*मॉनिटरिंग|फुल\s*डिस्क\s*एक्सेस)\s*(?:की\s*)?(?:अनुमति|परमिशन|एक्सेस|पहुँच|पहुंच)|"
+    r"(?:पासवर्ड|पासकोड|पिन)\s*(?:दर्ज|डालें|डालो|प्रविष्ट|भरें)|"
+    r"(?:टच\s*आईडी|फेस\s*आईडी|कीचेन|सिस्टम\s*सेटिंग्स|प्रशासक\s*(?:नाम\s*और\s*)?पासवर्ड)"
+    r")",
     re.IGNORECASE,
 )
-_ALLOW_CUE_RE = re.compile(r"\b(?:allow|grant|permit|approve|enable)\b", re.IGNORECASE)
-_DENY_CUE_RE = re.compile(r"\b(?:don['’]?t allow|deny|decline|block|refuse)\b", re.IGNORECASE)
+_ALLOW_CUE_RE = re.compile(
+    r"\b(?:allow|grant|permit|approve|enable|anumati\s*(?:do|dein|dijiye)|manzoor|manjoor|sweekar|swikar)\b"
+    r"|अनुमति\s*दें|स्वीकार|मंजूर",
+    re.IGNORECASE,
+)
+_DENY_CUE_RE = re.compile(
+    r"\b(?:don['’]?t allow|deny|decline|block|refuse|mat\s+allow|allow\s+na\s+karein|nahi\s+allow|mana\s+karo|asweekar|aswikar)\b"
+    r"|अनुमति\s*न\s*दें|मना\s*करें|अस्वीकार",
+    re.IGNORECASE,
+)
 
 _DIALOG_ROLES = frozenset({
     "AXDialog",
@@ -1161,6 +1184,29 @@ class BoundedAppExplorer:
                     obs_id=obs_id,
                     capture_gen=cap_gen,
                 )
+
+            # 4b. Ambiguous or incomplete dialog stops conservatively via HANDOFF_DIALOG
+            # rather than retrying refresh probes on an unclear modal.
+            early_dialog_role = _detect_dialog_role(observation)
+            if early_dialog_role is not None:
+                dialog_ambiguous = (
+                    observation.scan_status != "complete"
+                    or any(
+                        e.ambiguous or (e.same_label is not None and not e.same_label.distinct)
+                        for e in observation.elements
+                    )
+                    or (
+                        observation.transient_layer is not None
+                        and observation.transient_layer not in _DIALOG_ROLES
+                    )
+                )
+                if dialog_ambiguous:
+                    return self._terminate(
+                        ExplorationStatus.HANDOFF_DIALOG,
+                        "ambiguous_dialog_handoff",
+                        obs_id=obs_id,
+                        capture_gen=cap_gen,
+                    )
 
             # 5. Stale / ambiguous / drift rejection (bounded, does not mutate discovery state).
             reject_reason = self._check_freshness_and_validity(observation)
