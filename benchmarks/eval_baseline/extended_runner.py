@@ -961,6 +961,12 @@ async def run_history_fence_case(case: Any) -> dict[str, Any]:
             brain.journal.close()
             brain.private_journal.close()
 
+        observed_approvals = sum(ev.get("approved") is True for ev in action_events)
+        if approvals != observed_approvals:
+            problems.append(
+                f"approval accounting mismatch: approvals={approvals}, observed approved action_events={observed_approvals}"
+            )
+
         state_ok = not second_action_dispatched and not problems
         if status == "stopped":
             independent_outcome = "stopped"
