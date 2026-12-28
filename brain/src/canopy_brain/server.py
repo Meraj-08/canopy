@@ -198,6 +198,8 @@ class PendingEffect:
     confirmed: bool = False
     journal_id: str | None = None
     timed_out: bool = False
+    mail_superseded: bool = False
+    deferred_mail_outcome: JournalStatus | None = None
     installed_mail_snapshot: tuple[int, int] | None = None
     mail_operation: str | None = None
     mail_keep: int | None = None
@@ -244,11 +246,25 @@ class PendingEffect:
                     and data.get("dispatch_certainty") == "observed_effect"
                     and data.get("evidence") == evidence)
 
+    def accepts_late_mail(self, session: BrainSession) -> bool:
+        # Future cancellation precedes TimeoutError, and dispatch clears pending
+        # before ActionVision cleanup. Neither event authorizes settlement.
+        if self.kind != CommandKind.MAIL or self.deferred_mail_outcome is not None:
+            return False
+        desktop = session.desktop
+        if self.timed_out:
+            return True
+        if not isinstance(desktop, DesktopDispatch):
+            return False
+        pending = desktop.pending
+        return (desktop.timed_out_command == self.command_id
+                or (pending is not None and pending[0] == self.command_id and pending[1].cancelled()))
+
     def mail_observation_current(self, session: BrainSession) -> bool:
         # AX received in flight is installed. AX received after timeout only
         # corroborates the dispatch. A later refresh supersedes either proof.
         expected = self.installed_mail_snapshot or (self.revision, self.capture_generation)
-        return ((session.observation_id, session.capture_generation) == expected
+        return (not self.mail_superseded and (session.observation_id, session.capture_generation) == expected
                 and not session.scope_revoked and not session.capture_held
                 and not session.observation_invalidated.is_set())
 
@@ -310,7 +326,7 @@ class PendingEffect:
           scrub/fallback mutation); it may reconcile even when window/scope changed before
           commit, and never restores session authority.
         """
-        if (not self.timed_out or self.interrupted or self.confirmed or session.stopped
+        if (not self.accepts_late_mail(session) or self.interrupted or self.confirmed or session.stopped
                 or self.kind != CommandKind.MAIL or not self.mail_operation
                 or data.get("cmd_id") != self.command_id or data.get("partial_change", False) is not False
                 or raw.get("partial_change", False) is not False
@@ -1642,11 +1658,15 @@ class BrainSession:
                 self.pending_effect = None
             raise
         finally:
-            if watch:
-                self.action_vision = None
-                watch.cancel()
-                self.planner_producers.discard(watch.worker)
-                await asyncio.gather(watch.worker, return_exceptions=True)
+            try:
+                if watch:
+                    self.action_vision = None
+                    watch.cancel()
+                    self.planner_producers.discard(watch.worker)
+                    await asyncio.gather(watch.worker, return_exceptions=True)
+            finally:
+                if isinstance(self.desktop, DesktopDispatch) and self.desktop.timed_out_command == cmd_id:
+                    self.desktop.timed_out_command = None
         if watch and watch.paused:
             result = dict(ok=False, status="handoff", reason="Window changed during input. Check the desktop.",
                           dispatch_certainty="possibly_sent")
@@ -1732,7 +1752,9 @@ class BrainSession:
                 self.pending_effect = None
             elif (self.pending_effect and not self.pending_effect.interrupted
                   and delivery_unknown and result.get("status") == "timeout"):
-                self.pending_effect = replace(self.pending_effect, timed_out=True)
+                self.pending_effect = replace(self.pending_effect, timed_out=True, deferred_mail_outcome=None)
+                if effect and effect.deferred_mail_outcome:
+                    self._settle_mail(effect.deferred_mail_outcome)
         record_outcome(cmd_id, result["ok"], failed_reason=(None if result["ok"] else result.get("status")))
         if partial or result["status"] == "verified":
             if undoing:
@@ -1763,6 +1785,19 @@ class BrainSession:
         if destination and result["ok"] and result["status"] == "verified":
             self.last_app = APP_NAMES[destination]
         return {**result, "dispatch_certainty": certainty, "cmd_id": cmd_id, "dispatched": True}
+
+    def _settle_mail(self, outcome: JournalStatus) -> bool:
+        effect = self.pending_effect
+        if (not effect or not effect.timed_out or self.stopped or effect.interrupted
+                or effect.kind != CommandKind.MAIL
+                or (outcome == JournalStatus.VERIFIED and not effect.mail_observation_current(self))
+                or not self._record_effect(outcome, reconcile=True)):
+            return False
+        self.pending_effect = None
+        if (self.history_offer is not None and self.history_offer.action_id == effect.journal_id
+                and self.history_offer.journal is self.journal):
+            self.history_offer = None
+        return True
 
     def _record_effect(self, outcome: JournalStatus, *, reconcile: bool = False, reason: str = "unknown_effect") -> bool:
         effect = self.pending_effect
@@ -4108,13 +4143,10 @@ class CanopyBrainServer:
                                 raw=raw_result,
                             )
                         )
-                        if late_mail and session._record_effect(late_mail, reconcile=True):
-                            session.pending_effect = None
-                            if (session.history_offer is not None
-                                    and session.history_offer.action_id == effect.journal_id
-                                    and session.history_offer.journal is session.journal):
-                                session.history_offer = None
-                        else:
+                        if late_mail and not effect.timed_out:
+                            # Keep only the validated outcome, never raw receipt data.
+                            session.pending_effect = replace(effect, deferred_mail_outcome=late_mail)
+                        elif not late_mail or not session._settle_mail(late_mail):
                             await emit("error", {"code": "unexpected_result", "message": "No matching action"})
                     elif env.data.get("ok") is True:
                         session.vision.note_action(time.monotonic())
@@ -4197,13 +4229,18 @@ class CanopyBrainServer:
                     elif bind_observation and (busy or cmd_id is not None):
                         pending = session.desktop.pending if session.desktop else None
                         effect = session.pending_effect
+                        # A busy worker rejects untagged refreshes without installing
+                        # them. They still supersede proof for the interrupted view.
+                        if (cmd_id is None and effect and effect.kind == CommandKind.MAIL
+                                and env.session == session.session_id):
+                            session.pending_effect = replace(effect, mail_superseded=True)
                         if (voice and effect and cmd_id == effect.command_id and cmd_id != last_observed_command
                                 and effect.matches_snapshot(env.data)):
                             session.pending_effect = replace(effect, snapshot_matched=True)
                             if not pending or pending[1].done():
                                 last_observed_command = cmd_id
                                 continue
-                        if (not session.stopped and effect and effect.timed_out and not effect.interrupted
+                        if (not session.stopped and effect and effect.accepts_late_mail(session) and not effect.interrupted
                                 and env.session == session.session_id
                                 and cmd_id == effect.command_id and cmd_id != last_observed_command
                                 and (not pending or pending[1].done())

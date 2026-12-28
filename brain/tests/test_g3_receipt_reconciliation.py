@@ -264,7 +264,8 @@ class RealClient:
                 line = next(queue)
             except StopIteration:
                 line = 'done "Finished"'
-            return "local:fixture", [line], 1.0
+            provider = self.session.router.specs[0].full_name if self.session.action_vision_enabled else "local:fixture"
+            return provider, [line], 1.0
 
         self.session.router.stream_plan = scripted
 
@@ -827,6 +828,109 @@ class TestOverdueMailReceipts(_OfflineHarness):
         self.assertEqual(self.server.journal.recent(1)[0].status, JournalStatus.VERIFIED)
         self.assertIsNone(c.session.history_offer)
         self.assertIsNone(c.session.pending_effect)
+
+    async def test_cancelled_dispatch_future_preserves_mail_until_timeout_confirmed(self):
+        for case in ("receipt_during", "receipt_after", "invalidation", "cancel"):
+            with self.subTest(case=case):
+                self.start_server(journal_db=self.root / f"cancel-{case}.db")
+                c = await self.open_client(app=MAIL)
+                cmd = (await self._run_mail_until_archive_in_flight(c))["cmd_id"]
+                timer = next(t for t in self.clock._timers if t._delay == c.session.desktop.gesture_timeout)
+                future = c.session.desktop.pending[1]
+                receipt = dict(cmd_id=cmd, ok=True, verified=True, approved=True,
+                               dispatch_certainty="observed_effect", evidence="Mail archive verified 3, kept 5")
+                transitions = []
+                record = c.session._record_effect
+
+                def observe_record(outcome, **kwargs):
+                    transitions.append((outcome, c.session.pending_effect.timed_out))
+                    return record(outcome, **kwargs)
+
+                c.session._record_effect = observe_record
+                # Wake the socket reader first, then cancel before it gets CPU time.
+                c.send_observation(MAIL, cmd_id=cmd)
+                if case != "receipt_after":
+                    c.send("action.result", receipt)
+                if case == "invalidation":
+                    c.send("ax.invalidated")
+                if case == "cancel":
+                    timer._task.cancel()
+                else:
+                    timer._fire()
+                self.assertTrue(future.cancelled())
+                for _ in range(15):
+                    await asyncio.sleep(0)
+                if case == "receipt_after":
+                    c.send("action.result", receipt)
+                for _ in range(5):
+                    await asyncio.sleep(0)
+                while not c.socket.sent.empty():
+                    self.assertNotIn(c.socket.sent.get_nowait().type, ("action.execute", "task.started", "error"))
+                valid = case.startswith("receipt")
+                expected = [(JournalStatus.UNCERTAIN, False)]
+                if valid:
+                    expected.append((JournalStatus.VERIFIED, True))
+                self.assertEqual(transitions, expected)
+                self.assertEqual(self.server.journal.unresolved_count(), int(not valid))
+                self.assertEqual(c.session.pending_effect is None, valid)
+                c.send("action.result", receipt)
+                self.assertEqual((await c.next_event()).type, "error")
+                await c.close()
+
+    async def test_mail_receipt_waits_for_action_vision_cleanup(self):
+        for case in ("valid", "refresh", "paused"):
+            with self.subTest(case=case):
+                self.start_server(journal_db=self.root / f"watch-{case}.db")
+                c = await self.open_client(app=MAIL, with_frame=True)
+                c.session.action_vision_enabled = True
+                c.session.vision.enabled = True
+                entered, release = asyncio.Event(), asyncio.Event()
+
+                archive = await self._run_mail_until_archive_in_flight(c, native_refresh=True, picture=True)
+                watch = c.session.action_vision
+                self.assertIsNotNone(watch)
+                gather = asyncio.gather
+
+                def gated_gather(*tasks, **kwargs):
+                    pending = gather(*tasks, **kwargs)
+                    if watch.worker not in tasks:
+                        return pending
+
+                    async def cleanup():
+                        entered.set()
+                        await release.wait()
+                        watch.paused = case == "paused"
+                        return await pending
+
+                    return cleanup()
+
+                cmd = archive["cmd_id"]
+                try:
+                    with patch.object(asyncio, "gather", gated_gather):
+                        await self.clock.advance(c.session.desktop.gesture_timeout)
+                        await asyncio.wait_for(entered.wait(), 1)
+                    self.assertIsNone(c.session.desktop.pending)
+                    c.generation += 2
+                    c.send_observation(MAIL, cmd_id=cmd, with_frame=True)
+                    c.send("action.result", dict(cmd_id=cmd, ok=True, verified=True, approved=True,
+                                                 dispatch_certainty="observed_effect",
+                                                 evidence="Mail archive verified 3, kept 5"))
+                    if case == "refresh":
+                        c.send_observation(MAIL, with_frame=True)
+                    for _ in range(5):
+                        await asyncio.sleep(0)
+                    self.assertTrue(c.session.pending_effect.snapshot_matched)
+                    self.assertFalse(c.session.pending_effect.timed_out)
+                    self.assertEqual(self.server.journal.unresolved_count(), 1)
+                finally:
+                    release.set()
+                events = await c.drain_until("task.updated")
+                self.assertFalse(any(e.type == "action.execute" for e in events))
+                self.assertEqual([e.data["code"] for e in events if e.type == "error"],
+                                 ["unexpected_observation"] if case == "refresh" else [])
+                self.assertEqual(self.server.journal.unresolved_count(), int(case != "valid"))
+                self.assertEqual(c.session.pending_effect is None, case == "valid")
+                await c.close()
 
     async def test_mail_timeout_between_installed_ax_and_result(self):
         for case in ("ax", "picture", "refresh", "invalidate", "wrong_scope"):
