@@ -3937,8 +3937,15 @@ class CanopyBrainServer:
                             # resume grants. Only a new request can act again.
                             await shutdown("history.checked")
                     result = {"released": released}
-                    if session.stopped and offer:
+                    if released and offer:
                         result["token"] = offer.token
+                    elif isinstance(token := env.data.get("token"), str) and len(token) == 36:
+                        # A click may cross a withdrawal. Its rejection belongs to
+                        # the clicked notice, never a newer offer.
+                        try:
+                            result["token"] = str(uuid.UUID(token))
+                        except ValueError:
+                            pass
                     await emit("history.result", result)
                     continue
                 if session.stopped and session.history_controls:
@@ -4143,11 +4150,16 @@ class CanopyBrainServer:
                                 raw=raw_result,
                             )
                         )
+                        offer = session.history_offer
                         if late_mail and not effect.timed_out:
                             # Keep only the validated outcome, never raw receipt data.
                             session.pending_effect = replace(effect, deferred_mail_outcome=late_mail)
                         elif not late_mail or not session._settle_mail(late_mail):
                             await emit("error", {"code": "unexpected_result", "message": "No matching action"})
+                        elif offer is not None and session.history_offer is None:
+                            # Only the matching journal entry can retire this notice.
+                            # This is not a user acknowledgment of native writes.
+                            await emit("history.withdrawn", {"token": offer.token})
                     elif env.data.get("ok") is True:
                         session.vision.note_action(time.monotonic())
                 elif env.type == "ax.invalidated":

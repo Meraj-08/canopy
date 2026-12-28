@@ -17,7 +17,7 @@ extension LiveSessionController {
             guard connection === conn, checkingHistory == token else { return }
             do { try await conn.checkedHistory(token) }
             catch {
-                guard connection === conn else { return }
+                guard connection === conn, checkingHistory == token else { return }
                 checkingHistory = nil
                 expireHistoryCheck(on: conn)
                 statusLine = "Changes are still blocked. Reconnect and review the interrupted request."
@@ -30,6 +30,11 @@ extension LiveSessionController {
         case .check:
             guard checkingHistory == nil else { return }
             historyCheck = event
+        case .withdrawn(let token):
+            // Brain reconciled its journal. Native receipts still require their own evidence.
+            guard case .check(token, _, _) = historyCheck else { return }
+            historyCheck = nil
+            if checkingHistory == token { checkingHistory = nil }
         case .result(let released, let token):
             guard let clicked = checkingHistory, case .check(clicked, _, let command) = historyCheck,
                   token == nil || token == clicked else { return }

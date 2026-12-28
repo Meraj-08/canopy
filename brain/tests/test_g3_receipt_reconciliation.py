@@ -613,10 +613,13 @@ class TestOverdueMailReceipts(_OfflineHarness):
         self.assertIsNone(client.session.history_offer)
         self.assertEqual(self.server.journal.unresolved_count(), 0)
 
+        withdrawal = await client.read("history.withdrawn")
+        self.assertEqual(withdrawal.session, client.session.session_id)
+        self.assertEqual(withdrawal.data, {"token": old_token})
         # Old history.check token cannot release anything, and a subsequent task.updated
         # on the same socket does not re-emit a stale history.check.
         client.send("history.checked", {"token": old_token})
-        self.assertFalse((await client.read("history.result")).data["released"])
+        self.assertEqual((await client.read("history.result")).data, {"released": False, "token": old_token})
         client.send_observation(MAIL)
         client.install_script(['done "Checked"'])
         client.send("input.text.append", {"text": "Check status"})
@@ -644,6 +647,7 @@ class TestOverdueMailReceipts(_OfflineHarness):
             await asyncio.sleep(0)
         self.assertIsNone(client2.session.pending_effect)
         self.assertIs(client2.session.history_offer, unrelated)
+        self.assertTrue(client2.socket.sent.empty())
 
     async def test_overdue_mail_observed_effect_rejected_on_session_invalidation_or_secure_elements(self):
         """G3 Edge Case 2: Current session observation_invalidated, capture_held,
@@ -789,6 +793,7 @@ class TestOverdueMailReceipts(_OfflineHarness):
                                dispatch_certainty="not_sent", message="Nothing sent.", retryable=False)
                 c.send("action.result", refusal)
                 c.send("action.result", refusal)
+                self.assertEqual((await c.read("history.withdrawn")).data, {"token": offer.token})
                 self.assertEqual((await c.next_event()).data["code"], "unexpected_result")
                 self.assertEqual(self.server.journal.recent(1)[0].status, JournalStatus.NOT_SENT)
                 self.assertIsNone(c.session.pending_effect)
@@ -824,6 +829,7 @@ class TestOverdueMailReceipts(_OfflineHarness):
         c.send_observation(MAIL, cmd_id=cmd)
         c.send("action.result", receipt)
         c.send("action.result", receipt)
+        self.assertEqual((await c.read("history.withdrawn")).data, {"token": offer.token})
         self.assertEqual((await c.next_event()).data["code"], "unexpected_result")
         self.assertEqual(self.server.journal.recent(1)[0].status, JournalStatus.VERIFIED)
         self.assertIsNone(c.session.history_offer)
@@ -963,6 +969,8 @@ class TestOverdueMailReceipts(_OfflineHarness):
                                dispatch_certainty="observed_effect", evidence="Mail archive verified 3, kept 5")
                 c.send("action.result", receipt)
                 c.send("action.result", receipt)
+                if case in ("ax", "picture"):
+                    self.assertEqual((await c.read("history.withdrawn")).data, {"token": offer.token})
                 self.assertEqual((await c.next_event()).data["code"], "unexpected_result")
                 if case in ("ax", "picture"):
                     self.assertEqual(self.server.journal.recent(1)[0].status, JournalStatus.VERIFIED)
@@ -1009,6 +1017,7 @@ class TestOverdueMailReceipts(_OfflineHarness):
                 c.send_observation(MAIL, cmd_id=cmd, with_frame=picture)
                 c.send("action.result", receipt)
                 c.send("action.result", receipt)
+                self.assertEqual((await c.read("history.withdrawn")).data, {"token": offer.token})
                 self.assertEqual((await c.next_event()).data["code"], "unexpected_result")
                 self.assertEqual(self.server.journal.recent(1)[0].status, JournalStatus.VERIFIED)
                 self.assertEqual(c.session.capture_generation, generation)
@@ -1040,6 +1049,7 @@ class TestOverdueMailReceipts(_OfflineHarness):
             self.assertEqual(self.server.journal.unresolved_count(), 1)
         c.send("action.result", receipt)
         c.send("action.result", receipt)
+        self.assertEqual((await c.read("history.withdrawn")).data, {"token": offer.token})
         self.assertEqual((await c.next_event()).data["code"], "unexpected_result")
         self.assertEqual(self.server.journal.recent(1)[0].status, JournalStatus.VERIFIED)
         self.assertIsNone(c.session.history_offer)
@@ -1081,6 +1091,7 @@ class TestOverdueMailReceipts(_OfflineHarness):
                        dispatch_certainty="observed_effect", evidence="Mail archive verified 3, kept 5")
         c.send("action.result", receipt)
         c.send("action.result", receipt)
+        self.assertEqual((await c.read("history.withdrawn")).data, {"token": offer.token})
         self.assertEqual((await c.next_event()).data["code"], "unexpected_result")
         self.assertEqual(self.server.journal.recent(1)[0].status, JournalStatus.VERIFIED)
         self.assertIsNone(c.session.history_offer)
