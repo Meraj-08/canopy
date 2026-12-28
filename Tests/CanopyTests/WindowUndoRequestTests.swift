@@ -9,7 +9,11 @@ import Testing
 @MainActor @Suite(.serialized)
 struct WindowUndoRequestTests {
     nonisolated private static let python = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"]
-    enum Outcome: String, CaseIterable { case complete, firstRejected, genericCompletion, wrongProof, missingWindow, stop }
+    enum Outcome: String, CaseIterable {
+        case complete, wrongProof, missingWindow, stop
+        case firstRejected, uncertain, timeout, disconnect, stopFirst
+        case genericCompletion, missingID, wrongID, missingAck
+    }
 
     @Test(.enabled(if: python != nil, "Requires CANOPY_TEST_BRAIN_PYTHON with Brain dependencies"),
           arguments: Outcome.allCases)
@@ -94,7 +98,7 @@ struct WindowUndoRequestTests {
             actual = change.original
             writes.append(change.originID)
             let receipt = history.verifyRestore(action, sessionID: sid, actual: actual, windowID: 10, authority: gate)
-            if outcome == .stop && writes.count == 2 { gate.revoke() }
+            if outcome == .stopFirst || (outcome == .stop && writes.count == 2) { gate.revoke() }
             return receipt
         }
         session.activeMode = .background
@@ -126,32 +130,55 @@ struct WindowUndoRequestTests {
             session.taskStarted = true
             await session.executeServerAction(action)
             try #require(writes.last == origin)
-            if outcome == .stop && origin == older {
+            // No second request may be admitted between AX readback and settlement.
+            #expect(!session.canRequestUndo && !executor.hasRecordedWindowPlacement)
+            session.requestUndo()
+            #expect(session.grant == grant)
+            let stopped = outcome == .stopFirst || (outcome == .stop && origin == older)
+            if stopped {
                 #expect(gate.hasUnresolvedWrite && !gate.isActive)
                 #expect(broker.unresolved.count == 1)
                 try await conn.pauseTask()
             }
-            guard case .statusUpdate(let status) = await events.next() else {
-                Issue.record("Missing Brain settlement")
-                return
+            let reply = try #require(await events.next())
+            if stopped {
+                #expect(reply == .statusUpdate("uncertain"))
+                session.emergencyStop()
+            } else if outcome == .disconnect {
+                try #require(reply == .statusUpdate("detached"))
+                let lost = try #require(await events.next())
+                try #require(lost == .disconnected)
+                await session.handleServerEvent(lost)
+            } else if outcome == .missingAck {
+                try #require(reply == .statusUpdate("withheld"))
+                session.expireWindowRestore(grant)
+            } else {
+                guard case .taskUpdated(let status, _) = reply.lifecycleEvent else {
+                    Issue.record("Missing terminal update")
+                    return
+                }
+                let expected: [Outcome: String] = [.firstRejected: "unverified", .timeout: "timeout",
+                    .uncertain: "failed", .genericCompletion: "completed"]
+                let rejected = origin == older && [.wrongProof, .missingWindow].contains(outcome)
+                try #require(status == (expected[outcome] ?? (rejected ? "unverified" : "verified")))
+                await session.handleServerEvent(reply)
             }
-            if outcome == .firstRejected || outcome == .genericCompletion {
-                try #require(status == (outcome == .firstRejected ? "unverified" : "verified"))
-                let reported = outcome == .genericCompletion ? "completed" : status
-                await session.handleServerEvent(.taskUpdated(status: reported, summary: "Check the window"))
+            if origin == newer && ![.complete, .stop, .wrongProof, .missingWindow].contains(outcome) {
+                // Neither a late success nor a second click may resurrect A.
                 #expect(!session.canRequestUndo && !session.taskView.canUndo)
+                await session.handleServerEvent(.windowRestoreVerified(command: action.id, summary: "Late"))
                 session.requestUndo()
-                #expect(session.grant == nil)
+                #expect(session.grant == nil && !session.canRequestUndo)
                 #expect(writes == [newer] && !history.hasRecordedPlacement)
                 await conn.stopAndDisconnect()
                 return
             }
-            if origin == older && outcome != .complete {
-                #expect(status == (outcome == .stop ? "uncertain" : "unverified"))
-                break
+            if origin == newer && outcome == .complete {
+                let duplicate = try #require(await events.next())
+                try #require(duplicate == reply)
+                await session.handleServerEvent(duplicate)
+                #expect(session.grant == nil && writes == [newer])
             }
-            try #require(status == "verified")
-            await session.handleServerEvent(.taskUpdated(status: status, summary: "Restored"))
             #expect(session.canRequestUndo == (origin == newer))
         }
         #expect(writes == [newer, older])
