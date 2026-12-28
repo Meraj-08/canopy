@@ -203,6 +203,11 @@ class DesktopDispatch:
                     or not mail.proof_matches(op, evidence, keep)):
                 return {"ok": False, "status": "unverified", "reason": "Missing Mail review or readback",
                         "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
+        # A restore cannot use the legacy fallback that infers observation
+        # from success flags. WindowPlacement supplies explicit AX proof.
+        if undo and (certainty != DispatchCertainty.OBSERVED_EFFECT or data.get("retryable", False) is not False):
+            return {"ok": False, "status": "unverified", "reason": "Missing window restore confirmation",
+                    "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
         # Only the exact Preview selection can return these fixed observations.
         already_checked = evidence == THUMBNAILS_ALREADY_CHECKED
         if already_checked or evidence == THUMBNAILS_CHECKED:
@@ -211,11 +216,6 @@ class DesktopDispatch:
                     or not permit.get("window_id") or certainty != expected):
                 return {"ok": False, "status": "unverified", "reason": "Unbound Preview menu readback",
                         "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
-        # A restore cannot use the legacy fallback that infers observation
-        # from success flags. WindowPlacement supplies explicit AX proof.
-        if undo and (certainty != DispatchCertainty.OBSERVED_EFFECT or data.get("retryable", False) is not False):
-            return {"ok": False, "status": "unverified", "reason": "Missing window restore confirmation",
-                    "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
         if certainty == DispatchCertainty.DISPATCHED:
             changed = data.get("change_observed")
             if (not general or data.get("ok") is not True or data.get("verified") is not False
