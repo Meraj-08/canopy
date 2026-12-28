@@ -64,6 +64,8 @@ RULES = (
     ("brain/tests/fixtures/paragraph-executor.json", ("python", "macos")),
     ("brain/tests/fixtures/target-lookalikes.json", ("python", "macos")),
     ("brain/pyproject.toml", ("python", "macos", *MACOS_STAGES)),
+    # WindowUndoRequestTests launches this script outside the filtered bridge suites.
+    ("brain/tests/window_undo_peer.py", ("python", "macos")),
     *((path, ("python", BRIDGE)) for path in BRIDGE_TEST_SUPPORT),
     # Python unittests are PR-only exemptions. On main BRIDGE widens back to a
     # complete, unfiltered macOS run so skipped work remains due until it passes.

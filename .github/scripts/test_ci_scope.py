@@ -50,6 +50,10 @@ class PullRequestRuleTests(unittest.TestCase):
                      "clients/core/Cargo.toml"):
             self.assertEqual(pr(path), {"rust", "windows"}, path)
 
+    def test_window_undo_peer_runs_unfiltered_swift_tests(self):
+        peer = selected("brain/tests/window_undo_peer.py")
+        self.assertEqual((peer["python"], peer["macos"], peer["macos_filter"]), ("true", "true", ""))
+
     def test_isolated_python_tests_skip_macos_but_bridge_support_does_not(self):
         path = "brain/tests/test_cross_feature_heldout.py"
         isolated = selected(path)
