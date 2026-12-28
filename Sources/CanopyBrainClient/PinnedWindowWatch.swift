@@ -1,6 +1,7 @@
 import ApplicationServices
 import CoreFoundation
 import Foundation
+import os
 
 /// AX notices for the one window pinned to an active task.
 /// A notice can only mark that window's references stale. It never refreshes
@@ -30,8 +31,18 @@ final class PinnedWindowWatch: @unchecked Sendable {
     private let lock = NSLock()
     private let pinnedWindow: AXUIElement?
     private var tearDown: (() -> Void)?
-    private var stale = false
-    private var deferred = false
+    private var staleSince: Double?
+    /// A stream may outlive the AX observer. Keep only the host time at which
+    /// an unread notice was discarded, independently of the observer lifetime.
+    let discardedNoticeAt = OSAllocatedUnfairLock(initialState: -Double.infinity)
+
+    /// Called under lock. Normal takeStaleTimestamp delivery has its own fence.
+    private func discardPendingNotice() {
+        guard staleSince != nil else { return }
+        discardedNoticeAt.withLock { $0 = LocalWindowObservation.now }
+        staleSince = nil
+    }
+
     private var settling = false
     private var stopped = false
     private var generation = 0
@@ -78,8 +89,7 @@ final class PinnedWindowWatch: @unchecked Sendable {
             lock.lock()
             defer { lock.unlock() }
             guard !stopped else { return -1 }
-            stale = false
-            deferred = false
+            discardPendingNotice()
             generation += 1
             settling = true
             quietUntil = ContinuousClock.now + .milliseconds(100)
@@ -103,31 +113,38 @@ final class PinnedWindowWatch: @unchecked Sendable {
         if notice == .document, let pinnedWindow, let sourceWindow, sourceWindow != pinnedWindow { return }
         // Our own write must not refresh the task in a loop. Keep one mark for afterwards.
         if ownAction() {
-            deferred = true
+            staleSince = staleSince ?? LocalWindowObservation.now
             return
         }
         if notice != .document && (settling || quietUntil.map({ ContinuousClock.now < $0 }) == true) { return }
-        stale = true
+        staleSince = staleSince ?? LocalWindowObservation.now
     }
 
     /// One coalesced mark. Nothing is cleared while this task's own write is still in flight.
     func takeStale(ownAction: Bool) -> Bool {
+        takeStaleTimestamp(ownAction: ownAction) != nil
+    }
+
+    func takeStaleTimestamp(ownAction: Bool) -> Double? {
         lock.lock()
         defer { lock.unlock() }
-        if stopped || settling || ownAction { return false }
-        let due = stale || deferred
-        if due {
-            stale = false
-            deferred = false
-        }
-        return due
+        if stopped || settling || ownAction { return nil }
+        defer { staleSince = nil }
+        return staleSince
+    }
+
+    /// Local evidence must pause even when own-action handling defers delivery.
+    var hasUndeliveredNotice: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !stopped && staleSince != nil
     }
 
     func hasPendingStale(ownAction: Bool) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         if stopped || settling || ownAction { return false }
-        return stale || deferred
+        return staleSince != nil
     }
 
     func stop() {
@@ -135,8 +152,7 @@ final class PinnedWindowWatch: @unchecked Sendable {
             lock.lock()
             defer { lock.unlock() }
             stopped = true
-            stale = false
-            deferred = false
+            discardPendingNotice()
             settling = false
             generation += 1
             let cancel = tearDown

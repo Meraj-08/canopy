@@ -323,7 +323,9 @@ public final class DesktopActionExecutor {
     package var interruptedEdit: InterruptedEdit?
     private var invalidated = false
     /// Notices for the window pinned to the active task. A notice only marks references stale.
-    private var pinnedWatch: PinnedWindowWatch?
+    private var pinnedWatch: PinnedWindowWatch? {
+        didSet { visualStream?.localPinnedWatch = pinnedWatch }
+    }
     private var visualHold = false
     private var sampleOffset = 0
     private var webFrames = WebFrameReferences()
@@ -390,6 +392,7 @@ public final class DesktopActionExecutor {
                                               hasSecureControl: hasSecureControl)
         visualFrame = (VisualFrameBinding(frame, layoutRevision: stream.currentLayoutRevision), generation)
         visualStream = stream
+        stream.localPinnedWatch = pinnedWatch
         gestureAppearance = GestureAppearance(frame, revision: stream.currentLayoutRevision)
     }
 
@@ -876,7 +879,8 @@ public final class DesktopActionExecutor {
             releasePinnedWatch()
             return false
         }
-        guard pinnedWatch?.takeStale(ownAction: authority?.hasUnresolvedWrite == true) == true else { return false }
+        guard let stamp = pinnedWatch?.takeStaleTimestamp(ownAction: authority?.hasUnresolvedWrite == true) else { return false }
+        visualStream?.noteLocalWindowChange(at: stamp)
         invalidated = true
         clearReview()
         clearNewDocumentBinding()

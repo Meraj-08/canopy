@@ -456,6 +456,7 @@ final class WindowFrameCache: Sendable {
 
 struct WindowSample: Sendable {
     let image: CGImage
+    let hostTimestamp: Double
     let timestamp: Double
     let sample: [UInt8]
 }
@@ -496,10 +497,13 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, Send
             return
         }
         let age = CMClockGetTime(CMClockGetHostTimeClock()).seconds - buffer.presentationTimeStamp.seconds
-        receive(status: status, pixels: buffer.imageBuffer, age: age, now: Date().timeIntervalSince1970)
+        receive(status: status, pixels: buffer.imageBuffer, age: age, now: Date().timeIntervalSince1970,
+                hostTimestamp: buffer.presentationTimeStamp.seconds)
     }
 
-    func receive(status: SCFrameStatus, pixels: CVPixelBuffer?, age: Double, now: Double) {
+    func receive(status: SCFrameStatus, pixels: CVPixelBuffer?, age: Double, now: Double,
+                 hostTimestamp: Double? = nil) {
+        let sourceTime = hostTimestamp ?? (CMClockGetTime(CMClockGetHostTimeClock()).seconds - age)
         guard !cache.stopped, status != .idle, status != .started else { return }
         guard status == .complete, let pixels, age.isFinite, age >= 0 else {
             interrupt()
@@ -511,7 +515,7 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, Send
         let sample = ScreenFramePipeline.lumaSample16x16(image)
         let timestamp = now - age
         guard cache.admit(timestamp: timestamp, sample: sample, now: now) else { return }
-        channel.continuation.yield(WindowSample(image: image, timestamp: timestamp, sample: sample))
+        channel.continuation.yield(WindowSample(image: image, hostTimestamp: sourceTime, timestamp: timestamp, sample: sample))
     }
 }
 
@@ -545,6 +549,75 @@ package final class WindowFrameStream {
     private(set) var consentRevision: UInt64 = 0
     private var sequence: UInt32 = 0
     private var closed = false
+    private let localObservation = LocalWindowObservation()
+    private var discardedNoticeAt: OSAllocatedUnfairLock<Double>?
+    weak var localPinnedWatch: PinnedWindowWatch? {
+        willSet {
+            if localPinnedWatch !== newValue, localPinnedWatch?.hasUndeliveredNotice == true {
+                localObservation.missedEvents(at: LocalWindowObservation.now)
+            }
+            applyDiscardedNotice()
+        }
+        didSet { discardedNoticeAt = localPinnedWatch?.discardedNoticeAt }
+    }
+
+    private func applyDiscardedNotice() {
+        if let stamp = discardedNoticeAt?.withLock({ $0 }) {
+            localObservation.discardEvidence(through: stamp)
+        }
+    }
+
+    private func observePublication(_ frame: CapturedObservationFrame, time: Double) {
+        applyDiscardedNotice()
+        guard !closed, !Task.isCancelled, authorized(), windows.permitted(),
+              frame.scope == pinned, frame.captureGeneration == generation else {
+            localObservation.reset(.consentRevoked)
+            return
+        }
+        localObservation.publish(frame, time: time, revision: layoutRevision)
+    }
+
+    func noteLocalWindowChange(at timestamp: Double) {
+        localObservation.missedEvents(at: timestamp)
+    }
+
+    package func beginLocalAXRead() -> UUID {
+        applyDiscardedNotice()
+        guard !closed, !Task.isCancelled, authorized(), windows.permitted() else {
+            localObservation.reset(.consentRevoked)
+            return UUID()
+        }
+        return localObservation.beginRead(consent: consentRevision)
+    }
+
+    /// Called synchronously after the existing target, consent and cache checks.
+    package func finishLocalAXRead(_ observation: DesktopObservation, read: UUID, frame: CapturedObservationFrame) {
+        applyDiscardedNotice()
+        guard !closed, authorized(), windows.permitted(), frame.scope == pinned,
+              frame.captureGeneration == generation else {
+            localObservation.reset(.consentRevoked)
+            return
+        }
+        // A retired scan must never reset a newer publication or its pending read.
+        guard output?.cache.supersedes(frame) != true else {
+            localObservation.discardRead(read)
+            return
+        }
+        localObservation.finishRead(observation, read: read, frame: frame, revision: layoutRevision,
+                                    consent: consentRevision)
+    }
+
+    var hasFreshLocalPair: Bool {
+        guard consentIsCurrent else {
+            localObservation.reset(.consentRevoked)
+            return false
+        }
+        guard let frame = latest(), output?.cache.supersedes(frame) == false else { return false }
+        guard localPinnedWatch?.hasUndeliveredNotice != true else { return false }
+        applyDiscardedNotice()
+        return localObservation.isFresh(sequence: frame.seq)
+    }
+
     private var pinned: WindowCaptureScope?
     private var windowID: UInt32?
     private var recoveryBudget = LayoutRecoveryBudget()
@@ -596,6 +669,7 @@ package final class WindowFrameStream {
     var syntheticStill: (@MainActor () -> CGImage?)?
 
     private func publishSyntheticStill(_ image: CGImage?, scope: WindowCaptureScope) async -> FreshObservationOutcome {
+        let hostTimestamp = LocalWindowObservation.now
         let request = generation, timestamp = Date().timeIntervalSince1970
         guard let image, let jpeg = await encoder.encode(image, config: config), let cache = output?.cache else {
             return makeOutcome(.unavailable, scope: scope, summary: "No synthetic still")
@@ -604,7 +678,10 @@ package final class WindowFrameStream {
             seq: nextSequence(), jpeg: jpeg, captureGeneration: request, scope: scope,
             sample: ScreenFramePipeline.lumaSample16x16(image), timestamp: timestamp,
             imageSizePx: ScreenFramePipeline.jpegPixelSize(image, maxDimension: config.maxDimensionPx))
-        if cache.publishStill(still) { emitWakeup(.freshSnapshot(still, layoutChanged: false)) }
+        if cache.publishStill(still) {
+            observePublication(still, time: hostTimestamp)
+            emitWakeup(.freshSnapshot(still, layoutChanged: false))
+        }
         guard isCurrent(still) else { return makeOutcome(.unavailable, scope: scope, summary: "Superseded") }
         return makeOutcome(.fresh, frame: still, summary: "Synthetic still")
     }
@@ -639,6 +716,7 @@ package final class WindowFrameStream {
     }
 
     private func emitWakeup(_ event: ObservationWakeup) {
+        if case .invalidated = event { localObservation.reset(.consentRevoked) }
         guard !wakeupContinuations.isEmpty else { return }
         externalWakeupCount += 1
         for continuation in wakeupContinuations.values {
@@ -667,6 +745,7 @@ package final class WindowFrameStream {
     }
 
     private func disconnect() {
+        localObservation.reset(closed ? .stopRequested : .captureHeld(reason: .captureHeld))
         // A stopped cache must remain invalid even after its delegate is gone.
         generation &+= 1
         restart?.cancel()
@@ -911,6 +990,7 @@ package final class WindowFrameStream {
     func deliver(from sink: WindowStreamOutput, scope: WindowCaptureScope) {
         let cache = sink.cache
         output = sink
+        localObservation.attach(generation: cache.generation, revision: layoutRevision)
         let expectedLayoutRevision = layoutRevision
         consumer = Task { [weak self] in
             for await sample in sink.channel.stream {
@@ -944,6 +1024,7 @@ package final class WindowFrameStream {
                     imageSizePx: ScreenFramePipeline.jpegPixelSize(sample.image, maxDimension: self.config.maxDimensionPx)
                 )
                 if cache.publish(frame) {
+                    self.observePublication(frame, time: sample.hostTimestamp)
                     self.emitWakeup(.freshSnapshot(frame, layoutChanged: self.layoutRevision != expectedLayoutRevision))
                 }
             }
@@ -1235,6 +1316,7 @@ package final class WindowFrameStream {
         }
 
         let request = generation
+        let hostTimestamp = LocalWindowObservation.now
         let timestamp = Date().timeIntervalSince1970
         let image: CGImage
         do {
@@ -1312,6 +1394,7 @@ package final class WindowFrameStream {
             )
         }
         if cache.publishStill(still) {
+            observePublication(still, time: hostTimestamp)
             emitWakeup(.freshSnapshot(still, layoutChanged: recoveredDuringCheck))
         }
         // A newer sample may already own the watermark while its JPEG is in

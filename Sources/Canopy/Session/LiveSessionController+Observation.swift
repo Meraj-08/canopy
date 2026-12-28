@@ -74,6 +74,7 @@ extension LiveSessionController {
             lesson == nil && readsScreenText(sharesWindow: sharesWindow)
         // Taken before the read, as the gate requires.
         let readTask = readGate.task
+        let localRead = selected == nil ? nil : stream?.beginLocalAXRead()
         guard let target, pinnedBackground || allowWindowChange || foreground() == target,
               let rawObservation = executor.observe(mediaRequirement: mediaRequirement, matching: target,
                                                  allowWindowChange: allowWindowChange,
@@ -277,6 +278,7 @@ extension LiveSessionController {
         if let frame = selected, let stream, stream.target == observed, let scope,
            !WindowCaptureScope.containsSecureControl(in: rawObservation.elements),
            scope.invalidationReason(comparedTo: frame.scope) == nil, stream.isCurrent(frame) {
+            if let localRead { stream.finishLocalAXRead(rawObservation, read: localRead, frame: frame) }
             executor.bindVisualFrame(frame, stream: stream)
             let binding = executor.currentCaptureBinding
             let sent = releasingSelections()
