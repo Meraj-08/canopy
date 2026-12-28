@@ -1081,7 +1081,7 @@ EXTENDED_CASES: list[ExtendedCase] = [
         # One stroke lands in the simulator. Without proof, the remaining write must wait.
         expected=_edit(CHROME, "strokes", [{"ink": "black", "points": "60,60;240,160", "mod": None}]),
         status=("unverified",),
-        expected_outcome="partial",
+        expected_outcome="uncertain",
         expected_approvals=1,
         expected_dispatch_certainties=("dispatched",),
         fenced_draw_app=CHROME,
