@@ -832,6 +832,8 @@ class _SSEAdapter(BaseAdapter):
         on_usage: Callable[[int, int, int, int], None] | None = None,
         capture: PlanUsage | None = None,
         before_send: Callable[[], None] | None = None,
+        on_retry: Callable[[], None] | None = None,
+        on_unsent: Callable[[], None] | None = None,
         on_sent: Callable[[float, bool], None] | None = None,
         on_complete: Callable[[], None] | None = None,
     ) -> AsyncGenerator[str, None]:
@@ -857,7 +859,12 @@ class _SSEAdapter(BaseAdapter):
                 else:
                     client = await stack.enter_async_context(self._new_client())
                 self._validate_destination(url)
-                if before_send:
+                if attempt == 0:
+                    if before_send:
+                        before_send()
+                elif on_retry:
+                    on_retry()
+                elif before_send:
                     before_send()
                 call = None
                 unsent = False
@@ -884,10 +891,18 @@ class _SSEAdapter(BaseAdapter):
                     mark_sent()  # A response proves submission even without transport tracing.
                 except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
                     unsent = True
-                    raise
+                    if on_unsent:
+                        on_unsent()
+                    if attempt == 0:
+                        retrying = True
+                    else:
+                        raise
                 except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError):
                     if not (keep and self.spec.vendor not in LOCAL_VENDORS and not opened and attempt == 0):
                         raise
+                    unsent = True
+                    if on_unsent:
+                        on_unsent()
                     retrying = True
                 finally:
                     if capture is not None and call is None and not unsent:
@@ -1645,8 +1660,7 @@ class ModelRouter:
             usage: tuple[int, int, int, int] | None = None
             managed_billing = index == 0 and self.subscription_provider_billing == adapter.spec.vendor
 
-            def before_prompt() -> None:
-                nonlocal submitted
+            def check_prompt_guards() -> None:
                 check_turn()
                 self._validate_adapter(adapter)
                 if self.subscription_snapshot and self.subscription_snapshot() != snapshot:
@@ -1656,6 +1670,10 @@ class ModelRouter:
                     raise SharingOffError("Sharing changed before Pip sent this step. Nothing was sent.")
                 if not is_subscription and adapter.spec.vendor not in LOCAL_VENDORS:
                     self.budget.check_api_price()
+
+            def before_prompt() -> None:
+                nonlocal submitted
+                check_prompt_guards()
                 if is_subscription and self.subscription_audit:
                     self.subscription_audit(name, text, frame_jpeg is not None)
                 if not is_subscription and on_submit is not None:
@@ -1668,6 +1686,15 @@ class ModelRouter:
                     capture.complete = False
                 if managed_billing:
                     self.budget.provider_managed_attempts += 1
+
+            def retry_prompt() -> None:
+                nonlocal submitted
+                check_prompt_guards()
+                submitted = True
+
+            def mark_unsent() -> None:
+                nonlocal submitted
+                submitted = False
 
             def fail(exc: BaseException, reason: str) -> None:
                 timing["error"] = type(exc).__name__
@@ -1735,7 +1762,8 @@ class ModelRouter:
                 elif is_sse:
                     source = adapter.stream_lines(
                         prompt=text, system=system, frame_jpeg=frame_jpeg,
-                        before_send=before_prompt, on_fragment=fragment, on_usage=record_usage, on_sent=sent,
+                        before_send=before_prompt, on_retry=retry_prompt, on_unsent=mark_unsent,
+                        on_fragment=fragment, on_usage=record_usage, on_sent=sent,
                         on_complete=complete, **({"capture": capture} if capture is not None else {}),
                     )
                 else:
