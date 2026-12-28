@@ -364,3 +364,45 @@ class CorrectionTests(unittest.TestCase):
             result = self.advise(request, plan)
             self.assertEqual(result.decision, Decision.CLARIFY)
             self.assertIsNone(result.proposal)
+
+    def test_horizontal_numeric_spacing_keeps_both_endpoints_bound(self):
+        spaces = ("\t", " ", "\u00a0", "\u1680", *map(chr, range(0x2000, 0x200c)),
+                  "\u202f", "\u205f", "\u2060", "\u3000")
+        for space in spaces:
+            for sep in ("/", "-", "–", ":", ""):
+                kind = Kind.DATE if sep == ":" else Kind.QUANTITY
+                last = "4" if sep else "500"
+                token = f"3{space}{sep}{space}{last}" if sep else f"3{space}{last}"
+                with self.subTest(space=ascii(space), separator=sep):
+                    for excerpt in ("3", last, token):
+                        for goal, old, text, new in [(token, excerpt, "8", "8"),
+                                                     ("8", "8", token, excerpt)]:
+                            plan = graph(goal, [[kind, old]], [["text", goal, []]])
+                            change = Correction("task", 1, text, (Edit(kind, old, new),))
+                            advice = self.advise(change, plan)
+                            if excerpt == token:
+                                self.assertEqual(advice.proposal.goal, text)
+                            else:
+                                self.assertEqual(advice.decision, Decision.CLARIFY)
+                                self.assertIsNone(advice.proposal)
+
+    def test_separate_numbers_and_line_breaks_do_not_form_numeric_spans(self):
+        breaks = ("\r\n", "\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e",
+                  "\x85", "\u2028", "\u2029")
+        for gap in (*breaks, " and ", ", ", " cups and ", "\t/\n", "\r–\u2007"):
+            with self.subTest(gap=ascii(gap)):
+                goal = f"3{gap}500"
+                # Encode the line breaks as JSON escapes on the wire.
+                plan = TaskPlan.parse(goal, json.dumps([[["quantity", "3"]], [["text", goal, []]]]))
+                change = Correction("task", 1, f"8{gap}500", (Edit(Kind.QUANTITY, "3", "8"),))
+                revised = self.advise(change, plan).proposal
+                self.assertEqual(revised.goal, change.text)
+                self.assertEqual(revised.steps[0].objective, change.text)
+
+    def test_long_horizontal_runs_preserve_numeric_boundaries(self):
+        plan = graph("8", [["quantity", "8"]], [["text", "8", []]])
+        gap = "\u2007\t\u200b\u2060" * 5000
+        change = Correction("task", 1, f"3{gap}/4", (Edit(Kind.QUANTITY, "8", "3"),))
+        self.assertEqual(self.advise(change, plan).decision, Decision.CLARIFY)
+        separate = replace(change, text=f"3{gap}\n4")
+        self.assertEqual(self.advise(separate, plan).proposal.goal, "3")
