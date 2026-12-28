@@ -1536,6 +1536,7 @@ class _WriteWatch:
     document: str = ""
     stamp: str = ""
     return_target: str = ""
+    item_window: tuple[int, str | None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1808,6 +1809,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     verified_records: list[_StepProofRecord] = []
     proven_record_idx = 0
     watched_steps: dict[int, _StepWatch] = {}
+    new_item_editor: tuple[K, str] | None = None
     assignments, exhaustive = field_assignments(goal)
     edits_by_clause = {edit.clause: edit for edit in assignments}
     focus_bindings = {}
@@ -1898,7 +1900,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             field.role, field.label, field.frame, field.value_preview))
 
     def invalidate_prior_writes(bundle: str, command: Command, prior_cursor: int,
-                                preserved: set[str] | None = None, committed: str = "") -> None:
+                                preserved: set[str] | None = None, *, committed: str = "",
+                                item_window: tuple[int, str | None] | None = None, creating: bool = False,
+                                advanced: bool = False) -> None:
         """Retire possibly erased writes unless a distinct editor still proves them."""
         if command.kind not in disruptive_actions and command.kind not in (
                 K.TYPE, K.AX_SET, K.PRESS, K.UNDO, K.MENU, K.AX_PRESS, K.CLICK,
@@ -1916,11 +1920,16 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 continue
             if committed and watch.return_target == committed:
                 # The editor closed or changed. Never reuse its pre-Return save stamp.
-                watched_steps[idx] = _WriteWatch(bundle)
+                watched_steps[idx] = _WriteWatch(bundle, item_window=item_window)
                 if idx < len(task.verified_prefix):
                     task.verified_prefix[idx].pop("edit_stamp", None)
                     task.verified_prefix[idx].pop("edit_document", None)
                 task.resumable = False
+                continue
+            if watch.item_window and watch.bundle == bundle:
+                if creating and watch.item_window == item_window:
+                    continue
+            elif advanced:
                 continue
             if watch.snapshot and preserved and watch.snapshot in preserved:
                 continue
@@ -2869,7 +2878,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     notify_plan(turn.plan if turn.node is not None else None)
                 before_edit = (_retry_identity(session, edit_target)
                                if general and text_step and turn.plan and turn.node is not None else None)
-                returning = return_target() if cmd.kind == K.PRESS and cmd.args.get("keys") == "return" else ""
+                is_return = cmd.kind == K.PRESS and cmd.args.get("keys") == "return"
+                editor_before_input = return_target() if is_return or cmd.kind == K.TYPE else ""
                 result = await session.process_command(
                     cmd, provider_name=used, task=task, trace_context=active_turn_ctx,
                     live_turn=turn if turn.risk else None,
@@ -3274,23 +3284,48 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     # A saved-state flag alone says nothing about the text on disk.
                     exact_save = (saving and save_target and safe == "Saved document matched exact text"
                                   and save_stamp == edit_receipt.get("edit_stamp") and save_target == save_document())
-                    committed = ""
-                    if (verified and returning and app == session.active_app
-                            and has_independent_readback_evidence(safe, rec.evidence_source)
-                            and (safe == "AX newline insertion matched"
-                                 or (app == "com.apple.reminders" and safe == "AX reminder item matched")
-                                 or (app == "com.apple.finder" and safe == "AX renamed item matched"))):
-                        committed = returning
+                    # Preserve earlier committed items only through a fresh, consecutive
+                    # new-item sequence in their window. A newline is never an item commit.
+                    readback = (verified and app == session.active_app
+                                and has_independent_readback_evidence(safe, rec.evidence_source))
+                    item_window = None
+                    if (readback and binding.window_id and not window_changed and not scope_changed
+                            and safe != "AX newline insertion matched"
+                            and app in ("com.apple.reminders", "com.apple.finder")):
+                        item_window = (binding.window_id, session.scope_id)
+                    item_commit = is_return and (
+                        (app == "com.apple.reminders" and safe == "AX reminder item matched")
+                        or (app == "com.apple.finder" and safe in ("AX renamed item matched",
+                                                                  "The new folder has its name")))
+                    newline = is_return and safe == "AX newline insertion matched"
+                    committed = editor_before_input if readback and (item_commit or newline) else ""
+                    started_item = item_window and (
+                        (app == "com.apple.reminders" and cmd.kind in (K.AX_PRESS, K.CLICK)
+                         and label == "New Reminder" and safe == "AX new item editor focused")
+                        or (app == "com.apple.finder" and cmd.kind == K.MENU and cmd.args.get("target") == "File"
+                            and cmd.args.get("value") == "New Folder" and safe == "AX new folder editor focused"))
+                    same_item = bool(item_window and editor_before_input
+                                     and new_item_editor == (cmd.kind, editor_before_input))
+                    typed_item = (same_item and cmd.kind == K.TYPE and safe == "AX selection replacement matched"
+                                  and (typed_field := current_editor(edit_target)) and typed_field.focused)
+                    new_item_editor = None
+                    if (started_item or typed_item) and (next_editor := return_target()):
+                        new_item_editor = (K.TYPE if started_item else K.PRESS, next_editor)
+                    creating = bool(new_item_editor or (same_item and item_commit))
+                    if (same_item and item_commit and cursor == prior_cursor + 1
+                            and isinstance(watched_steps.get(prior_cursor), _WriteWatch)):
+                        watched_steps[prior_cursor] = _WriteWatch(app, item_window=item_window)
                     # AX_SET replaces a field. Typing over visible text also
                     # needs a preserved prefix, even when the next clause advances.
-                    if (verified and not exact_save and cmd.kind not in disruptive_actions
-                            and (committed or cursor != prior_cursor + 1 or cmd.kind == K.AX_SET
-                                 or (cmd.kind == K.TYPE and edit_target and edit_target.value_preview
-                                     and not rec.appended and not continued_typing))):
+                    if verified and not exact_save and cmd.kind not in disruptive_actions:
+                        advanced = (cursor == prior_cursor + 1 and cmd.kind != K.AX_SET
+                                    and not (cmd.kind == K.TYPE and edit_target and edit_target.value_preview
+                                             and not rec.appended and not continued_typing))
                         preserved = None
                         if untouched and cursor == prior_cursor + 1:
                             preserved = untouched & other_editors(edit_target)
-                        invalidate_prior_writes(app, cmd, prior_cursor, preserved, committed)
+                        invalidate_prior_writes(app, cmd, prior_cursor, preserved, committed=committed,
+                                                item_window=item_window, creating=creating, advanced=advanced)
                     if verified and turn.plan and turn.node is not None:
                         clause = (task.steps[prior_cursor]["request"] if cursor == prior_cursor + 1
                                   and task.steps[prior_cursor]["state"] == "verified" else None)

@@ -762,6 +762,91 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
                 self.assertFalse(task["steps"][-1]["done"], task)
                 self.assertEqual([c["kind"] for c in self.commands].count("type"), 1)
 
+    async def test_two_committed_items_in_one_window(self):
+        for app, commit in ((REMINDERS, "AX reminder item matched"),
+                            (REMINDERS, "AX newline insertion matched"),
+                            ("com.apple.finder", "AX renamed item matched"),
+                            ("com.apple.finder", "The new folder has its name")):
+            with self.subTest(app=app, commit=commit):
+                self.setUp()
+                self.s.active_app = app
+                reminders = app == REMINDERS
+                goal = ('Press "New Reminder", then type "Soap", then press "New Reminder", then type "Milk".'
+                        if reminders else 'Create a folder named "A" in Finder, then create a folder named "B" in Finder.')
+                controls = [button(1, "New Reminder")] if reminders else []
+                self.s.update_elements(controls, window_id=41)
+                plans, outcomes = [], []
+                for name in (("Soap", "Milk") if reminders else ("A", "B")):
+                    field = button(2, "Title" if reminders else "Name", "AXTextField", focused=True)
+                    create = "AX new item editor focused" if reminders else "AX new folder editor focused"
+                    plans.extend(["ax_press #1" if reminders else 'menu "File" "New Folder"',
+                                  f'type "{name}"', "press return"])
+                    outcomes.extend([(verified(create), [field], app, 41),
+                                     (verified("AX selection replacement matched"), [field], app, 41),
+                                     (verified(commit), controls, app, 41)])
+                task = await self.run_goal(plans + ['done "Finished"', "complete"], outcomes, goal)
+                if commit == "AX newline insertion matched":
+                    self.assertEqual(task["steps"][1]["state"], "skipped", task)
+                    self.assertNotEqual(task["status"], "completed", task)
+                else:
+                    self.assertEqual(task["status"], "completed", task)
+                    self.assertTrue(all(step["done"] for step in task["steps"]), task)
+                self.assertEqual(len(self.commands), 6)
+
+    async def test_committed_item_does_not_follow_new_window(self):
+        self.s.active_app = REMINDERS
+        controls = [button(1, "New Reminder")]
+        field = editor(2, "Title")
+        self.s.update_elements(controls, window_id=41)
+        task = await self.run_goal(
+            ["ax_press #1", 'type "Soap"', "press return", "ax_press #1", 'done "Finished"', "complete"],
+            [(verified("AX new item editor focused"), [field], REMINDERS, 41),
+             (verified("AX selection replacement matched"), [field], REMINDERS, 41),
+             (verified("AX reminder item matched"), controls, REMINDERS, 41),
+             (verified("AX new item editor focused"), [field], REMINDERS, 42)],
+            'Press "New Reminder", then type "Soap", then press "New Reminder".')
+        self.assertNotEqual(task["status"], "completed", task)
+        self.assertEqual(len(self.commands), 4)
+
+    async def test_committed_item_invalidated_outside_new_editor(self):
+        for command, evidence in (("press cmd+z", "AX undo matched"), ("press delete", "AX deletion matched"),
+                                  ('type "Milk"', "AX selection replacement matched")):
+            with self.subTest(command=command):
+                self.setUp()
+                self.s.active_app = REMINDERS
+                field = editor(2, "Title")
+                self.s.update_elements([button(1, "New Reminder")], window_id=41)
+                task = await self.run_goal(
+                    ["ax_press #1", 'type "Soap"', "press return", command, 'done "Finished"', "complete"],
+                    [(verified("AX new item editor focused"), [field], REMINDERS, 41),
+                     (verified("AX selection replacement matched"), [field], REMINDERS, 41),
+                     (verified("AX reminder item matched"), [field], REMINDERS, 41),
+                     (verified(evidence), [field], REMINDERS, 41)],
+                    'Press "New Reminder", then type "Soap".')
+                self.assertEqual(task["steps"][1]["state"], "skipped", task)
+                self.assertEqual(len(self.commands), 4)
+
+    async def test_return_commit_requires_immediate_same_editor(self):
+        for moved in (True, False):
+            with self.subTest(moved=moved):
+                self.setUp()
+                self.s.active_app = REMINDERS
+                field = editor(2, "Title")
+                self.s.update_elements([button(1, "New Reminder")], window_id=41)
+
+                after = replace(field, label="Other") if moved else field
+                task = await self.run_goal(
+                    ["ax_press #1", 'type "Soap"', *([] if moved else ["focus #2"]),
+                     "press return", 'done "Finished"', "complete"],
+                    [(verified("AX new item editor focused"), [field], REMINDERS, 41),
+                     (verified("AX selection replacement matched"), [after], REMINDERS, 41),
+                     *([] if moved else [(verified("AX focus matched"), [field], REMINDERS, 41)]),
+                     (verified("AX reminder item matched"), [], REMINDERS, 41)],
+                    'Press "New Reminder", then type "Soap".')
+                self.assertEqual(task["status"], "unverified", task)
+                self.assertEqual(task["steps"][-1]["state"], "skipped")
+                self.assertEqual(self.commands[-1]["args"].get("keys"), "return")
+
     async def test_return_commit_keeps_only_matching_verified_typing(self):
         reminder = "AX reminder item matched"
         for app, key, evidence, status in (
@@ -801,6 +886,10 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
         self.assertEqual(task["status"], "stale", task)
         self.assertEqual(task["steps"][0]["state"], "verified")
         self.assertEqual([c["args"].get("keys") for c in self.commands], [None, "return"])
+        prefix = self.s.tasks[task["task_id"]].verified_prefix
+        self.assertTrue(prefix)
+        self.assertNotIn("edit_stamp", prefix[0])
+        self.assertNotIn("edit_document", prefix[0])
 
     async def test_final_append_cannot_pass_with_replaced_document(self):
         before = replace(editor(1, ""), value_preview="Log: ")
