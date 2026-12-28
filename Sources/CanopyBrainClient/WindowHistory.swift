@@ -70,6 +70,7 @@ import ApplicationServices
     }
 
     struct Change {
+        let identity = UUID()
         let originID: String
         let sessionID: String
         let before: Snapshot
@@ -126,6 +127,15 @@ import ApplicationServices
                 return displays.allSatisfy { $0.id != 0 && CGDisplayIsActive($0.id) != 0 } ? displays : []
             }
         }
+    }
+
+    func undoEntry(for target: DesktopTarget) -> Change? {
+        guard !busy, restoredCommand == nil, let change = changes.last,
+              let window = target.window, change.after.pid == target.pid,
+              change.after.bundle == target.bundle, CFEqual(window, change.after.window),
+              change.after.launchedAt != nil, change.after.windowID != nil,
+              change.context != nil else { return nil }
+        return change
     }
 
     func begin() -> Bool {
@@ -220,6 +230,7 @@ import ApplicationServices
     func settleRestore(_ action: DesktopAction, sessionID: String, result: DesktopResult) -> DesktopResult {
         if result.dispatchCertainty == .notSent && restoredCommand == nil { return result }
         guard result.ok, result.verified, result.dispatchCertainty == .observedEffect,
+              result.evidence == "AX original window position and size restored",
               restoredCommand == action.id, let change = changes.last,
               change.originID == action.args.value, change.sessionID == sessionID else {
             invalidate()

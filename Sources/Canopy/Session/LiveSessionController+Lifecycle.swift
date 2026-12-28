@@ -12,9 +12,11 @@ import SwiftUI
 extension LiveSessionController {
     func requestUndo() {
         guard canRequestUndo, let target = boundTarget, canStart(activeMode, target: target), targetIsCurrent,
-              let conn = connection, let turn = authority?.activeRevision,
+              let conn = connection, let gate = authority, let turn = gate.activeRevision,
+              let executor, let broker = localWriter,
               reserve("undo", mode: activeMode) else { return }
-        guard beginTurn(goal: "Undo window placement", target: target, mode: activeMode) else {
+        guard let grant, executor.bindUndo(grant, broker: broker, target: target, authority: gate),
+              beginTurn(goal: "Undo window placement", target: target, mode: activeMode) else {
             release(stopped: true)
             return
         }
@@ -23,7 +25,14 @@ extension LiveSessionController {
         statusLine = "Undo requested"
         companion.transition(to: .thinking, text: statusLine)
         Task { @MainActor in
-            guard connection === conn, authority?.activeRevision == turn else { return }
+            let session = await conn.sessionID
+            guard connection === conn, self.grant == grant else { return }
+            guard let session, !Task.isCancelled, authority === gate, gate.activeRevision == turn,
+                  self.executor === executor, boundTarget == target, targetIsCurrent,
+                  executor.readyUndo(grant, broker: broker, session: session, target: target) else {
+                emergencyStop(reason: "The window changed before Undo.")
+                return
+            }
             do { try await conn.sendUndoRequest() }
             catch {
                 if connection === conn { emergencyStop(reason: "Could not request undo") }

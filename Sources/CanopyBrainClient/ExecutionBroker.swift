@@ -51,6 +51,19 @@ public final class ExecutionBroker {
     private let epoch = UUID()
     private var receipts: [UUID: Receipt]
     private var active: Grant?
+    // A button click covers only the top native entry on the same live authority.
+    // A typed or spoken request has no reservation and requires native review.
+    struct UndoRequest {
+        let entry: UUID
+        let origin, session, bundle: String
+        let authority: LiveExecutionAuthority
+        let revision: UInt64
+        let deadline: ContinuousClock.Instant
+    }
+    private var undoRequest: UndoRequest?
+    private var undoReady = false
+    private var undoCommand: String?
+
     private var unresolvedReviewNonce: UUID?
     private var draining = false
     private var lastCommand: Data?
@@ -224,6 +237,9 @@ public final class ExecutionBroker {
         do { try persist() }
         catch { receipts[grant.id] = nil; throw error }
         active = grant
+        undoRequest = nil
+        undoReady = false
+        undoCommand = nil
         lastCommand = nil
         attempts = [:]
         retryAttempts = [:]
@@ -240,6 +256,34 @@ public final class ExecutionBroker {
         return .accepted(grant)
     }
 
+    func bindUndo(_ grant: Grant, request: UndoRequest) -> Bool {
+        guard active == grant, !draining, undoRequest == nil, undoCommand == nil,
+              receipts[grant.id]?.commands.isEmpty == true else { return false }
+        undoRequest = request
+        return true
+    }
+
+    func readyUndo(_ grant: Grant, session: String, entry: UUID) -> Bool {
+        guard active == grant, !draining, !undoReady, undoCommand == nil, let request = undoRequest,
+              request.session == session, request.entry == entry,
+              request.authority.activeRevision == request.revision,
+              ContinuousClock.now < request.deadline else { return false }
+        undoReady = true
+        return true
+    }
+
+    enum UndoConsent { case button, review }
+    func undoConsent(_ grant: Grant, command: String, entry: UUID,
+                     authority: LiveExecutionAuthority) -> UndoConsent? {
+        guard healthy, active == grant, !draining, receipts[grant.id]?.state == .dispatching,
+              undoCommand == command, !Task.isCancelled else { return nil }
+        guard let request = undoRequest else { return .review }
+        guard undoReady, request.authority === authority, request.entry == entry,
+              request.revision == authority.activeRevision, ContinuousClock.now < request.deadline
+        else { return nil }
+        return .button
+    }
+
     public static func local(_ body: String) throws -> Grant {
         guard let shared else { throw Failure.unavailable }
         return try shared.local(body)
@@ -254,6 +298,10 @@ public final class ExecutionBroker {
 
     /// Commit the spent command and in-flight state together before calling the adapter.
     public func consume(_ grant: Grant, command: String, body: Data) throws {
+        if active == grant, undoRequest != nil {
+            undoCommand = command
+            throw Failure.revoked
+        }
         try consume(grant, command: command, body: body, isActivation: false, alreadyActive: false)
     }
 
@@ -264,6 +312,19 @@ public final class ExecutionBroker {
                               selection: [String]? = nil,
                               asking: Bool = false, general: Bool = true,
                               stillVisible: (Int) -> Bool = { _ in false }) throws -> Bool {
+        let undo = action.kind == "move_window" && action.args.position == "undo"
+        if undo || undoRequest != nil {
+            guard active == grant, undoCommand == nil else { throw Failure.revoked }
+            // Spend even a mismatched reply. A replacement command needs fresh intent.
+            undoCommand = action.id
+            guard undo, let origin = action.args.value, !origin.isEmpty else { throw Failure.revoked }
+            if let request = undoRequest {
+                guard undoReady, request.session == sessionID, request.origin == origin,
+                      request.bundle == action.permit?.targetApp,
+                      request.authority.activeRevision == request.revision,
+                      ContinuousClock.now < request.deadline else { throw Failure.revoked }
+            }
+        }
         let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
         // Older sessions keep their one rule: the same body never runs twice.
         let input = Self.steps.contains(action.kind) ? Input(action, bundle: sourceBundle, target: target, selection: selection) : nil
@@ -503,6 +564,7 @@ public final class ExecutionBroker {
 
     public func finish(_ grant: Grant, stopped: Bool = false, uncertain: Bool = false) {
         guard active == grant else { return }
+        undoRequest = nil
         if receipts[grant.id]?.state == .dispatching && healthy {
             draining = true
             return
