@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
 from canopy_brain.commands import parse_command
-from canopy_brain.protocol import Envelope, make_owner_proof
+from canopy_brain.protocol import AXElement, Envelope, make_owner_proof
 from canopy_brain.storage.journal import ActionJournal, JournalStatus
 
 from test_voice_route import request
@@ -32,7 +32,7 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
         await self.listen_for_motion(dictation=dictation)
         await self.begin_task(kind)
 
-    async def begin_task(self, kind, commands=("first", "next"), *, operation="draw", followup=None):
+    async def begin_task(self, kind, commands=("first", "next"), *, operation="draw", followup=None, elements=()):
         # Replace planning only. A second dispatch exposes accidental continuation.
         async def plan(**kwargs):
             args = {"canvas_op": operation} if kind == "canvas" else {}
@@ -44,7 +44,7 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
 
         self.session.router.stream_plan = plan
         self.submit("ax.elements", active_app=self.options["target_app"], window_id=41,
-                    scope_id="11111111-1111-1111-1111-111111111111", scan_status="complete", elements=[])
+                    scope_id="11111111-1111-1111-1111-111111111111", scan_status="complete", elements=list(elements))
         self.submit("input.text.append", text="Prepare a draft then check Friday")
         await self.read("task.started")
         self.progress_id = (await self.read("task.progress")).data["id"]
@@ -167,13 +167,11 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
                     self.assertEqual((await self.read("live.state")).data["state"], "stopped")
                     self.assertTrue(self.socket.sent.empty())
 
-    async def test_wait_resume_on_fresh_connection_inspects_before_replanning(self):
-        await self.check_resumable_wait("Canopy, wait")
-        token = self.progress_id
+    async def resume_and_inspect(self, token, planner, *, elements=()):
         await self.reconnect()
-        planner = self.session.router.stream_plan = AsyncMock(return_value=("local:fixture", ['say "Check"'], 1))
+        self.session.router.stream_plan = planner
         target = dict(active_app=self.options["target_app"], window_id=41, scope_id=str(uuid4()),
-                      scan_status="complete", elements=[])
+                      scan_status="complete", elements=list(elements))
         self.submit("ax.elements", **target)
         self.submit("task.resume", resume_id=token, text="resume")
         await self.read("task.started")
@@ -185,6 +183,13 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
         self.submit("action.result", cmd_id=inspect["cmd_id"], ok=True, verified=True,
                     dispatch_certainty="observed_effect", evidence="Inspected")
         await self.read("task.progress")
+        return inspect, target
+
+    async def test_wait_resume_on_fresh_connection_inspects_before_replanning(self):
+        await self.check_resumable_wait("Canopy, wait")
+        token = self.progress_id
+        planner = AsyncMock(return_value=("local:fixture", ['say "Check"'], 1))
+        await self.resume_and_inspect(token, planner)
         self.assertEqual((await self.read("task.updated")).data["task"]["status"], "handoff")
         planner.assert_awaited_once()
         await self.read("budget.update")
@@ -192,6 +197,46 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
         await self.read("task.started")
         self.assertEqual((await self.read("task.updated")).data["task"]["status"], "blocked")
         planner.assert_awaited_once()
+
+    async def test_reason_pause_resume_reviews_one_new_edit_without_drawing_replay(self):
+        field = AXElement(1, "AXTextArea", "Draft", (0, 0, 800, 500), focused=True).safe_summary()
+        await self.check_resumable_wait("Canopy, wait, I need to check", elements=[field])
+        token = self.progress_id
+        planner = AsyncMock(side_effect=[
+            ("local:fixture", ['type "Friday"'], 1), ("local:fixture", ['say "Check"'], 1),
+        ])
+        inspect, target = await self.resume_and_inspect(token, planner, elements=[field])
+        edit = (await self.read("action.execute")).data
+        self.assertEqual((edit["kind"], edit["args"]["text"], edit["args"]["review"]),
+                         ("type", "Friday", "required"))
+        self.assertNotIn(edit["cmd_id"], ("first", inspect["cmd_id"]))
+        self.submit("ax.elements", cmd_id=edit["cmd_id"], **target)
+        self.submit("action.result", cmd_id=edit["cmd_id"], approved=True, ok=True, verified=True,
+                    dispatch_certainty="observed_effect", evidence="AX selection replacement matched")
+        update = (await self.read("task.updated")).data
+        receipt, = update["results"]
+        self.assertEqual((receipt["cmd_id"], receipt["approved"], receipt["status"]),
+                         (edit["cmd_id"], True, "verified"))
+        self.assertEqual(update["task"]["status"], "handoff")
+        await self.read("budget.update")
+        self.assertNotIn(token, self.server.paused)
+        self.assertTrue(self.socket.sent.empty())
+
+    async def test_stop_after_reason_pause_blocks_resume_on_new_connection(self):
+        await self.check_resumable_wait("Canopy, wait, wrong window")
+        token = self.progress_id
+        self.stt.canned_text = "Stop"
+        self.feed(3)
+        self.assertEqual((await self.read("live.state")).data["reason"], "voice_stop")
+        self.assertNotIn(token, self.server.paused)
+        await self.reconnect()
+        planner = self.session.router.stream_plan = AsyncMock()
+        self.submit("ax.elements", active_app=self.options["target_app"], window_id=41,
+                    scope_id=str(uuid4()), scan_status="complete", elements=[])
+        self.submit("task.resume", resume_id=token, text="resume")
+        await self.read("task.started")
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "blocked")
+        planner.assert_not_awaited()
 
     async def test_oversized_pause_reason_parks_without_forwarding(self):
         await self.check_pause_request_before_receipt("Canopy, wait, " + "wrong window " * 16)
@@ -600,7 +645,7 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
         self.assertEqual((await self.read("live.state")).data["state"], "stopped")
         self.assertTrue(self.socket.sent.empty())
 
-    async def hold_process_command(self, text="scroll 0 0 0 -3"):
+    async def hold_process_command(self, text="scroll 0 0 0 -3", *, elements=()):
         """Block the real second command after a verified drawing receipt."""
         await self.listen_for_motion()
         self.journal = self.session.journal = Mock(spec=ActionJournal)
@@ -618,7 +663,7 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
             self.outcome = await self.session.process_command(command)
             self.finished.set()
 
-        await self.begin_task("canvas", ("first",), followup=followup)
+        await self.begin_task("canvas", ("first",), followup=followup, elements=elements)
         self.feed(1, SPEECH)
         await self.read("live.stroke")
         self.assertEqual(await self.finish_first(), [])
@@ -635,8 +680,8 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
         self.assertIsNone(self.session.pending_effect)
         self.assertIsNone(self.session.desktop.pending)
 
-    async def check_resumable_wait(self, text):
-        await self.hold_process_command()
+    async def check_resumable_wait(self, text, *, elements=()):
+        await self.hold_process_command(elements=elements)
         self.stt.canned_text = text
         self.feed(2, SILENCE)
         await self.read("task.pausing")
