@@ -77,6 +77,27 @@ class ReplanningTests(unittest.TestCase):
         for missing in (K.TYPE, K.FOCUS):
             self.refuse(Decision.UNSUPPORTED, available=self.args["available"] - {missing})
 
+    def test_rejected_ax_reference_must_match_current_target(self):
+        self.args, _ = fixture(rejected="ax_set #43")
+        self.refuse(Decision.CLARIFY, candidates=(route('type "7"'),))
+
+    def test_later_app_activation_invalidates_edit(self):
+        steps = [*self.plan.steps, replace(self.plan.steps[0], objective="Preview")]
+        plan = replace(self.plan, goal=self.plan.goal + " and Preview", steps=tuple(steps))
+        row = dict(action="open", activated="Preview", evidence="Foreground app verified")
+        plan = plan.observe(6, [{}, {}, {}, row], cmd_id="later")
+        self.refuse(Decision.CLARIFY, plan=replace(plan, obstacle=Obstacle.REJECTED), receipt_count=4)
+
+    def test_correction_may_not_change_another_step(self):
+        plan = replace(self.plan, constraints=(*self.plan.constraints, (ConstraintKind.PREFERENCE, "Finder")))
+        correction = Correction("t", 1, "Use 8 and Preview", (
+            Edit(ConstraintKind.QUANTITY, "7", "8"),
+            Edit(ConstraintKind.PREFERENCE, "Finder", "Preview"),
+        ))
+        self.assertIsNotNone(reconcile("t", plan, correction, outstanding=(), receipt_count=3).proposal)
+        self.refuse(Decision.CLARIFY, plan=plan, correction=correction,
+                    candidates=(route('ax_set #42 "8"'),))
+
     def test_only_confirmed_rejection_is_eligible(self):
         for certainty in DispatchCertainty:
             if certainty != DispatchCertainty.NOT_SENT:

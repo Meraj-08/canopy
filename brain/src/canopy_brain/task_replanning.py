@@ -4,13 +4,13 @@ The owner supplies a trusted parsed plan, its rejected projection and a fresh
 snapshot of the same blank field. Only candidate commands are predictions.
 Never infer a dispatch outcome, a blank value or target identity from a preview.
 """
+from __future__ import annotations
+
 from dataclasses import dataclass, field
-import re
 
 from . import capability_registry as registry
 from .commands import Command, CommandKind as K
 from .dispatch import DispatchCertainty
-from .goal_check import APP_NAMES, _QUOTED, _clauses
 from .protocol import AXElement
 from .task_correction import (
     Correction, Decision, Intent, Outstanding, _owner, _unique_span, reconcile,
@@ -24,6 +24,23 @@ class Rejection:
     step: RegistryStep
     certainty: DispatchCertainty
     retryable: bool
+
+    @classmethod
+    def capture(cls, task_id: str, plan: TaskPlan, node: int, command: Command,
+                result: dict, prefix: tuple[RegistryStep, ...]) -> Rejection | None:
+        """Only the local owner can supply a correlated dispatch result and prefix."""
+        key = result.get("cmd_id")
+        if (result.get("ok") is not False or result.get("status") != "failed"
+                or result.get("retryable") is not True or result.get("dispatched") is not True
+                or result.get("dispatch_certainty") is not DispatchCertainty.NOT_SENT
+                or result.get("partial_change") or not key or plan.obstacle or plan.sent
+                or type(node) is not int or node not in plan.ready
+                or len(prefix) != len(plan.results) or command.kind not in (K.TYPE, K.AX_SET)):
+            return None
+        projected = plan.project([(node, key, command)], prefix=prefix)
+        if not projected or projected[-1].receipt is not None:
+            return None
+        return cls(task_id, projected[-1], result["dispatch_certainty"], result["retryable"])
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,13 +118,12 @@ def replan(task_id: str, plan: TaskPlan, failure: Rejection, *,
            context: registry.CompositionContext, available: frozenset[K],
            target: AXElement, same_blank_field: bool,
            candidates: tuple[tuple[Command, ...], ...],
-           correction: Correction | None = None, same_field: bool = False) -> Replan:
+           correction: Correction | None = None) -> Replan:
     """Suggest a route for one ready node. No approval, retry or completion.
 
     Supply the full receipt count and all unsettled effects as for reconcile().
     retryable means a definite retryable rejection, excluding stops/timeouts.
     same_blank_field requires independent owner confirmation after rejection.
-    same_field alone only supports an explicit whole-field replacement.
     A RECHECK still requires fresh binding, consent and verification per step.
     """
     failed = failure.step
@@ -139,13 +155,9 @@ def replan(task_id: str, plan: TaskPlan, failure: Rejection, *,
     if (not failed.cmd_id or None in ids.values() or len(set(ids.values())) != len(ids)
             or failed.depends_on != tuple(ids[n] for n in plan.steps[index - 1].needs)):
         return Replan(Decision.INSPECT)
-    replacement = (same_field is True and correction is None and failed.capability == "type"
-                   and explicit_replacement(plan, index, target))
-    if (not replacement and (same_blank_field is not True or target.value_preview not in ("", None))):
-        return Replan(Decision.CLARIFY)
-    if (target.secure or target.ambiguous
+    if (same_blank_field is not True or target.secure or target.ambiguous
             or not target.enabled or target.role not in ("AXTextField", "AXTextArea")
-            or type(target.ref) is not int
+            or target.value_preview not in ("", None) or type(target.ref) is not int
             or not 0 < target.ref <= 2**31 - 1
             or not isinstance(context, registry.CompositionContext)
             or registry.Fact.WINDOW not in context.initial_facts
@@ -165,6 +177,8 @@ def replan(task_id: str, plan: TaskPlan, failure: Rejection, *,
         descriptor = registry.validate_parameters(failed.capability, params)
     except registry.InvalidPlan:
         return Replan(Decision.UNSUPPORTED)
+    if failed.capability == "ax_set" and params["element_ref"] != target.ref:
+        return Replan(Decision.CLARIFY)
     if params.get("text", params.get("value")) != old:
         return Replan(Decision.CLARIFY)
     if len(descriptor.alternatives) != 1:
@@ -175,61 +189,3 @@ def replan(task_id: str, plan: TaskPlan, failure: Rejection, *,
         if route:
             return Replan(Decision.RECHECK, revised, index, route)
     return Replan(Decision.UNSUPPORTED)
-
-
-def explicit_replacement(plan: TaskPlan, index: int, target: AXElement) -> bool:
-    """Recognize a complete affirmative request, independent of planner excerpts.
-
-    Existing fields have no blank-value proof. Only a full-value assignment
-    permits considering AX_SET here. Unknown clauses (including qualifications,
-    corrections or negation) require clarification. Keep literal data quoted.
-    """
-    if index != 2 or len(plan.steps) != 3 or "\ufffc" in plan.goal or "?" in plan.goal:
-        return False
-    clauses = _clauses(plan.goal)
-    literals = [match[0][1:-1] for match in _QUOTED.finditer(plan.goal)]
-    first, edit, last = plan.steps
-    label = target.label
-    if (len(clauses) != 3 or literals != [edit.objective] or not edit.objective.isprintable()
-            or edit.output != ResultKind.TEXT or edit.needs != (1,) or last.needs != (2,)
-            or first.objective == last.objective
-            or (ConstraintKind.DESTINATION, label) not in plan.constraints
-            or not re.fullmatch(r'[\w\u0900-\u097f]+', label)):
-        return False
-
-    # Parse every clause, including the ones outside the edit. Never accept
-    # an unmatched prefix or suffix just because the model omitted it.
-    for node, clause in ((first, clauses[0]), (last, clauses[2])):
-        app = re.escape(node.objective)
-        if (node.output != ResultKind.APP or node.objective not in APP_NAMES.values()
-                or not re.fullmatch(rf"(?i:open|activate|switch to) {app}|{app} (?i:खोलो|खोलें|kholo|open karo)", clause)):
-            return False
-    field_name = re.escape(label)
-    return bool(re.fullmatch(
-        rf"(?i:set) {field_name} (?i:to) \ufffc0\ufffc"
-        rf"|(?i:fill) {field_name} (?i:with) \ufffc0\ufffc"
-        rf"|{field_name} (?i:में|mein|me) \ufffc0\ufffc (?i:सेट करो|सेट करें|set karo|set kar do)",
-        clauses[1],
-    ))
-
-
-@dataclass(frozen=True, slots=True)
-class FieldRetry:
-    """One run-local proposal boundary. Never retain a permit or field contents."""
-    failure: Rejection
-    observation: int
-    identity: tuple = field(repr=False)
-
-    def accepts(self, task_id: str, plan: TaskPlan, candidate: Command,
-                target: AXElement, app: str, receipt_count: int) -> bool:
-        context = registry.CompositionContext(
-            initial_app=app, initial_facts={registry.Fact.WINDOW, registry.Fact.FOCUSED},
-            mode=registry.ExecutionMode.DRIVE, general_actions=True,
-        )
-        available = registry.discover(available=context.initial_facts, app=app,
-                                      mode=context.mode, general_actions=context.general_actions)
-        advice = replan(task_id, plan, self.failure, outstanding=(), receipt_count=receipt_count,
-                        context=context, available=frozenset(d.capability for d in available),
-                        target=target, same_blank_field=False, same_field=True,
-                        candidates=((candidate,),))
-        return advice.route == (K.AX_SET,)

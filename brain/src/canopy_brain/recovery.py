@@ -19,8 +19,8 @@ from .redirect import ArchiveRevision
 from .instant import DirectRequest
 from .instant_shortcuts import browser_request
 from .dispatch import DispatchCertainty
-from .task_replanning import FieldRetry, Rejection, explicit_replacement
-from .goal_check import (APP_NAMES, _FIXED_EVIDENCE, _QUOTED, _clauses, _masked_goal, CheckNeedsText, ReviewGap, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
+from .task_replanning import Rejection
+from .goal_check import (_FIXED_EVIDENCE, _QUOTED, _clauses, _masked_goal, CheckNeedsText, ReviewGap, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, explicit_presses, field_assignments, goal_activation_requirement, label_literal_ids,
                          normalize_app, NOTE_CREATION, receipt, requested_app, requested_input, requests_document, verify_goal,
                          without_screen_text)
@@ -1283,8 +1283,6 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     plan: TaskPlan | None = None
     # Run-local only. Never checkpoint command parameters, IDs or old refs.
     projection: tuple[RegistryStep, ...] = ()
-    field_retry: FieldRetry | None = None
-    replacement_sent = False
     refused_proof = None  # What the last failed goal check could see.
     completed = set()
     verified_edits = set()
@@ -1704,23 +1702,6 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if (sent and plan and any(plan.steps[n - 1].output == "text" for n in plan.sent)
                         and cmd.kind not in (K.SAY, K.DONE, K.ANSWER)):
                     return finish("handoff", "Check whether the field changed before continuing.")
-                if replacement_sent and cmd.kind in (K.TYPE, K.AX_SET):
-                    return finish("blocked", NO_MORE_EDITS)
-                if field_retry and cmd.kind != K.SAY:
-                    editor = session.elements.get(field_retry.identity[3])
-                    if (session.observation_id != field_retry.observation
-                            or field_retry.identity != _retry_identity(session, editor)
-                            or session.pending_effect or sent or unproven):
-                        return finish("stale", "Check the original field before continuing.")
-                    if (turn.plan is not plan or turn.node != field_retry.failure.step.node
-                            or not field_retry.accepts(task.task_id, plan, cmd, editor,
-                                                       APP_NAMES[app], len(receipts))):
-                        if rejected >= 2 or cmd.kind not in (K.TYPE, K.AX_SET):
-                            return finish("blocked", "Please confirm the exact field and replacement text.")
-                        rejected += 1
-                        record_plan_attempt("blocked")
-                        history.append(dict(action=cmd.kind.value, status="blocked", evidence=FIELD_MISMATCH))
-                        continue
                 if resuming:
                     if cmd.kind.value == "mail" and cmd.args.get("operation") in ("prepare", "archive"):
                         if (task.checkpoint_target != (app, observed_window)
@@ -2138,11 +2119,6 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     )
                 )
                 before_edit = _retry_identity(session, edit_target) if general and text_step else None
-                if field_retry:
-                    # Require a fresh signed native question for a change of edit semantics.
-                    repeated = True
-                    replacement_sent = True
-                    field_retry = None
                 result = await session.process_command(
                     cmd, provider_name=used, task=task, trace_context=active_turn_ctx,
                     live_turn=turn if turn.risk else None,
@@ -2236,27 +2212,21 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if plan:
                         plan = replace(plan, obstacle=Obstacle.REJECTED)
                     if general and text_step and (plan or turn.plan):
-                        # No other action may intervene or restart this rejected edit.
-                        # Rebind only a positively identified whole-field assignment.
-                        if (replacement_sent or not before_edit or sent or unproven or session.pending_effect
-                                or resuming or result.get("retryable") is not True or not result.get("cmd_id")
-                                or not plan or turn.plan is None or turn.node is None or cmd.kind != K.TYPE
-                                or turn.plan.obstacle is not None or plan.plan_revision != turn.plan.plan_revision
-                                or len(receipts) != len(plan.results) or len(projection) != len(plan.results)
-                                or APP_NAMES.get(app) != plan.steps[0].objective
-                                or before_edit != _retry_identity(session, session.elements.get(edit_target.ref))
-                                or not explicit_replacement(plan, turn.node, edit_target)
-                                or cmd.args != {"text": plan.steps[turn.node - 1].objective}
-                                or cmd.element_ref is not None or cmd.draw_id is not None or cmd.options):
+                        rejection = None
+                        if (before_edit and not sent and not unproven and not session.pending_effect
+                                and not resuming and plan and turn.plan and turn.node is not None
+                                and plan.plan_revision == turn.plan.plan_revision
+                                and len(receipts) == len(plan.results)
+                                and before_edit == _retry_identity(session, session.elements.get(edit_target.ref))):
+                            rejection = Rejection.capture(task.task_id, turn.plan, turn.node, cmd, result, projection)
+                        if rejection is None:
                             return finish("blocked", "Please confirm the exact field and replacement text.")
-                        step = RegistryStep(turn.node, plan.plan_revision, result["cmd_id"], cmd.kind.value,
-                                            tuple(cmd.args.items()), (projection[0].cmd_id,), None)
-                        field_retry = FieldRetry(Rejection(task.task_id, step, result["dispatch_certainty"], True),
-                                                 session.observation_id, before_edit)
+                        # A complete AX rescan identifies a candidate, but native field
+                        # contents are withheld. Neither the old creation receipt nor
+                        # an empty preview attests current blankness.
+                        return finish("blocked", "Please check that the original field is still blank before continuing.")
                     evidence = "Stale control rejected before input. Re-evaluate the new controls."
-                    if field_retry:
-                        evidence = FIELD_MISMATCH
-                    elif general:
+                    if general:
                         evidence = "No input sent. " + str(result.get("reason") or "")
                     if general or session.vision.enabled:
                         # The Mac proved that nothing was sent, so the same step is new intent.
