@@ -459,6 +459,20 @@ class RegistryProjectionTests(unittest.TestCase):
                     self.assertEqual(projection[-1].as_step()["parameters"][key], text)
         self.assertFalse(self.plan.results)
 
+    def test_type_projection_checks_json_text_and_utf8_byte_limit(self):
+        trace = self.bindings[:3]
+        command = trace[-1][2]
+        boundary = "旅a" * 1024
+        command.args["text"] = boundary
+        projection = self.plan.project(trace)
+        self.assertEqual(projection[-1].as_step()["parameters"]["text"], boundary)
+
+        for text in (json.loads(r'"\ud800"'), json.loads(r'"\udfff"'), boundary + "a"):
+            with self.subTest(text=text):
+                command.args["text"] = text
+                self.assertIsNone(self.plan.project(trace))
+        self.assertFalse(self.plan.results)
+
     def test_projection_rejects_missing_or_changed_dependencies(self):
         nodes = self.nodes[:2] + [["text", "Sample", [1]]]
         plan = TaskPlan.parse(self.goal, encode(nodes, []))

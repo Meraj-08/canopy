@@ -157,6 +157,12 @@ class DesktopDispatch:
                     or not mail.proof_matches(op, evidence, keep)):
                 return {"ok": False, "status": "unverified", "reason": "Missing Mail review or readback",
                         "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
+        # A restore cannot use the legacy fallback that infers observation
+        # from success flags. WindowPlacement supplies explicit AX proof.
+        if (command["kind"] == "move_window" and command["args"].get("position") == "undo"
+                and (certainty != DispatchCertainty.OBSERVED_EFFECT or data.get("retryable", False) is not False)):
+            return {"ok": False, "status": "unverified", "reason": "Missing window restore confirmation",
+                    "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
         if certainty == DispatchCertainty.DISPATCHED:
             changed = data.get("change_observed")
             if (not general or data.get("ok") is not True or data.get("verified") is not False

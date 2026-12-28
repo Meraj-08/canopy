@@ -1677,6 +1677,22 @@ class BrainSession:
         delivery_unknown = result.pop("_delivery_unknown", False)
         trace.app_response_ms = result.pop("app_response_ms", None)
         certainty = result.get("dispatch_certainty")
+        # The signed command binds the original placement ID. Swift checks
+        # that ID against WindowHistory and reports exact frame restoration.
+        effect = self.pending_effect
+        if undoing and result.get("ok") and (
+                result.get("status") != "verified" or certainty != "observed_effect"
+                or result.get("evidence") != "AX original window position and size restored"
+                or not self.undo_stack or self.undo_stack[-1].cmd_id != cmd.args["value"]
+                or self.undo_stack[-1].bundle != target or self.observation_invalidated.is_set()
+                or self.capture_held or self.scope_revoked
+                or not effect or effect.command_id != cmd_id or effect.interrupted
+                or effect.scope != self.scope_id
+                or (effect.window is not None and effect.window != self.observed_window_id)
+                or (self.tracked_observations or self.voice_v1) and self.observation_id != revision + 1):
+            certainty = "possibly_sent"
+            result = dict(ok=False, status="unverified", dispatch_certainty=certainty,
+                          reason="Could not verify the original window placement. Check the window.")
         if certainty != "not_sent":
             trace.mark("native_commit", monotonic_ns=dispatch_ns)
         if result.get("ok") and certainty not in ("not_sent", "possibly_sent", "dispatched"):
@@ -1707,7 +1723,6 @@ class BrainSession:
             or self.active_app != (destination or target)
         ):
             result = dict(ok=False, status="stale", reason="Expected application was not observed")
-        effect = self.pending_effect
         if (effect and effect.mail_operation == "archive" and result["ok"] and selection
                 and (not effect.expected_archive_proof or result.get("evidence") != effect.expected_archive_proof)):
             certainty = "possibly_sent"
@@ -1721,7 +1736,7 @@ class BrainSession:
                      or (effect.scope and effect.scope != self.scope_id))):
             result = dict(ok=False, status="stale", reason="The target changed. Please check the original window.")
             certainty = "possibly_sent"
-        acknowledged_navigation = first_party_navigation and not self.voice_v1 and not delivery_unknown
+        acknowledged_navigation = first_party_navigation and not undoing and not self.voice_v1 and not delivery_unknown
         # The Mac settles an accepted general step itself. It proves nothing about
         # the goal, and planning continues only from a fresh observation.
         verified = (result["ok"] and result["status"] == "verified" and certainty == "observed_effect"
