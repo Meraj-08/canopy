@@ -388,6 +388,13 @@ _STROKE_PAUSE = re.compile(
     r"hold on|ek minute|ek second|thoda ruko|[zj]ara ruko|th[ae]hro|"
     r"पॉज़?(?: करो)?|एक मिनट|एक सेकंड|थोड़ा रुको|ज़?रा रुको|जरा रुको|ठहरो)(?=$|[\s,.:!?…।—–-])", re.I,
 )
+# Handle only complete requests outside the native pause vocabulary here.
+# Swift can otherwise interpret the final "ruko" in a duration as Stop.
+_STROKE_LOCAL_PAUSE = re.compile(
+    r"(?:please[, ]+)?(?:(?:wait|hold on|pause)(?: (?:a|one|just a) (?:moment|minute|second|sec))?|"
+    r"pause (?:it|that|drawing|the drawing)|"
+    r"(?:ek (?:minute|second)|एक (?:मिनट|सेकंड)) (?:ruko|rukiye|रुको|रुकिए))(?:[, ]+please)?", re.I,
+)
 # Match CommandIntentParser.parseWaitOrRuko: Stop may follow whitespace alone.
 # A second pause or resume phrase requires an explicit separator.
 _STROKE_CONTROL_TAIL = re.compile(
@@ -410,11 +417,13 @@ _STROKE_CORRECTION = re.compile(
 )
 
 
-def _stroke_pause_intent(phrase: str) -> Literal["stop", "pause", "correction", "ordinary"] | None:
+def _stroke_pause_intent(phrase: str) -> Literal["stop", "pause", "local_pause", "correction", "ordinary"] | None:
     """Classify pause leads only. Direct drawing edits remain native decisions."""
     clean = phrase.rstrip(",.:!?…।—–- ")
     if _STROKE_PAUSE.fullmatch(clean) or _BARE_STROKE_WAIT.fullmatch(phrase):
         return "pause"
+    if _STROKE_LOCAL_PAUSE.fullmatch(clean):
+        return "local_pause"
     if controls := _STROKE_CONTROL_TAIL.fullmatch(clean):
         tail = controls["tail"]
         if not split_wake_prefix(tail)[1] and is_urgent_stop(tail):
@@ -3765,7 +3774,8 @@ class CanopyBrainServer:
                     await spoken_stop("Stopped.")
                     return True
                 if not correction_paused:
-                    if valid and not addressed and _BARE_STROKE_WAIT.fullmatch(text.strip()):
+                    if intent == "local_pause" or (
+                            valid and not addressed and _BARE_STROKE_WAIT.fullmatch(text.strip())):
                         pause_for_correction()
                     elif stroke_command != drawing_command():
                         # No native parser remains to distinguish a correction

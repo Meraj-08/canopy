@@ -131,7 +131,59 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
         await self.check_non_controls(("Canopy, please wait until tomorrow", "Canopy, wait here",
                                        "Canopy, wait a little longer", "Canopy, wait for the next bus",
                                        "Canopy, pause music", "Canopy, hold on tight!",
+                                       "Canopy, wait a minute for me", "Canopy, pause that song",
                                        "Canopy, wait, this is ordinary speech"))
+
+    async def check_pause_request_before_receipt(self, text):
+        await self.start_motion()
+        self.stt.canned_text = text
+        self.feed(1)
+        await self.read("live.stroke")
+        await self.read("task.pausing")
+        await self.read("task.paused")
+        self.assertTrue(self.receipt.cancelled())
+        self.assertTrue(self.session.mic_authorized)
+        self.submit("action.result", cmd_id="first", ok=True, verified=True, evidence="Late")
+        self.submit("live.stop")
+        self.assertEqual((await self.read("live.state")).data["state"], "stopped")
+        self.assertIsNone(self.session.desktop.pending)
+        self.assertTrue(self.socket.sent.empty())
+
+    async def test_wait_minute_before_receipt(self):
+        await self.check_pause_request_before_receipt("Canopy, wait a minute.")
+
+    async def test_wait_minute_after_receipt(self):
+        await self.check_resumable_wait("Canopy, wait a minute.")
+
+    async def test_hold_second_before_receipt(self):
+        await self.check_pause_request_before_receipt("Canopy, hold on a second.")
+
+    async def test_hold_second_after_receipt(self):
+        await self.check_resumable_wait("Canopy, hold on a second.")
+
+    async def test_wait_please_before_receipt(self):
+        await self.check_pause_request_before_receipt("Canopy, wait please.")
+
+    async def test_wait_please_after_receipt(self):
+        await self.check_resumable_wait("Canopy, wait please.")
+
+    async def test_hindi_minute_before_receipt(self):
+        await self.check_pause_request_before_receipt("Canopy, एक मिनट रुको")
+
+    async def test_hindi_minute_after_receipt(self):
+        await self.check_resumable_wait("Canopy, एक मिनट रुको")
+
+    async def test_hinglish_minute_before_receipt(self):
+        await self.check_pause_request_before_receipt("Canopy, ek minute ruko")
+
+    async def test_hinglish_minute_after_receipt(self):
+        await self.check_resumable_wait("Canopy, ek minute ruko")
+
+    async def test_pause_it_before_receipt(self):
+        await self.check_pause_request_before_receipt("Canopy, pause it")
+
+    async def test_pause_it_after_receipt(self):
+        await self.check_resumable_wait("Canopy, pause it")
 
     async def test_wait_tail_stop_before_receipt_cancels_and_rejects_late_success(self):
         await self.start_motion()
