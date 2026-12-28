@@ -157,11 +157,34 @@ class CapabilityTests(unittest.TestCase):
             with self.subTest(steps=steps), self.assertRaises(InvalidPlan):
                 validate_plan(steps)
 
+    def test_edit_literals_preserve_multiline_and_joined_text(self):
+        for text in ("milk\neggs", "a\rb", "a\tb", "क्\u200cष", "क्\u200dष", "👩‍💻"):
+            with self.subTest(text=text):
+                literal = text.replace("\n", r"\n")
+                typed = parse_command(f'type "{literal}"')
+                assigned = parse_command(f'ax_set #1 "{literal}"')
+                self.assertEqual(typed.args["text"], text)
+                self.assertEqual(assigned.args["value"], text)
+                validate_plan([OPEN, INSPECT, FOCUS, step("d", "type", "c", **typed.args)])
+                validate_plan([OPEN, INSPECT, step("d", "ax_set", "b",
+                                                  element_ref=assigned.element_ref, **assigned.args)])
+                with self.assertRaises(InvalidPlan):
+                    validate_parameters("verify", {"expect": text})
+
+    def test_edits_reject_other_controls_and_direction_overrides(self):
+        for char in ("\0", "\x1b", "\x7f", "\x85", "\u202a", "\u202e", "\u2066", "\u2069"):
+            text = f"a{char}b"
+            with self.subTest(char=char):
+                with self.assertRaises(InvalidPlan):
+                    validate_parameters("type", {"text": text})
+                with self.assertRaises(InvalidPlan):
+                    validate_parameters("ax_set", {"element_ref": 1, "value": text})
+
     def test_strict_parameter_shapes_and_native_bounds(self):
         for name, params in [
             ("focus", {"element_ref": True}), ("focus", {"element_ref": 0}),
             ("focus", {"element_ref": 1.0}), ("type", {"text": " "}),
-            ("type", {"text": "a\nb"}), ("verify", {"expect": 1}),
+            ("verify", {"expect": 1}),
             ("open", {"target": "https://example.invalid"}),
             ("open", {"target": "unknown"}), ("inspect", {}),
             ("new_document", {"approved": True}),

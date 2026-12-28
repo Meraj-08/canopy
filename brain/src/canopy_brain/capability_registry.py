@@ -125,7 +125,7 @@ def describe(capability: str) -> Descriptor:
 _APPS = frozenset(name.lower() for name in APP_NAMES.values())
 
 
-def _valid(kind: Parameter, value: object) -> bool:
+def _valid(kind: Parameter, value: object, *, edit: bool) -> bool:
     if kind == Parameter.REF:
         return type(value) is int and 0 < value <= 2**31 - 1
     if kind == Parameter.INT:
@@ -134,6 +134,9 @@ def _valid(kind: Parameter, value: object) -> bool:
         return False
     if kind == Parameter.APP:
         return value.lower() in _APPS
+    if edit:
+        # Literal line breaks, tabs and Unicode joiners are valid edit content.
+        return all(char.isprintable() or char in "\n\r\t\u200c\u200d" for char in value)
     return value.isprintable()
 
 
@@ -142,7 +145,8 @@ def validate_parameters(capability: str, parameters: dict) -> Descriptor:
     if not isinstance(parameters, dict) or parameters.keys() != descriptor.parameters.keys():
         raise InvalidPlan("unexpected or missing parameter")
     for name, kind in descriptor.parameters.items():
-        if not _valid(kind, parameters[name]):
+        edit = (descriptor.capability, name) in ((Kind.TYPE, "text"), (Kind.AX_SET, "value"))
+        if not _valid(kind, parameters[name], edit=edit):
             raise InvalidPlan(f"invalid {name}")
     if descriptor.capability == Kind.SCROLL and (
         parameters["dx"] != 0 or not 1 <= abs(parameters["dy"]) <= 4000
