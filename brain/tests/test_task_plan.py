@@ -519,6 +519,18 @@ class RegistryProjectionTests(unittest.TestCase):
         self.assertFalse(prep._prefix)
         self.assertFalse(prep._contracts)
 
+    def test_final_open_rejects_replaced_prefix_target(self):
+        # A second open has no active-app prerequisite that could mask a stale hit.
+        self.nodes = [["app", "TextEdit", []], ["app", "Finder", [1]]]
+        self.plan = TaskPlan.parse(self.goal, encode(self.nodes, []))
+        self.bindings = [self.bindings[0], (2, "b", parse_command("open Finder"))]
+        (first, one), (last, two) = self.observed()
+        prep = VerifiedPreparation()
+        prefix = first.project(one, preparation=prep)
+        self.assertIsNotNone(last.project(two, prefix=prefix))
+        invalid = replace(prefix[0], parameters=(("target", "unknown app"),))
+        self.assertIsNone(last.project(two, prefix=(invalid,), preparation=prep))
+
     def test_preparation_cannot_validate_changed_inputs_or_bypass_composition(self):
         (first, one), (second, two), *_ = self.observed()
         prep = VerifiedPreparation()
