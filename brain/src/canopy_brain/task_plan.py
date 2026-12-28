@@ -148,11 +148,12 @@ class TaskPlan:
                    or (kind == ResultKind.CONTROL and row.get("evidence") == "AX tab selected"
                        and step.objective == row.get("control_in_goal"))
                    or (kind == ResultKind.APP and step.objective == row.get("activated")))
-        if not matched:
-            return self
         if (row["action"] not in _EFFECTS[kind]
                 or not has_independent_readback_evidence(row.get("evidence"), row.get("evidence_source"))):
             return self
+        if not matched:
+            # The input ran. Do not suggest it again or infer its objective succeeded.
+            return self.mark_sent(node)
         return replace(self, results=(*self.results, Result(node, kind, len(receipts))), obstacle=None)
 
     def context(self, obstacle: Obstacle | None = None) -> dict:

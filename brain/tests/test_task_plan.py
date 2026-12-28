@@ -1,4 +1,5 @@
 """Synthetic goals, scripted replies and disposable observations only."""
+from dataclasses import replace
 import json
 import unittest
 
@@ -88,7 +89,21 @@ class TaskPlanTests(unittest.TestCase):
         for objective, label in [("Pine", "Elm"), ("Press Pine three times", "Pine")]:
             plan = TaskPlan.parse(goal, encode([["control", objective, []], ["control", "Elm", [1]]], []))
             row = dict(action="ax_press", evidence="AX tab selected", control_in_goal=label)
-            self.assertEqual(plan.observe(1, [row]).ready, (1,))
+            attempted = plan.observe(1, [row])
+            self.assertEqual(attempted.ready, ())
+            self.assertEqual(attempted.results, ())
+
+    def test_verified_subexcerpt_freezes_attempt_without_unlocking_dependants(self):
+        goal = "Click Save, then open Notes"
+        steps = [["control", "Save", []], ["app", "Notes", [1]]]
+        plan = TaskPlan.parse(goal, encode(steps, []))
+        row = dict(action="click", evidence="AX button pressed", control_in_goal="Save")
+        attempted = plan.observe(1, [row], verified_clause="Click Save")
+        self.assertEqual(attempted.sent, (1,))
+        self.assertEqual(attempted.results, ())
+        self.assertEqual(attempted.revise(encode(steps, [])).ready, ())
+        with self.assertRaises(ValueError):
+            attempted.revise(encode([["app", "Notes", []]], []))
 
 
 class PlanLoopTests(GeneralActFixture):
@@ -159,16 +174,26 @@ class PlanLoopTests(GeneralActFixture):
         self.assertEqual(self.prompts[-1]["task_plan"]["sent"], [1])
         self.assertEqual(self.prompts[-1]["task_plan"]["steps"], steps)
 
-    async def test_login_retains_goal_and_prompts_human_handoff(self):
+    async def test_optional_sign_in_still_allows_explicit_handoff(self):
+        self.s.update_elements([button(1, "Saffron", "AXTab")])
+        task = await self.run_goal(
+            [f"plan 1 {encode(self.steps, self.bounds)} :: ax_press #1", 'say "Please check this page"'],
+            [(verified(), [button(2, "Iniciar sesión")])], self.goal)
+        self.assertIsNone(self.prompts[1]["task_plan"]["replan"])
+        self.assertEqual(task["status"], "handoff", task)
+
+    async def test_secure_field_retains_goal_and_blocks_written_reply(self):
+        self.s.local_only = True
         self.s.update_elements([button(1, "Saffron", "AXTab")])
         task = await self.run_goal(
             [f"plan 1 {encode(self.steps, self.bounds)} :: ax_press #1", 'say "Please sign in yourself"'],
-            [(verified(), [button(2, "Iniciar sesión")])], self.goal)
+            [(verified(), [button(2, "", "AXTextField", secure=True)])], self.goal)
         self.assertEqual(self.prompts[1]["task_plan"]["replan"], "login")
         self.assertEqual(self.prompts[1]["goal"], self.goal)
         self.assertEqual(self.prompts[1]["task_plan"]["constraints"], self.bounds)
         self.assertEqual(len(self.commands), 1)
-        self.assertEqual(task["status"], "handoff", task)
+        self.assertEqual(task["status"], "blocked", task)
+        self.assertEqual(task["summary"], "Pip withheld private text.")
 
     async def test_exhausted_graph_does_not_prove_goal(self):
         self.s.update_elements([button(1, "Saffron", "AXTab")])
@@ -196,8 +221,18 @@ class PlanLoopTests(GeneralActFixture):
         self.assertEqual(self.prompts[1]["task_plan"]["effects"], [])
         self.assertEqual(self.prompts[1]["task_plan"]["ready"], [])
         self.assertEqual(self.prompts[1]["task_plan"]["sent"], [1])
-        self.assertEqual(self.prompts[1]["task_plan"]["replan"], "login")
+        self.assertIsNone(self.prompts[1]["task_plan"]["replan"])
         self.assertEqual(len(self.commands), 1)
+
+    def test_optional_sign_in_does_not_trigger_or_override_replanning(self):
+        plan = TaskPlan.parse(self.goal, encode(self.steps, self.bounds))
+        self.s.update_elements([button(1, "Sign in"), button(2, "Search")])
+        for local in (True, False):
+            self.s.local_only = local
+            for obstacle in (None, Obstacle.REVIEW, Obstacle.REJECTED):
+                current = replace(plan, obstacle=obstacle)
+                body = json.loads(describe(self.s, [], self.goal, plan=current))
+                self.assertEqual(body["task_plan"]["replan"], obstacle)
 
     def test_secure_control_presence_stays_local(self):
         plan = TaskPlan.parse(self.goal, encode(self.steps, self.bounds))
@@ -208,12 +243,13 @@ class PlanLoopTests(GeneralActFixture):
             self.assertEqual(body["task_plan"]["replan"], expected)
 
     async def test_login_alternate_path_keeps_prior_receipt(self):
+        self.s.local_only = True
         initial = [self.steps[0], ["observation", "Jade", [1]]]
         self.s.update_elements([button(1, "Saffron", "AXTab")])
         task = await self.run_goal(
             [f"plan 1 {encode(initial, self.bounds)} :: ax_press #1",
              f"plan 2 {encode(self.steps, self.bounds)} :: ax_press #4", 'done "checked"', "complete"],
-            [(verified(), [button(2, "Sign in"), button(4, "Jade", "AXTab")]), (verified(), [])],
+            [(verified(), [button(2, "", "AXTextField", secure=True), button(4, "Jade", "AXTab")]), (verified(), [])],
             self.goal)
         self.assertEqual(self.prompts[1]["task_plan"]["replan"], "login")
         self.assertEqual(self.prompts[2]["task_plan"]["effects"], [[1, "control", 1], [2, "control", 2]])

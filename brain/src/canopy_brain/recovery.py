@@ -751,11 +751,7 @@ def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), u
         body = facts | results(shared) | {"controls": controls(shared)} | screen(shared)
         if plan is not None:
             # A fallback must never learn about a withheld control from the plan.
-            login = (session.local_only and session.has_secure_control()) or any(
-                c["role"] == "AXButton" and c["label"].strip().casefold() in {
-                    "sign in", "log in", "login", "iniciar sesión", "ログイン", "लॉग इन", "登录"
-                } for c in body["controls"]
-            )
+            login = session.local_only and session.has_secure_control()
             body["task_plan"] = plan.context(Obstacle.LOGIN if login else None)
         if shared and session.window_text and session.shares_window() and not session.has_secure_control():
             body["untrusted_window_text"] = session.window_text
