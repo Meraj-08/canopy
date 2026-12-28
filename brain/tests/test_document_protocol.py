@@ -145,6 +145,54 @@ class DocumentProtocolTests(ReviewFixture):
         await self.status("failed")
         self.assertEqual(self.session.router.stream_plan.await_count, 2)
 
+    async def test_rejected_document_edit_needs_fresh_native_blankness(self):
+        await self.create(TYPE, 'ax_set #2 "Canopy test"')
+        request = await self.review()
+        action = await self.write(request)
+        self.post("ax.elements", active_app=APP, elements=[dict(self.draft, value_preview="")],
+                  cmd_id=action["cmd_id"], blank=True)
+        self.post("action.result", cmd_id=action["cmd_id"], ok=False, verified=False,
+                  retryable=True, partial_change=False, dispatch_certainty="not_sent",
+                  message="Field moved", blank=True)
+        await self.status("blocked")
+        self.assertEqual(self.session.router.stream_plan.await_count, 3)
+        self.assertIsNone(self.session.pending_effect)
+        self.assertEqual(self.session.tasks[request["task_id"]].commands_verified, 2)
+
+    async def test_rejected_document_set_cannot_switch_to_typing(self):
+        await self.create('ax_set #2 "Canopy test"', TYPE)
+        request = (await self.read("confirm.request")).data
+        self.assertEqual(request["command"]["args"]["expect"], NEW)
+        self.approve(request["review_id"], elements=[self.draft])
+        action = await self.action("ax_set")
+        self.post("ax.elements", active_app=APP, elements=[self.draft], cmd_id=action["cmd_id"])
+        self.post("action.result", cmd_id=action["cmd_id"], ok=False, verified=False,
+                  retryable=True, partial_change=False, dispatch_certainty="not_sent")
+        await self.status("blocked")
+        self.assertEqual(self.session.router.stream_plan.await_count, 3)
+        self.assertIsNone(self.session.pending_effect)
+
+    async def test_uncertain_document_edit_keeps_original_fence(self):
+        await self.create(TYPE, 'ax_set #2 "Canopy test"')
+        action = await self.write(await self.review())
+        self.post("ax.elements", active_app=APP, elements=[self.draft], cmd_id=action["cmd_id"])
+        self.post("action.result", cmd_id=action["cmd_id"], ok=False, verified=False,
+                  retryable=True, partial_change=False, dispatch_certainty="possibly_sent")
+        await self.status("failed")
+        self.assertEqual(self.session.router.stream_plan.await_count, 3)
+        self.assertEqual(self.session.pending_effect.command_id, action["cmd_id"])
+
+    async def test_contradictory_document_refusal_cannot_release_write_fence(self):
+        await self.create(TYPE, 'ax_set #2 "Canopy test"')
+        action = await self.write(await self.review())
+        self.post("ax.elements", active_app=APP, elements=[self.draft], cmd_id=action["cmd_id"])
+        self.post("action.result", cmd_id=action["cmd_id"], ok=False, verified=True,
+                  retryable=True, partial_change=False, dispatch_certainty="not_sent",
+                  evidence="AX selection replacement matched")
+        await self.status("failed")
+        self.assertEqual(self.session.router.stream_plan.await_count, 3)
+        self.assertEqual(self.session.pending_effect.command_id, action["cmd_id"])
+
     async def test_off_target_replacement_never_reaches_approval(self):
         await self.create('ax_set #1 "Canopy test"')
         await self.status("stale")

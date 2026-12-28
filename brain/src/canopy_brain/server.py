@@ -206,6 +206,7 @@ class PendingEffect:
     mail_keep: int | None = None
     expected_archive_proof: str | None = None
     capture_generation: int = 0
+    document_edit: bool = False
 
     def matches_readback(self, data: dict) -> bool:
         """One native read-only check after revocation, independent of action.result."""
@@ -1639,6 +1640,8 @@ class BrainSession:
                 cmd_id, revision, target, self.observed_window_id, self.scope_id,
                 replace(editor, value_preview=None) if editor else None, cmd.kind, journal_id=journal_id,
                 capture_generation=self.capture_generation,
+                document_edit=(cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET)
+                               and cmd.args.get("expect") == "new_document"),
                 expected_archive_proof=expected_archive,
                 mail_operation=cmd.args.get("operation") if cmd.kind == CommandKind.MAIL else None,
                 mail_keep=cmd.args.get("count") if cmd.kind == CommandKind.MAIL else None,
@@ -4156,6 +4159,18 @@ class CanopyBrainServer:
                     # Capture pre-mutation fields so fallback/privacy rewrites cannot turn
                     # a contradictory NOT_SENT payload into a clean fence release.
                     raw_result = env.data.copy()
+                    effect = session.pending_effect
+                    # A contradictory refusal cannot settle the document write.
+                    # Check before privacy or observation fallback rewrites flags.
+                    if (effect and effect.document_edit and raw_result.get("cmd_id") == effect.command_id
+                            and raw_result.get("dispatch_certainty") == DispatchCertainty.NOT_SENT
+                            and (raw_result.get("ok") is not False or raw_result.get("verified") is not False
+                                 or raw_result.get("partial_change") is not False
+                                 or raw_result.get("change_observed", False) is not False
+                                 or raw_result.get("evidence", "") != "")):
+                        env.data.update(ok=False, verified=False, retryable=False, partial_change=False,
+                                        dispatch_certainty=DispatchCertainty.POSSIBLY_SENT,
+                                        evidence="", message="Please check the document for changes.")
                     # Inspect the full native message before dispatch clips it.
                     for key in ("evidence", "message"):
                         raw = env.data.get(key)

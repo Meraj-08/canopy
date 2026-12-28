@@ -20,6 +20,7 @@ from .redirect import ArchiveRevision
 from .instant import DirectRequest
 from .instant_shortcuts import browser_request
 from .dispatch import DispatchCertainty
+from .task_replanning import Rejection
 from .goal_check import (_FIXED_EVIDENCE, _QUOTED, _clauses, _masked_goal, APP_NAMES, CheckNeedsText, ReviewGap, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, explicit_presses, field_assignments, goal_activation_requirement, has_independent_readback_evidence, label_literal_ids,
                          normalize_app, NOTE_CREATION, receipt, requested_app, requested_input, requests_document, verify_goal,
@@ -343,6 +344,21 @@ def _focused_identity(session: BrainSession, goal: str, expected: AXElement | No
         return None
     identity = (session.active_app, session.observed_window_id, session.scope_id, e.role, e.frame, e.label)
     return identity, label_literal_ids(goal, e.label)
+
+
+def _retry_identity(session: BrainSession, editor: AXElement | None) -> tuple | None:
+    """Bind the same focused field and selected document across the rescan."""
+    if (not session.general_act or session.mode != ExecutionMode.DRIVE
+            or not session.scope_id or not session.observed_window_id
+            or session.scan_status != "complete" or session.transient_layer
+            or not editor or not editor.focused or editor.secure or editor.ambiguous
+            or editor.value_preview not in (None, "")
+            or not editor.enabled or editor.same_label or editor.role not in ("AXTextField", "AXTextArea")
+            or sum(e.focused for e in session.elements.values()) != 1
+            or sum(e.label == editor.label for e in session.elements.values()) != 1):
+        return None
+    return (session.active_app, session.scope_id, session.observed_window_id,
+            editor.ref, target_context(session.elements))
 
 
 def _document_editor(session: BrainSession) -> tuple[int, int | None, str | None] | None:
@@ -2162,6 +2178,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("stale", "Capture binding changed during planning")
                 if cmd is None:
                     return finish("blocked", "Empty plan")
+                if (plan and cmd.kind in (K.TYPE, K.AX_SET)
+                        and any(row["action"] in ("type", "ax_set") for row in pending_proof)):
+                    return finish("handoff", "Check whether the field changed before continuing.")
                 if resuming:
                     if cmd.kind.value == "mail" and cmd.args.get("operation") in ("prepare", "archive"):
                         if (task.checkpoint_target != (app, observed_window)
@@ -2584,6 +2603,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         or (cmd.kind == K.AX_PRESS and bool(control) and control.label == "New Reminder")
                     )
                 )
+                before_edit = (_retry_identity(session, edit_target)
+                               if general and text_step and turn.plan and turn.node is not None else None)
                 result = await session.process_command(
                     cmd, provider_name=used, task=task, trace_context=active_turn_ctx,
                     live_turn=turn if turn.risk else None,
@@ -2680,6 +2701,28 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     task.resumable = previously_safe
                     if plan:
                         plan = replace(plan, obstacle=Obstacle.REJECTED)
+                    # A plain edit can inherit a prior plan without targeting a node.
+                    if general and text_step and turn.plan and turn.node is not None:
+                        rejection = None
+                        if (before_edit and not sent and not unproven and not session.pending_effect
+                                and not resuming and plan
+                                and plan.plan_revision == turn.plan.plan_revision
+                                and len(receipts) == len(plan.results)
+                                and before_edit == _retry_identity(session, session.elements.get(edit_target.ref))):
+                            rejection = Rejection.capture(task.task_id, turn.plan, turn.node, cmd, result, projection)
+                        if rejection is None:
+                            return finish("blocked", "The edit was not sent. Check the intended field and "
+                                          "confirm the exact text before trying again.")
+                        # A complete AX rescan identifies a candidate, but native field
+                        # contents are withheld. Neither the old creation receipt nor
+                        # an empty preview attests current blankness.
+                        return finish("blocked", "The edit was not sent. Check that the original document "
+                                      "and field are still open and blank before requesting another edit.")
+                    if bound_edit:
+                        # Unstructured document edits have the same blankness
+                        # requirement, including manually reviewed commands.
+                        return finish("blocked", "The edit was not sent. Check that the original document "
+                                      "is still blank before requesting another edit.")
                     evidence = "Stale control rejected before input. Re-evaluate the new controls."
                     if general:
                         evidence = "No input sent. " + str(result.get("reason") or "")
