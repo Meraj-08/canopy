@@ -1266,6 +1266,14 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     rejected = waits = turns = reminders = replans = 0
     gap = ReviewGap()
     plan: TaskPlan | None = None
+
+    def notify_plan(current: TaskPlan | None) -> None:
+        # A plan can omit receipts. The receiver needs the full history length
+        # to reject gaps, including preliminary and replayed actions.
+        observer = getattr(session, "observe_task_plan", None)
+        if observer is not None:
+            observer(task, current, len(receipts))
+
     # Run-local only. Never checkpoint command parameters, IDs or old refs.
     projection: tuple[RegistryStep, ...] = ()
     refused_proof = None  # What the last failed goal check could see.
@@ -1752,6 +1760,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         refused_proof = proof
                         if plan:
                             plan = replace(plan, obstacle=Obstacle.REVIEW)
+                            notify_plan(plan)
                     inference += latency
                     active_turn_ctx.setdefault("external_intervals", {})["goal_verification_ms"] = {
                         "clock_origin": "provider.reported",
@@ -2100,6 +2109,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         or (cmd.kind == K.AX_PRESS and bool(control) and control.label == "New Reminder")
                     )
                 )
+                # Bind only the validated head. A plain command must not
+                # inherit the previous node's observation.
+                if turn.plan is not None:
+                    notify_plan(turn.plan if turn.node is not None else None)
                 result = await session.process_command(
                     cmd, provider_name=used, task=task, trace_context=active_turn_ctx,
                     live_turn=turn if turn.risk else None,
@@ -2192,6 +2205,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     task.resumable = previously_safe
                     if plan:
                         plan = replace(plan, obstacle=Obstacle.REJECTED)
+                        notify_plan(plan)
                     evidence = "Stale control rejected before input. Re-evaluate the new controls."
                     if general:
                         evidence = "No input sent. " + str(result.get("reason") or "")
@@ -2203,6 +2217,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         return finish("stale", "Application or mode changed unexpectedly")
                     if turn.plan and turn.node is not None:
                         plan = turn.plan.mark_sent(turn.node)
+                        notify_plan(plan)
                     sent += 1
                     sent_keys.add(key)
                     unproven.add(effect)
@@ -2365,11 +2380,14 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                   and task.steps[prior_cursor]["state"] == "verified" else None)
                         cmd_id = result.get("cmd_id")
                         plan = turn.plan.after_progress().observe(turn.node, receipts, clause, cmd_id=cmd_id)
+                        notify_plan(plan)
                         if not sent and cmd_id and len(receipts) == len(plan.results):
                             projection = plan.project([(turn.node, cmd_id, cmd)], prefix=projection) or ()
                         else:
                             projection = ()
                     else:
+                        if turn.plan is not None:
+                            notify_plan(None)
                         projection = ()
                 # Creating and filling a note is one clause. Pin its newly verified
                 # editor before typing, without advancing the checklist or granting a pause.
