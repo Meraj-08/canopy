@@ -123,20 +123,36 @@ def select(session: BrainSession, goal: str) -> Selection:
         return Selection(controls, rows, 0, 0)
     fit = Relevance(goal)
 
-    def best(items: list[AXElement], limit: int, unmatched: int) -> list[AXElement]:
+    def best(
+        items: list[AXElement],
+        limit: int,
+        unmatched: int,
+        *,
+        tiers: list[int] | None = None,
+    ) -> list[AXElement]:
         scored = [(fit.score(e.label, e.detail) + (1000 if e.focused or e.selected else 0), i)
                   for i, e in enumerate(items)]
         ranked = sorted(scored, key=lambda pair: (-pair[0], pair[1]))
         # "Invoice 187" also shares a word with every other invoice. Those only fill up.
         top = max((score for score, _ in ranked if score < 1000), default=0)
         matched = [i for score, i in ranked if score and score * 2 >= top][:limit]
-        others = [i for score, i in ranked if not (score and score * 2 >= top)]
+        others_scored = [(score, i) for score, i in ranked if not (score and score * 2 >= top)]
+        if tiers is not None:
+            # Among equal relevance scores, prefer dialogs/permission cues and distinct
+            # structural landmarks while demoting disabled and ambiguous filler.
+            others_scored.sort(key=lambda pair: (-pair[0], tiers[pair[1]], pair[1]))
+        others = [i for _, i in others_scored]
         others = others[:max(0, min(unmatched, limit - len(matched)))]
         return [items[i] for i in sorted(matched + others)]
 
     kept_rows = best(rows, PROMPT_ROWS, OTHER_ROWS)
     limit = PROMPT_ITEMS - len(kept_rows)
-    kept = best(controls, limit, limit) if len(controls) > limit else controls
+    if len(controls) > limit:
+        from .app_exploration import rank_controls_for_context
+
+        kept = best(controls, limit, limit, tiers=rank_controls_for_context(controls))
+    else:
+        kept = controls
     return Selection(kept, kept_rows, len(controls) - len(kept), len(rows) - len(kept_rows))
 
 

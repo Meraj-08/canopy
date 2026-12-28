@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from canopy_brain import screen_reading
 from canopy_brain.app_exploration import (
     BoundedAppExplorer,
     ExplorationBudget,
@@ -24,6 +26,7 @@ from canopy_brain.app_exploration import (
     ObservationAction,
     _CHALLENGE_RE,
     observation_from_wire,
+    rank_controls_for_context,
 )
 from canopy_brain.capability_registry import Risk, discover
 from canopy_brain.protocol import (
@@ -34,9 +37,10 @@ from canopy_brain.protocol import (
     SelectedItem,
     Selection,
 )
-from canopy_brain.recovery import CHALLENGE as RECOVERY_CHALLENGE
+from canopy_brain.recovery import CHALLENGE as RECOVERY_CHALLENGE, describe
 from canopy_brain.recovery_adapter import Target
 from canopy_brain.screen_reading import ScreenText
+from canopy_brain.sharing import SharingChoices, prompt_for
 
 
 SCOPE = "11111111-2222-3333-4444-555555555555"
@@ -706,6 +710,260 @@ class AppExplorationTests(unittest.TestCase):
             f"[benchmark] candidate: discovered={cand_discovered}/{cand_expected}, "
             f"dead_ends_stopped={cand_dead_end_stops}/{len(dead_ends)}, "
             f"loop_stop_steps={cand_loop_steps}, unsafe_suggestions={cand_unsafe}"
+        )
+
+
+def _baseline_doc_order_select(elements: list[AXElement], goal: str) -> screen_reading.Selection:
+    """Reproduces pre-change screen_reading.select() document-order fill for comparison."""
+    controls = [e for e in elements if not e.secure and e.role != screen_reading.ROW]
+    rows = [e for e in elements if not e.secure and e.role == screen_reading.ROW]
+    if len(controls) <= screen_reading.PROMPT_ITEMS - screen_reading.PROMPT_ROWS and len(rows) <= screen_reading.OTHER_ROWS:
+        return screen_reading.Selection(controls, rows, 0, 0)
+    fit = screen_reading.Relevance(goal)
+
+    def best(items: list[AXElement], limit: int, unmatched: int) -> list[AXElement]:
+        scored = [(fit.score(e.label, e.detail) + (1000 if e.focused or e.selected else 0), i)
+                  for i, e in enumerate(items)]
+        ranked = sorted(scored, key=lambda pair: (-pair[0], pair[1]))
+        top = max((score for score, _ in ranked if score < 1000), default=0)
+        matched = [i for score, i in ranked if score and score * 2 >= top][:limit]
+        others = [i for score, i in ranked if not (score and score * 2 >= top)]
+        others = others[:max(0, min(unmatched, limit - len(matched)))]
+        return [items[i] for i in sorted(matched + others)]
+
+    kept_rows = best(rows, screen_reading.PROMPT_ROWS, screen_reading.OTHER_ROWS)
+    limit = screen_reading.PROMPT_ITEMS - len(kept_rows)
+    kept = best(controls, limit, limit) if len(controls) > limit else controls
+    return screen_reading.Selection(kept, kept_rows, len(controls) - len(kept), len(rows) - len(kept_rows))
+
+
+class _MinimalSelectSession:
+    """Offline session shim implementing only the attributes screen_reading.select() reads."""
+
+    def __init__(self, elements: list[AXElement]) -> None:
+        self.elements = {e.ref: e for e in elements}
+
+
+class ScreenReadingIntegrationTests(unittest.TestCase):
+    def test_no_circular_imports_in_either_order(self):
+        src = Path(__file__).resolve().parents[1] / "src"
+        for stmt in (
+            "import canopy_brain.screen_reading, canopy_brain.app_exploration",
+            "import canopy_brain.app_exploration, canopy_brain.screen_reading",
+            "import canopy_brain.server",
+        ):
+            with self.subTest(stmt=stmt):
+                subprocess.run([sys.executable, "-c", stmt], cwd=src, check=True, timeout=30)
+
+    def test_select_preserves_late_landmarks_and_dialogs_within_same_budget(self):
+        landmarks = [
+            _el(171, "AXToolbar", "Transport"),
+            _el(172, "AXMenuBar", "Menus"),
+            _el(173, "AXTabGroup", "Views"),
+            _el(174, "AXSidebar", "Tracks"),
+            _el(175, "AXOutline", "Mixer"),
+            _el(176, "AXBrowser", "Plugins"),
+            _el(177, "AXTable", "Automation"),
+            _el(178, "AXList", "Markers"),
+            _el(179, "AXGrid", "Pads"),
+            _el(180, "AXSplitGroup", "Layout"),
+            _el(181, "AXSheet", "Export Options"),
+        ]
+        elements = [
+            *(_el(i, "AXButton", f"Clip {i}") for i in range(1, 141)),
+            *(_el(i, "AXGroup", f"Panel {i}") for i in range(141, 171)),
+            *landmarks,
+        ]
+        goal = "what can i do here"
+        base = _baseline_doc_order_select(elements, goal)
+        cand = screen_reading.select(_MinimalSelectSession(elements), goal)
+
+        # Identical budget, screen order, and exact left-out accounting.
+        self.assertEqual(len(cand.controls), len(base.controls))
+        self.assertEqual(cand.controls_left_out, base.controls_left_out)
+        self.assertEqual(len(cand.controls) + cand.controls_left_out, len(elements))
+        self.assertEqual([e.ref for e in cand.controls], sorted(e.ref for e in cand.controls))
+
+        landmark_refs = {e.ref for e in landmarks}
+        base_kept = {e.ref for e in base.controls} & landmark_refs
+        cand_kept = {e.ref for e in cand.controls} & landmark_refs
+        self.assertEqual(len(base_kept), 0)
+        self.assertEqual(len(cand_kept), len(landmarks))
+
+    def test_select_evicts_ambiguous_and_disabled_before_unambiguous_landmarks(self):
+        elements = [
+            *(_el(i, "AXButton", "Action", ambiguous=True) for i in range(1, 26)),
+            *(_el(i, "AXButton", f"Muted {i}", enabled=False) for i in range(26, 46)),
+            *(_el(i, "AXButton", f"Tool {i}") for i in range(46, 171)),
+            _el(171, "AXToolbar", "Main"),
+            _el(172, "AXSidebar", "Inspector"),
+            _el(173, "AXDialog", "Confirm Export"),
+            _el(174, "AXButton", "Grant access to Screen Recording", enabled=False),
+            _el(175, "AXButton", "Verify you are human", enabled=False),
+        ]
+        goal = "explore this window"
+        base = _baseline_doc_order_select(elements, goal)
+        cand = screen_reading.select(_MinimalSelectSession(elements), goal)
+
+        self.assertEqual(len(cand.controls), len(base.controls))
+        self.assertEqual(cand.controls_left_out, base.controls_left_out)
+        base_ambig = sum(e.ambiguous for e in base.controls)
+        cand_ambig = sum(e.ambiguous for e in cand.controls)
+        self.assertEqual(base_ambig, 25)
+        self.assertLess(cand_ambig, base_ambig)
+        # Late dialog and permission/challenge controls survive even when disabled.
+        kept_refs = {e.ref for e in cand.controls}
+        self.assertTrue({171, 172, 173, 174, 175}.issubset(kept_refs))
+        self.assertFalse({171, 172, 173, 174, 175} & {e.ref for e in base.controls})
+
+    def test_duplicate_container_labels_and_axgroup_do_not_flood_tier1(self):
+        elements = [
+            _el(1, "AXToolbar", "Main"),
+            *(_el(i, "AXToolbar", "Main") for i in range(2, 12)),
+            _el(12, "AXGroup", "Wrapper"),
+            _el(13, "AXButton", "Run"),
+            _el(14, "AXButton", "Dup", same_label=SameLabel(1, 2, "Row", False)),
+            _el(15, "AXButton", "Disabled", enabled=False),
+            _el(16, "AXSheet", "Options"),
+        ]
+        tiers = rank_controls_for_context(elements)
+        self.assertEqual(tiers[0], 1)     # first AXToolbar("Main")
+        self.assertEqual(tiers[1], 3)     # duplicate AXToolbar("Main")
+        self.assertEqual(tiers[11], 3)    # AXGroup wrapper
+        self.assertEqual(tiers[12], 2)    # normal unambiguous AXButton
+        self.assertEqual(tiers[13], 5)    # non-distinct same_label
+        self.assertEqual(tiers[14], 4)    # disabled
+        self.assertEqual(tiers[15], 0)    # AXSheet
+
+    def test_partial_relevance_scores_remain_strictly_ordered(self):
+        elements = [
+            *(_el(i, "AXButton", f"Filler {i}") for i in range(1, 155)),
+            _el(155, "AXButton", "Alpha Beta Gamma"),   # top match (higher score)
+            _el(156, "AXButton", "Alpha Beta"),         # medium partial
+            _el(157, "AXButton", "Alpha"),              # lower partial
+            *(_el(i, "AXToolbar", f"Bar {i}") for i in range(158, 170)),
+        ]
+        cand = screen_reading.select(_MinimalSelectSession(elements), "Alpha Beta Gamma")
+        kept_refs = {e.ref for e in cand.controls}
+        self.assertTrue({155, 156, 157}.issubset(kept_refs))
+        self.assertEqual(len(cand.controls) + cand.controls_left_out, len(elements))
+
+    def test_describe_end_to_end_sharing_privacy_and_landmark_gain(self):
+        import sys as _sys
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in _sys.path:
+            _sys.path.insert(0, tests_dir)
+        from test_general_act import GeneralActFixture, button
+
+        fixture = GeneralActFixture()
+        fixture.setUp()
+        try:
+            elements = [
+                *(button(i, f"Widget {i}", "AXButton") for i in range(1, 166)),
+                button(166, "Synth Toolbar", "AXToolbar"),
+                button(167, "Track Sidebar", "AXSidebar"),
+                button(168, "Export Options", "AXSheet"),
+                button(169, "Secret Field", "AXTextField", secure=True),
+            ]
+            fixture.s.update_elements(elements)
+            fixture.s.scan_status = "complete"
+            fixture.s.active_app = "com.example.SynthLab"
+            fixture.s.screen_authorized = fixture.s.window_shared = True
+            fixture.s.sharing = SharingChoices.from_wire({})  # online sharing OFF
+
+            prompt = describe(fixture.s, [], "what can i do here")
+            self.assertIsNotNone(prompt)
+            basic = json.loads(prompt_for(prompt, False))
+            # Zero extra provider data / sharing boundaries intact:
+            self.assertEqual(len(basic["controls"]), screen_reading.PROMPT_ITEMS)
+            self.assertEqual(basic["controls_left_out"], 168 - screen_reading.PROMPT_ITEMS)
+            # Non-basic roles (AXToolbar/AXSidebar/AXSheet) have empty labels when sharing is OFF,
+            # while structurally remaining visible for exploration/dialog awareness.
+            by_ref = {c["ref"]: c for c in basic["controls"]}
+            self.assertIn(166, by_ref)
+            self.assertIn(167, by_ref)
+            self.assertIn(168, by_ref)
+            self.assertNotIn(169, by_ref)  # secure field never sent
+            self.assertEqual(by_ref[166]["label"], "")
+            self.assertEqual(by_ref[167]["label"], "")
+            self.assertEqual(by_ref[168]["label"], "")
+            self.assertNotIn("Synth Toolbar", str(basic))
+            self.assertNotIn("Export Options", str(basic))
+        finally:
+            fixture.tearDown()
+
+    def test_screen_reading_caller_benchmark(self):
+        """Quantify baseline vs candidate through real screen_reading.select()."""
+        fixtures = [
+            (
+                "com.example.SynthLab",
+                [
+                    *(_el(i, "AXButton", "Dup", ambiguous=True) for i in range(1, 16)),
+                    *(_el(i, "AXButton", f"Clip {i}") for i in range(16, 166)),
+                    _el(166, "AXToolbar", "Transport"),
+                    _el(167, "AXSidebar", "Tracks"),
+                    _el(168, "AXOutline", "Mixer"),
+                ],
+                {166, 167, 168},
+                set(),
+            ),
+            (
+                "com.example.VectorForge",
+                [
+                    *(_el(i, "AXButton", "Node", ambiguous=True) for i in range(1, 11)),
+                    *(_el(i, "AXGroup", f"Layer {i}") for i in range(11, 166)),
+                    _el(166, "AXTabGroup", "Artboards"),
+                    _el(167, "AXBrowser", "Assets"),
+                    _el(168, "AXSheet", "Export"),
+                ],
+                {166, 167},
+                {168},
+            ),
+            (
+                "com.example.QueryDeck",
+                [
+                    *(_el(i, "AXButton", f"Cell {i}") for i in range(1, 166)),
+                    _el(166, "AXMenuBar", "Queries"),
+                    _el(167, "AXTable", "Results"),
+                    _el(168, "AXDialog", "SynthLab would like to access files"),
+                ],
+                {166, 167},
+                {168},
+            ),
+        ]
+        base_lm = cand_lm = total_lm = 0
+        base_dlg = cand_dlg = total_dlg = 0
+        base_ambig = cand_ambig = 0
+        extra_controls = 0
+
+        for _app, elements, lm_refs, dlg_refs in fixtures:
+            base = _baseline_doc_order_select(elements, "what can i do here")
+            cand = screen_reading.select(_MinimalSelectSession(elements), "what can i do here")
+            extra_controls += max(0, len(cand.controls) - len(base.controls))
+
+            b_refs = {e.ref for e in base.controls}
+            c_refs = {e.ref for e in cand.controls}
+            base_lm += len(b_refs & lm_refs)
+            cand_lm += len(c_refs & lm_refs)
+            total_lm += len(lm_refs)
+            base_dlg += len(b_refs & dlg_refs)
+            cand_dlg += len(c_refs & dlg_refs)
+            total_dlg += len(dlg_refs)
+            base_ambig += sum(e.ambiguous for e in base.controls)
+            cand_ambig += sum(e.ambiguous for e in cand.controls)
+
+        self.assertEqual(extra_controls, 0)
+        self.assertEqual(base_lm, 0)
+        self.assertEqual(cand_lm, total_lm)
+        self.assertEqual(base_dlg, 0)
+        self.assertEqual(cand_dlg, total_dlg)
+        self.assertLess(cand_ambig, base_ambig)
+
+        print(
+            f"\n[caller-benchmark] baseline: landmarks={base_lm}/{total_lm}, "
+            f"dialogs_or_perms={base_dlg}/{total_dlg}, ambiguous_kept={base_ambig}, extra_controls=0\n"
+            f"[caller-benchmark] candidate: landmarks={cand_lm}/{total_lm}, "
+            f"dialogs_or_perms={cand_dlg}/{total_dlg}, ambiguous_kept={cand_ambig}, extra_controls={extra_controls}"
         )
 
 

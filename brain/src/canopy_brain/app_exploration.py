@@ -13,7 +13,7 @@ returned advice.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 import hashlib
@@ -1294,6 +1294,64 @@ class BoundedAppExplorer:
             )
 
 
+_SECONDARY_LANDMARK_ROLES = frozenset({"AXGroup", "AXLayoutArea"})
+_PRIMARY_LANDMARK_ROLES = frozenset(_CONTAINER_PRIORITY) - _SECONDARY_LANDMARK_ROLES
+
+
+def _is_challenge_or_permission_control(element: AXElement) -> bool:
+    if element.secure:
+        return False
+    if element.role in _SYSTEM_DIALOG_ROLES:
+        return True
+    for raw in (element.label, element.detail or ""):
+        if not raw:
+            continue
+        collapsed = " ".join(raw.split())
+        if _CHALLENGE_RE.search(collapsed) or _HUMAN_CHECK_RE.search(collapsed):
+            return True
+        if _PERMISSION_PROMPT_RE.search(normalize_obfuscated_text(raw)):
+            return True
+    return False
+
+
+def rank_controls_for_context(elements: Sequence[AXElement]) -> list[int]:
+    """Return deterministic priority tiers (lower = kept earlier) for context selection.
+
+    Pure, read-only ranking helper for ``screen_reading.select()``. Never mutates
+    inputs, authorizes actions, changes sharing/disclosure limits, or hides controls
+    from full-window safety scans.
+
+    Tiers:
+    - 0: unambiguous dialog/modal roles or challenge/permission-prompt controls
+    - 1: first unambiguous enabled primary structural landmark per (role, label digest)
+    - 2: unambiguous enabled interactive/readable controls (screen order)
+    - 3: generic secondary containers (AXGroup/AXLayoutArea) or duplicate landmarks
+    - 4: disabled unambiguous controls
+    - 5: ambiguous or non-distinct same-label controls
+    """
+    seen_primary: set[tuple[str, str]] = set()
+    tiers: list[int] = []
+    for element in elements:
+        if element.role in _DIALOG_ROLES or _is_challenge_or_permission_control(element):
+            tiers.append(0)
+        elif element.ambiguous or (element.same_label is not None and not element.same_label.distinct):
+            tiers.append(5)
+        elif not element.enabled:
+            tiers.append(4)
+        elif element.role in _PRIMARY_LANDMARK_ROLES:
+            key = (element.role, _normalize_label_digest(element.label))
+            if key not in seen_primary:
+                seen_primary.add(key)
+                tiers.append(1)
+            else:
+                tiers.append(3)
+        elif element.role in _SECONDARY_LANDMARK_ROLES:
+            tiers.append(3)
+        else:
+            tiers.append(2)
+    return tiers
+
+
 __all__ = [
     "BoundedAppExplorer",
     "ExplorationBudget",
@@ -1302,4 +1360,5 @@ __all__ = [
     "Observation",
     "ObservationAction",
     "observation_from_wire",
+    "rank_controls_for_context",
 ]
