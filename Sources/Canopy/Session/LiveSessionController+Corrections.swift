@@ -28,6 +28,13 @@ enum LiveCorrectionCommand: Equatable {
         }
         let addressed = SpokenInterrupt.addressedText(text) ?? text
         let command = addressed.trimmingCharacters(in: .whitespacesAndNewlines)
+        func revision(_ change: String) -> Self {
+            // The intent parser returns the tail of “No, …”. Keep the cue for Brain's scope check.
+            if command.range(of: #"^no\s*,"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                return .revise(command)
+            }
+            return .revise(CommandIntentParser.hasCorrectionLead(change) ? change : "Instead, " + change)
+        }
         switch CommandIntentParser.parse(text) {
         case .stop:
             self = .stop
@@ -39,8 +46,7 @@ enum LiveCorrectionCommand: Equatable {
             if SpokenInterrupt.matches(change) || CommandIntentParser.isBareStop(change) {
                 self = .stop
             } else {
-                let keepAsIs = CommandIntentParser.hasCorrectionLead(change)
-                self = .revise(keepAsIs ? change : "Instead, " + change)
+                self = revision(change)
             }
         case .stroke:
             // When no drawing is active, an explicit correction lead like "Actually, a bit left"
@@ -55,8 +61,7 @@ enum LiveCorrectionCommand: Equatable {
                 if case .stroke = $0 { return true }
                 return false
             }) {
-                let keepAsIs = CommandIntentParser.hasCorrectionLead(command)
-                self = .revise(keepAsIs ? command : "Instead, " + command)
+                self = revision(command)
             } else {
                 return nil
             }
@@ -200,7 +205,7 @@ extension LiveSessionController {
 
     private func stageLiveCorrectionDraft(_ correction: LiveCorrectionDraft, replace: Bool) {
         let revised = correction.text.replacingOccurrences(
-            of: #"^(?:actually|instead|darasal|nahi|nahin|balki|दरअसल|नहीं|बल्कि)[,\s]+"#,
+            of: #"^(?:actually|instead|darasal|balki|दरअसल|बल्कि)[,\s]+"#,
             with: "", options: [.regularExpression, .caseInsensitive])
         if replace { draft.load(revised, voiceDerived: correction.voiceDerived) }
         draft.notice = replace ? "Check the unfinished action and review the full revised request."

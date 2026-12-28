@@ -57,7 +57,8 @@ struct MailArchiveReportTests {
             }
             return .delivered
         }, selectionReady: { true }, current: { true }, grounded: { true }, reviewState: .init(),
-           makeHold: { _, _ in { nil } }, readSelectedRows: { $0 == 30 ? selected : nil })
+           makeHold: { _, _ in { nil } }, liveMailbox: { _, _ in ("Work", "Inbox") },
+           readSelectedRows: { $0 == 30 ? selected : [20] })
         func execute(_ action: DesktopAction) async throws -> DesktopResult {
             let revision = try #require(authority.activeRevision)
             let expiresAt = try #require(action.permit?.expiresAt)
