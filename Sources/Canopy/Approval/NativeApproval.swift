@@ -7,6 +7,9 @@ extension ApprovalCard {
             return Self(situation: .everyday(step: request.title, text: request.text), app: request.app,
                         mayHaveWorked: request.repeated, reasons: [request.detail, request.reason])
         }
+        if request.mailUpdate {
+            return Self(situation: .mailUpdate(plan: request.detail), app: request.app)
+        }
         if request.mailPlan {
             return Self(situation: .mail(step: request.title, plan: request.detail), app: request.app,
                         mayHaveWorked: request.repeated, reasons: [request.reason])

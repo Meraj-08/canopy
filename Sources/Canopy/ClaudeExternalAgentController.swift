@@ -3,22 +3,26 @@ import Foundation
 import SwiftUI
 
 /// MainActor coordinator for Canopy's local opt-in Claude Code external agent.
-/// Keeps opt-in, official CLI sign-in, independent MCP pairing/policy checks,
+/// Keeps opt-in, CLI status, independent MCP pairing/policy checks,
 /// live `claude-agent-acp` output/cancel, and explicit no-replay handoff separate
 /// from Canopy's built-in planner routes.
 @MainActor
 final class ClaudeExternalAgentController: ObservableObject {
     static let optInDefaultsKey = "canopy.claudeExternalAgentEnabled"
 
-    @Published var optInEnabled: Bool
-    @Published var selectedAuthMethod: ClaudeExternalAuthMethod = .claudeai
+    #if DEBUG || CANOPY_ENABLE_CLAUDE_CODE
+    static let available = true
+    #else
+    static let available = false
+    #endif
+
+    @Published private(set) var optInEnabled: Bool
     @Published var attachCanopyMCP: Bool = false
     @Published var workspacePath: String
 
     @Published private(set) var status: ClaudeExternalAgentStatus?
     @Published private(set) var liveMCPStatus: ClaudeExternalMCPReport?
     @Published private(set) var isRefreshing = false
-    @Published private(set) var isLoggingIn = false
     @Published private(set) var isStarting = false
     @Published private(set) var isSessionActive = false
     @Published private(set) var isTurnRunning = false
@@ -38,7 +42,7 @@ final class ClaudeExternalAgentController: ObservableObject {
 
     init(defaults: UserDefaults = .standard, workspacePath: String? = nil) {
         self.defaults = defaults
-        self.optInEnabled = defaults.bool(forKey: Self.optInDefaultsKey)
+        self.optInEnabled = Self.available && defaults.bool(forKey: Self.optInDefaultsKey)
         self.workspacePath = workspacePath
             ?? LiveSessionController.locateRepoRoot()?.path
             ?? FileManager.default.currentDirectoryPath
@@ -49,10 +53,11 @@ final class ClaudeExternalAgentController: ObservableObject {
     }
 
     var canStartSession: Bool {
-        optInEnabled && !isStarting && !isSessionActive && !isLoggingIn
+        optInEnabled && !isStarting && !isSessionActive
     }
 
     func setOptIn(_ enabled: Bool, liveSession: LiveSessionController? = nil) {
+        guard Self.available else { return }
         optInEnabled = enabled
         defaults.set(enabled, forKey: Self.optInDefaultsKey)
         errorMessage = nil
@@ -69,7 +74,7 @@ final class ClaudeExternalAgentController: ObservableObject {
     }
 
     func refreshStatus(liveSession: LiveSessionController? = nil, repoRoot: URL? = nil) async {
-        guard !isRefreshing else { return }
+        guard Self.available, !isRefreshing else { return }
         guard let root = repoRoot ?? LiveSessionController.locateRepoRoot() else {
             errorMessage = "Canopy Brain source directory was not found."
             return
@@ -105,40 +110,6 @@ final class ClaudeExternalAgentController: ObservableObject {
             }
         } catch {
             errorMessage = "Could not inspect external Claude Code status: \(error.localizedDescription)"
-        }
-    }
-
-    func signIn(liveSession: LiveSessionController? = nil, repoRoot: URL? = nil) async {
-        guard optInEnabled else {
-            errorMessage = "Enable the local Claude Code external agent opt-in first."
-            return
-        }
-        guard !isLoggingIn, !isStarting, !isSessionActive else { return }
-        guard let root = repoRoot ?? LiveSessionController.locateRepoRoot() else {
-            errorMessage = "Canopy Brain source directory was not found."
-            return
-        }
-        isLoggingIn = true
-        errorMessage = nil
-        notice = "Launching unmodified official `\(selectedAuthMethod.cliDisplay)`…"
-        defer { isLoggingIn = false }
-
-        do {
-            let report = try await ClaudeExternalAgentUtility.login(
-                method: selectedAuthMethod,
-                repoRoot: root,
-                optInEnabled: optInEnabled
-            )
-            if report.code == "signed_in" {
-                notice = report.detail
-                await refreshStatus(liveSession: liveSession, repoRoot: root)
-            } else {
-                errorMessage = report.detail
-                notice = nil
-            }
-        } catch {
-            errorMessage = "Official Claude sign-in failed: \(error.localizedDescription)"
-            notice = nil
         }
     }
 
@@ -253,7 +224,7 @@ final class ClaudeExternalAgentController: ObservableObject {
             errorMessage = "Enable the local Claude Code external agent opt-in before handing off."
             return
         }
-        guard !isLoggingIn, !isStarting,
+        guard !isStarting,
               let current = liveSession.buildHandoffPackage(draftGoal: package.goal,
                   mcpAttached: attachCanopyMCP, mcpStatus: package.mcpStatus),
               current == package else {

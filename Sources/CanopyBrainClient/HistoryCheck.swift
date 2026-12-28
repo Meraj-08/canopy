@@ -4,6 +4,7 @@ import Foundation
 /// Never interpret assistant replies, AX labels or dictated text as a choice.
 public enum HistoryCheck: Sendable, Equatable {
     case check(UUID, String, command: String? = nil)
+    case withdrawn(UUID)
     case result(Bool, token: UUID? = nil)
 
     package init?(wire: String, session: String?) {
@@ -24,6 +25,9 @@ public enum HistoryCheck: Sendable, Equatable {
             }
             self = .check(token, "Pip may have \(action) in \(target). Please check the original window. Continuing only allows new requests.",
                           command: data["cmd_id"] as? String)
+        case "history.withdrawn":
+            guard let raw = data["token"] as? String, let token = UUID(uuidString: raw) else { return nil }
+            self = .withdrawn(token)
         case "history.result":
             guard let released = data["released"] as? Bool else { return nil }
             self = .result(released, token: (data["token"] as? String).flatMap(UUID.init(uuidString:)))

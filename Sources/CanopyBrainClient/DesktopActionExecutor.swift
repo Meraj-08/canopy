@@ -2092,6 +2092,7 @@ public final class DesktopActionExecutor {
         return ActionRisk.press(button).asks
     }()
     /// Asks the user about one risky input. Absent means approvals are off.
+    package var reviewMailUpdate: (@MainActor (ActionConfirmation, ContinuousClock.Instant, @escaping @MainActor () -> Bool) async -> MailUpdateAnswer)?
     package var confirmAction: (@MainActor (ActionConfirmation, @escaping @MainActor () -> Bool) async -> Bool)?
     /// Every node up to here is read as before, within the time allowed.
     private static let generalScanBase = 400
@@ -2781,7 +2782,11 @@ public final class DesktopActionExecutor {
                         contains: { list, hit in
                             self.path(hit, through: list, budget: .init(deadline: .now + .milliseconds(150))) != nil
                         })
-                }, liveMailbox: adapter.liveMailbox, readSelectedRows: adapter.readSelectedRows)
+                }, liveMailbox: adapter.liveMailbox, readSelectedRows: adapter.readSelectedRows,
+                finalEvidence: { request, scope in
+                    let latest = adapter.snapshot(request, searchScope: scope)
+                    return self.applyPinnedStale() ? nil : latest
+                })
             return await performMail(action, using: workflow, authority: authority, repeated: repeated)
         case .manipulation:
             return await performManipulation(action, in: context, repeated: repeated)
@@ -4617,16 +4622,26 @@ public final class DesktopActionExecutor {
             return .refused("Mail needs Drive consent and local approval.")
         }
         let identity = binding
-        return await workflow.run(action, grant: grant.id, authority: authority, repeated: repeated, pace: actionPace, sleep: paceSleep,
+        let result = await workflow.run(action, grant: grant.id, authority: authority, repeated: repeated, pace: actionPace, sleep: paceSleep,
             review: { title, plan in
                 self.manipulationApproval(action, app: "Mail", title: title, detail: plan, picture: nil,
                                           authority: authority, identity: identity)
+            }, update: { request, deadline in
+                self.approvedActionID = nil
+                guard let show = self.reviewMailUpdate else { return .withdrawn }
+                let revision = authority.activeRevision
+                return await show(request, deadline) {
+                    revision != nil && authority.activeRevision == revision &&
+                        self.manipulationCurrent(action, authority: authority, identity: identity)
+                }
             }, risk: {
                 guard self.manipulationCurrent(action, authority: authority, identity: identity) else {
                     return .refuse("Mail review expired.")
                 }
                 return self.gated(.ask("Review this Mail step and its scope."), .press, on: nil, roles: [])
             })
+        if !result.ok, result.dispatchCertainty == .notSent { approvedActionID = nil }
+        return result
     }
 
     private func menuGeneral(_ action: DesktopAction, in context: GeneralContext,

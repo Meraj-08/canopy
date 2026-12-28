@@ -34,6 +34,7 @@ struct ApprovalCard: Equatable, Sendable {
         case rename(from: String?, to: String)
         case everyday(step: String, text: String?)
         case mail(step: String, plan: String)
+        case mailUpdate(plan: String)
         case unclear
         case position(Picture)
         case request(agent: String?, text: String, mode: String?)

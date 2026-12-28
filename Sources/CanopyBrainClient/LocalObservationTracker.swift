@@ -191,7 +191,7 @@ public struct LocalObservationConfig: Codable, Sendable, Equatable {
         self.maxAXAgeSeconds = max(0.1, maxAXAgeSeconds)
         self.maxCrossModalSkewSeconds = max(0.05, maxCrossModalSkewSeconds)
         self.maxOwnActionSuppressionSeconds = max(0.05, maxOwnActionSuppressionSeconds)
-        self.visualSettleSeconds = max(0.05, visualSettleSeconds)
+        self.visualSettleSeconds = visualSettleSeconds.isFinite ? min(max(0.05, visualSettleSeconds), 1.0) : 0.35
         self.cellDeltaThreshold = max(1, cellDeltaThreshold)
         self.stabilityTolerance = max(0, stabilityTolerance)
         self.minPersistentCells = max(1, minPersistentCells)
@@ -1323,6 +1323,7 @@ public struct LocalObservationTracker: Sendable {
         lastFrameIdentity = sample.identity
 
         if baselineLuma.isEmpty || gridWidth != sample.gridWidth || gridHeight != sample.gridHeight {
+            pendingVisualChange = nil
             baselineLuma = sample.luma
             previousLuma = sample.luma
             gridWidth = sample.gridWidth
@@ -1596,6 +1597,7 @@ public struct LocalObservationTracker: Sendable {
         // A partial AX scan must NEVER pair with a frame or appear fresh.
         guard snapshot.scanStatus == "complete" else {
             lastAXIdentity = nil
+            requiresRereadAfterMissedEvents = true
             staleAXDroppedCount += 1
             axRechecksRequestedCount += 1
             return decision(
@@ -1728,9 +1730,10 @@ public struct LocalObservationTracker: Sendable {
         case .ownActionFinished:
             let hadDeferred = deferredOwnActionNotice
             clearOwnActionSuppression()
-            // Clear prior evidence and advance the cutoff so pre-action or during-action
-            // reads cannot appear fresh without an explicit caller afterWriteTimestamp.
+            // Clear prior evidence, require a fresh complete AX read, and advance the cutoff
+            // so pre-action, during-action, or frame-only reads cannot appear fresh.
             clearEvidenceAndLuma()
+            requiresRereadAfterMissedEvents = true
             advanceMinimumEvidenceTimestamp(now)
             if hadDeferred {
                 axRechecksRequestedCount += 1

@@ -33,9 +33,10 @@ struct MailArchiveReportTests {
         let admitted = authority.admit(startMonitor: { { true } })
         try #require(admitted)
         let archived = matching - keeping
+        let archiveUndo = archived == 1 ? "Undo Archive Message" : "Undo Archive \(archived) Messages"
         var written = false
         var selected: [Int] = []
-        let mail = Mail(snapshot: { _, _ in
+        func observe(_: MailRequest, _: Mail.Scope?) -> Mail.Snapshot? {
             var selection = SelectionReading<Int>(complete: true)
             selection.add(10, selected: [20]) { _ in "Inbox" }
             selection.add(30, selected: selected) { _ in "Selected" }
@@ -46,8 +47,9 @@ struct MailArchiveReportTests {
             }
             return .init(account: "Work", mailbox: "Inbox", window: 100, sidebar: 10, mailboxRow: 20, list: 30,
                          messages: rows, selection: selection, target: 40,
-                         undo: written ? "Undo Archive Messages" : "other")
-        }, write: { input in
+                         undo: written ? archiveUndo : "other")
+        }
+        let mail = Mail(snapshot: observe, write: { input in
             switch input {
             case .select(30, let rows): selected = rows
             case .press(40):
@@ -58,7 +60,7 @@ struct MailArchiveReportTests {
             return .delivered
         }, selectionReady: { true }, current: { true }, grounded: { true }, reviewState: .init(),
            makeHold: { _, _ in { nil } }, liveMailbox: { _, _ in ("Work", "Inbox") },
-           readSelectedRows: { $0 == 30 ? selected : [20] })
+           readSelectedRows: { $0 == 30 ? selected : [20] }, finalEvidence: observe)
         func execute(_ action: DesktopAction) async throws -> DesktopResult {
             let revision = try #require(authority.activeRevision)
             let expiresAt = try #require(action.permit?.expiresAt)

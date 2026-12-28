@@ -44,6 +44,87 @@ struct ActionRiskTests {
     ])
     func consequentialUnknownOrDisguisedButtonsAsk(label: String) { #expect(press(label) == .ask) }
 
+    @Test func genericMailArchiveRequiresScopedWorkflow() {
+        let mail = "com.apple.mail"
+        var item = RiskControl(role: "AXMenuItem", label: "Archive", bundle: mail, surface: .menu, menuBar: "Message")
+        for label in ["Archive", "Archive Messages", "Move to Archive", "ＡＲＣＨＩＶＥ…", "Ar\u{200b}chive"] {
+            item.label = label
+            let risk = QuietMenu.risk(item, appleSigned: true, windowClear: true, privateFolder: false)
+            #expect(outcome(risk) == .refuse)
+            #expect(outcome(risk.raised(to: .ask("Review required"))) == .refuse)
+            #expect(outcome(.shortcut("cmd+s", bundle: mail, field: nil, menuItem: item)) == .refuse)
+        }
+        item.label = "Work"
+        #expect(outcome(QuietMenu.risk(item, parents: ["Archive"], appleSigned: true,
+                                       windowClear: true, privateFolder: false)) == .refuse)
+        item.label = "Archive"
+        item.bundle = "com.example.editor"
+        #expect(outcome(.press(item)) == .ask)
+        item.bundle = mail
+        item.label = "New Message"
+        item.menuBar = "File"
+        #expect(outcome(QuietMenu.risk(item, appleSigned: true, windowClear: true, privateFolder: false)) == .run)
+        let button = RiskControl(role: "AXButton", label: "", bundle: mail, identifier: "archiveButton")
+        #expect(outcome(QuietMenu.buttonRisk(button, appleSigned: true, windowClear: true, windowTitle: "Inbox")) == .refuse)
+        #expect(outcome(.pixel(button, described: "Organize")) == .refuse)
+        #expect(outcome(.shortcut("command+control+a", bundle: mail, field: nil)) == .refuse)
+    }
+
+    @Test func mailArchiveUndoRequiresExactEditItemAndApproval() {
+        let mail = "com.apple.mail"
+        func check(_ item: RiskControl, _ expected: Outcome) {
+            #expect(outcome(QuietMenu.risk(item, parents: item.menuParents, appleSigned: true,
+                                           windowClear: true, privateFolder: false)) == expected)
+            #expect(outcome(.shortcut("cmd+z", bundle: mail, field: nil, menuItem: item)) == expected)
+        }
+        for title in ["Undo Archive Message", "Undo Archive 3 Messages"] {
+            var item = RiskControl(role: "AXMenuItem", label: title, bundle: mail, surface: .menu, menuBar: "Edit")
+            check(item, .ask)
+            #expect(outcome(.shortcut("ctrl+cmd+a", bundle: mail, field: nil, menuItem: item)) == .refuse)
+            #expect(outcome(.shortcut("cmd+s", bundle: mail, field: nil, menuItem: item,
+                                      approvedDestination: true)) == .refuse)
+            #expect(outcome(QuietMenu.risk(item, parents: ["Other"], appleSigned: true,
+                                           windowClear: true, privateFolder: false)) == .refuse)
+            item.menuParents = ["Other"]
+            check(item, .refuse)
+            item.menuParents = []
+            item.menuBar = "Message"
+            check(item, .refuse)
+            item.menuBar = nil
+            check(item, .refuse)
+            item.menuBar = "Edit"
+            item.role = "AXButton"
+            check(item, .refuse)
+        }
+        for number in ["0", "1", "-3", "+3", "03", "three", "३", " 3", "3 ", "3.0", "3,000"] {
+            check(RiskControl(role: "AXMenuItem", label: "Undo Archive \(number) Messages",
+                              bundle: mail, surface: .menu, menuBar: "Edit"), .refuse)
+        }
+        for title in ["Undo Аrchive Message", "Undo A r c h i v e Messages"] {
+            check(RiskControl(role: "AXMenuItem", label: title, bundle: mail, surface: .menu, menuBar: "Edit"), .ask)
+        }
+        for title in ["Archive", "Undo Archive", "Undo Archive Messages", "Redo Archive",
+                      "Undo Archive 3 Messages Now", "Undo Archive…", "Undo Archive Messages Now",
+                      "Undo Ａｒｃｈｉｖｅ", "Undo Ar\u{200b}chive", "undo archive"] {
+            check(RiskControl(role: "AXMenuItem", label: title, bundle: mail, surface: .menu, menuBar: "Edit"), .refuse)
+        }
+    }
+
+    @Test func translatedArchiveAndUnrelatedMailControls() {
+        let mail = "com.apple.mail"
+        func check(_ label: String, _ expected: Outcome) {
+            let item = RiskControl(role: "AXMenuItem", label: label, bundle: mail, surface: .menu)
+            let button = RiskControl(role: "AXButton", label: label, bundle: mail)
+            #expect(outcome(QuietMenu.risk(item, appleSigned: true, windowClear: true, privateFolder: false)) == expected)
+            #expect(outcome(.press(button)) == expected)
+            #expect(outcome(.pixel(button, described: "Organize")) == expected)
+        }
+        for label in ["Archivieren", "Archivar", "आर्काइव करें", "アーカイブ"] { check(label, .refuse) }
+        for label in ["", "Аrchive", "Aрchive", "A r c h i v e", "Antworten", "जवाब दें", "返信"] {
+            check(label, .ask)
+        }
+    }
+
     @Test func iconOnlyControlsAskEvenWhenOnlyTheirHintLooksSafe() {
         #expect(press("") { $0.hints = ["Bold"] } == .ask)
         #expect(press("") { $0.hints = ["trash.fill"] } == .ask)

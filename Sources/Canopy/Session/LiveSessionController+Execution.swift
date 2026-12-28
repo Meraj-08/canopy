@@ -168,6 +168,7 @@ extension LiveSessionController {
         defer {
             executor.generalConsent = nil
             executor.confirmAction = nil
+            executor.reviewMailUpdate = nil
             executor.takeTurn = nil
             executor.reviewGesture = nil
             executor.passiveOverlayID = nil
@@ -237,6 +238,18 @@ extension LiveSessionController {
             }
             executor.takeTurn = { [weak self, weak executor] step in
                 await self?.takeTurn(step, detector: detector) { executor?.generalConsent?() == true } ?? false
+            }
+            executor.reviewMailUpdate = { [weak self] request, deadline, valid in
+                guard let self, valid() else { return .withdrawn }
+                self.agentCursor.dismiss(.hidden)
+                let line = "Mail changed. Previous approval canceled. Review the updated plan."
+                self.pendingApproval = line
+                self.statusLine = line
+                self.companion.transition(to: .confirming, text: line)
+                defer { if self.connection === conn { self.pendingApproval = nil } }
+                return await self.reviewPanel.reviewMailUpdate(request, deadline: deadline, pointer: {
+                    self.approvalPointer(detector, window: $0)
+                }, current: valid)
             }
             executor.confirmAction = { [weak self, weak executor] request, valid in
                 guard let self, let executor, executor.generalConsent?() == true, valid() else { return false }

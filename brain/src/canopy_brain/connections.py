@@ -233,7 +233,7 @@ async def _subscription(route: Route, check: str | None, managed: bool, env: dic
     row = Connection(route.id, _NAMES[route.id], _RECIPIENT[route.provider], False)
     if route.id == "claude-code":
         return replace(row, installed=claude.resolve_claude_binary(env=env) is not None).status(
-            "unsupported", "Canopy can’t use Claude subscriptions. Use an Anthropic API key instead.")
+            "unsupported", claude.UNSUPPORTED_DETAIL)
     if route.id == "codex-app-server":
         binary = codex.resolve_codex_binary(env=env)
     elif route.id == "grok-acp":
