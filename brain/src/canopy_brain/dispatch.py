@@ -68,8 +68,8 @@ class DesktopDispatch:
 
     @property
     def gesture_timeout(self) -> float:
-        # Keep even a short custom dispatch timeout beyond the 35s permit.
-        return max(36.0, self.timeout + 30.0)
+        # Leave >= 4s post-permit headroom beyond the 35s permit for native settle + observeTarget.
+        return max(39.0, self.timeout + 30.0)
 
     def receive(self, event: Envelope) -> bool:
         if event.session != self.session_id or not self.pending:

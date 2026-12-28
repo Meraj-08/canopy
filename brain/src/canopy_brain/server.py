@@ -32,7 +32,7 @@ from .app_notes import (AppNotes, AppNotesRouter, AppNotesWindowChanged, WINDOW_
 from .audio import LocalWhisperSTT, WhisperCppServerSTT, route
 from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
-from .dispatch import DesktopDispatch
+from .dispatch import DesktopDispatch, DispatchCertainty
 from .action_vision import ACTION_VISION, ActionVision
 from .capture.vision import VISION_CAPABILITY, VisualMemory
 from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseError,
@@ -197,6 +197,11 @@ class PendingEffect:
     snapshot_matched: bool = False
     confirmed: bool = False
     journal_id: str | None = None
+    timed_out: bool = False
+    mail_operation: str | None = None
+    mail_keep: int | None = None
+    expected_archive_proof: str | None = None
+    capture_generation: int = 0
 
     def matches_readback(self, data: dict) -> bool:
         """One native read-only check after revocation, independent of action.result."""
@@ -237,6 +242,99 @@ class PendingEffect:
                     and data.get("verified") is True and data.get("partial_change") is False
                     and data.get("dispatch_certainty") == "observed_effect"
                     and data.get("evidence") == evidence)
+
+    def mail_observation_current(self, session: BrainSession) -> bool:
+        # Late Mail AX is corroboration only and never advances observation_id.
+        # Any accepted refresh, even on the same window, supersedes that proof
+        # and may also have cleared an earlier invalidation or capture hold.
+        return (session.observation_id == self.revision
+                and session.capture_generation == self.capture_generation
+                and not session.scope_revoked and not session.capture_held
+                and not session.observation_invalidated.is_set())
+
+    def matches_mail_snapshot(self, data: dict, *, session: BrainSession) -> bool:
+        # Late Mail AX snapshots may corroborate only a timed-out Mail action on the
+        # same authenticated, non-invalidated window and scope; never after Stop,
+        # never when session scope/capture is held or invalidated, and never with
+        # secure controls or human verification challenges.
+        # observeTarget(after:) calls observe once and, for a picture, also
+        # bindVisualFrame. Both advance the native generation. Only accept that
+        # exact transition on the original binding. The connection checks the
+        # session and command ID and never installs this snapshot as authority.
+        generation = data.get("capture_generation")
+        media = session.media_requirement
+        successor = self.capture_generation + (2 if media == MediaRequirement.IMAGE_REQUIRED else 1)
+        if (type(generation) is not int or not 0 < generation < 2**64
+                or self.capture_generation <= 0 or generation not in (self.capture_generation, successor)
+                or self.window is None
+                or media not in (MediaRequirement.AX_SUFFICIENT, MediaRequirement.IMAGE_REQUIRED)
+                or data.get("media_requirement") != media
+                or type(data.get("display_id")) is not int or data["display_id"] != session.bound_display_id
+                or type(data.get("display_scale")) not in (float, int)
+                or data["display_scale"] != session.bound_display_scale):
+            return False
+        if (not self.timed_out or self.interrupted or self.confirmed or self.snapshot_matched
+                or session.stopped or not self.mail_observation_current(session)
+                or self.kind != CommandKind.MAIL or not self.mail_operation
+                or not self.scope or data.get("active_app") != self.app
+                or data.get("scope_id") != self.scope
+                or type(data.get("window_id")) is not int
+                or data.get("window_id") != self.window or data.get("scan_status") != "complete"
+                or data.get("transient_layer") or data.get("capture_held") or data.get("scope_revoked")
+                or not CanopyBrainServer._valid_voice_controls(data.get("elements"))):
+            return False
+        elements = data["elements"]
+        if any(el.get("secure") for el in elements):
+            return False
+        parsed = {
+            int(el["ref"]): AXElement(
+                ref=int(el["ref"]), role=str(el.get("role", "")),
+                label=str(el.get("label", "")), frame=tuple(el.get("frame", [0, 0, 0, 0])),
+                enabled=bool(el.get("enabled", True)), focused=bool(el.get("focused")),
+                secure=bool(el.get("secure")),
+            )
+            for el in elements
+        }
+        return not challenge_visible(parsed)
+
+    def mail_reconciliation_outcome(
+        self, data: dict, *, session: BrainSession, snapshot_cmd_id: str | None,
+        raw: dict,
+    ) -> JournalStatus | None:
+        """Validate a one-shot late terminal Mail receipt (OBSERVED_EFFECT or NOT_SENT).
+
+        - OBSERVED_EFFECT requires a fresh, correlated, non-invalidated snapshot on the
+          exact original window/scope plus verified Mail proof and approval.
+        - NOT_SENT requires an authenticated same-session non-dispatch attestation for the
+          exact cmd_id with no contradictory effect/approval fields (checked before any
+          scrub/fallback mutation); it may reconcile even when window/scope changed before
+          commit, and never restores session authority.
+        """
+        if (not self.timed_out or self.interrupted or self.confirmed or session.stopped
+                or self.kind != CommandKind.MAIL or not self.mail_operation
+                or data.get("cmd_id") != self.command_id or data.get("partial_change", False) is not False
+                or raw.get("partial_change", False) is not False
+                or any(type(raw[key]) is not bool for key in
+                       ("approved", "retryable", "change_observed") if key in raw)):
+            return None
+        certainty = data.get("dispatch_certainty")
+        if (data.get("ok") is False and data.get("verified") is False
+                and raw.get("ok") is False and raw.get("verified") is False
+                and raw.get("approved", False) is False
+                and raw.get("change_observed", False) is False
+                and certainty == DispatchCertainty.NOT_SENT
+                and isinstance(data.get("message"), str) and bool(data["message"].strip())
+                and not data.get("evidence") and raw.get("evidence", "") == ""):
+            return JournalStatus.NOT_SENT
+        if (self.snapshot_matched and snapshot_cmd_id == self.command_id
+                and self.mail_observation_current(session)
+                and data.get("ok") is True and data.get("verified") is True
+                and data.get("approved") is True
+                and certainty == DispatchCertainty.OBSERVED_EFFECT
+                and (self.mail_operation != "archive" or data.get("evidence") == self.expected_archive_proof)
+                and mail.proof_matches(self.mail_operation, data.get("evidence"), self.mail_keep)):
+            return JournalStatus.VERIFIED
+        return None
 
     def observed(self, session: BrainSession) -> bool:
         if (not self.confirmed or session.observation_id <= self.revision
@@ -331,6 +429,7 @@ class BrainSession:
         self.tracked_observations = False
         self.voice_v1 = False
         self.pending_effect: PendingEffect | None = None
+        self.mail_selection: tuple[int, str] | None = None
         self.journal: ActionJournal | None = None
         self.other_history: ActionJournal | None = None
         self.history_controls = False
@@ -1478,6 +1577,7 @@ class BrainSession:
         )
         mail_inspection = cmd.kind == CommandKind.MAIL and cmd.args.get("operation") in ("read", "search")
         mutation = not cmd.is_read_only
+        selection = None
         if mutation:
             editor = editor_for(self, cmd)
             journal_id = None
@@ -1509,9 +1609,19 @@ class BrainSession:
                 except (OSError, sqlite3.Error, ValueError):
                     record_outcome(cmd_id, False, failed_reason="blocked")
                     return dict(ok=False, status="blocked", reason="I couldn’t save the action. Nothing was sent.")
+            # Only the next mutation on this observation can use the reviewed selection.
+            selection, self.mail_selection = self.mail_selection, None
+            expected_archive = None
+            if (cmd.kind == CommandKind.MAIL and cmd.args.get("operation") == "archive"
+                    and selection and selection[0] == revision):
+                expected_archive = selection[1]
             self.pending_effect = PendingEffect(
                 cmd_id, revision, target, self.observed_window_id, self.scope_id,
                 replace(editor, value_preview=None) if editor else None, cmd.kind, journal_id=journal_id,
+                capture_generation=self.capture_generation,
+                expected_archive_proof=expected_archive,
+                mail_operation=cmd.args.get("operation") if cmd.kind == CommandKind.MAIL else None,
+                mail_keep=cmd.args.get("count") if cmd.kind == CommandKind.MAIL else None,
             )
         watch = None
         if (mutation and task and self.action_vision_enabled and self.vision and self.latest_frame_jpeg
@@ -1574,6 +1684,11 @@ class BrainSession:
         ):
             result = dict(ok=False, status="stale", reason="Expected application was not observed")
         effect = self.pending_effect
+        if (effect and effect.mail_operation == "archive" and result["ok"] and selection
+                and (not effect.expected_archive_proof or result.get("evidence") != effect.expected_archive_proof)):
+            certainty = "possibly_sent"
+            result = dict(ok=False, status="unverified", dispatch_certainty=certainty,
+                          reason="The archive receipt did not match the reviewed selection. Check Mail.")
         target_bound = (cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET, CommandKind.CANVAS)
                         or (cmd.kind == CommandKind.MAIL and cmd.args.get("operation") == "archive"))
         if (target_bound and effect and result["ok"] and certainty == "observed_effect"
@@ -1609,7 +1724,15 @@ class BrainSession:
                 certainty = "possibly_sent"
             elif (partial or certainty in ("not_sent", "dispatched") or acknowledged_navigation
                   or outcome == JournalStatus.VERIFIED):
+                if (outcome == JournalStatus.VERIFIED and effect and effect.mail_operation == "prepare"
+                        and mail.proof_matches("prepare", result.get("evidence"), effect.mail_keep)):
+                    # Swift uses the same rows.count and request.keep for both proofs.
+                    expected = result["evidence"].replace("Mail selection", "Mail archive", 1)
+                    self.mail_selection = (self.observation_id, expected)
                 self.pending_effect = None
+            elif (self.pending_effect and not self.pending_effect.interrupted
+                  and delivery_unknown and result.get("status") == "timeout"):
+                self.pending_effect = replace(self.pending_effect, timed_out=True)
         record_outcome(cmd_id, result["ok"], failed_reason=(None if result["ok"] else result.get("status")))
         if partial or result["status"] == "verified":
             if undoing:
@@ -3602,6 +3725,8 @@ class CanopyBrainServer:
             # No yield until input, review, planning and transcription are revoked.
             session.mic_authorized = False
             session.scroll_memory = ScrollFollowupMemory()
+            if session.pending_effect:
+                session.pending_effect = replace(session.pending_effect, interrupted=True)
             pending = cancel_worker()
             interrupted_task = pending is not None and pending is not finishing
             jobs = voice.cancel() if voice else set()
@@ -3936,6 +4061,9 @@ class CanopyBrainServer:
                     else:
                         await emit("error", {"code": "unexpected_readback", "message": "No matching interrupted edit"})
                 elif env.type == "action.result":
+                    # Capture pre-mutation fields so fallback/privacy rewrites cannot turn
+                    # a contradictory NOT_SENT payload into a clean fence release.
+                    raw_result = env.data.copy()
                     # Inspect the full native message before dispatch clips it.
                     for key in ("evidence", "message"):
                         raw = env.data.get(key)
@@ -3971,7 +4099,23 @@ class CanopyBrainServer:
                         # before it can consume the native result.
                         session.pending_effect = replace(effect, confirmed=True)
                     if not (session.desktop and session.desktop.receive(env)) and not confirmed:
-                        await emit("error", {"code": "unexpected_result", "message": "No matching action"})
+                        late_mail = (
+                            not session.stopped
+                            and env.session == session.session_id
+                            and effect is not None
+                            and effect.mail_reconciliation_outcome(
+                                env.data, session=session, snapshot_cmd_id=last_observed_command,
+                                raw=raw_result,
+                            )
+                        )
+                        if late_mail and session._record_effect(late_mail, reconcile=True):
+                            session.pending_effect = None
+                            if (session.history_offer is not None
+                                    and session.history_offer.action_id == effect.journal_id
+                                    and session.history_offer.journal is session.journal):
+                                session.history_offer = None
+                        else:
+                            await emit("error", {"code": "unexpected_result", "message": "No matching action"})
                     elif env.data.get("ok") is True:
                         session.vision.note_action(time.monotonic())
                 elif env.type == "ax.invalidated":
@@ -4058,6 +4202,14 @@ class CanopyBrainServer:
                             if not pending or pending[1].done():
                                 last_observed_command = cmd_id
                                 continue
+                        if (not session.stopped and effect and effect.timed_out and not effect.interrupted
+                                and env.session == session.session_id
+                                and cmd_id == effect.command_id and cmd_id != last_observed_command
+                                and (not pending or pending[1].done())
+                                and effect.matches_mail_snapshot(env.data, session=session)):
+                            session.pending_effect = replace(effect, snapshot_matched=True)
+                            last_observed_command = cmd_id
+                            continue
                         if (not busy or not pending or pending[1].done() or env.session != session.session_id
                                 or cmd_id != pending[0] or cmd_id == last_observed_command):
                             await emit("error", {"code": "unexpected_observation",
