@@ -321,12 +321,18 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
         self.assertTrue(self.socket.sent.empty())
 
     async def test_ordinary_final_releases_next_drawing_once(self):
+        await self.check_late_release("I will wait here")
+
+    async def test_addressed_wait_for_me_after_receipt_releases_next_drawing_once(self):
+        await self.check_late_release("Canopy, wait for me")
+
+    async def check_late_release(self, text):
         await self.start_motion()
         self.feed(1, SPEECH)
         await self.read("live.stroke")
         self.assertEqual(await self.finish_first(), [])
         self.stt.transcribe.assert_not_awaited()
-        self.stt.canned_text = "I will wait here"
+        self.stt.canned_text = text
         self.feed(2, SILENCE)
         self.assertEqual((await self.read("action.execute")).data["cmd_id"], "next")
         self.stt.transcribe.assert_awaited_once()
@@ -462,6 +468,9 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
 
     async def test_process_command_repeated_wait_preserves_checkpoint(self):
         await self.check_resumable_wait("Wait, wait")
+
+    async def test_process_command_addressed_wait_a_moment_preserves_checkpoint(self):
+        await self.check_resumable_wait("Canopy, wait a moment.")
 
     async def test_process_command_ellipsis_wait_preserves_checkpoint(self):
         await self.check_resumable_wait("Wait…")

@@ -384,8 +384,9 @@ class _PlanObservation:
 _STROKE_HOLD_SECONDS = 35.0
 _BARE_STROKE_WAIT = re.compile(r"wait(?:[\s,.!?…।]+wait)*[,.!?…।]*", re.I)
 _STROKE_PAUSE = re.compile(
-    r"^(?:please[, ]+)?(?:wait|pause|hold on|ek minute|ek second|thoda ruko|[zj]ara ruko|th[ae]hro|"
-    r"पॉज़?|एक मिनट|एक सेकंड|थोड़ा रुको|ज़?रा रुको|जरा रुको|ठहरो)(?=$|[\s,.:!?।—–-])", re.I,
+    r"^(?:please[, ]+)?(?:wait(?: a (?:moment|second))?|pause(?: here| the task| karo| kar do)?|"
+    r"hold on|ek minute|ek second|thoda ruko|[zj]ara ruko|th[ae]hro|"
+    r"पॉज़?(?: करो)?|एक मिनट|एक सेकंड|थोड़ा रुको|ज़?रा रुको|जरा रुको|ठहरो)(?=$|[\s,.:!?…।—–-])", re.I,
 )
 
 
@@ -3721,12 +3722,14 @@ class CanopyBrainServer:
                 valid = (command.strip() and not context.dictating and not literal
                          and not context.evidence.rejection_reason() and not session.privacy.scrub_request(text)[1])
                 if not correction_paused:
-                    pause = addressed and bool(_STROKE_PAUSE.match(" ".join(command.split())))
+                    phrase = " ".join(command.split())
                     if valid and not addressed and _BARE_STROKE_WAIT.fullmatch(text.strip()):
                         pause_for_correction()
                     elif stroke_command != drawing_command():
-                        # Never forward a late final to a finished drawing.
-                        if valid and pause:
+                        # No native parser remains to distinguish a correction
+                        # prefix from ordinary speech such as "wait for me".
+                        if valid and addressed and (_STROKE_PAUSE.fullmatch(phrase.rstrip(",.:!?…।—–- "))
+                                                    or _BARE_STROKE_WAIT.fullmatch(phrase)):
                             pause_for_correction()
                         else:
                             release_stroke()
@@ -3734,7 +3737,7 @@ class CanopyBrainServer:
                         release_stroke()
                         await voice_feedback("Start with Canopy and repeat, or type the change.")
                     else:
-                        stroke_pausing |= pause
+                        stroke_pausing |= bool(_STROKE_PAUSE.match(phrase))
                         release_stroke()
                         await emit("live.stroke", {"cmd_id": stroke_command, "seq": stroke_sequence,
                                                    "text": text.strip(), **bounds})
