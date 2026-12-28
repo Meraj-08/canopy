@@ -129,8 +129,8 @@ public struct DesktopObservation: Sendable {
     /// Visible text and how complete it is. Off unless the user shares text.
     public let reading: ScreenReading
     /// Set only in general sessions. Untrusted text, never an input target.
-    public let selections: [AXSelection]
-    // Native only. Never included in AX snapshots or approval state.
+    public private(set) var selections: [AXSelection]
+    // Kept separate from AX elements and approval state.
     fileprivate(set) var documentBlankness: DocumentBlankness?
 
     init(bundleID: String, elements: [AXElementSnapshot], scopeID: UUID = UUID(),
@@ -146,8 +146,9 @@ public struct DesktopObservation: Sendable {
     }
 
     package func selecting(_ selections: [AXSelection]) -> Self {
-        Self(bundleID: bundleID, elements: elements, scopeID: scopeID, scanStatus: scanStatus,
-             layer: layer, reading: reading, selections: selections)
+        var copy = self
+        copy.selections = selections
+        return copy
     }
 
     package var selectionText: String {
@@ -2033,12 +2034,25 @@ public final class DesktopActionExecutor {
     }
 
     public func approveReview(_ request: EditReview, mode: BrainExecutionMode) -> DesktopObservation? {
+        let prior = boundScope
         guard var lease = editLease, !lease.approved, request.mode == mode,
               request == lease.review, lease.identity == editorIdentity(request),
               let target = observedTarget, let fresh = observe(matching: target),
-              request.command.kind != "type" || fresh.focusedEditor?.ref == request.editorRef,
-              lease.approve(request, current: editorIdentity(request)) else { clearReview(); return nil }
-        _ = releaseCaptureHold()
+              request.command.kind != "type" || fresh.focusedEditor?.ref == request.editorRef
+        else { clearReview(); return nil }
+        // A held AX rescan intentionally drops the previous window number.
+        // Only a fresh, unique resolution may restore it for this review.
+        var resolved: WindowCaptureScope?
+        if request.command.args.expect == "new_document", let prior, prior.windowID != 0 {
+            guard let origin = documentOrigin, let current = boundScope,
+                  let match = VerifiedTarget.resolve(current),
+                  origin.matchesReview(prior: prior, resolved: match, scope: fresh.scopeID,
+                                       task: activeListTaskID, revision: authority?.activeRevision)
+            else { clearReview(); return nil }
+            resolved = match
+        }
+        guard lease.approve(request, current: editorIdentity(request)) else { clearReview(); return nil }
+        _ = releaseCaptureHold(freshScope: resolved)
         editLease = lease
         return fresh
     }
@@ -2422,12 +2436,13 @@ public final class DesktopActionExecutor {
         approvedActionID = nil
         manipulationDestination = nil
         let task = activeListTaskID
-        var before: DocumentBlankness.Scan?
+        var before: (scan: DocumentBlankness.Scan, taskID: String, expires: ContinuousClock.Instant)?
         if let origin = documentOrigin, origin.sessionID == sessionID,
-           action.args.expect == "new_document", let scan = documentScan(origin),
-           (action.kind == "type" && action.element == nil) ||
-           (action.kind == "ax_set" && action.element == scan.fieldRef) {
-            before = scan
+           action.args.expect == "new_document", let lease = editLease,
+           lease.approved, .now < lease.expires,
+           lease.review.matches(action, mode: mode, bundle: "com.apple.TextEdit"),
+           let scan = documentScan(origin), lease.review.editorRef == scan.fieldRef {
+            before = (scan, lease.review.taskID, lease.expires)
         }
         let dispatched = await dispatch(action, sessionID: sessionID, mode: mode, repeated: repeated,
                                         askAboutTwin: askAboutTwin, authority: authority, requestedView: view, localRequest: localRequest)
@@ -2438,9 +2453,10 @@ public final class DesktopActionExecutor {
            let scope = boundScope, let resolved = VerifiedTarget.resolve(scope) {
             documentOrigin = .init(sessionID: sessionID, localTaskID: task, revision: revision,
                                    creationID: action.id, scopeID: scopeID, windowID: resolved.windowID)
-        } else if let before, before.origin == documentOrigin, before.binding == binding,
-                  before.generation == captureGeneration, !authority.hasUnresolvedWrite {
-            documentRefusal = .init(before: before, commandID: action.id, result: result)
+        } else if let before, before.scan.origin == documentOrigin, before.scan.binding == binding,
+                  before.scan.generation == captureGeneration, !authority.hasUnresolvedWrite {
+            documentRefusal = .init(before: before.scan, taskID: before.taskID, commandID: action.id,
+                                    expires: before.expires, result: result)
         }
         let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
         broker.returned(grant, result: result, verifiedAppTransition: action.kind == "open" &&

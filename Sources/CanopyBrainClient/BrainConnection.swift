@@ -1055,6 +1055,13 @@ public actor BrainConnection {
             if binding.isRevoked { data["scope_revoked"] = true }
         }
         if let observation { addObservationMetadata(observation, to: &data) }
+        if let observation, let proof = observation.documentBlankness, let binding,
+           authenticatedLocalSession, authority?.hasUnresolvedWrite == false,
+           observation.bundleID == activeApp, observation.elements == elements,
+           let wire = proof.wire(sessionID: sessionID, after: actionID, revision: authority?.activeRevision,
+                                 observation: observation, binding: binding) {
+            data["document_blankness"] = wire
+        }
         if !appHints.isEmpty, allowsAppHints, actionID == nil, let observation,
            observation.bundleID == activeApp, observation.scanStatus == "complete", observation.layer == nil {
             data["app_hints"] = appHints.map(\.rawValue)

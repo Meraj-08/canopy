@@ -6,6 +6,7 @@ import Testing
 struct DocumentBlanknessTests {
     private let task = UUID()
     private let scope = UUID()
+    private var deadline: ContinuousClock.Instant { .now + .seconds(30) }
 
     private func scan(session: String = "session", taskID: UUID? = nil, revision: UInt64 = 3,
                       creation: String = "create", scopeID: UUID? = nil, window: UInt32 = 72,
@@ -15,10 +16,31 @@ struct DocumentBlanknessTests {
               binding: binding, generation: generation, fieldRef: ref)
     }
 
+    @Test func approvalRequiresTheSameFreshlyResolvedWindow() {
+        let origin = scan().origin
+        func window(_ id: UInt32 = 72, pid: pid_t = 12, x: CGFloat = 0) -> WindowCaptureScope {
+            .init(pid: pid, bundle: "com.apple.TextEdit", windowID: id,
+                  bounds: CGRect(x: x, y: 0, width: 500, height: 400))
+        }
+        func matches(_ resolved: WindowCaptureScope, scopeID: UUID? = nil,
+                     taskID: UUID? = nil, revision: UInt64? = 3) -> Bool {
+            origin.matchesReview(prior: window(), resolved: resolved, scope: scopeID ?? scope,
+                                 task: taskID ?? task, revision: revision)
+        }
+        #expect(matches(window()))
+        #expect(!matches(window(0)))
+        #expect(!matches(window(73)))
+        #expect(!matches(window(pid: 13)))
+        #expect(!matches(window(x: 1)))
+        #expect(!matches(window(), scopeID: UUID()))
+        #expect(!matches(window(), taskID: UUID()))
+        #expect(!matches(window(), revision: nil))
+    }
+
     @Test func freshRefIsBoundToTheNativeEditor() throws {
         let before = scan(generation: 4, ref: 2)
-        let refusal = try #require(DocumentBlankness.Refusal(before: before, commandID: "edit",
-                                                            result: .pictureChanged))
+        let refusal = try #require(DocumentBlankness.Refusal(before: before, taskID: "task", commandID: "edit",
+                                                            expires: deadline, result: .pictureChanged))
         #expect(refusal.matches(sessionID: "session", commandID: "edit"))
         #expect(!refusal.matches(sessionID: "other", commandID: "edit"))
         #expect(!refusal.matches(sessionID: "session", commandID: "other"))
@@ -32,8 +54,8 @@ struct DocumentBlanknessTests {
 
     @Test func rejectStaleOrDifferentTargetsBeforeReadingEditor() throws {
         let before = scan(generation: 4)
-        let refusal = try #require(DocumentBlankness.Refusal(before: before, commandID: "edit",
-                                                            result: .pictureChanged))
+        let refusal = try #require(DocumentBlankness.Refusal(before: before, taskID: "task", commandID: "edit",
+                                                            expires: deadline, result: .pictureChanged))
         var reads = 0
         for other in [scan(session: "other"), scan(taskID: UUID()), scan(revision: 4),
                       scan(creation: "second"), scan(scopeID: UUID()), scan(window: 73),
@@ -47,9 +69,58 @@ struct DocumentBlanknessTests {
         #expect(reads == 0)
     }
 
+    @Test func wireRequiresExactCurrentCommandAndObservation() throws {
+        let refusal = try #require(DocumentBlankness.Refusal(before: scan(generation: 4), taskID: "task",
+                                                            commandID: "edit", expires: deadline, result: .pictureChanged))
+        let proof = try #require(refusal.checked(in: scan(), sameEditorIsBlank: { true }))
+        func wire(session: String? = "session", command: String? = "edit", revision: UInt64 = 3,
+                  window: UInt32? = 72, generation: UInt64 = 5, held: Bool = false,
+                  status: String = "complete", ref: Int = 7, duplicate: Bool = false,
+                  scopeID: UUID? = nil, layer: String? = nil) -> [String: Any]? {
+            let editor = AXElementSnapshot(ref: ref, role: "AXTextArea", label: "private",
+                                           frame: [0, 0, 80, 80], focused: true)
+            let observation = DesktopObservation(bundleID: "com.apple.TextEdit",
+                                                 elements: duplicate ? [editor, editor] : [editor],
+                                                 scopeID: scopeID ?? scope, scanStatus: status, layer: layer)
+            return proof.wire(sessionID: session, after: command, revision: revision, observation: observation,
+                              binding: .init(captureGeneration: generation, windowID: window, isHeld: held))
+        }
+        let payload = try #require(wire())
+        #expect(Set(payload.keys) == ["task_id", "creation_cmd_id", "rejected_cmd_id", "scope_id",
+                                      "window_id", "capture_generation", "field_ref", "observation_binding"])
+        #expect(payload["task_id"] as? String == "task")
+        #expect(payload["observation_binding"] as? String == proof.fresh.binding.uuidString)
+        #expect(JSONSerialization.isValidJSONObject(payload))
+        for mismatch in [wire(session: nil), wire(command: nil), wire(command: "another"),
+                         wire(revision: 4), wire(window: nil), wire(window: 73), wire(generation: 6),
+                         wire(held: true), wire(status: "truncated"), wire(ref: 8), wire(duplicate: true),
+                         wire(scopeID: UUID()), wire(layer: "sheet")] {
+            #expect(mismatch == nil)
+        }
+    }
+
+    @Test func cleanRefusalWireOmitsApprovalAndIncludesPartialChange() {
+        let data = DesktopResult.pictureChanged.wire(id: "review-example")
+        #expect(data["cmd_id"] as? String == "review-example")
+        #expect(data["dispatch_certainty"] as? String == "not_sent")
+        #expect(data["retryable"] as? Bool == true)
+        #expect(data["ok"] as? Bool == false)
+        #expect(data["verified"] as? Bool == false)
+        #expect(data["partial_change"] as? Bool == false)
+        #expect(data["evidence"] as? String == "")
+        #expect(data["approved"] == nil)
+        #expect(data["change_observed"] == nil)
+    }
+
     @Test func onlyCleanRefreshRefusalCanRequestEvidence() {
+        #expect(DocumentBlankness.Refusal(before: scan(), taskID: "", commandID: "edit", expires: deadline, result: .pictureChanged) == nil)
+        #expect(DocumentBlankness.Refusal(before: scan(), taskID: "task", commandID: "edit",
+                                          expires: .now, result: .pictureChanged) == nil)
+        var approved = DesktopResult.pictureChanged
+        approved.approved = true
         let invalid: [DesktopResult] = [
-            .refused("cancelled"), .failure("unknown", retryable: true), .dispatched("sent"),
+            approved,
+            .refused("cancelled"), .failure("unknown", retryable: true), .dispatched("sent", changed: false),
             .success("done"), .inspection("verified"),
             .init(ok: false, verified: true, message: "", evidence: "", retryable: true, dispatchCertainty: .notSent),
             .init(ok: false, verified: false, message: "", evidence: "changed", retryable: true, dispatchCertainty: .notSent),
@@ -59,10 +130,10 @@ struct DocumentBlanknessTests {
                   dispatchCertainty: .notSent, changeObserved: true)
         ]
         for result in invalid {
-            #expect(DocumentBlankness.Refusal(before: scan(), commandID: "edit", result: result) == nil)
+            #expect(DocumentBlankness.Refusal(before: scan(), taskID: "task", commandID: "edit", expires: deadline, result: result) == nil)
         }
         for before in [scan(window: 0), scan(creation: ""), scan(session: ""), scan(creation: "edit")] {
-            #expect(DocumentBlankness.Refusal(before: before, commandID: "edit", result: .pictureChanged) == nil)
+            #expect(DocumentBlankness.Refusal(before: before, taskID: "task", commandID: "edit", expires: deadline, result: .pictureChanged) == nil)
         }
     }
 }
