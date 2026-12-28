@@ -58,7 +58,8 @@ enum DesktopAppLauncher {
         var failed = false
     }
 
-    static func open(_ action: DesktopAction, authority: LiveExecutionAuthority) async -> DesktopResult {
+    static func open(_ action: DesktopAction, authority: LiveExecutionAuthority,
+                     stillAllowed: () -> Bool) async -> DesktopResult {
         let workspace = NSWorkspace.shared
         guard action.kind == "open", let name = action.args.target,
               let bundle = applications[name.lowercased()],
@@ -72,7 +73,7 @@ enum DesktopAppLauncher {
         config.createsNewApplicationInstance = false
         let request = Request()
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-        guard authority.commitWrite() else { return .refused("Launch cancelled") }
+        guard stillAllowed(), authority.commitWrite() else { return .refused("Launch cancelled") }
         workspace.openApplication(at: url, configuration: config) { app, error in
             Task { @MainActor in
                 request.failed = error != nil || app == nil

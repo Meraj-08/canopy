@@ -456,6 +456,7 @@ final class WindowFrameCache: Sendable {
 
 struct WindowSample: Sendable {
     let image: CGImage
+    let hostTimestamp: Double
     let timestamp: Double
     let sample: [UInt8]
 }
@@ -496,10 +497,13 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, Send
             return
         }
         let age = CMClockGetTime(CMClockGetHostTimeClock()).seconds - buffer.presentationTimeStamp.seconds
-        receive(status: status, pixels: buffer.imageBuffer, age: age, now: Date().timeIntervalSince1970)
+        receive(status: status, pixels: buffer.imageBuffer, age: age, now: Date().timeIntervalSince1970,
+                hostTimestamp: buffer.presentationTimeStamp.seconds)
     }
 
-    func receive(status: SCFrameStatus, pixels: CVPixelBuffer?, age: Double, now: Double) {
+    func receive(status: SCFrameStatus, pixels: CVPixelBuffer?, age: Double, now: Double,
+                 hostTimestamp: Double? = nil) {
+        let sourceTime = hostTimestamp ?? (CMClockGetTime(CMClockGetHostTimeClock()).seconds - age)
         guard !cache.stopped, status != .idle, status != .started else { return }
         guard status == .complete, let pixels, age.isFinite, age >= 0 else {
             interrupt()
@@ -511,7 +515,7 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, Send
         let sample = ScreenFramePipeline.lumaSample16x16(image)
         let timestamp = now - age
         guard cache.admit(timestamp: timestamp, sample: sample, now: now) else { return }
-        channel.continuation.yield(WindowSample(image: image, timestamp: timestamp, sample: sample))
+        channel.continuation.yield(WindowSample(image: image, hostTimestamp: sourceTime, timestamp: timestamp, sample: sample))
     }
 }
 
@@ -542,9 +546,232 @@ package final class WindowFrameStream {
     private var restart: Task<Void, Never>?
     private(set) var generation: UInt64 = 0
     private var layoutRevision: UInt64 = 0
-    private(set) var consentRevision: UInt64 = 0
+    package private(set) var consentRevision: UInt64 = 0
     private var sequence: UInt32 = 0
     private var closed = false
+    private let localObservation = LocalWindowObservation()
+    private var discardedNotices: OSAllocatedUnfairLock<(latest: Double, external: Double)>?
+    private var settledNoticeAt: OSAllocatedUnfairLock<Double>?
+    private var lastAppliedDiscardedNoticeAt = -Double.infinity
+    private var pendingNoticeRetiredPair = false
+    private var externalNoticePending = false
+    private var lastSettlingNoticeAt = -Double.infinity
+    private var settlingNoticePending = false
+    private var latestRead: (id: UUID, started: Double)?
+    weak var localPinnedWatch: PinnedWindowWatch? {
+        willSet {
+            if localPinnedWatch !== newValue, localPinnedWatch?.hasUndeliveredNotice == true {
+                pendingNoticeRetiredPair = true
+                externalNoticePending = true
+                localObservation.missedEvents(at: LocalWindowObservation.now)
+            }
+            applyDiscardedNotice()
+        }
+        didSet {
+            discardedNotices = localPinnedWatch?.discardedNotices
+            settledNoticeAt = localPinnedWatch?.settledNoticeAt
+        }
+    }
+
+    private func applyDiscardedNotice() {
+        let notices = discardedNotices?.withLock { $0 }
+        let discarded = notices?.latest ?? -Double.infinity
+        let settled = settledNoticeAt?.withLock({ $0 }) ?? -Double.infinity
+        if discarded.isFinite, discarded > lastAppliedDiscardedNoticeAt {
+            if let notices, notices.external > lastAppliedDiscardedNoticeAt { externalNoticePending = true }
+            lastAppliedDiscardedNoticeAt = discarded
+            pendingNoticeRetiredPair = true
+            localObservation.discardEvidence(through: discarded)
+        }
+        if settled.isFinite, settled > lastSettlingNoticeAt {
+            lastSettlingNoticeAt = settled
+            settlingNoticePending = true
+            localObservation.discardEvidence(through: settled)
+        }
+    }
+
+    private func observePublication(_ frame: CapturedObservationFrame, time: Double) {
+        applyDiscardedNotice()
+        guard !closed, !Task.isCancelled, authorized(), windows.permitted(),
+              frame.scope == pinned, frame.captureGeneration == generation else {
+            localObservation.reset(.consentRevoked)
+            return
+        }
+        localObservation.publish(frame, time: time, revision: layoutRevision,
+                                 consent: consentRevision, consentIsCurrent: true, privacyAllowed: true)
+    }
+
+    func noteLocalWindowChange(at timestamp: Double) {
+        latestRead = nil
+        localObservation.missedEvents(at: timestamp)
+    }
+
+    package func beginLocalAXRead() -> UUID {
+        applyDiscardedNotice()
+        guard !closed, !Task.isCancelled, authorized(), windows.permitted() else {
+            localObservation.reset(.consentRevoked)
+            return UUID()
+        }
+        let started = LocalWindowObservation.now
+        let id = localObservation.beginRead(consent: consentRevision, consentIsCurrent: true, privacyAllowed: true)
+        latestRead = (id, started)
+        return id
+    }
+
+    package func discardLocalAXRead(_ read: UUID) {
+        if latestRead?.id == read { latestRead = nil }
+        localObservation.discardRead(read)
+    }
+
+    /// Called synchronously after the existing target, consent and cache checks.
+    package func finishLocalAXRead(_ observation: DesktopObservation, read: UUID, frame: CapturedObservationFrame) {
+        applyDiscardedNotice()
+        guard !closed, authorized(), windows.permitted(), let pinned,
+              frame.scope.pid == pinned.pid, frame.scope.bundle == pinned.bundle,
+              frame.scope.windowID == pinned.windowID,
+              frame.captureGeneration <= generation else {
+            localObservation.reset(.consentRevoked)
+            return
+        }
+        // A late read from a retired generation must neither enter nor wipe the current generation.
+        guard frame.captureGeneration == generation else {
+            localObservation.discardRead(read)
+            return
+        }
+        guard frame.scope == pinned else {
+            localObservation.reset(.consentRevoked)
+            return
+        }
+        // A retired scan must never reset a newer publication or its pending read.
+        guard output?.cache.supersedes(frame) != true else {
+            localObservation.discardRead(read)
+            return
+        }
+        localObservation.finishRead(observation, read: read, frame: frame, revision: layoutRevision,
+                                    consent: consentRevision, consentIsCurrent: true, privacyAllowed: true)
+        if localObservation.isFresh(sequence: frame.seq) {
+            pendingNoticeRetiredPair = false
+            externalNoticePending = false
+            settlingNoticePending = false
+        }
+    }
+
+    package var hasFreshLocalPair: Bool {
+        applyDiscardedNotice()
+        guard consentIsCurrent else {
+            localObservation.reset(.consentRevoked)
+            return false
+        }
+        guard let frame = latest(), output?.cache.supersedes(frame) == false else { return false }
+        guard localPinnedWatch?.hasUndeliveredNotice != true else { return false }
+        return localObservation.isFresh(sequence: frame.seq)
+    }
+
+    /// Only a notice already present before this post-action read can be advisory.
+    /// This never clears the notice or makes a pre-notice frame eligible for input.
+    package func hasPriorActionNotice(for read: UUID) -> Bool {
+        applyDiscardedNotice()
+        guard let latestRead, latestRead.id == read, !externalNoticePending,
+              localPinnedWatch?.hasUndeliveredNotice != true else { return false }
+        let cutoff = max(pendingNoticeRetiredPair ? lastAppliedDiscardedNoticeAt : -.infinity,
+                         settlingNoticePending ? lastSettlingNoticeAt : -.infinity)
+        return cutoff.isFinite && cutoff < latestRead.started
+    }
+
+    package var hasPendingLocalNotice: Bool {
+        applyDiscardedNotice()
+        return pendingNoticeRetiredPair || localPinnedWatch?.hasUndeliveredNotice == true
+    }
+
+    /// Delegates local selection decisions to `312`'s `AdaptiveFrameSelectionPolicy`
+    /// without creating captures, provider traffic, authority, or movement.
+    package func selectLocalFrame(_ frame: CapturedObservationFrame, backpressured: Bool = false,
+                                  privacyAllowed: Bool = true) -> NativeObservationIdentity? {
+        applyDiscardedNotice()
+        guard !closed, authorized(), windows.permitted(), consentIsCurrent else {
+            localObservation.reset(.consentRevoked)
+            return nil
+        }
+        guard localPinnedWatch?.hasUndeliveredNotice != true,
+              output?.cache.supersedes(frame) == false else { return nil }
+        return localObservation.selectFrame(
+            frame,
+            backpressured: backpressured,
+            consentRevision: consentRevision,
+            consentIsCurrent: true,
+            privacyAllowed: privacyAllowed
+        )
+    }
+
+    package func allowsFreshUnsettledSingleFrame(_ frame: CapturedObservationFrame,
+                                                   privacyAllowed: Bool = true) -> Bool {
+        applyDiscardedNotice()
+        guard !closed, authorized(), windows.permitted(), consentIsCurrent else {
+            localObservation.reset(.consentRevoked)
+            return false
+        }
+        guard !hasPendingLocalNotice,
+              output?.cache.supersedes(frame) == false,
+              isCurrent(frame) else { return false }
+        return localObservation.allowFreshUnsettledSingleFrame(
+            frame,
+            revision: layoutRevision,
+            consentRevision: consentRevision,
+            consentIsCurrent: true,
+            privacyAllowed: privacyAllowed
+        )
+    }
+
+    package func markFreshUnsettledDelivered(_ frame: CapturedObservationFrame) {
+        localObservation.markUnsettledDelivered(frame, revision: layoutRevision)
+    }
+
+    /// Non-consuming revalidation at the JPEG send boundary: enforces consent,
+    /// pending/discarded notices, supersession, hard reset reasons, and either
+    /// a fresh AX-paired frame or an unsettled single-frame change still within
+    /// the 350 ms settle window. Never promotes settled/stale evidence by elapsed time.
+    package func isAuthorizedForDelivery(_ frame: CapturedObservationFrame,
+                                         privacyAllowed: Bool = true) -> Bool {
+        applyDiscardedNotice()
+        guard privacyAllowed, !closed, authorized(), windows.permitted(), consentIsCurrent else {
+            localObservation.reset(.consentRevoked)
+            return false
+        }
+        guard !hasPendingLocalNotice,
+              output?.cache.supersedes(frame) == false,
+              isCurrent(frame) else { return false }
+        let freshness = localObservation.currentFreshness()
+        if freshness.invalidationReason == .scopeRevoked
+            || freshness.invalidationReason == .secureControlDetected
+            || freshness.invalidationReason == .captureHeld {
+            return false
+        }
+        if localObservation.isFresh(sequence: frame.seq) {
+            return true
+        }
+        return localObservation.allowFreshUnsettledSingleFrame(
+            frame,
+            revision: layoutRevision,
+            consentRevision: consentRevision,
+            consentIsCurrent: true,
+            privacyAllowed: privacyAllowed
+        )
+    }
+
+    package var localObservationFreshness: ObservationFreshnessState {
+        localObservation.currentFreshness()
+    }
+
+    @discardableResult
+    package func trackLocalTarget(id: String, element: AXElementSnapshot,
+                                  timestamp: Double = LocalWindowObservation.now) -> TargetMovementState {
+        localObservation.trackTarget(id: id, element: element, timestamp: timestamp)
+    }
+
+    package func clearLocalTarget() {
+        localObservation.clearTarget()
+    }
+
     private var pinned: WindowCaptureScope?
     private var windowID: UInt32?
     private var recoveryBudget = LayoutRecoveryBudget()
@@ -596,6 +823,7 @@ package final class WindowFrameStream {
     var syntheticStill: (@MainActor () -> CGImage?)?
 
     private func publishSyntheticStill(_ image: CGImage?, scope: WindowCaptureScope) async -> FreshObservationOutcome {
+        let hostTimestamp = LocalWindowObservation.now
         let request = generation, timestamp = Date().timeIntervalSince1970
         guard let image, let jpeg = await encoder.encode(image, config: config), let cache = output?.cache else {
             return makeOutcome(.unavailable, scope: scope, summary: "No synthetic still")
@@ -604,7 +832,10 @@ package final class WindowFrameStream {
             seq: nextSequence(), jpeg: jpeg, captureGeneration: request, scope: scope,
             sample: ScreenFramePipeline.lumaSample16x16(image), timestamp: timestamp,
             imageSizePx: ScreenFramePipeline.jpegPixelSize(image, maxDimension: config.maxDimensionPx))
-        if cache.publishStill(still) { emitWakeup(.freshSnapshot(still, layoutChanged: false)) }
+        if cache.publishStill(still) {
+            observePublication(still, time: hostTimestamp)
+            emitWakeup(.freshSnapshot(still, layoutChanged: false))
+        }
         guard isCurrent(still) else { return makeOutcome(.unavailable, scope: scope, summary: "Superseded") }
         return makeOutcome(.fresh, frame: still, summary: "Synthetic still")
     }
@@ -639,6 +870,7 @@ package final class WindowFrameStream {
     }
 
     private func emitWakeup(_ event: ObservationWakeup) {
+        if case .invalidated = event { localObservation.reset(.consentRevoked) }
         guard !wakeupContinuations.isEmpty else { return }
         externalWakeupCount += 1
         for continuation in wakeupContinuations.values {
@@ -667,6 +899,7 @@ package final class WindowFrameStream {
     }
 
     private func disconnect() {
+        localObservation.reset(closed ? .stopRequested : .captureHeld(reason: .captureHeld))
         // A stopped cache must remain invalid even after its delegate is gone.
         generation &+= 1
         restart?.cancel()
@@ -911,6 +1144,7 @@ package final class WindowFrameStream {
     func deliver(from sink: WindowStreamOutput, scope: WindowCaptureScope) {
         let cache = sink.cache
         output = sink
+        localObservation.attach(generation: cache.generation, revision: layoutRevision)
         let expectedLayoutRevision = layoutRevision
         consumer = Task { [weak self] in
             for await sample in sink.channel.stream {
@@ -944,6 +1178,7 @@ package final class WindowFrameStream {
                     imageSizePx: ScreenFramePipeline.jpegPixelSize(sample.image, maxDimension: self.config.maxDimensionPx)
                 )
                 if cache.publish(frame) {
+                    self.observePublication(frame, time: sample.hostTimestamp)
                     self.emitWakeup(.freshSnapshot(frame, layoutChanged: self.layoutRevision != expectedLayoutRevision))
                 }
             }
@@ -1003,6 +1238,38 @@ package final class WindowFrameStream {
     /// before the first JPEG from the new generation has been published.
     package func owns(_ probe: WindowPlanProbe) -> Bool {
         !closed && generation == probe.generation && layoutRevision == probe.layoutRevision && output?.cache.stopped != true
+    }
+
+    /// Drop the expired baseline before asking for a new pair. A later
+    /// publication may already have arrived during the metadata send.
+    package func retireExpiredFrame(_ frame: CapturedObservationFrame, read: UUID? = nil) {
+        let age = frame.freshness()
+        guard age.ageSeconds > age.maxAgeSeconds, frame.captureGeneration == generation,
+              frame.scope == pinned, read == nil || latestRead?.id == read,
+              localObservation.discardPublication(sequence: frame.seq,
+                  expiredReadStarted: read == nil ? nil : latestRead?.started) else { return }
+        latestRead = nil
+    }
+
+    package func confirmedLocalChange(_ frame: CapturedObservationFrame) -> Bool {
+        isCurrent(frame) && !hasPendingLocalNotice && localObservation.confirmedChange(sequence: frame.seq)
+    }
+
+    /// The replacement must be captured after retirement and paired with its own AX read.
+    package func retirePendingComparison(sequence: UInt32) {
+        // An own-action notice predating the advisory read may still be pending.
+        // Leave it pending until the replacement passes its own AX check.
+        if hasPendingLocalNotice {
+            guard let read = latestRead, hasPriorActionNotice(for: read.id) else { return }
+        }
+        guard consentIsCurrent, localObservation.retirePendingComparison(sequence: sequence) else { return }
+        latestRead = nil
+    }
+
+    package func retireSupersededPlan(_ probe: WindowPlanProbe) {
+        guard owns(probe), hasPixelConflict(with: probe) else { return }
+        latestRead = nil
+        localObservation.discardEvidence(through: LocalWindowObservation.now)
     }
 
     package func allowsPlan(_ probe: WindowPlanProbe) -> Bool {
@@ -1235,6 +1502,7 @@ package final class WindowFrameStream {
         }
 
         let request = generation
+        let hostTimestamp = LocalWindowObservation.now
         let timestamp = Date().timeIntervalSince1970
         let image: CGImage
         do {
@@ -1312,6 +1580,7 @@ package final class WindowFrameStream {
             )
         }
         if cache.publishStill(still) {
+            observePublication(still, time: hostTimestamp)
             emitWakeup(.freshSnapshot(still, layoutChanged: recoveredDuringCheck))
         }
         // A newer sample may already own the watermark while its JPEG is in
