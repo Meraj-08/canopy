@@ -3,6 +3,9 @@
 A plan is a topologically ordered JSON array. Facts are predictions conditional on
 Swift verifying each command against fresh native state. They are never evidence,
 object handles, approval, or a reason to retry a possibly dispatched operation.
+Swift owns drive mode, edit leases, live risk and DispatchCertainty handling.
+Recovery strings describe planning options only. An element_ref corresponds
+to the command's top-level element, never a persistent object identity.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ from types import MappingProxyType
 from typing import Mapping
 
 from .commands import CommandKind as Kind
+from .goal_check import APP_NAMES
 
 
 class Fact(StrEnum):
@@ -79,19 +83,22 @@ _DESCRIPTORS = (
                "frontmost_app", Risk.NAVIGATION, False, "reobserve"),
     Descriptor(Kind.INSPECT, {"app": Parameter.APP}, (Fact.ACTIVE,), (Fact.WINDOW,),
                "target_window", Risk.READ, False, "reobserve"),
-    Descriptor(Kind.FOCUS, {"element_ref": Parameter.REF}, (Fact.WINDOW,), (Fact.FOCUSED,),
+    Descriptor(Kind.FOCUS, {"element_ref": Parameter.REF}, (Fact.WINDOW,),
+               (Fact.WINDOW, Fact.FOCUSED),
                "focused_element", Risk.NAVIGATION, False, "reobserve"),
-    Descriptor(Kind.TYPE, {"text": Parameter.TEXT}, (Fact.FOCUSED,), (Fact.EDITED,),
+    Descriptor(Kind.TYPE, {"text": Parameter.TEXT}, (Fact.WINDOW, Fact.FOCUSED),
+               (Fact.EDITED,),
                "text_changed", Risk.EDIT, False, "stop_and_review", (Kind.AX_SET,)),
     Descriptor(Kind.AX_SET, {"element_ref": Parameter.REF, "value": Parameter.TEXT},
                (Fact.WINDOW,), (Fact.EDITED,), "value_matches", Risk.EDIT, False,
                "stop_and_review", (Kind.TYPE,)),
-    Descriptor(Kind.MAXIMIZE, {"target": Parameter.APP}, (Fact.ACTIVE,), (Fact.MAXIMIZED,),
+    Descriptor(Kind.MAXIMIZE, {"target": Parameter.APP}, (Fact.ACTIVE, Fact.WINDOW),
+               (Fact.MAXIMIZED,),
                "window_frame", Risk.NAVIGATION, True, "undo_if_recorded"),
     Descriptor(Kind.SCROLL, dict.fromkeys(("x", "y", "dx", "dy"), Parameter.INT),
                (Fact.WINDOW,), (Fact.SCROLLED,), "scroll_position", Risk.NAVIGATION,
                False, "reobserve"),
-    Descriptor(Kind.NEW_DOCUMENT, {}, (Fact.ACTIVE,), (Fact.FOCUSED,),
+    Descriptor(Kind.NEW_DOCUMENT, {}, (Fact.ACTIVE,), (Fact.WINDOW, Fact.FOCUSED),
                "blank_document", Risk.EDIT, False, "stop_and_review"),
     Descriptor(Kind.VERIFY, {"expect": Parameter.TEXT}, (Fact.WINDOW,), (Fact.VERIFIED,),
                "bundle_or_unique_label", Risk.READ, False, "reobserve"),
@@ -114,8 +121,8 @@ def describe(capability: str) -> Descriptor:
     return _REGISTRY[capability]
 
 
-# Conservative subset of OpenGoalReview.applications, not an installation probe.
-_APPS = {"textedit", "notes", "finder", "preview", "calculator", "safari"}
+# Known launcher names only. Availability is checked by Swift.
+_APPS = frozenset(name.lower() for name in APP_NAMES.values())
 
 
 def _valid(kind: Parameter, value: object) -> bool:

@@ -12,6 +12,7 @@ from canopy_brain.capability_registry import (
     Fact, InvalidPlan, Risk, describe, discover, validate_parameters, validate_plan,
 )
 from canopy_brain.commands import parse_command
+from canopy_brain.goal_check import APP_NAMES
 
 
 def step(key, capability, *deps, **params):
@@ -56,7 +57,9 @@ class CapabilityTests(unittest.TestCase):
         self.assertEqual(discover(available={Fact.WINDOW}, risk=Risk.READ),
                          (describe("verify"),))
         self.assertEqual(discover(produces=Fact.EDITED, available={Fact.FOCUSED}),
-                         (describe("type"),))
+                         ())
+        self.assertEqual(discover(produces=Fact.EDITED, available={Fact.WINDOW, Fact.FOCUSED}),
+                         (describe("type"), describe("ax_set")))
         self.assertEqual(describe("type").alternatives, ("ax_set",))
         with self.assertRaises(InvalidPlan):
             validate_parameters("ax_set", {"text": "Sample"})
@@ -94,6 +97,31 @@ class CapabilityTests(unittest.TestCase):
                  step("y", "inspect", "x", app="Finder"),
                  step("z", "verify", "y", "d", expect="Downloads")]
         self.assertEqual(validate_plan(steps)[-1].produces, (Fact.VERIFIED,))
+
+    def test_cross_app_window_and_focus_scope(self):
+        steps = [OPEN, step("b", "new_document", "a"), step("c", "type", "b", text="Sample"),
+                 step("d", "open", "c", target="Finder")]
+        inspect = step("e", "inspect", "d", app="Finder")
+        maximize = step("f", "maximize", "e", target="Finder")
+        self.assertEqual(validate_plan(steps + [inspect, maximize])[-1].produces,
+                         (Fact.MAXIMIZED,))
+        with self.assertRaisesRegex(InvalidPlan, "observed_window"):
+            validate_plan(steps + [maximize | {"depends_on": ["d"]}])
+        with self.assertRaisesRegex(InvalidPlan, "observed_window"):
+            validate_plan(steps + [step("e", "type", "b", "d", text="Sample")])
+        with self.assertRaisesRegex(InvalidPlan, "focused_field"):
+            validate_plan(steps + [inspect, step("f", "type", "e", text="Sample")])
+
+    def test_launcher_names_and_unsupported_variants(self):
+        for name in APP_NAMES.values():
+            validate_parameters("open", {"target": name})
+        for target in ("Keynote", "Pages", "Terminal", "com.apple.TextEdit"):
+            with self.assertRaises(InvalidPlan):
+                validate_parameters("open", {"target": target})
+        for line in ("inspect 0 0 10 10", "scroll 0 0 0 10 mod=shift"):
+            command = parse_command(line)
+            with self.assertRaises(InvalidPlan):
+                validate_parameters(command.kind.value, command.args)
 
     def test_rejects_missing_mismatched_and_stale_inputs(self):
         for steps in [
