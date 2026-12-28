@@ -54,4 +54,62 @@ struct WindowHistoryInvalidationTests {
         #expect(!declined.ok && declined.dispatchCertainty == .notSent)
         #expect(app.writes.isEmpty && app.executor.hasRecordedWindowPlacement)
     }
+
+    #if DEBUG
+    enum Placement: CaseIterable { case verified, partial, undo }
+
+    @Test(arguments: Placement.allCases)
+    func retainsExactInverseAfterSettlement(_ placement: Placement) async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let broker = try ExecutionBroker(directory: folder)
+        let grant = try broker.local("placement")
+        defer { broker.finish(grant) }
+        let gate = LiveExecutionAuthority(mode: .background)
+        try #require(gate.admit(detector: nil))
+        let executor = DesktopActionExecutor(ownerToken: "token", authority: gate)
+        executor.isolatedBroker = broker
+        let window = AXUIElementCreateApplication(100)
+        let target = try #require(DesktopTarget(pid: 100, bundle: "com.apple.TextEdit", window: window))
+        let start = CGRect(x: 300, y: 0, width: 600, height: 800)
+        let middle = start.offsetBy(dx: -300, dy: 0)
+        let end = middle.offsetBy(dx: placement == .partial ? 580 : 600, dy: 0)
+        let scope = WindowCaptureScope(pid: 100, bundle: target.bundle, windowID: 7,
+            bounds: placement == .undo ? end : middle,
+            display: DisplayGeometry(id: 1, widthPt: 1200, heightPt: 800, scale: 2))
+        let history = try #require(Mirror(reflecting: executor).descendant("windowHistory") as? WindowHistory)
+        func change(_ id: String, _ from: CGRect, _ to: CGRect) -> WindowHistory.Change {
+            .init(originID: id, sessionID: "ss", window: window, pid: 100,
+                  bundle: target.bundle, original: from, applied: to)
+        }
+        try #require(history.record(change("A", start, middle)))
+        if placement == .undo { try #require(history.record(change("B", middle, end))) }
+        executor.syntheticWindow = .init(target: target, scope: scope,
+            observation: .init(bundleID: target.bundle, elements: []), place: { action, stack in
+                // Stand in for WindowPlacement's AX readback and history update.
+                if action.args.position == "undo" {
+                    guard stack.pending(originID: action.args.value, sessionID: "ss", window: window,
+                        pid: 100, bundle: target.bundle, frame: end)?.original == middle else {
+                        return .failure("Wrong inverse")
+                    }
+                    stack.restored()
+                    return .success("AX original window position and size restored")
+                }
+                guard stack.record(change(action.id, middle, end)) else { return .failure("No inverse") }
+                return placement == .partial ? .partialPlacement("Constrained") : .success("AX position and size matched")
+            })
+        var args = ["app": "TextEdit", "position": "right"]
+        if placement == .undo { args["position"] = "undo"; args["value"] = "B" }
+        let action = try NativeGateTests().signed("move_window", args: args, bundle: target.bundle,
+                                                  id: placement == .undo ? "restore-B" : "B")
+        let result = await executor.execute(action, sessionID: "ss", mode: .background, grant: grant)
+        try #require(gate.lastWriteTimestamp != nil && !gate.hasUnresolvedWrite)
+        try #require(placement == .partial ? result.settledPartial :
+            result.verified && result.dispatchCertainty == .observedEffect)
+        #expect(executor.hasRecordedWindowPlacement)
+        let remaining = history.pending(originID: placement == .undo ? "A" : "B", sessionID: "ss",
+            window: window, pid: 100, bundle: target.bundle, frame: placement == .undo ? middle : end)
+        #expect(remaining?.original == (placement == .undo ? start : middle))
+    }
+    #endif
 }

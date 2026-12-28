@@ -643,6 +643,7 @@ public final class DesktopActionExecutor {
         var hitTest: (@MainActor (Int, CGPoint) -> Bool)?
         /// Takes the place of the final input, once the permit, grant and authority have allowed it.
         var press: (@MainActor (DesktopAction) async -> DesktopResult)?
+        var place: (@MainActor (DesktopAction, WindowHistory) -> DesktopResult)?
     }
     var syntheticWindow: SyntheticWindow?
     #endif
@@ -2484,6 +2485,9 @@ public final class DesktopActionExecutor {
         }
         #if DEBUG
         if let synthetic {
+            if route == .window, isolatedBroker != nil, let place = synthetic.place, authority.commitWrite() {
+                return place(action, windowHistory)
+            }
             guard route == .button, let press = synthetic.press, authority.commitWrite() else {
                 return .refused("No synthetic input")
             }
