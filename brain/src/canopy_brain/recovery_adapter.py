@@ -42,7 +42,7 @@ class Evidence:
     target: Target = field(repr=False)
     observed_ns: int
     expires_ns: int
-    permissions_current: bool
+    permissions_current: bool | None  # False revokes the Run, None lacks proof.
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,8 +120,12 @@ class RecoveryAdapter:
             self._current = None
             epoch = self._epoch
 
-        if (type(evidence) is Evidence and evidence.request is request
-                and type(evidence.snapshot) is Snapshot and evidence.snapshot.pause is request.pause
+        if type(evidence) is not Evidence or evidence.request is not request:
+            return self._owner.continue_once(request.pause, None)
+        if evidence.permissions_current is False:
+            return self.stop()
+
+        if (type(evidence.snapshot) is Snapshot and evidence.snapshot.pause is request.pause
                 and type(evidence.target) is Target and evidence.target.valid()
                 and evidence.target == self._target and evidence.permissions_current is True
                 and type(approval) is Approval and approval.evidence is evidence and approval.granted is True

@@ -132,7 +132,7 @@ class RecoveryTests(unittest.TestCase):
 
     def test_stale_or_swapped_observation(self):
         old = self.attempt()[1]
-        for changes in (dict(snapshot=old.snapshot), dict(permissions_current=False),
+        for changes in (dict(snapshot=old.snapshot), dict(permissions_current=None),
                         dict(observed_ns=1), dict(expires_ns=1),
                         *(dict(target=replace(self.target, **{key: "other"}))
                           for key in ("app", "window", "scope", "route"))):
@@ -185,3 +185,23 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(self.adapter.recheck(*args), Outcome.STALE)
         self.assertIsNotNone(latest[0])
         self.assertEqual(self.adapter.recheck(*self.attempt(latest[0])), Outcome.RECHECK)
+
+    def test_explicit_permission_loss_retires_run_without_approval(self):
+        request, evidence, _ = self.attempt()
+        revoked = replace(evidence, permissions_current=False)
+        self.assertEqual(self.adapter.recheck(request, revoked, None), Outcome.STOP)
+        self.assertIsNone(self.adapter.restart(self.run))
+        self.assertIsNone(RecoveryAdapter(self.run, self.target).pause())
+
+    def test_stale_observation_cannot_retire_successor(self):
+        request, evidence, _ = self.attempt()
+        latest = self.attempt()
+        revoked = replace(evidence, permissions_current=False)
+        self.assertEqual(self.adapter.recheck(request, revoked, None), Outcome.STALE)
+        self.assertEqual(self.adapter.recheck(*latest), Outcome.RECHECK)
+
+    def test_exact_typed_prefix_required(self):
+        row = Receipt(self.run, "A", 1, 1, "open", "fixture")
+        for rows in ((), (row, row), (replace(row, revision=True),), (replace(row, revision=2),),
+                     (replace(row, cmd_id="B"),), (replace(row, target_app="other"),)):
+            self.assertEqual(self.adapter.recheck(*self.attempt(receipts=rows)), Outcome.GAP)
