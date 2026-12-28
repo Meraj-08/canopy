@@ -54,6 +54,7 @@ import copy
 from dataclasses import replace
 from datetime import date, datetime
 import json
+import os
 from pathlib import Path
 import pickle
 import sqlite3
@@ -66,7 +67,10 @@ from uuid import UUID
 
 _TESTS_DIR = Path(__file__).resolve().parent
 _SRC_DIR = _TESTS_DIR.parent / "src"
-if str(_SRC_DIR) not in sys.path:
+if not os.environ.get("PYTHONPATH"):
+    if str(_SRC_DIR) not in sys.path:
+        sys.path.insert(0, str(_SRC_DIR))
+elif str(_SRC_DIR) not in sys.path:
     sys.path.append(str(_SRC_DIR))
 
 from canopy_brain import (
