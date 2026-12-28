@@ -222,6 +222,7 @@ class Observation:
     target: Target | None = None
     cancelled: bool = False
     window_text_withheld: bool = False
+    window_text: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -444,7 +445,7 @@ def _collect_untrusted_fragments(obs: Observation) -> tuple[list[str], list[str]
     def add(target: list[str], text: str) -> None:
         nonlocal total_bytes
         target.append(text)
-        total_bytes += len(text.encode("utf-8", errors="ignore"))
+        total_bytes += len(text.encode("utf-8"))
 
     for e in obs.elements:
         if e.secure:
@@ -472,6 +473,9 @@ def _collect_untrusted_fragments(obs: Observation) -> tuple[list[str], list[str]
             if line:
                 add(area, line)
                 combined.append(line)
+    if obs.window_text:
+        add(area, obs.window_text)
+        combined.append(obs.window_text)
     if obs.transient_layer:
         add(area, obs.transient_layer)
         combined.append(obs.transient_layer)
@@ -498,9 +502,12 @@ def _exceeds_text_budget(obs: Observation, max_text_bytes: int) -> bool:
         if value.isascii():
             total += len(value)
         else:
-            total += len(value.encode("utf-8", errors="ignore"))
+            total += len(value.encode("utf-8"))
         return total > max_text_bytes
 
+    # Match BrainSession.receive_window_text before counting the other fields.
+    if add(obs.window_text) or total > 24_576:
+        return True
     if add(obs.app) or add(obs.transient_layer):
         return True
     for e in obs.elements:
@@ -528,6 +535,8 @@ def _sensitive_reason(obs: Observation, max_text_bytes: int) -> str | None:
         return "secure_control"
     if obs.window_text_withheld:
         return "window_text_withheld"
+    if obs.window_text and (_PRIVACY.scrub_area(obs.window_text)[1] or _PRIVACY.scrub_request(obs.window_text)[1]):
+        return "sensitive_window_text"
     if obs.screen_text is not None and obs.screen_text.status == "withheld":
         return "screen_text_withheld"
     for e in obs.elements:
@@ -584,7 +593,7 @@ def _has_untrusted_directive(obs: Observation) -> bool:
         for text in sel.texts():
             if text:
                 fragments.append(text)
-    for text in (obs.transient_layer, obs.app):
+    for text in (obs.transient_layer, obs.app, obs.window_text):
         if isinstance(text, str) and text:
             fragments.append(text)
     if obs.screen_text:
@@ -818,6 +827,9 @@ def observation_from_wire(
             screen_text = ScreenText.from_wire(raw_screen_text)
         elif raw_screen_text is not None:
             raise ValueError("screen_text must be a mapping or None")
+    window_text = data.get("window_text")
+    if window_text is not None and not isinstance(window_text, str):
+        raise ValueError("window_text must be a string or None")
     selections = Selection.list_from_wire(data.get("selections")) if "selections" in data else ()
 
     return Observation(
@@ -834,6 +846,7 @@ def observation_from_wire(
         permissions_current=permissions_current,
         target=target,
         cancelled=cancelled,
+        window_text=window_text,
         window_text_withheld=data.get("window_text_withheld") is True,
     )
 
@@ -1222,7 +1235,11 @@ class BoundedAppExplorer:
 
             # Enforce total text byte budget (incl. roles, labels, values, lines) before
             # normalization, challenge regex, privacy scrubbing, or injection scanning.
-            if _exceeds_text_budget(observation, self._budget.max_text_bytes):
+            try:
+                oversized = _exceeds_text_budget(observation, self._budget.max_text_bytes)
+            except UnicodeEncodeError:
+                return self._reject("invalid_utf8", obs_id=obs_id, capture_gen=cap_gen)
+            if oversized:
                 return self._terminate(
                     ExplorationStatus.STOP_SENSITIVE,
                     "observation_text_too_large",
@@ -1231,6 +1248,8 @@ class BoundedAppExplorer:
                 )
 
             extra_texts: list[str] = []
+            if observation.window_text:
+                extra_texts.append(observation.window_text)
             if observation.transient_layer:
                 extra_texts.append(observation.transient_layer)
             if observation.screen_text:
