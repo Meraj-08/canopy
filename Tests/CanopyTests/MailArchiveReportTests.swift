@@ -33,6 +33,7 @@ struct MailArchiveReportTests {
         let admitted = authority.admit(startMonitor: { { true } })
         try #require(admitted)
         let archived = matching - keeping
+        let archiveUndo = archived == 1 ? "Undo Archive Message" : "Undo Archive \(archived) Messages"
         var written = false
         var selected: [Int] = []
         func observe(_: MailRequest, _: Mail.Scope?) -> Mail.Snapshot? {
@@ -46,7 +47,7 @@ struct MailArchiveReportTests {
             }
             return .init(account: "Work", mailbox: "Inbox", window: 100, sidebar: 10, mailboxRow: 20, list: 30,
                          messages: rows, selection: selection, target: 40,
-                         undo: written ? "Undo Archive Messages" : "other")
+                         undo: written ? archiveUndo : "other")
         }
         let mail = Mail(snapshot: observe, write: { input in
             switch input {

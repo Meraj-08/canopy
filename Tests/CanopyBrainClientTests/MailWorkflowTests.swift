@@ -138,8 +138,8 @@ final class SyntheticMail {
         case .press(40):
             archived += selected
             inboxes[account]?.removeAll { selected.contains($0) }
+            undo = selected.count == 1 ? "Undo Archive Message" : "Undo Archive \(selected.count) Messages"
             selected = []
-            undo = "Undo Archive Messages"
         default: Issue.record("Unexpected Mail input")
         }
         onWrite()
@@ -748,6 +748,32 @@ struct MailWorkflowTests {
         app.onReview = { _ in false }
         #expect(try await !app.execute("prepare", keep: 5).ok)
         #expect(app.writes.isEmpty)
+    }
+
+    @Test func numberedUndoMustChangeAndMatchTheNewArchive() async throws {
+        let app = try SyntheticMail()
+        try #require(await app.execute("prepare", keep: 5).verified)
+        try #require(await app.execute("archive", keep: 5).verified)
+        #expect(app.undo == "Undo Archive 3 Messages")
+        try #require(await app.execute("prepare", keep: 2).verified)
+        let indistinguishable = try await app.execute("archive", keep: 2)
+        #expect(indistinguishable.dispatchCertainty == .notSent && app.archived.count == 3)
+        try #require(await app.execute("prepare", keep: 4).verified)
+        try #require(await app.execute("archive", keep: 4).verified)
+        #expect(app.undo == "Undo Archive Message" && app.archived.count == 4)
+    }
+
+    @Test(arguments: ["Undo Archive 2 Messages", "Undo Archive Message", "Undo Archive Messages",
+                      "Undo Archive 03 Messages", "Undo Archive 3 Messages Now"])
+    func mismatchedUndoIsUncertainAndNeverReplayed(_ title: String) async throws {
+        let app = try SyntheticMail()
+        try #require(await app.execute("prepare", keep: 5).verified)
+        app.onWrite = { [unowned app] in app.undo = title }
+        let result = try await app.execute("archive", keep: 5)
+        #expect(!result.ok && !result.verified && !result.retryable && result.mailArchiveCounts == nil)
+        #expect(result.dispatchCertainty == .possiblySent)
+        #expect(try await !app.execute("archive", keep: 5).ok)
+        #expect(app.writes == [.select(30, [2, 3, 1]), .press(40)])
     }
 
     @Test func disappearanceAloneOrLostPreservedRowsCannotProveArchive() async throws {

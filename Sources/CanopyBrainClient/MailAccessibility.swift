@@ -48,7 +48,7 @@ struct MailAccessibility {
         let title = undo.string(kAXTitleAttribute)
         guard title == "Undo" || title.hasPrefix("Undo ") else { return nil }
         // Never carry another edit's title (which can include private text).
-        if MailRequest.archiveUndo.contains(title) {
+        if MailRequest.archiveUndoCount(title) != nil {
             return undo.bool(kAXEnabledAttribute) == true ? title : nil
         }
         return title.contains("Archive") ? nil : "other"

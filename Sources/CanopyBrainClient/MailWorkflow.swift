@@ -25,7 +25,17 @@ struct MailRequest {
     let keep: Int
     let live: Bool
     static let rowLimit = 128
-    static let archiveUndo = ["Undo Archive", "Undo Archive Message", "Undo Archive Messages"]
+
+    /// Mail's English Edit titles. Round-trip to reject signs, leading zeros,
+    /// non-ASCII digits and extra text before treating this as evidence.
+    static func archiveUndoCount(_ title: String?) -> Int? {
+        guard let title else { return nil }
+        if title == "Undo Archive Message" { return 1 }
+        let parts = title.split(separator: " ")
+        guard parts.count == 4, let count = Int(parts[2]), count >= 2,
+              title == "Undo Archive \(count) Messages" else { return nil }
+        return count
+    }
 
     init?(_ action: DesktopAction) {
         let args = action.args
@@ -423,13 +433,15 @@ struct MailWorkflow<Handle: Hashable> {
                 verified = { $0.messages == before.messages && Set($0.selected ?? []) == older }
             } else {
                 guard Set(selected) == older, let command = before.target,
-                      let undo = before.undo, !MailRequest.archiveUndo.contains(undo) else {
+                      let undo = before.undo,
+                      undo == "other" || MailRequest.archiveUndoCount(undo).map({ $0 != rows.count }) == true else {
                     return .refused("Mail needs the exact older selection and a verifiable Archive command.")
                 }
                 title = "Archive \(rows.count) selected messages?"
                 input = .press(command)
                 evidence = "Mail archive verified \(rows.count), kept \(request.keep)"
-                verified = { $0.messages == remaining && MailRequest.archiveUndo.contains($0.undo ?? "") }
+                // A pre-existing identical title cannot prove a new archive.
+                verified = { $0.messages == remaining && MailRequest.archiveUndoCount($0.undo) == rows.count }
             }
         }
         let decision = risk()
