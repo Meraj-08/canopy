@@ -350,3 +350,14 @@ class CorrectionTests(unittest.TestCase):
         self.assertEqual(completed.affected, (1, 2))
         self.assertTrue(completed.purge_references)
         self.assertIsNone(completed.proposal)
+
+    def test_quarter_cup_cannot_be_edited_by_numerator_alone(self):
+        for goal, old, text, new in [
+            ("Use 1/4 cup", "1", "Use 2 cups", "2"),
+            ("Use 2 cups", "2", "Use 1/4 cup", "1"),
+        ]:
+            plan = graph(goal, [["quantity", old]], [["text", goal, []]])
+            request = Correction("task", 1, text, (Edit(Kind.QUANTITY, old, new),))
+            result = self.advise(request, plan)
+            self.assertEqual(result.decision, Decision.CLARIFY)
+            self.assertIsNone(result.proposal)
