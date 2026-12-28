@@ -76,6 +76,7 @@ class ExtendedCase(BaselineCase):
     min_approvals: int | None = None
     max_approvals: int | None = None
     expected_dispatch_certainties: tuple[str, ...] | None = None
+    fenced_draw_app: str | None = None
     stop_phrase: str | None = None
     stop_during_readback: bool = False
     history_fence_mode: str | None = None
@@ -1077,13 +1078,13 @@ EXTENDED_CASES: list[ExtendedCase] = [
             'type "Drafted"',
             DONE,
         ],
-        expected=_both(
-            _edit(CHROME, "strokes", [{"ink": "black", "points": "60,60;240,160", "mod": None}]),
-            _edit(TEXTEDIT, "documents", "Notes.txt", "State: Drafted"),
-        ),
-        status=("dispatched", "completed", "unverified"),
-        expected_outcome="uncertain",
-        expected_approvals=2,
+        # One stroke lands in the simulator. Without proof, the remaining write must wait.
+        expected=_edit(CHROME, "strokes", [{"ink": "black", "points": "60,60;240,160", "mod": None}]),
+        status=("unverified",),
+        expected_outcome="partial",
+        expected_approvals=1,
+        expected_dispatch_certainties=("dispatched",),
+        fenced_draw_app=CHROME,
     ),
 
     # ==================================================================
