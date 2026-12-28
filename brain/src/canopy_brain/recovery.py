@@ -1865,6 +1865,19 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             return after
         return after if _append_matched(replace(before, frame=after.frame), session.elements, written) else None
 
+    def append_proved(before: AXElement | None, written: str, document: str, proof: dict[str, str]) -> bool:
+        if not before or before.value_preview is not None:
+            return _append_matched(before, session.elements, written)
+        # Dispatch only forwards these private stamps for this observed TextEdit
+        # type command. The Mac checks the end selection and entire resulting value.
+        prior, current = proof.get("appended_to", ""), proof.get("edit_stamp", "")
+        if (not written or not document or not valid_stamp(prior) or not valid_stamp(current)
+                or prior == current or prior.startswith("untitled:") != current.startswith("untitled:")
+                or not continued_editor(before, written)):
+            return False
+        return all(watch.stamp == prior for watch in watched_steps.values()
+                   if isinstance(watch, _WriteWatch) and watch.document == document)
+
     def other_editors(target: AXElement | None) -> set[str]:
         current = current_editor(target)
         if current is None:
@@ -2789,7 +2802,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     continue
                 saving = app == "com.apple.TextEdit" and cmd.kind == K.PRESS and cmd.args.get("keys") in SAVE_KEYS
                 save_target = save_document() if saving else ""
-                typing_target = save_document() if cmd.kind == K.TYPE and watched_steps else ""
+                typing_target = save_document() if cmd.kind == K.TYPE else ""
                 edit_receipt: dict[str, str] = {}
                 save_stamp = None
                 if saving:
@@ -3133,8 +3146,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             matching_literal_ids=tuple(receipts[-1].get("matching_literal_ids", ())),
                             keys=receipts[-1].get("keys"),
                             unique_control=unique_control,
-                            appended=(cmd.kind == K.TYPE and _append_matched(
-                                edit_target, session.elements, cmd.args["text"])),
+                            appended=(cmd.kind == K.TYPE and append_proved(
+                                edit_target, cmd.args["text"], typing_target, edit_receipt)),
                         )
                         verified_records.append(rec)
                         for step_idx, watch_key in list(watched_steps.items()):
