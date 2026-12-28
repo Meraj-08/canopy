@@ -1536,7 +1536,7 @@ class _WriteWatch:
     document: str = ""
     stamp: str = ""
     return_target: str = ""
-    item_window: tuple[int, str | None] | None = None
+    item_window: tuple[int | None, str | None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1901,7 +1901,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
 
     def invalidate_prior_writes(bundle: str, command: Command, prior_cursor: int,
                                 preserved: set[str] | None = None, *, committed: str = "",
-                                item_window: tuple[int, str | None] | None = None, creating: bool = False,
+                                item_window: tuple[int | None, str | None] | None = None, creating: bool = False,
                                 advanced: bool = False, evidence: str = "") -> None:
         """Retire possibly erased writes unless a distinct editor still proves them."""
         if command.kind not in disruptive_actions and command.kind not in (
@@ -3292,7 +3292,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     readback = (verified and app == session.active_app
                                 and has_independent_readback_evidence(safe, rec.evidence_source))
                     item_window = None
-                    if (readback and binding.window_id and not window_changed and not scope_changed
+                    # AX-only observations may have just a scope. Even gaining a
+                    # window ID changes the binding for an existing item.
+                    if (readback and (binding.window_id or session.scope_id) and not scope_changed
+                            and session.observed_window_id == binding.window_id
                             and safe != "AX newline insertion matched"
                             and app in ("com.apple.reminders", "com.apple.finder")):
                         item_window = (binding.window_id, session.scope_id)
