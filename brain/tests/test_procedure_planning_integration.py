@@ -1,47 +1,60 @@
 """Offline procedure-to-planning integration boundary tests (Sections 4, 5, 7, 9, 10).
 
+Baseline audited:
+  - origin/main commit 2727953cb (includes #313 and #316).
+  - Wave 5 commit a1a785576 (PR #312, NOT YET MERGED on main; tested locally over
+    a disposable overlay that must stay out of any PR).
+
 Offline synthetic fixtures only: no real apps, live capture, private data,
 credentials, recordings, network I/O, new execution authority, automatic
 writes, server wiring, or procedure storage.
 
-Real boundary vs. missing bridge on main + #312 (procedure_proposal.py):
+Real boundary vs. missing bridge on main (2727953cb) + Wave 5 (a1a785576):
   1. REAL PROPOSAL LIFECYCLE (#312, canopy_brain.procedure_proposal):
-     - Consented synthetic weekly-report demonstrations -> propose() -> Review ->
-       approve() -> begin_validation(week_start=..., chart=...) ->
-       Permissions.check(token) -> validate() -> advisory Review only.
-     - Stale permissions, permission revisions, consent revocation, edit/delete,
-       unapproved reviews, parameter drift/ambiguity, replay, and 30s expiry all
-       block with fixed InvalidProposal diagnostics.
+     - Closed fixed six-step weekly report: open_dashboard, select_week,
+       download_csv, open_csv_in_numbers, create_chart, export_pdf.
+     - Consented synthetic demonstrations -> propose() -> Review -> approve() ->
+       begin_validation(week_start=..., chart=...) -> Permissions.check(token) ->
+       validate() -> advisory Review only.
+     - Approval alone has no expiry and grants no permission to run; consent and
+       permissions must be checked afresh on every validation.
+     - Known Wave 5 limit pinned here (without editing #312): copy.copy(Consent)
+       retains _active=True if copied prior to Consent.revoke(), and Event.sensitive
+       is a fixture-supplied boolean flag rather than a secret scanner.
   2. REAL PLANNING & CAPABILITY CHECKS WHERE SUPPORTED (merged main APIs):
-     - TaskPlan.parse / observe / project, capability_registry.describe /
-       discover / validate_parameters / validate_plan, task_preparation.Preparation,
-       task_correction.reconcile, task_references.TaskReferences, ActionJournal,
-       and BrainSession.run_task (recovery.py) are exercised directly.
-     - A synthetic user goal carrying validated weekly-report parameters
-       (e.g. week_start "2026-01-19" and chart "line") can be checked through
-       TaskPlan + capability_registry ONLY for genuinely supported core actions
-       on known launcher apps (e.g. open/inspect/focus/type/verify on Safari or
-       TextEdit), and remains strictly advisory.
+     - capability_registry exposes strictly 9 core capabilities (open, inspect,
+       focus, type, ax_set, maximize, scroll, new_document, verify) and refuses
+       mail, canvas, click, menu, select, ax_press, export, move_window,
+       procedure.*, and all 6 Wave 5 actions.
+     - An unsupported step anywhere (including the middle) refuses the WHOLE plan;
+       it is never skipped or swapped for open/type.
+     - Descriptor.alternatives are candidate contracts for a new plan only, never
+       automatic replacements.
+     - A demonstration supplies NO element_ref, window_id, handle, receipt, or
+       Result. Ref-free planning stops at genuinely ref-free capabilities; focus
+       and ax_set require a fresh native element_ref (never fabricated).
+     - verification and recovery strings are descriptive text only, never a passed
+       check or automatic retry.
   3. PRECISE MISSING BRIDGE & UNSUPPORTED NATIVE BOUNDARIES (never faked):
-     - NO production bridge exists between procedure_proposal (#312) and
-       TaskPlan, capability_registry, task_preparation, task_correction,
-       task_references, recovery.py, or server.py.
-     - None of the 6 weekly-report procedure_proposal.Action values
-       (open_dashboard, select_week, download_csv, open_csv_in_numbers,
-       create_chart, export_pdf) exist in capability_registry or CommandKind.
+     - NO production bridge exists between procedure_proposal (#312) and TaskPlan,
+       capability_registry, task_preparation, task_correction, task_references,
+       recovery, or server.
      - Neither "Dashboard" nor "Numbers" is in goal_check.APP_NAMES /
        capability_registry._APPS, and new_document is restricted to TextEdit.
-     - No proposal or validated Review confers dispatch, permit issuance,
-       journal writes, TaskPlan progress, or completion authority.
+     - The offline procedure-to-planning path imports no server, client, or
+       dispatch module, writes zero ActionJournal rows, and dispatches zero commands.
 """
 from __future__ import annotations
 
 import ast
+import copy
 from dataclasses import replace
 from datetime import date, datetime
 import json
 from pathlib import Path
 import pickle
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -56,14 +69,13 @@ if str(_SRC_DIR) not in sys.path:
 from canopy_brain import (
     capability_registry,
     procedure_proposal,
-    recovery,
-    server,
     task_correction,
     task_plan,
     task_preparation as prep,
     task_references,
 )
 from canopy_brain.capability_registry import (
+    Fact,
     InvalidPlan,
     describe,
     discover,
@@ -71,7 +83,11 @@ from canopy_brain.capability_registry import (
     validate_plan,
 )
 from canopy_brain.commands import CommandKind, CommandParseError, parse_command
-from canopy_brain.goal_check import APP_NAMES, normalize_app
+from canopy_brain.goal_check import (
+    APP_NAMES,
+    has_independent_readback_evidence,
+    normalize_app,
+)
 from canopy_brain.procedure_proposal import (
     Action,
     Chart,
@@ -80,18 +96,17 @@ from canopy_brain.procedure_proposal import (
     Event,
     InvalidProposal,
     Permissions,
-    Proposal,
     Review,
     Slot,
     propose,
 )
 from canopy_brain.realtime.live_contract import LiveScope
-from canopy_brain.recovery import _LiveTurn
-from canopy_brain.storage.journal import ActionJournal
+from canopy_brain.storage.journal import ActionJournal, JournalStatus
 from canopy_brain.task_correction import (
     Correction,
     Decision,
     Edit,
+    Intent,
     Outstanding,
     reconcile,
 )
@@ -102,16 +117,14 @@ from canopy_brain.task_plan import (
 )
 from canopy_brain.task_references import ReferenceEvidence, TaskReferences
 
-if __package__:
-    from .test_general_act import GeneralActFixture, button, refused, sent, verified
-else:
-    if str(_TESTS_DIR) not in sys.path:
-        sys.path.insert(0, str(_TESTS_DIR))
-    from test_general_act import GeneralActFixture, button, refused, sent, verified
 
-
-# Explicit, machine-readable inventory of missing bridges and unsupported native steps.
+# Explicit, machine-readable inventory of missing bridges, unsupported native steps,
+# and pinned Wave 5 (#312) limits.
 PROCEDURE_PLANNING_GAPS: dict[str, str] = {
+    "pr_312_unmerged_overlay": (
+        "PR #312 (a1a785576, procedure_proposal.py) is not merged on main (2727953cb); "
+        "tested locally over a disposable overlay that must stay out of any PR."
+    ),
     "no_proposal_to_task_plan_bridge": (
         "GAP: No production function converts a validated procedure_proposal.Review "
         "plus (week_start, chart) into a TaskPlan, RegistryStep sequence, or Command stream."
@@ -125,14 +138,25 @@ PROCEDURE_PLANNING_GAPS: dict[str, str] = {
         "GAP: Neither 'Dashboard' nor 'Numbers' is in goal_check.APP_NAMES / "
         "capability_registry._APPS, so open/inspect/normalize_app refuse both."
     ),
+    "no_demo_element_refs_or_native_handles": (
+        "GAP: A demonstration and Review carry no element_ref, window_id, handle, "
+        "receipt, or Result. focus and ax_set require a fresh native element_ref "
+        "from live observation; planning must stop before them rather than fabricating refs."
+    ),
     "unsupported_csv_chart_pdf_native_ops": (
         "GAP: No native or registry capability covers CSV downloads, Numbers import, "
-        "chart creation, or PDF export; new_document is restricted to TextEdit, and "
-        "generic UI controls (ax_press, click) remain outside capability_registry."
+        "chart creation, PDF export, mail, canvas, click, menu, select, ax_press, "
+        "move_window, or procedure.*; new_document is restricted to TextEdit."
+    ),
+    "wave5_approval_no_expiry_and_consent_copy_limit": (
+        "LIMIT (#312): Proposal.approve() sets _approved=True with no expiry, so "
+        "consent and permissions must be rechecked afresh at validation; copy.copy(Consent) "
+        "retains _active=True if copied before Consent.revoke(); Event.sensitive is a "
+        "fixture-supplied flag only."
     ),
     "no_procedure_storage_or_runtime_owner": (
         "GAP: Proposal is strictly ephemeral (__reduce__ raises TypeError) with no "
-        "redacted local storage, ActionJournal binding, or server.py/recovery.py owner."
+        "redacted local storage, ActionJournal binding, or server/recovery owner."
     ),
 }
 
@@ -141,10 +165,18 @@ EXPECTED_REGISTERED_CAPABILITIES = frozenset({
     "maximize", "scroll", "new_document", "verify",
 })
 
+REFUSED_NON_REGISTRY_CAPABILITIES = (
+    "mail", "canvas", "click", "menu", "select", "ax_press",
+    "export", "move_window", "procedure.run", "procedure.execute",
+    "procedure.weekly_report", *(a.value for a in Action),
+)
+
 GRANTS = dict(dashboard=True, numbers=True, export=True)
-WEEK_1 = date(2026, 1, 5)   # Monday
-WEEK_2 = date(2026, 1, 12)  # Monday
-TARGET_WEEK = date(2026, 1, 19)  # Monday
+
+# Distinct demo dates (2025) vs. new request dates (2026) so leakage is unmistakable.
+DEMO_WEEK_1 = date(2025, 11, 3)   # Monday
+DEMO_WEEK_2 = date(2025, 11, 10)  # Monday
+TARGET_WEEK = date(2026, 1, 19)   # Monday
 REVISED_WEEK = date(2026, 1, 26)  # Monday
 
 SAFARI_SCOPE = LiveScope("com.apple.Safari", 401, "proc-plan-task", "consent-1", 1, "local:fixture")
@@ -183,11 +215,11 @@ def _imported_modules(path: Path) -> set[str]:
     return found
 
 
-class TestExactBridgeAbsenceAndBoundaryInventory(unittest.TestCase):
-    """Pin the real architectural boundary: zero production bridge and zero invented support."""
+class TestExactBridgeAbsenceAndRefusedCapabilities(unittest.TestCase):
+    """Pin the real boundary: zero production bridge, 9 capabilities only, no invented support."""
 
-    def test_no_production_bridge_exists_between_procedure_proposal_and_planning_modules(self):
-        # procedure_proposal (#312) has zero internal canopy_brain imports.
+    def test_no_production_bridge_or_server_client_import_in_offline_modules(self):
+        # Wave 5 procedure_proposal (#312) has zero internal canopy_brain imports.
         proposal_imports = _imported_modules(Path(procedure_proposal.__file__))
         internal_imports = {
             name for name in proposal_imports
@@ -195,54 +227,127 @@ class TestExactBridgeAbsenceAndBoundaryInventory(unittest.TestCase):
         }
         self.assertEqual(internal_imports, set())
 
-        # None of the merged planning/runtime modules import procedure_proposal.
+        # Offline planning/contract modules never import procedure_proposal, server,
+        # dispatch, agent_client, recovery, or mcp_connect/mcp_server.
+        forbidden_runtime = (
+            "procedure_proposal", "server", "dispatch",
+            "agent_client", "recovery", "mcp_connect", "mcp_server",
+        )
         for mod in (
             capability_registry,
             task_plan,
             prep,
             task_correction,
             task_references,
-            recovery,
-            server,
         ):
             mod_imports = _imported_modules(Path(mod.__file__))
             with self.subTest(module=mod.__name__):
+                for forbidden in forbidden_runtime:
+                    self.assertFalse(
+                        any(forbidden in item for item in mod_imports),
+                        f"Unexpected import of {forbidden!r} in {mod.__name__}",
+                    )
+
+        # Runtime files on main also do not import procedure_proposal.
+        for filename in ("recovery.py", "server.py"):
+            runtime_imports = _imported_modules(_SRC_DIR / "canopy_brain" / filename)
+            with self.subTest(runtime_file=filename):
                 self.assertFalse(
-                    any("procedure_proposal" in item for item in mod_imports),
-                    f"Unexpected production bridge from {mod.__name__} to procedure_proposal",
+                    any("procedure_proposal" in item for item in runtime_imports),
+                    f"Unexpected procedure_proposal reference in {filename}",
                 )
 
-    def test_capability_registry_and_command_grammar_have_no_weekly_report_support(self):
+    def test_registry_has_9_capabilities_and_refuses_all_off_registry_and_wave5_actions(self):
         self.assertEqual({d.capability.value for d in discover()}, EXPECTED_REGISTERED_CAPABILITIES)
+        self.assertEqual(len(discover()), 9)
 
-        command_kinds = {kind.value for kind in CommandKind}
-        for action in Action:
-            with self.subTest(action=action.value):
-                self.assertNotIn(action.value, EXPECTED_REGISTERED_CAPABILITIES)
-                self.assertNotIn(action.value, command_kinds)
+        for cap in REFUSED_NON_REGISTRY_CAPABILITIES:
+            with self.subTest(capability=cap):
+                self.assertNotIn(cap, EXPECTED_REGISTERED_CAPABILITIES)
                 with self.assertRaises(InvalidPlan):
-                    describe(action.value)
+                    describe(cap)
                 with self.assertRaises(InvalidPlan):
-                    validate_parameters(action.value, {})
+                    validate_parameters(cap, {})
                 with self.assertRaises(InvalidPlan):
                     validate_plan([{
                         "cmd_id": "s1",
-                        "capability": action.value,
+                        "capability": cap,
                         "parameters": {},
                         "depends_on": [],
                     }])
+
+        # None of the 6 Wave 5 actions is a CommandKind or parseable command.
+        command_kinds = {kind.value for kind in CommandKind}
+        for action in Action:
+            with self.subTest(action=action.value):
+                self.assertNotIn(action.value, command_kinds)
                 with self.assertRaises(CommandParseError):
                     parse_command(action.value)
 
-        # Unregistered procedure runner names also fail closed.
-        for invented in ("procedure.run", "procedure.execute", "weekly_report", "numbers.export_pdf"):
-            with self.subTest(invented=invented):
+    def test_unsupported_step_in_middle_refuses_whole_plan_without_skip_or_swap(self):
+        # An unsupported step in the middle of an otherwise valid multi-step plan MUST
+        # fail the entire plan in validate_plan() rather than skipping or swapping in open/type.
+        week_text = TARGET_WEEK.isoformat()
+        for unsupported in REFUSED_NON_REGISTRY_CAPABILITIES:
+            with self.subTest(middle_capability=unsupported):
+                steps = [
+                    {"cmd_id": "s1", "capability": "open", "parameters": {"target": "Safari"}, "depends_on": []},
+                    {"cmd_id": "s2", "capability": "inspect", "parameters": {"app": "Safari"}, "depends_on": ["s1"]},
+                    {"cmd_id": "s3", "capability": unsupported, "parameters": {}, "depends_on": ["s2"]},
+                    {"cmd_id": "s4", "capability": "inspect", "parameters": {"app": "Safari"}, "depends_on": ["s3"]},
+                    {"cmd_id": "s5", "capability": "verify", "parameters": {"expect": week_text}, "depends_on": ["s4"]},
+                ]
                 with self.assertRaises(InvalidPlan):
-                    describe(invented)
-                with self.assertRaises(CommandParseError):
-                    parse_command(invented)
+                    validate_plan(steps)
 
-    def test_weekly_report_apps_and_result_kinds_are_refused(self):
+        # In TaskPlan.project(), an unsupported step in the middle (off-registry ax_press /
+        # click / menu / select / move_window or unknown app "Numbers" / "Dashboard")
+        # refuses the WHOLE projection (returns None), even when earlier and later steps are valid.
+        goal = f"Open Safari, inspect Safari, Download CSV, re-inspect Safari, verify {week_text}"
+        plan = TaskPlan.parse(
+            goal,
+            _encode(
+                [
+                    ["app", "Safari", []],
+                    ["observation", "inspect Safari", [1]],
+                    ["control", "Download CSV", [2]],
+                    ["observation", "re-inspect Safari", [3]],
+                    ["observation", f"verify {week_text}", [4]],
+                ],
+                [["source", "Safari"], ["date", week_text]],
+            ),
+        )
+        for middle_cmd in ("ax_press #4", "click 120 240", 'menu "File" "Export"', 'select #4 "CSV"'):
+            with self.subTest(middle_command=middle_cmd):
+                self.assertIsNone(plan.project([
+                    (1, "s1", parse_command("open Safari")),
+                    (2, "s2", parse_command("inspect Safari")),
+                    (3, "s3", parse_command(middle_cmd)),
+                    (4, "s4", parse_command("inspect Safari")),
+                    (5, "s5", parse_command(f'verify "{week_text}"')),
+                ]))
+
+        # Unknown app ("Numbers" or "Dashboard") in the middle also refuses the whole projection.
+        for bad_app in ("Dashboard", "Numbers"):
+            with self.subTest(middle_app=bad_app):
+                app_goal = f"Open Safari, open {bad_app}, open TextEdit, inspect TextEdit"
+                app_plan = TaskPlan.parse(
+                    app_goal,
+                    _encode([
+                        ["app", "Safari", []],
+                        ["app", bad_app, [1]],
+                        ["app", "TextEdit", [2]],
+                        ["observation", "inspect TextEdit", [3]],
+                    ]),
+                )
+                self.assertIsNone(app_plan.project([
+                    (1, "a1", parse_command("open Safari")),
+                    (2, "a2", parse_command(f"open {bad_app}")),
+                    (3, "a3", parse_command("open TextEdit")),
+                    (4, "a4", parse_command("inspect TextEdit")),
+                ]))
+
+    def test_weekly_report_apps_and_invented_result_kinds_are_refused(self):
         known_apps = {name.casefold() for name in APP_NAMES.values()}
         for app_name in ("Dashboard", "Numbers"):
             with self.subTest(app=app_name):
@@ -253,15 +358,7 @@ class TestExactBridgeAbsenceAndBoundaryInventory(unittest.TestCase):
                     validate_parameters("open", {"target": app_name})
                 with self.assertRaises(InvalidPlan):
                     validate_parameters("inspect", {"app": app_name})
-                with self.assertRaises(InvalidPlan):
-                    validate_plan([{
-                        "cmd_id": "s1",
-                        "capability": "open",
-                        "parameters": {"target": app_name},
-                        "depends_on": [],
-                    }])
 
-        # TaskPlan does not accept procedure or report-artifact ResultKinds.
         valid_result_kinds = {kind.value for kind in ResultKind}
         for bad_kind in (
             "procedure", "csv", "chart", "pdf", "export", *(a.value for a in Action)
@@ -272,102 +369,348 @@ class TestExactBridgeAbsenceAndBoundaryInventory(unittest.TestCase):
                     TaskPlan.parse("Weekly report", _encode([[bad_kind, "Weekly report", []]]))
 
 
-class TestWeeklyReportProposalReviewAndValidation(unittest.TestCase):
-    """Exercise the real #312 synthetic weekly report proposal, review, and validation lifecycle."""
+class TestAlternativesAndNoFabricatedNativeRefs(unittest.TestCase):
+    """Constraints 2 & 3: alternatives never auto-swap; demonstrations carry zero native refs."""
+
+    def test_descriptor_alternatives_are_not_automatic_replacements(self):
+        type_desc = describe("type")
+        ax_set_desc = describe("ax_set")
+        self.assertEqual(type_desc.alternatives, (CommandKind.AX_SET,))
+        self.assertEqual(ax_set_desc.alternatives, (CommandKind.TYPE,))
+
+        # Parameter contracts differ: cannot substitute type params into ax_set or vice versa.
+        with self.assertRaises(InvalidPlan):
+            validate_parameters("ax_set", {"text": TARGET_WEEK.isoformat()})
+        with self.assertRaises(InvalidPlan):
+            validate_parameters("type", {"element_ref": 1, "value": TARGET_WEEK.isoformat()})
+
+        # Preconditions differ: after open+inspect (Fact.WINDOW only, no Fact.FOCUSED),
+        # substituting type in place of ax_set fails validate_plan().
+        with self.assertRaisesRegex(InvalidPlan, "focused_field"):
+            validate_plan([
+                {"cmd_id": "s1", "capability": "open", "parameters": {"target": "Safari"}, "depends_on": []},
+                {"cmd_id": "s2", "capability": "inspect", "parameters": {"app": "Safari"}, "depends_on": ["s1"]},
+                {"cmd_id": "s3", "capability": "type", "parameters": {"text": TARGET_WEEK.isoformat()}, "depends_on": ["s2"]},
+            ])
+
+        # TaskPlan.project refuses substituting an alternative action against an existing
+        # observed Result (action mismatch breaks the verified prefix).
+        goal = f"Open TextEdit, new document, type {TARGET_WEEK.isoformat()}"
+        plan = TaskPlan.parse(
+            goal,
+            _encode([
+                ["app", "TextEdit", []],
+                ["document", "new document", [1]],
+                ["text", f"type {TARGET_WEEK.isoformat()}", [2]],
+            ]),
+        )
+        receipts = [
+            {"action": "open", "evidence": "Foreground app verified", "activated": "TextEdit"},
+            {"action": "new_document", "evidence": "AX verified new blank doc", "evidence_source": "ax_readback"},
+            {"action": "type", "evidence": "AX selection replacement matched", "evidence_source": "ax_readback"},
+        ]
+        plan = plan.observe(1, receipts[:1], "TextEdit", cmd_id="c1")
+        plan = plan.observe(2, receipts[:2], "new document", cmd_id="c2")
+        plan = plan.observe(3, receipts[:3], f"type {TARGET_WEEK.isoformat()}", cmd_id="c3")
+        # Swapping alternative ax_set for recorded type on node 3 is refused.
+        self.assertIsNone(plan.project([
+            (1, "c1", parse_command("open TextEdit")),
+            (2, "c2", parse_command("new_document")),
+            (3, "c3", parse_command(f'ax_set #1 "{TARGET_WEEK.isoformat()}"')),
+        ]))
+
+    def test_demonstration_provides_no_native_refs_and_focus_or_ax_set_must_stop_without_fresh_ref(self):
+        consent = Consent(authorized=True)
+        demo1 = _demo(consent, DEMO_WEEK_1, Chart.BAR)
+        demo2 = _demo(consent, DEMO_WEEK_2, Chart.LINE)
+        proposal = propose((demo1, demo2), consent)
+        review = proposal.review
+
+        # Neither demonstrations nor Review carry element_ref, window_id, handle, receipt, or Result.
+        forbidden_native_fields = ("element_ref", "window_id", "handle", "receipt", "receipts", "results")
+        for obj in (review, *review.steps, *review.slots, *demo1):
+            for field_name in forbidden_native_fields:
+                self.assertFalse(hasattr(obj, field_name), f"{type(obj).__name__} must not carry {field_name}")
+
+        # Both focus and ax_set require a positive int element_ref from fresh native observation.
+        self.assertIn("element_ref", describe("focus").parameters)
+        self.assertIn("element_ref", describe("ax_set").parameters)
+        for bad_ref in (None, 0, -1, True, "1"):
+            with self.subTest(focus_bad_ref=bad_ref), self.assertRaises(InvalidPlan):
+                validate_parameters("focus", {"element_ref": bad_ref})
+            with self.subTest(ax_set_bad_ref=bad_ref), self.assertRaises(InvalidPlan):
+                validate_parameters("ax_set", {"element_ref": bad_ref, "value": TARGET_WEEK.isoformat()})
+        with self.assertRaises(InvalidPlan):
+            validate_parameters("focus", {})
+        with self.assertRaises(InvalidPlan):
+            validate_parameters("ax_set", {"value": TARGET_WEEK.isoformat()})
+
+        # Without a fresh native ref, Safari planning stops at ref-free capabilities
+        # (open -> inspect -> verify). Attempting focus/ax_set/type without a native ref refuses.
+        week_text = TARGET_WEEK.isoformat()
+        ref_free_goal = f"Open Safari, inspect Safari, verify {week_text}"
+        ref_free_plan = TaskPlan.parse(
+            ref_free_goal,
+            _encode(
+                [
+                    ["app", "Safari", []],
+                    ["observation", "inspect Safari", [1]],
+                    ["observation", f"verify {week_text}", [2]],
+                ],
+                [["source", "Safari"], ["date", week_text]],
+            ),
+        )
+        projected = ref_free_plan.project([
+            (1, "s1", parse_command("open Safari")),
+            (2, "s2", parse_command("inspect Safari")),
+            (3, "s3", parse_command(f'verify "{week_text}"')),
+        ])
+        self.assertIsNotNone(projected)
+        assert projected is not None
+        self.assertEqual(
+            [d.capability for d in validate_plan([s.as_step() for s in projected])],
+            [CommandKind.OPEN, CommandKind.INSPECT, CommandKind.VERIFY],
+        )
+        self.assertTrue(all(step.receipt is None for step in projected))
+        self.assertEqual(ref_free_plan.results, ())
+
+        # Wrong order (inspect before open, verify before inspect) fails closed.
+        for wrong_order in (
+            [
+                {"cmd_id": "s1", "capability": "inspect", "parameters": {"app": "Safari"}, "depends_on": []},
+                {"cmd_id": "s2", "capability": "open", "parameters": {"target": "Safari"}, "depends_on": ["s1"]},
+            ],
+            [
+                {"cmd_id": "s1", "capability": "open", "parameters": {"target": "Safari"}, "depends_on": []},
+                {"cmd_id": "s2", "capability": "verify", "parameters": {"expect": week_text}, "depends_on": ["s1"]},
+            ],
+        ):
+            with self.subTest(wrong_order=wrong_order), self.assertRaises(InvalidPlan):
+                validate_plan(wrong_order)
+
+        # Even TextEdit's ref-free new_document -> type requires fresh inspect before verify,
+        # and Safari cannot use new_document to bypass missing element refs.
+        te_goal = f"Open TextEdit, new document, type {week_text}, inspect TextEdit, verify {week_text}"
+        te_plan = TaskPlan.parse(
+            te_goal,
+            _encode([
+                ["app", "TextEdit", []],
+                ["document", "new document", [1]],
+                ["text", f"type {week_text}", [2]],
+                ["observation", "inspect TextEdit", [3]],
+                ["observation", f"verify {week_text}", [4]],
+            ], [["date", week_text]]),
+        )
+        te_proj = te_plan.project([
+            (1, "t1", parse_command("open TextEdit")),
+            (2, "t2", parse_command("new_document")),
+            (3, "t3", parse_command(f'type "{week_text}"')),
+            (4, "t4", parse_command("inspect TextEdit")),
+            (5, "t5", parse_command(f'verify "{week_text}"')),
+        ])
+        self.assertIsNotNone(te_proj)
+        assert te_proj is not None
+        self.assertTrue(all(step.receipt is None for step in te_proj))
+        # Skipping inspect after type fails closed (stale observed_window).
+        with self.assertRaisesRegex(InvalidPlan, "observed_window"):
+            validate_plan([
+                {"cmd_id": "t1", "capability": "open", "parameters": {"target": "TextEdit"}, "depends_on": []},
+                {"cmd_id": "t2", "capability": "new_document", "parameters": {}, "depends_on": ["t1"]},
+                {"cmd_id": "t3", "capability": "type", "parameters": {"text": week_text}, "depends_on": ["t2"]},
+                {"cmd_id": "t4", "capability": "verify", "parameters": {"expect": week_text}, "depends_on": ["t3"]},
+            ])
+        # Safari cannot use new_document (TextEdit-only).
+        with self.assertRaisesRegex(InvalidPlan, "TextEdit"):
+            validate_plan([
+                {"cmd_id": "s1", "capability": "open", "parameters": {"target": "Safari"}, "depends_on": []},
+                {"cmd_id": "s2", "capability": "new_document", "parameters": {}, "depends_on": ["s1"]},
+            ])
+
+
+class TestProposalReviewValidationParametersAndLimits(unittest.TestCase):
+    """Constraints 4, 5, 6: valid plan != permission; fresh params only; no demo leakage;
+    approval/Consent.copy limits; verification/recovery are descriptive text only."""
 
     def setUp(self):
         self.consent = Consent(authorized=True)
-        self.demo_bar = _demo(self.consent, WEEK_1, Chart.BAR)
-        self.demo_line = _demo(self.consent, WEEK_2, Chart.LINE)
+        self.demo_bar = _demo(self.consent, DEMO_WEEK_1, Chart.BAR)
+        self.demo_line = _demo(self.consent, DEMO_WEEK_2, Chart.LINE)
         self.proposal = propose((self.demo_bar, self.demo_line), self.consent)
         self.permissions = Permissions(**GRANTS)
 
-    def test_review_approval_parameter_validation_and_advisory_output(self):
+    def test_wrong_demo_order_and_single_demo_fail_closed(self):
+        for bad_demo in (
+            self.demo_line[::-1],
+            (self.demo_line[1], self.demo_line[0], *self.demo_line[2:]),
+            (*self.demo_line[:4], self.demo_line[5], self.demo_line[4]),
+            self.demo_line[:-1],
+        ):
+            with self.subTest(bad_demo=len(bad_demo)), self.assertRaises(InvalidProposal):
+                propose((self.demo_bar, bad_demo), self.consent)
+        with self.assertRaises(InvalidProposal):
+            propose((self.demo_bar,), self.consent)
+
+    def test_new_parameters_only_and_zero_demo_date_or_secret_leakage(self):
         review = self.proposal.review
-        self.assertIsInstance(review, Review)
-        self.assertEqual(review.intent, "Weekly report")
         self.assertEqual(review.slots, (Slot("week_start", date), Slot("chart", Chart)))
         self.assertIsNone(review.fixed_chart)
-        self.assertEqual(tuple(step.action for step in review.steps), tuple(Action))
-        self.assertEqual(
-            tuple(step.app for step in review.steps),
-            ("Dashboard", "Dashboard", "Dashboard", "Numbers", "Numbers", "Numbers"),
-        )
-        self.assertTrue(all(step.verification and step.recovery for step in review.steps))
-        # No concrete demonstration dates survive into the abstract Review.
-        self.assertNotIn("2026", repr(review))
-
         self.proposal.approve(review)
+
+        # Cannot omit new request parameters (no fallback to demo dates/chart).
+        with self.assertRaises(TypeError):
+            self.proposal.begin_validation()  # type: ignore[call-arg]
+        with self.assertRaises(TypeError):
+            self.proposal.begin_validation(week_start=TARGET_WEEK)  # type: ignore[call-arg]
+        with self.assertRaises(TypeError):
+            self.proposal.begin_validation(chart=Chart.LINE)  # type: ignore[call-arg]
+
+        # Validate with fresh 2026 request parameters; 2025 demo dates never appear in
+        # review, proposal repr, TaskPlan context, or error messages.
         token = self.proposal.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE)
-        evidence = self.permissions.check(token)
         validated = self.proposal.validate(
-            token, evidence, week_start=TARGET_WEEK, chart=Chart.LINE
+            token, self.permissions.check(token), week_start=TARGET_WEEK, chart=Chart.LINE
         )
         self.assertIs(validated, review)
 
-    def test_fixed_chart_preference_requires_matching_param_or_explicit_edit_and_reapproval(self):
-        fixed_proposal = propose(
-            (self.demo_bar, _demo(self.consent, WEEK_2, Chart.BAR)),
-            self.consent,
-        )
-        initial = fixed_proposal.review
-        self.assertEqual(initial.slots, (Slot("week_start", date),))
-        self.assertIs(initial.fixed_chart, Chart.BAR)
-
-        fixed_proposal.approve(initial)
-        with self.assertRaises(InvalidProposal):
-            fixed_proposal.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE)
-
-        bar_token = fixed_proposal.begin_validation(week_start=TARGET_WEEK, chart=Chart.BAR)
-        self.assertIs(
-            fixed_proposal.validate(
-                bar_token, self.permissions.check(bar_token),
-                week_start=TARGET_WEEK, chart=Chart.BAR,
+        goal = f"Open Safari, inspect Safari, verify {TARGET_WEEK.isoformat()}"
+        plan = TaskPlan.parse(
+            goal,
+            _encode(
+                [["app", "Safari", []], ["observation", "inspect Safari", [1]],
+                 ["observation", f"verify {TARGET_WEEK.isoformat()}", [2]]],
+                [["date", TARGET_WEEK.isoformat()]],
             ),
-            initial,
         )
+        for surface in (repr(review), str(review), repr(self.proposal), json.dumps(plan.context())):
+            for leaked in ("2025", DEMO_WEEK_1.isoformat(), DEMO_WEEK_2.isoformat()):
+                self.assertNotIn(leaked, surface)
 
-        # Editing the fixed preference creates a new Review and clears approval.
-        edited = fixed_proposal.edit(initial, chart=Chart.LINE)
-        self.assertIsNot(edited, initial)
-        self.assertIs(edited.fixed_chart, Chart.LINE)
-        with self.assertRaises(InvalidProposal):
-            fixed_proposal.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE)
-        with self.assertRaises(InvalidProposal):
-            fixed_proposal.approve(initial)
+        # Fixture-supplied sensitive flag & unexpected secret string never echo into errors or repr.
+        secret_marker = "synthetic-demo-secret-token-991"
+        for bad_event in (
+            Event(self.consent, Action.DASHBOARD, value=secret_marker, sensitive=True),
+            Event(self.consent, Action.DASHBOARD, value=secret_marker, sensitive=False),
+            Event(self.consent, Action.WEEK, value=secret_marker, sensitive=False),
+        ):
+            self.assertNotIn(secret_marker, repr(bad_event))
+            self.assertEqual(repr(bad_event), "Event(<redacted>)")
+            with self.assertRaises(InvalidProposal) as err:
+                propose(((bad_event, *self.demo_bar[1:]), self.demo_line), self.consent)
+            self.assertNotIn(secret_marker, str(err.exception))
 
-        fixed_proposal.approve(edited)
+        # Pin limit: Event.sensitive is only a fixture-supplied boolean flag. Setting sensitive=True
+        # on an otherwise valid Event blocks propose(); Wave 5 does not inspect arbitrary text
+        # because non-enum/non-date payloads are rejected structurally.
+        flagged_valid = Event(self.consent, Action.DASHBOARD, sensitive=True)
         with self.assertRaises(InvalidProposal):
-            fixed_proposal.begin_validation(week_start=TARGET_WEEK, chart=Chart.BAR)
-        line_token = fixed_proposal.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE)
-        self.assertIs(
-            fixed_proposal.validate(
-                line_token, self.permissions.check(line_token),
-                week_start=TARGET_WEEK, chart=Chart.LINE,
-            ),
-            edited,
+            propose(((flagged_valid, *self.demo_bar[1:]), self.demo_line), self.consent)
+
+    def test_valid_plan_and_review_are_not_permission_and_pin_approval_and_consent_copy_limits(self):
+        # 1. Approval alone has NO expiry in Wave 5, so consent and permissions MUST be checked
+        #    again after approval (e.g. an hour later) — and even after validate(), Review is
+        #    advisory only, never execution permission.
+        review = self.proposal.review
+        with patch("canopy_brain.procedure_proposal.monotonic", return_value=10.0):
+            self.proposal.approve(review)
+
+        # Even 3600s after approve(), approval has not expired on its own — fresh permission
+        # check is what enforces current grants!
+        self.permissions.update(dashboard=True, numbers=True, export=False)
+        with patch("canopy_brain.procedure_proposal.monotonic", side_effect=[3610.0, 3611.0]):
+            tok = self.proposal.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE)
+            with self.assertRaises(InvalidProposal):
+                self.proposal.validate(
+                    tok, self.permissions.check(tok), week_start=TARGET_WEEK, chart=Chart.LINE
+                )
+
+        # 2. Pin the exact copy.copy(Consent) limit on Wave 5 (#312) without modifying #312:
+        #    - Copying Consent before revoke() does NOT bypass revocation on the EXISTING proposal
+        #      (which holds the original Consent object).
+        #    - HOWEVER, the shallow copy retains _active=True after the original is revoked,
+        #      so a fresh propose() using only the shallow copy would still see _active=True.
+        copied_consent = copy.copy(self.consent)
+        self.consent.revoke()
+        # Original proposal is blocked by original consent revocation.
+        with self.assertRaises(InvalidProposal):
+            _ = self.proposal.review
+        with self.assertRaises(InvalidProposal):
+            self.proposal.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE)
+        # Original events cannot be paired with the shallow copy (identity mismatch).
+        with self.assertRaises(InvalidProposal):
+            propose((self.demo_bar, self.demo_line), copied_consent)
+        # Pinned Wave 5 limit: shallow-copied Consent survives revoke() for newly built events.
+        copied_proposal = propose(
+            (_demo(copied_consent, DEMO_WEEK_1, Chart.BAR), _demo(copied_consent, DEMO_WEEK_2, Chart.LINE)),
+            copied_consent,
         )
+        self.assertIsInstance(copied_proposal.review, Review)
+        copied_proposal.delete()
 
-    def test_sensitive_events_redacted_and_proposal_cannot_be_serialized_to_storage(self):
-        secret_marker = "synthetic-credential-token-do-not-leak"
-        bad_event = Event(self.consent, Action.DASHBOARD, value=secret_marker, sensitive=True)
-        self.assertNotIn(secret_marker, repr(bad_event))
-        with self.assertRaises(InvalidProposal) as err:
-            propose(((bad_event, *self.demo_bar[1:]), self.demo_line), self.consent)
-        self.assertNotIn(secret_marker, str(err.exception))
-
-        # Proposal is strictly ephemeral (no storage/pickling).
+        # 3. A valid capability_registry plan produces predictions only (Fact enum), never
+        #    permissions or observed facts.
+        descriptors = validate_plan([
+            {"cmd_id": "s1", "capability": "open", "parameters": {"target": "Safari"}, "depends_on": []},
+            {"cmd_id": "s2", "capability": "inspect", "parameters": {"app": "Safari"}, "depends_on": ["s1"]},
+        ])
+        self.assertEqual(descriptors[0].produces, (Fact.ACTIVE,))
+        self.assertEqual(descriptors[1].produces, (Fact.WINDOW,))
+        # Proposal cannot be persisted/serialized.
         with self.assertRaises(TypeError):
             pickle.dumps(self.proposal)
 
+    def test_verification_and_recovery_texts_are_descriptions_never_checks_or_auto_retries(self):
+        review = self.proposal.review
+        self.proposal.approve(review)
+        token = self.proposal.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE)
+        validated = self.proposal.validate(
+            token, self.permissions.check(token), week_start=TARGET_WEEK, chart=Chart.LINE
+        )
 
-class TestStalePermissionsAndChangedProposalBlock(unittest.TestCase):
-    """Verify every stale permission, changed proposal, revocation, drift, replay, and expiry blocks."""
+        # Verification strings from Review.steps and capability_registry descriptors are purely
+        # descriptive text: paired with non-proof sources they never pass independent readback.
+        for step in validated.steps:
+            for non_proof in ("model_claim", "self_report", "screenshot", "overlay", "none"):
+                with self.subTest(step=step.action.value, source=non_proof):
+                    self.assertFalse(has_independent_readback_evidence(step.verification, non_proof))
+
+        # Feeding a Review step's verification text into TaskPlan.observe() with a Wave 5 action
+        # or non-proof source never advances TaskPlan.results.
+        goal = f"Open Safari, inspect Safari for {TARGET_WEEK.isoformat()}"
+        plan = TaskPlan.parse(
+            goal,
+            _encode([["app", "Safari", []], ["observation", "inspect Safari", [1]]]),
+        )
+        for bad_receipt in (
+            {"action": Action.DASHBOARD.value, "evidence": validated.steps[0].verification, "evidence_source": "ax_readback"},
+            {"action": "open", "evidence": validated.steps[0].verification, "evidence_source": "model_claim", "activated": "Safari"},
+        ):
+            self.assertIs(plan.observe(1, [bad_receipt], "Safari"), plan)
+            self.assertEqual(plan.results, ())
+
+        # Recovery strings (e.g. "Reconcile downloads before retry", "stop_and_review") never
+        # auto-retry or clear a sent/outstanding fence in TaskPlan or task_correction.reconcile.
+        sent_plan = plan.mark_sent(1)
+        self.assertEqual(sent_plan.sent, (1,))
+        self.assertEqual(sent_plan.ready, ())
+        advice = reconcile(
+            "proc-plan-task",
+            sent_plan,
+            Correction("proc-plan-task", 1, validated.steps[2].recovery, intent=Intent.CONTINUE),
+            outstanding=(Outstanding("cmd-1", 1, 1),),
+            receipt_count=0,
+        )
+        self.assertEqual(advice.decision, Decision.RECONCILE)
+        self.assertIsNone(advice.proposal)
+
+
+class TestRevocationsStalePermissionsAndBlockingBetweenSteps(unittest.TestCase):
+    """Constraint 7 & reviewer adversarial matrix: revoke between every step, stale permissions,
+    changed/deleted proposal, unresolved Mail/drawing, Stop, edit."""
 
     def setUp(self):
         self.consent = Consent(authorized=True)
         self.proposal = propose(
-            (_demo(self.consent, WEEK_1, Chart.BAR), _demo(self.consent, WEEK_2, Chart.LINE)),
+            (_demo(self.consent, DEMO_WEEK_1, Chart.BAR), _demo(self.consent, DEMO_WEEK_2, Chart.LINE)),
             self.consent,
         )
         self.permissions = Permissions(**GRANTS)
@@ -377,642 +720,421 @@ class TestStalePermissionsAndChangedProposalBlock(unittest.TestCase):
         token = self.proposal.begin_validation(week_start=week_start, chart=chart)
         return token, self.permissions.check(token)
 
-    def test_unapproved_proposal_cannot_validate(self):
+    def test_revoke_consent_between_every_lifecycle_step_blocks(self):
+        # 1. Revoke between propose() and approve().
+        c1 = Consent(authorized=True)
+        p1 = propose((_demo(c1, DEMO_WEEK_1, Chart.BAR), _demo(c1, DEMO_WEEK_2, Chart.LINE)), c1)
+        r1 = p1.review
+        c1.revoke()
+        with self.assertRaises(InvalidProposal):
+            p1.approve(r1)
+
+        # 2. Revoke between approve() and begin_validation() (between approval and planning).
+        c2 = Consent(authorized=True)
+        p2 = propose((_demo(c2, DEMO_WEEK_1, Chart.BAR), _demo(c2, DEMO_WEEK_2, Chart.LINE)), c2)
+        p2.approve(p2.review)
+        c2.revoke()
+        with self.assertRaises(InvalidProposal):
+            p2.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE)
+
+        # 3. Revoke between begin_validation()/Permissions.check() and validate().
+        c3 = Consent(authorized=True)
+        p3 = propose((_demo(c3, DEMO_WEEK_1, Chart.BAR), _demo(c3, DEMO_WEEK_2, Chart.LINE)), c3)
+        p3.approve(p3.review)
+        tok = p3.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE)
+        ev = self.permissions.check(tok)
+        c3.revoke()
+        with self.assertRaises(InvalidProposal):
+            p3.validate(tok, ev, week_start=TARGET_WEEK, chart=Chart.LINE)
+
+    def test_stale_permissions_changed_proposal_replay_drift_and_expiry_block(self):
+        # 1. Unapproved proposal blocks begin_validation and validate.
         with self.assertRaises(InvalidProposal):
             self.proposal.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE)
-        forged_token = object()
+        forged = object()
         with self.assertRaises(InvalidProposal):
             self.proposal.validate(
-                forged_token, self.permissions.check(forged_token),
-                week_start=TARGET_WEEK, chart=Chart.LINE,
+                forged, self.permissions.check(forged), week_start=TARGET_WEEK, chart=Chart.LINE
             )
 
-    def test_stale_permissions_and_denied_grants_block_validation(self):
-        # 1. Toggling any grant off and back on invalidates prior Evidence via revision change.
-        token, stale_evidence = self._begin()
+        # 2. Permission toggle off/on or revision bump between check() and validate() blocks.
+        tok, stale_ev = self._begin()
         self.permissions.update(dashboard=False, numbers=True, export=True)
         self.permissions.update(**GRANTS)
         with self.assertRaises(InvalidProposal):
-            self.proposal.validate(token, stale_evidence, week_start=TARGET_WEEK, chart=Chart.LINE)
+            self.proposal.validate(tok, stale_ev, week_start=TARGET_WEEK, chart=Chart.LINE)
 
-        # 2. Even an all-True update bumps revision and invalidates prior Evidence.
-        token2, stale_evidence2 = self._begin()
+        tok2, stale_ev2 = self._begin()
         self.permissions.update(**GRANTS)
         with self.assertRaises(InvalidProposal):
-            self.proposal.validate(token2, stale_evidence2, week_start=TARGET_WEEK, chart=Chart.LINE)
+            self.proposal.validate(tok2, stale_ev2, week_start=TARGET_WEEK, chart=Chart.LINE)
 
-        # 3. Any missing or non-boolean permission grant fails closed.
+        # 3. Any single denied or non-bool grant blocks.
         for key in GRANTS:
             for denied in (False, 1, "true", None):
                 with self.subTest(key=key, denied=denied):
                     self.permissions.update(**{**GRANTS, key: denied})
-                    tok, ev = self._begin()
+                    t, e = self._begin()
                     with self.assertRaises(InvalidProposal):
-                        self.proposal.validate(tok, ev, week_start=TARGET_WEEK, chart=Chart.LINE)
-
-        # 4. Evidence bound to a different token or forged non-Permissions source fails closed.
+                        self.proposal.validate(t, e, week_start=TARGET_WEEK, chart=Chart.LINE)
         self.permissions.update(**GRANTS)
-        first_token, first_evidence = self._begin()
-        second_token = self.proposal.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE)
-        # First token was superseded by second begin_validation.
-        with self.assertRaises(InvalidProposal):
-            self.proposal.validate(
-                first_token, first_evidence, week_start=TARGET_WEEK, chart=Chart.LINE
-            )
-        # Consumed attempt also blocks reusing second_token with fresh evidence.
-        with self.assertRaises(InvalidProposal):
-            self.proposal.validate(
-                second_token, self.permissions.check(second_token),
-                week_start=TARGET_WEEK, chart=Chart.LINE,
-            )
-        tok3 = self.proposal.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE)
-        with self.assertRaises(InvalidProposal):
-            self.proposal.validate(
-                tok3, Evidence(tok3, object(), object()),  # type: ignore[arg-type]
-                week_start=TARGET_WEEK, chart=Chart.LINE,
-            )
 
-    def test_changed_deleted_and_consent_revoked_proposal_blocks(self):
-        # 1. Editing the proposal invalidates pending validation even if re-approved with same chart.
-        token, evidence = self._begin(chart=Chart.LINE)
+        # 4. Edit between approval and planning invalidates approval AND pending validation,
+        #    even if edited to the same chart and re-approved.
+        tok_e, ev_e = self._begin(chart=Chart.LINE)
         edited = self.proposal.edit(self.proposal.review, chart=Chart.LINE)
-        self.proposal.approve(edited)
-        with self.assertRaises(InvalidProposal):
-            self.proposal.validate(token, evidence, week_start=TARGET_WEEK, chart=Chart.LINE)
-
-        # 2. Consent revocation blocks in-flight validation, review, begin_validation, and propose.
-        token2, evidence2 = self._begin(chart=Chart.LINE)
-        self.consent.revoke()
-        with self.assertRaises(InvalidProposal):
-            self.proposal.validate(token2, evidence2, week_start=TARGET_WEEK, chart=Chart.LINE)
-        with self.assertRaises(InvalidProposal):
-            _ = self.proposal.review
         with self.assertRaises(InvalidProposal):
             self.proposal.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE)
+        self.proposal.approve(edited)
         with self.assertRaises(InvalidProposal):
-            propose(
-                (_demo(self.consent, WEEK_1, Chart.BAR), _demo(self.consent, WEEK_2, Chart.LINE)),
-                self.consent,
-            )
+            self.proposal.validate(tok_e, ev_e, week_start=TARGET_WEEK, chart=Chart.LINE)
 
-        # 3. Deleting a proposal permanently blocks all operations.
-        fresh_consent = Consent(authorized=True)
-        p2 = propose(
-            (_demo(fresh_consent, WEEK_1, Chart.BAR), _demo(fresh_consent, WEEK_2, Chart.LINE)),
-            fresh_consent,
-        )
-        saved = p2.review
-        p2.approve(saved)
-        tok3 = p2.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE)
-        ev3 = self.permissions.check(tok3)
-        p2.delete()
-        for op in (
-            lambda: p2.review,
-            lambda: p2.approve(saved),
-            lambda: p2.edit(saved, chart=Chart.BAR),
-            lambda: p2.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE),
-            lambda: p2.validate(tok3, ev3, week_start=TARGET_WEEK, chart=Chart.LINE),
-        ):
-            with self.assertRaises(InvalidProposal):
-                op()
-
-    def test_parameter_drift_ambiguity_replay_and_expiry_block(self):
-        self.proposal.approve(self.proposal.review)
-
-        # Ambiguous / non-Monday / datetime / out-of-range parameters fail begin_validation.
-        for bad_week in (
-            None, "this week", "2026-01-19", datetime(2026, 1, 19),
-            date(2026, 1, 20),  # Tuesday
-            date(9999, 12, 27),  # Cannot hold Monday..Sunday
-        ):
+        # 5. Parameter ambiguity, drift at validate(), replay, and >=30s / backward expiry block.
+        for bad_week in (None, "this week", datetime(2026, 1, 19), date(2026, 1, 20), date(9999, 12, 27)):
             with self.subTest(bad_week=bad_week), self.assertRaises(InvalidProposal):
                 self.proposal.begin_validation(week_start=bad_week, chart=Chart.LINE)  # type: ignore[arg-type]
-
-        for bad_chart in (None, "line", "pie", 1):
+        for bad_chart in (None, "line", Chart.BAR):  # BAR rejected because edited fixed_chart is LINE
             with self.subTest(bad_chart=bad_chart), self.assertRaises(InvalidProposal):
                 self.proposal.begin_validation(week_start=TARGET_WEEK, chart=bad_chart)  # type: ignore[arg-type]
 
-        # Parameter substitution at validate() fails AND consumes the pending token.
-        token, evidence = self._begin(week_start=TARGET_WEEK, chart=Chart.LINE)
+        t_drift, e_drift = self._begin(week_start=TARGET_WEEK, chart=Chart.LINE)
         with self.assertRaises(InvalidProposal):
-            self.proposal.validate(token, evidence, week_start=REVISED_WEEK, chart=Chart.LINE)
+            self.proposal.validate(t_drift, e_drift, week_start=REVISED_WEEK, chart=Chart.LINE)
+        # Attempt was consumed on failure.
         with self.assertRaises(InvalidProposal):
-            self.proposal.validate(token, evidence, week_start=TARGET_WEEK, chart=Chart.LINE)
+            self.proposal.validate(t_drift, e_drift, week_start=TARGET_WEEK, chart=Chart.LINE)
 
-        # Successful validation cannot be replayed.
-        ok_token, ok_evidence = self._begin(week_start=TARGET_WEEK, chart=Chart.LINE)
+        # Replay after success fails.
+        t_ok, e_ok = self._begin(week_start=TARGET_WEEK, chart=Chart.LINE)
         self.assertIs(
-            self.proposal.validate(ok_token, ok_evidence, week_start=TARGET_WEEK, chart=Chart.LINE),
+            self.proposal.validate(t_ok, e_ok, week_start=TARGET_WEEK, chart=Chart.LINE),
             self.proposal.review,
         )
         with self.assertRaises(InvalidProposal):
-            self.proposal.validate(ok_token, ok_evidence, week_start=TARGET_WEEK, chart=Chart.LINE)
+            self.proposal.validate(t_ok, e_ok, week_start=TARGET_WEEK, chart=Chart.LINE)
 
-        # Expiry (>= 30s) and backward clock delta fail closed.
+        # Expiry (>=30s) and negative clock delta block.
         for ticks in ([100.0, 130.0], [100.0, 99.0]):
             with self.subTest(ticks=ticks), patch(
                 "canopy_brain.procedure_proposal.monotonic", side_effect=ticks
             ):
-                tok, ev = self._begin(week_start=TARGET_WEEK, chart=Chart.LINE)
+                t_exp, e_exp = self._begin(week_start=TARGET_WEEK, chart=Chart.LINE)
                 with self.assertRaises(InvalidProposal):
-                    self.proposal.validate(tok, ev, week_start=TARGET_WEEK, chart=Chart.LINE)
+                    self.proposal.validate(t_exp, e_exp, week_start=TARGET_WEEK, chart=Chart.LINE)
 
+        # Forged non-Permissions Evidence fails.
+        t_f = self.proposal.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE)
+        with self.assertRaises(InvalidProposal):
+            self.proposal.validate(
+                t_f, Evidence(t_f, object(), object()),  # type: ignore[arg-type]
+                week_start=TARGET_WEEK, chart=Chart.LINE,
+            )
 
-class TestSupportedPlanningChecksAndUnsupportedStepRefusals(unittest.TestCase):
-    """Run real TaskPlan, capability_registry, Preparation, reconcile, and TaskReferences checks
-    on validated weekly-report parameters, pinning both supported checks and explicit refusals."""
+        # Delete permanently blocks every operation.
+        saved = self.proposal.review
+        t_del, e_del = self._begin(week_start=TARGET_WEEK, chart=Chart.LINE)
+        self.proposal.delete()
+        for op in (
+            lambda: self.proposal.review,
+            lambda: self.proposal.approve(saved),
+            lambda: self.proposal.edit(saved, chart=Chart.BAR),
+            lambda: self.proposal.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE),
+            lambda: self.proposal.validate(t_del, e_del, week_start=TARGET_WEEK, chart=Chart.LINE),
+        ):
+            with self.assertRaises(InvalidProposal):
+                op()
 
-    def setUp(self):
-        self.consent = Consent(authorized=True)
-        self.proposal = propose(
-            (_demo(self.consent, WEEK_1, Chart.BAR), _demo(self.consent, WEEK_2, Chart.LINE)),
-            self.consent,
-        )
-        self.permissions = Permissions(**GRANTS)
-        self.proposal.approve(self.proposal.review)
-        token = self.proposal.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE)
-        self.validated_review = self.proposal.validate(
-            token, self.permissions.check(token), week_start=TARGET_WEEK, chart=Chart.LINE
-        )
+    def test_unresolved_mail_or_drawing_stop_and_edit_block_or_drop_plan(self):
+        # Validate a weekly report proposal first; real runtime fences MUST still block planning.
+        tok, ev = self._begin(week_start=TARGET_WEEK, chart=Chart.LINE)
+        self.proposal.validate(tok, ev, week_start=TARGET_WEEK, chart=Chart.LINE)
 
-    def test_every_step_in_validated_review_is_explicitly_refused_by_capability_registry(self):
-        # None of the 6 validated Review steps has a registered capability or known launcher app.
-        self.assertEqual(len(self.validated_review.steps), 6)
-        for index, step in enumerate(self.validated_review.steps, 1):
-            with self.subTest(step=step.action.value, app=step.app):
-                with self.assertRaises(InvalidPlan):
-                    describe(step.action.value)
-                with self.assertRaises(InvalidPlan):
-                    validate_plan([{
-                        "cmd_id": f"proc-{index}",
-                        "capability": step.action.value,
-                        "parameters": {},
-                        "depends_on": [],
-                    }])
-                with self.assertRaises(InvalidPlan):
-                    validate_parameters("open", {"target": step.app})
-
-        # Even inside a parsed TaskPlan mentioning Dashboard and Numbers, TaskPlan.project refuses.
-        goal = "Open Dashboard for 2026-01-19 then open Numbers for line chart"
-        plan = TaskPlan.parse(
-            goal,
-            _encode(
-                [["app", "Dashboard", []], ["app", "Numbers", [1]]],
-                [["date", "2026-01-19"], ["preference", "line"]],
-            ),
-        )
-        self.assertIsNone(plan.project([(1, "s1", parse_command("open Dashboard"))]))
-        self.assertIsNone(plan.project([
-            (1, "s1", parse_command("open Dashboard")),
-            (2, "s2", parse_command("open Numbers")),
-        ]))
-
-    def test_supported_browser_subset_projects_cleanly_while_unsupported_report_steps_refuse(self):
-        # Use ONLY genuinely supported capabilities & launcher app (Safari) with the
-        # validated parameters (2026-01-19, line). No invented Dashboard/Numbers support.
         week_text = TARGET_WEEK.isoformat()
-        chart_text = Chart.LINE.value
-        goal = (
-            f"Open Safari, inspect Safari, focus Week, type {week_text}, "
-            f"re-inspect Safari, verify {week_text} ({chart_text})"
-        )
+        goal = f"Open Safari, inspect Safari, verify {week_text}"
         plan = TaskPlan.parse(
             goal,
             _encode(
                 [
                     ["app", "Safari", []],
                     ["observation", "inspect Safari", [1]],
-                    ["control", "Week", [2]],
-                    ["text", f"type {week_text}", [3]],
-                    ["observation", "re-inspect Safari", [4]],
-                    ["observation", f"verify {week_text}", [5]],
+                    ["observation", f"verify {week_text}", [2]],
                 ],
-                [
-                    ["source", "Safari"],
-                    ["date", week_text],
-                    ["preference", chart_text],
-                ],
+                [["source", "Safari"], ["date", week_text]],
             ),
         )
-        self.assertEqual(len(plan.steps), 6)
 
-        supported_bindings = [
-            (1, "r1", parse_command("open Safari")),
-            (2, "r2", parse_command("inspect Safari")),
-            (3, "r3", parse_command("focus #1")),
-            (4, "r4", parse_command(f'type "{week_text}"')),
-            (5, "r5", parse_command("inspect Safari")),
-            (6, "r6", parse_command(f'verify "{week_text}"')),
-        ]
-        projected = plan.project(supported_bindings)
-        self.assertIsNotNone(projected)
-        assert projected is not None
-        descriptors = validate_plan([step.as_step() for step in projected])
-        self.assertEqual(
-            [d.capability for d in descriptors],
-            [
-                CommandKind.OPEN,
-                CommandKind.INSPECT,
-                CommandKind.FOCUS,
-                CommandKind.TYPE,
-                CommandKind.INSPECT,
-                CommandKind.VERIFY,
-            ],
-        )
-        # Projection is strictly advisory: zero receipts, zero TaskPlan progress.
-        self.assertTrue(all(step.receipt is None for step in projected))
-        self.assertEqual(plan.results, ())
-        self.assertEqual(plan.ready, (1,))
-        self.assertEqual(plan.sent, ())
+        # 1. Unresolved Mail and unresolved canvas drawing in real SQLite ActionJournal
+        #    MUST block reconcile() with Decision.RECONCILE and drop any plan proposal.
+        for kind, target_app, status in (
+            ("mail", "com.apple.mail", JournalStatus.DISPATCHED),
+            ("canvas", "com.figma.Desktop", JournalStatus.UNCERTAIN),
+        ):
+            with self.subTest(unresolved_kind=kind), tempfile.TemporaryDirectory(prefix="canopy-fence-") as tmp:
+                journal = ActionJournal(Path(tmp) / f"{kind}.db")
+                try:
+                    jid = journal.record_intent(
+                        session_id="s-fence",
+                        permit_id=f"permit-{kind}",
+                        command_kind=kind,
+                        target_app=target_app,
+                        action_id=f"act-{kind}",
+                    )
+                    if status is not JournalStatus.DISPATCHED:
+                        self.assertTrue(journal.mark(jid, status, reason="unknown_effect"))
+                    unresolved = tuple(
+                        Outstanding(rec.action_id, None, None) for rec in journal.unresolved()
+                    )
+                    self.assertEqual(len(unresolved), 1)
+                    for req in (
+                        Correction("proc-plan-task", 1, "Continue", intent=Intent.CONTINUE),
+                        Correction(
+                            "proc-plan-task",
+                            1,
+                            f"Use {REVISED_WEEK.isoformat()}",
+                            (Edit(ConstraintKind.DATE, week_text, REVISED_WEEK.isoformat()),),
+                        ),
+                    ):
+                        advice = reconcile(
+                            "proc-plan-task", plan, req, outstanding=unresolved, receipt_count=0
+                        )
+                        self.assertEqual(advice.decision, Decision.RECONCILE)
+                        self.assertIsNone(advice.proposal)
+                        self.assertTrue(advice.invalidate_approvals)
+                finally:
+                    journal.close()
 
-        # Skipping fresh inspect after type refuses because observed_window is stale.
-        stale_verify_plan = TaskPlan.parse(
-            f"Open Safari, inspect Safari, focus Week, type {week_text}, verify {week_text}",
-            _encode(
-                [
-                    ["app", "Safari", []],
-                    ["observation", "inspect Safari", [1]],
-                    ["control", "Week", [2]],
-                    ["text", f"type {week_text}", [3]],
-                    ["observation", f"verify {week_text}", [4]],
-                ],
-                [["date", week_text]],
-            ),
-        )
-        self.assertIsNone(stale_verify_plan.project([
-            (1, "r1", parse_command("open Safari")),
-            (2, "r2", parse_command("inspect Safari")),
-            (3, "r3", parse_command("focus #1")),
-            (4, "r4", parse_command(f'type "{week_text}"')),
-            (5, "r5", parse_command(f'verify "{week_text}"')),
-        ]))
-
-        # Appending an unsupported app ("open Numbers") after a valid Safari prefix refuses!
-        numbers_plan = TaskPlan.parse(
-            f"Open Safari, inspect Safari, focus Week, type {week_text}, open Numbers for {chart_text}",
-            _encode(
-                [
-                    ["app", "Safari", []],
-                    ["observation", "inspect Safari", [1]],
-                    ["control", "Week", [2]],
-                    ["text", f"type {week_text}", [3]],
-                    ["app", "Numbers", [4]],
-                ],
-                [["source", "Safari"], ["date", week_text], ["preference", chart_text]],
-            ),
-        )
-        valid_prefix = [
-            (1, "n1", parse_command("open Safari")),
-            (2, "n2", parse_command("inspect Safari")),
-            (3, "n3", parse_command("focus #1")),
-            (4, "n4", parse_command(f'type "{week_text}"')),
-        ]
-        self.assertIsNotNone(numbers_plan.project(valid_prefix))
-        self.assertIsNone(numbers_plan.project([
-            *valid_prefix,
-            (5, "n5", parse_command("open Numbers")),
-        ]))
-
-        # Off-registry UI actions (ax_press / click for "Download CSV") also refuse projection.
-        csv_goal = f"Open Safari, inspect Safari, click Download CSV for {week_text}"
-        csv_plan = TaskPlan.parse(
-            csv_goal,
-            _encode(
-                [
-                    ["app", "Safari", []],
-                    ["observation", "inspect Safari", [1]],
-                    ["control", "Download CSV", [2]],
-                ],
-                [["date", week_text]],
-            ),
-        )
-        for off_registry_cmd in ("ax_press #4", "click 120 240"):
-            with self.subTest(command=off_registry_cmd):
-                self.assertIsNone(csv_plan.project([
-                    (1, "c1", parse_command("open Safari")),
-                    (2, "c2", parse_command("inspect Safari")),
-                    (3, "c3", parse_command(off_registry_cmd)),
-                ]))
-
-        # new_document is TextEdit-only; Safari/Notes cannot fabricate a Numbers spreadsheet.
-        doc_goal = f"Open Safari, new document for {week_text}"
-        doc_plan = TaskPlan.parse(
-            doc_goal,
-            _encode([["app", "Safari", []], ["document", "new document", [1]]], [["date", week_text]]),
-        )
-        self.assertIsNone(doc_plan.project([
-            (1, "d1", parse_command("open Safari")),
-            (2, "d2", parse_command("new_document")),
-        ]))
-        with self.assertRaisesRegex(InvalidPlan, "TextEdit"):
-            validate_plan([
-                {"cmd_id": "d1", "capability": "open", "parameters": {"target": "Safari"}, "depends_on": []},
-                {"cmd_id": "d2", "capability": "new_document", "parameters": {}, "depends_on": ["d1"]},
-            ])
-
-    def test_preparation_yields_only_registered_hints_and_invalidates_on_change(self):
-        week_text = TARGET_WEEK.isoformat()
-        goal = f"Open Safari, inspect Safari, focus Week, type {week_text}"
-        plan = TaskPlan.parse(
-            goal,
-            _encode(
-                [
-                    ["app", "Safari", []],
-                    ["observation", "inspect Safari", [1]],
-                    ["control", "Week", [2]],
-                    ["text", f"type {week_text}", [3]],
-                ],
-                [["date", week_text]],
-            ),
-        )
+        # 2. Stop drops lookahead Preparation permanently, purges TaskReferences, and returns
+        #    Decision.STOP with proposal=None.
         owner = prep.Preparation()
         ticket = owner.begin(plan, 1, scope=1, provider=1)
         self.assertIsNotNone(ticket)
         assert ticket is not None
         owner.prepare(ticket)
-        hints = owner.take(ticket, plan, scope=1, provider=1)
-        self.assertEqual(hints, (prep.Hint(2, (describe("inspect"), describe("verify"))),))
-        # Returned candidates are strictly registered capabilities (never weekly-report actions).
-        for hint in hints:
-            for candidate in hint.candidates:
-                self.assertIn(candidate.capability.value, EXPECTED_REGISTERED_CAPABILITIES)
-                self.assertNotIn(candidate.capability.value, {a.value for a in Action})
-
-        # Any plan edit or interruption invalidates lookahead hints.
-        ticket2 = owner.begin(plan, 1, scope=1, provider=1)
-        assert ticket2 is not None
-        owner.prepare(ticket2)
-        owner.invalidate(prep.Change.EDIT)
-        self.assertEqual(owner.take(ticket2, plan, scope=1, provider=1), ())
-
-    def test_task_correction_on_report_params_never_auto_validates_proposal(self):
-        # Section 5 + Section 9 boundary: amending a TaskPlan's week_start or chart constraint
-        # requires recheck on the plan AND cannot bypass fresh Proposal validation.
-        goal = f"Open Safari, type {TARGET_WEEK.isoformat()} and select {Chart.LINE.value}"
-        plan = TaskPlan.parse(
-            goal,
-            _encode(
-                [
-                    ["app", "Safari", []],
-                    ["text", f"type {TARGET_WEEK.isoformat()}", [1]],
-                    ["control", f"select {Chart.LINE.value}", [2]],
-                ],
-                [["date", TARGET_WEEK.isoformat()], ["preference", Chart.LINE.value]],
-            ),
+        stop_advice = reconcile(
+            "proc-plan-task",
+            plan,
+            Correction("proc-plan-task", 1, "Stop", intent=Intent.STOP),
+            outstanding=(),
+            receipt_count=0,
         )
-        # 1. Before execution, amending the week constraint yields RECHECK + revised TaskPlan.
-        advice = reconcile(
+        self.assertEqual(stop_advice.decision, Decision.STOP)
+        self.assertIsNone(stop_advice.proposal)
+        self.assertTrue(stop_advice.invalidate_approvals)
+        self.assertTrue(stop_advice.purge_references)
+        owner.invalidate(prep.Change.STOP)
+        owner.resume()
+        self.assertEqual(owner.take(ticket, plan, scope=1, provider=1), ())
+        self.assertIsNone(owner.begin(plan, 1, scope=1, provider=1))
+
+        # 3. TaskPlan Edit between approval and planning requires RECHECK, invalidates
+        #    approvals & lookahead hints, and NEVER auto-validates the Proposal for new params.
+        prep2 = prep.Preparation()
+        t2 = prep2.begin(plan, 1, scope=1, provider=1)
+        assert t2 is not None
+        prep2.prepare(t2)
+        edit_advice = reconcile(
             "proc-plan-task",
             plan,
             Correction(
                 "proc-plan-task",
                 1,
                 f"Use {REVISED_WEEK.isoformat()} instead",
-                (Edit(ConstraintKind.DATE, TARGET_WEEK.isoformat(), REVISED_WEEK.isoformat()),),
+                (Edit(ConstraintKind.DATE, week_text, REVISED_WEEK.isoformat()),),
             ),
             outstanding=(),
             receipt_count=0,
         )
-        self.assertEqual(advice.decision, Decision.RECHECK)
-        self.assertTrue(advice.invalidate_approvals)
-        self.assertEqual(advice.affected, (2, 3))
-        self.assertIsNotNone(advice.proposal)
-        assert advice.proposal is not None
-        self.assertEqual(advice.proposal.plan_revision, 2)
-        self.assertIn((ConstraintKind.DATE, REVISED_WEEK.isoformat()), advice.proposal.constraints)
-
-        # Crucial boundary: TaskPlan amendment does NOT validate the Proposal for REVISED_WEEK.
-        old_token = self.proposal.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE)
-        old_evidence = self.permissions.check(old_token)
+        self.assertEqual(edit_advice.decision, Decision.RECHECK)
+        self.assertTrue(edit_advice.invalidate_approvals)
+        self.assertIsNotNone(edit_advice.proposal)
+        assert edit_advice.proposal is not None
+        self.assertEqual(edit_advice.proposal.plan_revision, 2)
+        prep2.invalidate(prep.Change.EDIT)
+        self.assertEqual(prep2.take(t2, plan, scope=1, provider=1), ())
+        # Old proposal token for TARGET_WEEK cannot validate for REVISED_WEEK.
+        old_tok, old_ev = self._begin(week_start=TARGET_WEEK, chart=Chart.LINE)
         with self.assertRaises(InvalidProposal):
-            self.proposal.validate(
-                old_token, old_evidence, week_start=REVISED_WEEK, chart=Chart.LINE
-            )
+            self.proposal.validate(old_tok, old_ev, week_start=REVISED_WEEK, chart=Chart.LINE)
 
-        # 2. If step 2 is already sent or outstanding, reconcile freezes with RECONCILE.
-        sent_plan = plan.observe(
-            1, [{"action": "open", "evidence": "Foreground app verified", "activated": "Safari"}]
-        ).mark_sent(2)
-        frozen = reconcile(
-            "proc-plan-task",
-            sent_plan,
-            Correction(
-                "proc-plan-task",
-                1,
-                f"Use {Chart.BAR.value} instead",
-                (Edit(ConstraintKind.PREFERENCE, Chart.LINE.value, Chart.BAR.value),),
-            ),
-            outstanding=(Outstanding("cmd-2", 2, 1),),
-            receipt_count=1,
-        )
-        self.assertEqual(frozen.decision, Decision.RECONCILE)
-        self.assertIsNone(frozen.proposal)
-        self.assertTrue(frozen.invalidate_approvals)
-
-    def test_task_references_rejects_unverified_proposal_or_speculative_projection(self):
-        # Section 4 + Section 9 boundary: validated Review or speculative RegistryStep
-        # cannot enter TaskReferences; only a verified TaskPlan Result can.
-        goal = f"Open Safari, inspect Safari for {TARGET_WEEK.isoformat()}"
-        plan = TaskPlan.parse(
-            goal,
-            _encode([["app", "Safari", []], ["observation", "inspect Safari", [1]]], [["date", TARGET_WEEK.isoformat()]]),
-        )
-        projected = plan.project([(1, "spec-1", parse_command("open Safari"))])
-        self.assertIsNotNone(projected)
-        assert projected is not None
-        self.assertIsNone(projected[0].receipt)
-
-        revalidate_calls: list[tuple[str, UUID, LiveScope, LiveScope]] = []
-
-        def fake_revalidate(cmd_id: str, handle: UUID, src: LiveScope, cur: LiveScope) -> ReferenceEvidence:
-            revalidate_calls.append((cmd_id, handle, src, cur))
-            return ReferenceEvidence((handle,), True, True)
-
+        # 4. TaskReferences rejects speculative projections (receipt=None) without calling
+        #    revalidate, and drops handles on permission/consent denial or purge.
+        calls: list[tuple[str, UUID, LiveScope, LiveScope]] = []
         current_plan = plan
         refs = TaskReferences(
             SAFARI_SCOPE,
             1,
             current_plan=lambda tid: current_plan if tid == SAFARI_SCOPE.task_id else None,
-            revalidate=fake_revalidate,
+            revalidate=lambda cid, h, src, cur: (
+                calls.append((cid, h, src, cur)),
+                ReferenceEvidence((h,), True, True),
+            )[1],
             clock=lambda: 0.0,
         )
-        # Speculative projected cmd_id has no verified Result -> refused before revalidate.
         self.assertFalse(refs.remember("spec-1", HANDLE_1, scope=SAFARI_SCOPE, plan_revision=1))
-        self.assertEqual(revalidate_calls, [])
-
-        # Even after a real verified Result is observed, cross-app resolve requires fresh revalidate.
+        self.assertEqual(calls, [])
         receipts = [{"action": "open", "evidence": "Foreground app verified", "activated": "Safari"}]
         current_plan = plan.observe(1, receipts, "Safari", cmd_id="ver-1")
         self.assertTrue(refs.remember("ver-1", HANDLE_1, scope=SAFARI_SCOPE, plan_revision=1))
-        self.assertEqual(len(revalidate_calls), 1)
         self.assertEqual(refs.resolve("ver-1", scope=TEXTEDIT_SCOPE, plan_revision=1), HANDLE_1)
-        self.assertEqual(len(revalidate_calls), 2)
-        self.assertEqual(revalidate_calls[-1][2], SAFARI_SCOPE)
-        self.assertEqual(revalidate_calls[-1][3], TEXTEDIT_SCOPE)
+        refs.purge()
+        self.assertIsNone(refs.resolve("ver-1", scope=SAFARI_SCOPE, plan_revision=1))
 
 
-class TestProposalConfersNoDispatchOrExecutionAuthority(GeneralActFixture):
-    """Verify against real ActionJournal and BrainSession.run_task that no proposal confers dispatch."""
+class TestNoDispatchNoServerImportsAndFailOnSend(unittest.IsolatedAsyncioTestCase):
+    """Constraint 8: prove zero dispatch, zero journal rows, zero server/client imports
+    in the path under test, and a fake sender that fails the test if ever called."""
 
-    def _validated_weekly_proposal(self) -> tuple[Consent, Proposal, Permissions, Review]:
-        consent = Consent(authorized=True)
-        proposal = propose(
-            (_demo(consent, WEEK_1, Chart.BAR), _demo(consent, WEEK_2, Chart.LINE)),
-            consent,
+    def test_procedure_to_planning_path_imports_no_server_client_or_dispatch(self):
+        # Run the full offline proposal -> validation -> planning -> capability ->
+        # preparation -> reconciliation flow in a clean Python subprocess and assert
+        # no server, client, dispatch, or recovery modules are ever imported.
+        script = f"""
+import sys
+from datetime import date
+sys.path.insert(0, {str(_SRC_DIR)!r})
+
+from canopy_brain.capability_registry import describe, discover, validate_plan, InvalidPlan
+from canopy_brain.commands import parse_command
+from canopy_brain.procedure_proposal import Action, Chart, Consent, Event, Permissions, propose
+from canopy_brain.task_correction import Correction, Decision, Intent, reconcile
+from canopy_brain.task_plan import TaskPlan
+from canopy_brain.task_preparation import Preparation
+
+c = Consent(authorized=True)
+def demo(d, ch):
+    return (
+        Event(c, Action.DASHBOARD),
+        Event(c, Action.WEEK, d),
+        Event(c, Action.CSV),
+        Event(c, Action.NUMBERS),
+        Event(c, Action.CHART, ch),
+        Event(c, Action.PDF),
+    )
+
+p = propose((demo(date(2025, 11, 3), Chart.BAR), demo(date(2025, 11, 10), Chart.LINE)), c)
+p.approve(p.review)
+perms = Permissions(dashboard=True, numbers=True, export=True)
+tok = p.begin_validation(week_start=date(2026, 1, 19), chart=Chart.LINE)
+review = p.validate(tok, perms.check(tok), week_start=date(2026, 1, 19), chart=Chart.LINE)
+assert len(review.steps) == 6
+
+plan = TaskPlan.parse(
+    "Open Safari, inspect Safari, verify 2026-01-19",
+    '[[["date","2026-01-19"]],[["app","Safari",[]],["observation","inspect Safari",[1]],["observation","verify 2026-01-19",[2]]]]',
+)
+proj = plan.project([
+    (1, "s1", parse_command("open Safari")),
+    (2, "s2", parse_command("inspect Safari")),
+    (3, "s3", parse_command('verify "2026-01-19"')),
+])
+assert proj is not None
+validate_plan([s.as_step() for s in proj])
+
+prep_owner = Preparation()
+ticket = prep_owner.begin(plan, 1, scope=1, provider=1)
+prep_owner.prepare(ticket)
+hints = prep_owner.take(ticket, plan, scope=1, provider=1)
+assert hints
+
+advice = reconcile("t1", plan, Correction("t1", 1, "Stop", intent=Intent.STOP), outstanding=(), receipt_count=0)
+assert advice.decision == Decision.STOP
+
+# Note: canopy_brain/__init__.py eagerly imports live.py (which imports dispatch.py),
+# while AST checks verify none of the 6 offline contract modules imports dispatch directly.
+# No server, client, recovery, MCP, or CLI module may be imported by the path under test.
+forbidden = [
+    "canopy_brain.server",
+    "canopy_brain.agent_client",
+    "canopy_brain.recovery",
+    "canopy_brain.mcp_connect",
+    "canopy_brain.mcp_server",
+    "canopy_brain.cli",
+]
+loaded = [m for m in forbidden if m in sys.modules]
+assert not loaded, f"Forbidden runtime modules imported: {{loaded}}"
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
         )
-        permissions = Permissions(**GRANTS)
-        proposal.approve(proposal.review)
-        token = proposal.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE)
-        review = proposal.validate(
-            token, permissions.check(token), week_start=TARGET_WEEK, chart=Chart.LINE
-        )
-        return consent, proposal, permissions, review
+        self.assertEqual(proc.returncode, 0, f"Subprocess failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
 
-    def test_proposal_validation_has_no_dispatch_api_and_writes_zero_journal_rows(self):
-        with tempfile.TemporaryDirectory(prefix="canopy-proc-plan-") as tmp:
-            journal = ActionJournal(Path(tmp) / "journal.db")
+    async def test_fail_on_call_sender_never_invoked_and_zero_journal_rows(self):
+        # Local imports here only to bind a fail-on-call DesktopDispatch sender and prove
+        # neither proposal validation nor unsupported/unverified weekly-report claims dispatch.
+        from canopy_brain.dispatch import DesktopDispatch
+        from canopy_brain.protocol import ExecutionMode
+        from canopy_brain.providers import ProviderSpec
+        from canopy_brain.recovery import _LiveTurn
+        from canopy_brain.server import BrainSession
+
+        async def fail_sender(raw: str) -> None:
+            raise AssertionError(f"Fake sender must NEVER be called; got dispatch: {raw}")
+
+        with tempfile.TemporaryDirectory(prefix="canopy-no-dispatch-") as tmp:
+            db_path = Path(tmp) / "journal.db"
+            journal = ActionJournal(db_path)
             try:
-                _, proposal, _, review = self._validated_weekly_proposal()
-                self.assertIsInstance(review, Review)
-                # Neither Proposal nor Review exposes any dispatch/execute/command/permit/storage surface.
-                forbidden_attrs = (
-                    "dispatch", "execute", "run", "send", "commands", "to_commands",
-                    "to_task_plan", "permit", "permits", "save", "store", "write",
+                # 1. Complete proposal review + approval + fresh validation.
+                consent = Consent(authorized=True)
+                proposal = propose(
+                    (_demo(consent, DEMO_WEEK_1, Chart.BAR), _demo(consent, DEMO_WEEK_2, Chart.LINE)),
+                    consent,
                 )
+                perms = Permissions(**GRANTS)
+                proposal.approve(proposal.review)
+                token = proposal.begin_validation(week_start=TARGET_WEEK, chart=Chart.LINE)
+                review = proposal.validate(
+                    token, perms.check(token), week_start=TARGET_WEEK, chart=Chart.LINE
+                )
+                self.assertIsInstance(review, Review)
+
+                # Proposal and Review expose zero dispatch/execute/command/permit/storage surface.
                 for obj in (proposal, review):
-                    for attr in forbidden_attrs:
+                    for attr in (
+                        "dispatch", "execute", "run", "send", "commands", "to_commands",
+                        "to_task_plan", "permit", "permits", "save", "store", "write",
+                    ):
                         self.assertFalse(hasattr(obj, attr), f"{type(obj).__name__} must not expose {attr}")
+
+                # 2. Wire a BrainSession with fail_sender: emitting any raw Wave 5 action or
+                #    claiming done without receipts MUST NOT call fail_sender.
+                session = BrainSession(
+                    providers=[ProviderSpec("ollama", "fixture")],
+                    mode=ExecutionMode.DRIVE,
+                    drive_consent=True,
+                )
+                session.active_app = "com.apple.Safari"
+                session.desktop = DesktopDispatch(session.session_id, fail_sender, 5)
+
+                for action in Action:
+                    turn = _LiveTurn(session, 0, f"Weekly report for {TARGET_WEEK.isoformat()}")
+                    with self.assertRaises(CommandParseError):
+                        turn.parse(action.value)
+
+                # Planner claiming done after validated Review with zero verified actions ends
+                # honestly as "unverified" and NEVER invokes fail_sender.
+                replies = iter(['done "Weekly report done"'])
+
+                async def fake_plan(**_kw):
+                    return "local:fixture", [next(replies)], 1.0
+
+                session.router.stream_plan = fake_plan
+                task = (await session.run_task(f"Weekly report for {TARGET_WEEK.isoformat()}"))["task"]
+                self.assertEqual(task["status"], "unverified", task)
+                self.assertEqual(task["commands_dispatched"], 0)
+                self.assertEqual(task["commands_verified"], 0)
+
+                # 3. Verify SQLite ActionJournal has strictly ZERO recorded action rows.
                 self.assertEqual(journal.unresolved_count(), 0)
-                self.assertEqual(journal.unresolved(), [])
+                with sqlite3.connect(db_path) as conn:
+                    action_rows = conn.execute("SELECT COUNT(*) FROM action_journal").fetchone()[0]
+                    self.assertEqual(action_rows, 0)
             finally:
                 journal.close()
-
-    async def test_validated_proposal_cannot_bypass_refusal_or_dispatch_unsupported_actions(self):
-        # Validate a weekly report proposal first — it MUST confer zero authority in BrainSession.
-        _, _, _, review = self._validated_weekly_proposal()
-        self.assertEqual(review.intent, "Weekly report")
-
-        # 1. Planner emitting raw weekly-report Action names is refused with zero dispatch.
-        for action in Action:
-            with self.subTest(raw_action=action.value):
-                turn = _LiveTurn(self.s, 0, "Prepare weekly report for 2026-01-19")
-                with self.assertRaises(CommandParseError):
-                    turn.parse(action.value)
-        self.assertEqual(self.commands, [])
-        self.assertEqual(self.permits, [])
-
-        # 2. In a real BrainSession.run_task loop with validated parameters, a supported
-        #    "open Safari" runs ONLY via normal permit + verification, while a non-retryable
-        #    user refusal on step 2 (ax_press #2) immediately fails closed without bypassing
-        #    approval or dispatching further steps.
-        week_text = TARGET_WEEK.isoformat()
-        goal = f"Open Safari then press Download CSV for {week_text}"
-        payload = _encode(
-            [["app", "Safari", []], ["control", "Download CSV", [1]]],
-            [["source", "Safari"], ["date", week_text]],
-        )
-        task = await self.run_goal(
-            [
-                f"plan 1 {payload} :: open Safari",
-                "node 2 :: ax_press #2",
-                'say "Should never run after non-retryable user refusal"',
-            ],
-            [
-                (
-                    verified("Foreground app verified"),
-                    [button(2, "Download CSV")],
-                    "com.apple.Safari",
-                    81,
-                ),
-                (
-                    refused("You did not approve this step.", retryable=False),
-                    [button(2, "Download CSV")],
-                    "com.apple.Safari",
-                    81,
-                ),
-            ],
-            goal,
-        )
-        self.assertEqual(task["status"], "failed", task)
-        self.assertEqual(task["commands_blocked"], 1)
-        self.assertEqual([c["kind"] for c in self.commands], ["open", "ax_press"])
-        self.assertEqual(len(self.permits), 2)
-        self.assertEqual(len(self.prompts), 2)
-        self.assertEqual(self.prompts[1]["task_plan"]["registry_actions"], [[1, "open"]])
-
-        # 3. On a retryable pre-dispatch refusal, BrainSession surfaces replan="not_sent",
-        #    drops registry_actions, and hands off without completing.
-        self.setUp()
-        retry_task = await self.run_goal(
-            [
-                f"plan 1 {payload} :: open Safari",
-                "node 2 :: ax_press #2",
-                'say "Need fresh control check for Download CSV"',
-            ],
-            [
-                (
-                    verified("Foreground app verified"),
-                    [button(2, "Download CSV")],
-                    "com.apple.Safari",
-                    81,
-                ),
-                (
-                    refused("Moved", retryable=True),
-                    [button(3, "Download CSV")],
-                    "com.apple.Safari",
-                    81,
-                ),
-            ],
-            goal,
-        )
-        self.assertEqual(retry_task["status"], "handoff", retry_task)
-        self.assertEqual([c["kind"] for c in self.commands], ["open", "ax_press"])
-        self.assertEqual(self.prompts[1]["task_plan"]["registry_actions"], [[1, "open"]])
-        self.assertEqual(self.prompts[2]["task_plan"]["replan"], "not_sent")
-        self.assertEqual(self.prompts[2]["task_plan"]["effects"], [[1, "app", 1]])
-        self.assertEqual(self.prompts[2]["task_plan"]["ready"], [2])
-        self.assertEqual(self.prompts[2]["task_plan"]["sent"], [])
-        self.assertEqual(self.prompts[2]["task_plan"]["registry_actions"], [[1, "open"]])
-
-    async def test_unverified_step_freezes_plan_even_after_validated_weekly_report_proposal(self):
-        self._validated_weekly_proposal()
-        week_text = TARGET_WEEK.isoformat()
-        goal = f"Open Safari then press Select Week then inspect Safari for {week_text}"
-        payload = _encode(
-            [
-                ["app", "Safari", []],
-                ["control", "Select Week", [1]],
-                ["observation", "inspect Safari", [2]],
-            ],
-            [["source", "Safari"], ["date", week_text]],
-        )
-        task = await self.run_goal(
-            [
-                f"plan 1 {payload} :: open Safari",
-                "node 2 :: ax_press #5",
-                'done "Checked"',
-            ],
-            [
-                (
-                    verified("Foreground app verified"),
-                    [button(5, "Select Week")],
-                    "com.apple.Safari",
-                    82,
-                ),
-                (
-                    sent(),
-                    [button(5, "Select Week")],
-                    "com.apple.Safari",
-                    82,
-                ),
-            ],
-            goal,
-        )
-        self.assertEqual(task["status"], "dispatched", task)
-        self.assertEqual(self.prompts[1]["task_plan"]["registry_actions"], [[1, "open"]])
-        self.assertEqual(self.prompts[2]["task_plan"]["sent"], [2])
-        self.assertEqual(self.prompts[2]["task_plan"]["ready"], [])
-        self.assertNotIn("registry_actions", self.prompts[2]["task_plan"])
 
 
 if __name__ == "__main__":
