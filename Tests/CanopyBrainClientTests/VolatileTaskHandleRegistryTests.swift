@@ -1,0 +1,542 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import CanopyBrainClient
+
+@Suite("Volatile task-bound handle lifecycle prototype (fake anchors, synthetic consent)")
+@MainActor
+struct VolatileTaskHandleRegistryTests {
+    private final class FakeClock: @unchecked Sendable {
+        private var current: ContinuousClock.Instant = .now
+        func now() -> ContinuousClock.Instant { current }
+        func advance(by duration: Duration) { current = current.advanced(by: duration) }
+    }
+
+    private let taskID = "task-proto-1"
+    private let grant = UUID()
+    private let browserScopeID = UUID()
+    private let slidesScopeID = UUID()
+    private let windowBrowser: UInt32 = 1001
+    private let windowSlides: UInt32 = 2002
+    private let displayMain: UInt32 = 1
+    private let rootID = UUID()
+    private let containerID = UUID()
+    private let chartAnchorID = UUID()
+    private let copyAnchorID = UUID()
+    private let webAreaID = UUID()
+    private let webChildID = UUID()
+    private let tabID = UUID()
+
+    private var browserScope: VolatileLiveScope {
+        VolatileLiveScope(
+            appID: "com.apple.Safari",
+            windowID: windowBrowser,
+            taskID: taskID,
+            scopeID: browserScopeID,
+            displayID: displayMain,
+            provider: "openai:gpt-5"
+        )
+    }
+
+    private var slidesScope: VolatileLiveScope {
+        VolatileLiveScope(
+            appID: "com.apple.iWork.Keynote",
+            windowID: windowSlides,
+            taskID: taskID,
+            scopeID: slidesScopeID,
+            displayID: displayMain,
+            provider: "openai:gpt-5"
+        )
+    }
+
+    private func fullConsent(
+        company: SharingCompany? = .openai,
+        text: Bool = true,
+        pictures: Bool = false,
+        requiresPictures: Bool = false,
+        axTrusted: Bool = true,
+        appAllowed: Bool = true,
+        excluded: Bool = false,
+        secure: Bool = false
+    ) -> VolatileConsentSnapshot {
+        var choices = SharingChoices()
+        if let company {
+            if text { choices.set(.text, company, true) }
+            if pictures { choices.set(.pictures, company, true) }
+        }
+        return VolatileConsentSnapshot(
+            axTrusted: axTrusted,
+            appAllowedByPolicy: appAllowed,
+            excludedBundle: excluded,
+            privateOrSecureWindow: secure,
+            sharingCompany: company,
+            sharingChoices: choices,
+            requiresPictures: requiresPictures
+        )
+    }
+
+    private func nativeAnchor(
+        id: UUID? = nil,
+        bundle: String = "com.apple.Safari",
+        windowID: UInt32 = 1001,
+        displayID: UInt32 = 1,
+        documentID: String = "doc-1",
+        label: String = "Chart",
+        ancestry: [UUID]? = nil,
+        kind: VolatileFakeAnchor.Kind = .nativeAX,
+        enabled: Bool = true,
+        sensitive: Bool = false,
+        ambiguous: Bool = false,
+        lookAlike: Bool = false
+    ) -> VolatileFakeAnchor {
+        VolatileFakeAnchor(
+            kind: kind,
+            anchorID: id ?? chartAnchorID,
+            pid: 501,
+            bundle: bundle,
+            windowID: windowID,
+            displayID: displayID,
+            documentID: documentID,
+            ancestryIDs: ancestry ?? [rootID, containerID],
+            role: "AXButton",
+            label: label,
+            enabled: enabled,
+            sensitive: sensitive,
+            ambiguous: ambiguous,
+            lookAlikeConflict: lookAlike
+        )
+    }
+
+    private func webPath(
+        origin: String = "https://example.com",
+        childID: UUID? = nil,
+        tabSelected: Bool = true,
+        loaded: Bool = true,
+        busy: Bool = false,
+        hidden: Bool = false
+    ) -> VolatileFakeWebFramePath {
+        VolatileFakeWebFramePath(
+            areaChainIDs: [webAreaID],
+            origins: [origin],
+            bounds: [CGRect(x: 0, y: 0, width: 800, height: 600)],
+            childRootIDs: [childID ?? webChildID],
+            tabSelections: [tabID: tabSelected],
+            loaded: loaded,
+            busy: busy,
+            hidden: hidden
+        )
+    }
+
+    @Test func missingIdentityAndAXOnlyIncompleteScopesFailClosed() async {
+        // AX-only scope missing windowID or displayID cannot initialize a registry.
+        let noWindow = VolatileLiveScope(
+            appID: "com.apple.Safari", windowID: nil, taskID: taskID,
+            scopeID: browserScopeID, displayID: displayMain, provider: "openai:gpt-5"
+        )
+        let noDisplay = VolatileLiveScope(
+            appID: "com.apple.Safari", windowID: windowBrowser, taskID: taskID,
+            scopeID: browserScopeID, displayID: nil, provider: "openai:gpt-5"
+        )
+        let noProvider = VolatileLiveScope(
+            appID: "com.apple.Safari", windowID: windowBrowser, taskID: taskID,
+            scopeID: browserScopeID, displayID: displayMain, provider: " "
+        )
+        #expect(VolatileTaskHandleRegistry(scope: noWindow, grant: grant, planRevision: 1, goal: "Copy chart") == nil)
+        #expect(VolatileTaskHandleRegistry(scope: noDisplay, grant: grant, planRevision: 1, goal: "Copy chart") == nil)
+        #expect(VolatileTaskHandleRegistry(scope: noProvider, grant: grant, planRevision: 1, goal: "Copy chart") == nil)
+
+        // Switching to an AX-only scope missing displayID purges immediately.
+        let reg = VolatileTaskHandleRegistry(
+            scope: browserScope, grant: grant, planRevision: 1, goal: "Copy chart",
+            verifiedResults: ["chart": 1]
+        )!
+        let anchor = nativeAnchor()
+        let consent = fullConsent()
+        let issued = await reg.issue(cmdID: "chart", anchor: anchor) { req in
+            VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: anchor, consent: consent)
+        }
+        #expect(issued.value != nil)
+        #expect(reg.switchSurface(to: noDisplay, grant: grant, correctionEpoch: 0) == .missingWindowOrDisplayID)
+        #expect(reg.isPurged)
+        #expect(reg.entryCount == 0)
+
+        // Motion tuple requirement (#299 delta) fails closed when capture/layout metadata is absent.
+        let reg2 = VolatileTaskHandleRegistry(
+            scope: browserScope, grant: grant, planRevision: 1, goal: "Copy chart",
+            verifiedResults: ["chart": 1]
+        )!
+        let motionMissing = await reg2.issue(cmdID: "chart", anchor: anchor, requireMotionTuple: true) { req in
+            VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: anchor, consent: consent)
+        }
+        #expect(motionMissing.failureReason == .missingCaptureOrLayoutTupleForMotion)
+    }
+
+    @Test func sharingChoicesGranularityAndConsentRevocationFailClosed() async {
+        let anchor = nativeAnchor()
+        let noCompanyConsent = fullConsent(company: nil)
+        let picsDeniedConsent = fullConsent(text: true, pictures: false, requiresPictures: true)
+        let secureConsent = fullConsent(secure: true)
+        // Unknown/local route (SharingCompany == nil) fails closed.
+        let regUnknown = VolatileTaskHandleRegistry(
+            scope: browserScope, grant: grant, planRevision: 1, goal: "Copy chart",
+            verifiedResults: ["chart": 1]
+        )!
+        let unknownRes = await regUnknown.issue(cmdID: "chart", anchor: anchor) { req in
+            VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: anchor, consent: noCompanyConsent)
+        }
+        #expect(unknownRes.failureReason == .missingProviderRoute)
+        #expect(regUnknown.isPurged)
+
+        // Text allowed but pictures required and denied -> providerConsentDenied.
+        let regPics = VolatileTaskHandleRegistry(
+            scope: browserScope, grant: grant, planRevision: 1, goal: "Copy chart",
+            verifiedResults: ["chart": 1]
+        )!
+        let picsRes = await regPics.issue(cmdID: "chart", anchor: anchor) { req in
+            VolatileAnchorObservation(
+                observedSource: req.source, observedActiveScope: req.context.scope,
+                observedAnchor: anchor,
+                consent: picsDeniedConsent
+            )
+        }
+        #expect(picsRes.failureReason == .providerConsentDenied)
+        #expect(regPics.isPurged)
+
+        // Secure/excluded window fails closed.
+        let regSecure = VolatileTaskHandleRegistry(
+            scope: browserScope, grant: grant, planRevision: 1, goal: "Copy chart",
+            verifiedResults: ["chart": 1]
+        )!
+        let secureRes = await regSecure.issue(cmdID: "chart", anchor: anchor) { req in
+            VolatileAnchorObservation(
+                observedSource: req.source, observedActiveScope: req.context.scope,
+                observedAnchor: anchor,
+                consent: secureConsent
+            )
+        }
+        #expect(secureRes.failureReason == .excludedOrSecureContent)
+        #expect(regSecure.isPurged)
+    }
+
+    @Test func scopeGrantChangesAndUnsupportedBackgroundCrossAppSource() async {
+        let chartAnchor = nativeAnchor(id: chartAnchorID, label: "Chart")
+        let browser = browserScope
+        let slides = slidesScope
+        let consent = fullConsent()
+        let reg = VolatileTaskHandleRegistry(
+            scope: browser, grant: grant, planRevision: 1, goal: "Copy chart to slides",
+            verifiedResults: ["chart": 1, "paste": 1]
+        )!
+        let chartIssued = await reg.issue(cmdID: "chart", anchor: chartAnchor) { req in
+            VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: chartAnchor, consent: consent)
+        }
+        let chartHandle = try! #require(chartIssued.value)
+
+        // Rotating surface scopeID under SAME grant/taskID/provider preserves lineage (conflict #1).
+        #expect(reg.switchSurface(to: slides, grant: grant, correctionEpoch: 0) == nil)
+        #expect(reg.entryCount == 1)
+
+        // When source is readable across both scopes, resolve succeeds with exact issued handle.
+        let crossOK = await reg.resolve(cmdID: "chart") { req in
+            #expect(req.source == browser)
+            #expect(req.context.scope == slides)
+            return VolatileAnchorObservation(
+                sourceReadable: true,
+                observedSource: req.source,
+                observedActiveScope: req.context.scope,
+                observedAnchor: chartAnchor,
+                consent: consent
+            )
+        }
+        #expect(crossOK.value == chartHandle)
+
+        // When background cross-app AX source is unreadable, fail closed with explicit unsupported reason.
+        let crossUnsupported = await reg.resolve(cmdID: "chart") { req in
+            VolatileAnchorObservation(
+                sourceReadable: false,
+                observedSource: req.source,
+                observedActiveScope: req.context.scope,
+                observedAnchor: chartAnchor,
+                consent: consent
+            )
+        }
+        #expect(crossUnsupported.failureReason == .unsupportedBackgroundCrossAppSource)
+        #expect(reg.isPurged)
+
+        // Grant change purges immediately.
+        let regGrant = VolatileTaskHandleRegistry(
+            scope: browser, grant: grant, planRevision: 1, goal: "Copy chart",
+            verifiedResults: ["chart": 1]
+        )!
+        _ = await regGrant.issue(cmdID: "chart", anchor: chartAnchor) { req in
+            VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: chartAnchor, consent: consent)
+        }
+        #expect(regGrant.switchSurface(to: slides, grant: UUID(), correctionEpoch: 0) == .grantChanged)
+        #expect(regGrant.isPurged)
+
+        // Provider change purges immediately.
+        let regProv = VolatileTaskHandleRegistry(
+            scope: browser, grant: grant, planRevision: 1, goal: "Copy chart",
+            verifiedResults: ["chart": 1]
+        )!
+        _ = await regProv.issue(cmdID: "chart", anchor: chartAnchor) { req in
+            VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: chartAnchor, consent: consent)
+        }
+        let otherProvider = VolatileLiveScope(
+            appID: slides.appID, windowID: slides.windowID, taskID: taskID,
+            scopeID: slidesScopeID, displayID: displayMain, provider: "anthropic:claude"
+        )
+        #expect(regProv.switchSurface(to: otherProvider, grant: grant, correctionEpoch: 0) == .authorityRevokedOrStopped)
+        #expect(regProv.isPurged)
+    }
+
+    @Test func webFrameReloadOriginChildAndTabDriftFailClosed() async {
+        let initialPath = webPath(origin: "https://example.com", childID: webChildID, tabSelected: true)
+        let webAnchor = nativeAnchor(kind: .webControl(initialPath))
+        let consent = fullConsent()
+
+        let driftedPaths: [VolatileFakeWebFramePath] = [
+            webPath(origin: "https://evil.example", childID: webChildID, tabSelected: true),
+            webPath(origin: "https://example.com", childID: UUID(), tabSelected: true), // reload replaced child root
+            webPath(origin: "https://example.com", childID: webChildID, tabSelected: false),
+            webPath(origin: "https://example.com", childID: webChildID, tabSelected: true, loaded: false),
+            webPath(origin: "https://example.com", childID: webChildID, tabSelected: true, busy: true),
+            webPath(origin: "https://example.com", childID: webChildID, tabSelected: true, hidden: true)
+        ]
+
+        for badPath in driftedPaths {
+            let reg = VolatileTaskHandleRegistry(
+                scope: browserScope, grant: grant, planRevision: 1, goal: "Click export",
+                verifiedResults: ["export": 1]
+            )!
+            let issued = await reg.issue(cmdID: "export", anchor: webAnchor) { req in
+                VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: webAnchor, consent: consent)
+            }
+            #expect(issued.value != nil)
+
+            let driftedAnchor = nativeAnchor(kind: .webControl(badPath))
+            let resolved = await reg.resolve(cmdID: "export") { req in
+                VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: driftedAnchor, consent: consent)
+            }
+            #expect(resolved.failureReason == .webFrameReloadOrDrift)
+            #expect(reg.isPurged)
+        }
+    }
+
+    @Test func ambiguityLookAlikeAncestryAndSensitiveReplacementFailClosed() async {
+        let anchor = nativeAnchor()
+        let consent = fullConsent()
+        let cases: [(VolatileFakeAnchor, Int, VolatileHandleFailureReason)] = [
+            (nativeAnchor(ambiguous: true), 1, .ambiguousOrLookAlike),
+            (nativeAnchor(lookAlike: true), 1, .ambiguousOrLookAlike),
+            (nativeAnchor(), 2, .ambiguousOrLookAlike),
+            (nativeAnchor(ancestry: [rootID, UUID()]), 1, .ancestryMismatch),
+            (nativeAnchor(sensitive: true), 1, .excludedOrSecureContent),
+            (nativeAnchor(enabled: false), 1, .anchorMissingOrMismatched),
+            (nativeAnchor(id: UUID()), 1, .anchorMissingOrMismatched) // CFEqual/ID drift
+        ]
+
+        for (badAnchor, count, expectedReason) in cases {
+            let reg = VolatileTaskHandleRegistry(
+                scope: browserScope, grant: grant, planRevision: 1, goal: "Copy chart",
+                verifiedResults: ["chart": 1]
+            )!
+            let issued = await reg.issue(cmdID: "chart", anchor: anchor) { req in
+                VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: anchor, consent: consent)
+            }
+            #expect(issued.value != nil)
+
+            let resolved = await reg.resolve(cmdID: "chart") { req in
+                VolatileAnchorObservation(
+                    observedSource: req.source,
+                    observedActiveScope: req.context.scope,
+                    observedAnchor: badAnchor,
+                    siblingMatchCount: count,
+                    consent: consent
+                )
+            }
+            #expect(resolved.failureReason == expectedReason)
+            #expect(reg.isPurged)
+        }
+    }
+
+    @Test func waitOneUseTokenFenceExpiryAndOrdinaryReviseReground() async {
+        let clock = FakeClock()
+        let chartAnchor = nativeAnchor(id: chartAnchorID, label: "Chart")
+        let copyAnchor = nativeAnchor(id: copyAnchorID, label: "Copy")
+        let consent = fullConsent()
+        let reg = VolatileTaskHandleRegistry(
+            scope: browserScope, grant: grant, planRevision: 1, goal: "Copy chart",
+            verifiedResults: ["chart": 1, "copy": 1],
+            ttl: .seconds(120),
+            now: { clock.now() }
+        )!
+        let chartHandle = try! #require(await reg.issue(cmdID: "chart", anchor: chartAnchor) { req in
+            VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: chartAnchor, consent: consent)
+        }.value)
+        _ = try! #require(await reg.issue(cmdID: "copy", parent: "chart", anchor: copyAnchor) { req in
+            let observed = req.cmdID == "chart" ? chartAnchor : copyAnchor
+            return VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: observed, consent: consent)
+        }.value)
+
+        // Wait retires approvals with independent approvalEpoch, preserves entries, blocks resolve.
+        let initialApprovalEpoch = reg.currentContext.approvalEpoch
+        let waitToken = try! #require(reg.beginWait())
+        #expect(reg.currentContext.approvalEpoch == initialApprovalEpoch + 1)
+        #expect(reg.currentContext.planRevision == 1)
+        #expect(reg.entryCount == 2)
+        let whilePaused = await reg.resolve(cmdID: "chart") { req in
+            VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: chartAnchor, consent: consent)
+        }
+        #expect(whilePaused.failureReason == .paused)
+
+        // Wrong Wait token rejected.
+        #expect(reg.continueFromWait(token: UUID()) == .invalidOrReusedWaitToken)
+        #expect(reg.currentContext.paused)
+
+        // Fenced unresolved write blocks Continue even with valid Wait token.
+        reg.setFenced(true)
+        #expect(reg.continueFromWait(token: waitToken) == .fencedUnresolvedWrite)
+        reg.setFenced(false)
+        #expect(reg.currentContext.paused) // Clearing fence never auto-resumes.
+
+        // Valid one-use token resumes; reusing it fails closed.
+        #expect(reg.continueFromWait(token: waitToken) == nil)
+        #expect(reg.continueFromWait(token: waitToken) == .invalidOrReusedWaitToken)
+
+        // Ordinary revise() keeps dormant lineage until root-to-leaf reground.
+        #expect(reg.updatePlan(revision: 2, goal: "Copy chart", verifiedResults: ["chart": 1, "copy": 1]) == nil)
+        let dormant = await reg.resolve(cmdID: "chart") { req in
+            VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: chartAnchor, consent: consent)
+        }
+        #expect(dormant.failureReason == .notGroundedForRevision)
+
+        // Leaf cannot reground before root.
+        let leafFirst = await reg.reground(cmdID: "copy") { req in
+            VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: copyAnchor, consent: consent)
+        }
+        #expect(leafFirst.failureReason == .parentMissingOrNotGrounded)
+
+        // Root then leaf reground succeeds; original: true returns root handle.
+        #expect((await reg.reground(cmdID: "chart") { req in
+            VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: chartAnchor, consent: consent)
+        }).value == chartHandle)
+        #expect((await reg.reground(cmdID: "copy") { req in
+            VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: copyAnchor, consent: consent)
+        }).value != nil)
+        let orig = await reg.resolve(cmdID: "copy", original: true) { req in
+            VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: chartAnchor, consent: consent)
+        }
+        #expect(orig.value == chartHandle)
+
+        // TTL keeps running during Wait and expires at 120s without renewal.
+        let waitToken2 = try! #require(reg.beginWait())
+        clock.advance(by: .seconds(120))
+        #expect(reg.continueFromWait(token: waitToken2) == .expired)
+        #expect(reg.isPurged)
+    }
+
+    @Test func staleAsyncValidationGoalChangeCorrectionStopAndStaleAdvice() async {
+        let anchor = nativeAnchor()
+        let consent = fullConsent()
+        let deniedAppConsent = fullConsent(appAllowed: false)
+        let slides = slidesScope
+        let activeGrant = grant
+        let reg = VolatileTaskHandleRegistry(
+            scope: browserScope, grant: activeGrant, planRevision: 1, goal: "Copy chart",
+            verifiedResults: ["chart": 1]
+        )!
+        _ = try! #require(await reg.issue(cmdID: "chart", anchor: anchor) { req in
+            VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: anchor, consent: consent)
+        }.value)
+
+        // STALE advice leaves active run and handles untouched.
+        reg.applyStaleAdvice()
+        #expect(!reg.isPurged && reg.entryCount == 1)
+
+        // Positive async reply arriving after a goal change during await MUST be discarded and purged.
+        let goalChangeDuringAwait = await reg.resolve(cmdID: "chart") { req in
+            await MainActor.run {
+                _ = reg.updatePlan(revision: 2, goal: "Different chart", verifiedResults: ["chart": 1])
+            }
+            return VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: anchor, consent: consent)
+        }
+        #expect(goalChangeDuringAwait.failureReason == .staleValidationDiscarded)
+        #expect(reg.isPurged)
+
+        // Stale async failure after a newer surface switch does NOT purge the newer context.
+        struct SyntheticFailure: Error {}
+        let regStaleErr = VolatileTaskHandleRegistry(
+            scope: browserScope, grant: activeGrant, planRevision: 1, goal: "Copy chart",
+            verifiedResults: ["chart": 1]
+        )!
+        _ = try! #require(await regStaleErr.issue(cmdID: "chart", anchor: anchor) { req in
+            VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: anchor, consent: consent)
+        }.value)
+        let staleThrow = await regStaleErr.resolve(cmdID: "chart") { _ in
+            await MainActor.run {
+                _ = regStaleErr.switchSurface(to: slides, grant: activeGrant, correctionEpoch: 0)
+            }
+            throw SyntheticFailure()
+        }
+        #expect(staleThrow.failureReason == .staleValidationDiscarded)
+        #expect(!regStaleErr.isPurged) // Newer slides surface stays intact.
+        #expect(regStaleErr.entryCount == 1)
+
+        // Same-goal correction still purges and bumps BOTH correctionEpoch and approvalEpoch.
+        let priorCorrectionEpoch = regStaleErr.currentContext.correctionEpoch
+        let priorApprovalEpoch = regStaleErr.currentContext.approvalEpoch
+        regStaleErr.applyCorrection(newRevision: 1, newGoal: "Copy chart")
+        #expect(regStaleErr.isPurged)
+        #expect(regStaleErr.entryCount == 0)
+        #expect(regStaleErr.currentContext.correctionEpoch == priorCorrectionEpoch + 1)
+        #expect(regStaleErr.currentContext.approvalEpoch == priorApprovalEpoch + 1)
+
+        // Stop is terminal and rejects subsequent operations.
+        let regStop = VolatileTaskHandleRegistry(
+            scope: browserScope, grant: activeGrant, planRevision: 1, goal: "Copy chart",
+            verifiedResults: ["chart": 1]
+        )!
+        regStop.stop()
+        #expect(regStop.isPurged)
+        #expect(regStop.beginWait() == nil)
+        let afterStop = await regStop.issue(cmdID: "chart", anchor: anchor) { req in
+            VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: anchor, consent: consent)
+        }
+        #expect(afterStop.failureReason == .authorityRevokedOrStopped)
+
+        // Denied reground purges retained lineage (A3 dc51e56c).
+        let regDeniedReground = VolatileTaskHandleRegistry(
+            scope: browserScope, grant: activeGrant, planRevision: 1, goal: "Copy chart",
+            verifiedResults: ["chart": 1]
+        )!
+        _ = try! #require(await regDeniedReground.issue(cmdID: "chart", anchor: anchor) { req in
+            VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: anchor, consent: consent)
+        }.value)
+        #expect(regDeniedReground.updatePlan(revision: 2, goal: "Copy chart", verifiedResults: ["chart": 1]) == nil)
+        let denied = await regDeniedReground.reground(cmdID: "chart") { req in
+            VolatileAnchorObservation(
+                observedSource: req.source, observedActiveScope: req.context.scope,
+                observedAnchor: anchor, consent: deniedAppConsent
+            )
+        }
+        #expect(denied.failureReason == .appPermissionDenied)
+        #expect(regDeniedReground.isPurged)
+    }
+
+    @Test func goalChangeWithoutEpochOrRevisionBumpPurgesAndDiscards() async {
+        let anchor = nativeAnchor()
+        let consent = fullConsent()
+        let reg = VolatileTaskHandleRegistry(
+            scope: browserScope, grant: grant, planRevision: 1, goal: "Copy chart",
+            verifiedResults: ["chart": 1]
+        )!
+        _ = try! #require(await reg.issue(cmdID: "chart", anchor: anchor) { req in
+            VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: anchor, consent: consent)
+        }.value)
+        // Same revision 1, different goal -> purges immediately.
+        #expect(reg.updatePlan(revision: 1, goal: "Copy table", verifiedResults: ["chart": 1]) == .goalChanged)
+        #expect(reg.isPurged)
+        #expect(reg.entryCount == 0)
+    }
+}
