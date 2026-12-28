@@ -149,7 +149,9 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
                    "wait for me, wrong window", "hold on tight, that is wrong",
                    "wait until I'm ready", "wait until I check this", "wait until I say so",
                    "please wait until I finish typing", "wait until I tell you to continue",
-                   "wait until it finishes loading", "wait until tomorrow when I am ready")
+                   "wait until it finishes loading", "wait until tomorrow when I am ready",
+                   "hang on, wrong window", "just wait until I finish", "thodi der ruko, galat hai",
+                   "hang on to the rope until I check")
         for phrase in phrases:
             for early in (True, False):
                 with self.subTest(phrase=phrase, early=early):
@@ -268,6 +270,45 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
         self.assertEqual((await self.read("live.state")).data["state"], "stopped")
         self.assertIsNone(self.session.desktop.pending)
         self.assertTrue(self.socket.sent.empty())
+
+    async def test_pause_aliases_park_in_both_receipt_orders(self):
+        for phrase in ("hang on", "just wait", "thodi der ruko", "please hang on!",
+                       "just wait, please", "thodi der ruko."):
+            for check in (self.check_pause_request_before_receipt, self.check_resumable_wait):
+                with self.subTest(phrase=phrase, check=check.__name__):
+                    await self.reconnect()
+                    await check("Canopy, " + phrase)
+
+    async def test_pause_aliases_in_ordinary_speech_release_once(self):
+        for text in ("Canopy, hang on to the rope", "Canopy, hang on tight",
+                     "Canopy, just wait for me", 'Canopy, say "thodi der ruko"',
+                     "I will just wait", "She said hang on", "He said thodi der ruko"):
+            for check in (self.check_early_release, self.check_late_release):
+                with self.subTest(text=text, check=check.__name__):
+                    await self.reconnect()
+                    await check(text)
+
+    async def test_pause_aliases_in_dictation_do_not_interrupt(self):
+        await self.start_motion(dictation=True)
+        await self.check_non_controls(("Canopy, hang on", "Canopy, just wait", "Canopy, thodi der ruko"))
+
+    async def test_pause_aliases_preserve_explicit_stop(self):
+        for phrase in ("hang on, stop", "just wait stop", "thodi der ruko, band karo"):
+            with self.subTest(phrase=phrase, early=True):
+                await self.reconnect()
+                await self.start_motion()
+                self.stt.canned_text = "Canopy, " + phrase
+                self.feed(1)
+                await self.read("live.stroke")
+                await self.stopped("voice_stop")
+                await self.late_receipt()
+            with self.subTest(phrase=phrase, early=False):
+                await self.reconnect()
+                await self.hold_process_command()
+                self.stt.canned_text = "Canopy, " + phrase
+                self.feed(2, SILENCE)
+                await self.stopped("voice_stop")
+                self.assert_unreserved()
 
     async def test_wait_minute_before_receipt(self):
         await self.check_pause_request_before_receipt("Canopy, wait a minute.")

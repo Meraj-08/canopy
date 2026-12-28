@@ -388,23 +388,25 @@ _STROKE_PAUSE = re.compile(
     r"hold on|ek minute|ek second|thoda ruko|[zj]ara ruko|th[ae]hro|"
     r"पॉज़?(?: करो)?|एक मिनट|एक सेकंड|थोड़ा रुको|ज़?रा रुको|जरा रुको|ठहरो)(?=$|[\s,.:!?…।—–-])", re.I,
 )
+_STROKE_PAUSE_ALIAS = r"(?:hang on|just wait|thodi der ruko)"
 # Handle only complete requests outside the native pause vocabulary here.
 # Swift can otherwise interpret the final "ruko" in a duration as Stop.
 _STROKE_LOCAL_PAUSE = re.compile(
-    r"(?:please[, ]+)?(?:(?:wait|hold on|pause)(?: (?:a|one|just a) (?:moment|minute|second|sec))?|"
+    rf"(?:please[, ]+)?(?:{_STROKE_PAUSE_ALIAS}|(?:wait|hold on|pause)(?: (?:a|one|just a) (?:moment|minute|second|sec))?|"
     r"pause (?:it|that|drawing|the drawing)|"
     r"(?:ek (?:minute|second)|एक (?:मिनट|सेकंड)) (?:ruko|rukiye|रुको|रुकिए))(?:[, ]+please)?", re.I,
 )
 # Match CommandIntentParser.parseWaitOrRuko: Stop may follow whitespace alone.
 _STROKE_CONTROL_TAIL = re.compile(
-    r"^(?:please[, ]+)?(?:wait|pause|hold on|ruko|roko|ruk jao|ek minute|thoda ruko|"
+    rf"^(?:please[, ]+)?(?:{_STROKE_PAUSE_ALIAS}|wait|pause|hold on|ruko|roko|ruk jao|ek minute|thoda ruko|"
     r"रुको|रोको|रुक जाओ|एक मिनट|थोड़ा रुको)[ ,.:!—–।-]+(?P<tail>.+)", re.I,
 )
 # Release only complete ordinary phrases. A pause with an explanation or
 # correction must still hold the next command if the drawing just finished.
 _STROKE_ORDINARY = re.compile(
-    r"(?:please[, ]+)?(?:wait (?:for (?:me|the (?:next )?bus)|until tomorrow|here|"
+    r"(?:please[, ]+)?(?:(?:just )?wait (?:for (?:me|the (?:next )?bus)|until tomorrow|here|"
     r"a little longer|a minute for me)|hold on tight|pause (?:that song|music)|"
+    r"hang on (?:tight|to (?:it|this|that|(?:the|my|your) [a-z]+))|"
     r"wait[,.:!—–।-]+ *(?:stop by tomorrow|hold on tight|say stop))", re.I,
 )
 
