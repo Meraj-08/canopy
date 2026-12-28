@@ -4,7 +4,7 @@ import Testing
 @testable import CanopyBrainClient
 
 @MainActor struct WindowRestoreSettlementTests {
-    enum Outcome: CaseIterable { case complete, stopBeforeWrite, stopAfterRead, wrongFrame, wrongCommand }
+    enum Outcome: CaseIterable { case complete, stopBeforeWrite, stopAfterRead, wrongFrame, wrongCommand, wrongEvidence }
 
     @Test(arguments: Outcome.allCases)
     func twoRequests(_ outcome: Outcome) throws {
@@ -74,7 +74,8 @@ import Testing
                 receipt = .success("AX position and size matched")
             }
             history.finish()
-            var result = authority.endCommand(receipt)
+            var result = authority.endCommand(last && outcome == .wrongEvidence
+                ? .success("AX position and size matched") : receipt)
             if origin != nil {
                 let returned = last && outcome == .wrongCommand
                     ? try NativeGateTests().signed("move_window", args: args, bundle: bundle, id: "other") : action

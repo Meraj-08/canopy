@@ -169,7 +169,11 @@ public final class DesktopActionExecutor {
     private let requiredPID: pid_t?
     private let requiredDocument: URL?
     private let filter = PromptInjectionFilter()
+    #if DEBUG
+    var windowHistory = WindowHistory()
+    #else
     private let windowHistory = WindowHistory()
+    #endif
     package var hasRecordedWindowPlacement: Bool { windowHistory.hasRecordedPlacement }
     private var permits = LocalPermitGuard()
     private var nextReference = 1
@@ -2418,6 +2422,56 @@ public final class DesktopActionExecutor {
         return inputTargets.controls.count - 1
     }
 
+    package func bindUndo(_ grant: ExecutionBroker.Grant, broker: ExecutionBroker, target: DesktopTarget,
+                          authority gate: LiveExecutionAuthority) -> Bool {
+        guard authority === gate, let revision = gate.activeRevision, !gate.hasUnresolvedWrite,
+              observedTarget == target, let entry = windowHistory.undoEntry(for: target) else { return false }
+        return broker.bindUndo(grant, request: .init(entry: entry.identity, origin: entry.originID,
+            session: entry.sessionID, bundle: target.bundle, authority: gate, revision: revision,
+            deadline: .now.advanced(by: .seconds(30))))
+    }
+
+    package func readyUndo(_ grant: ExecutionBroker.Grant, broker: ExecutionBroker, session: String,
+                           target: DesktopTarget) -> Bool {
+        guard observedTarget == target, let entry = windowHistory.undoEntry(for: target) else { return false }
+        return broker.readyUndo(grant, session: session, entry: entry.identity)
+    }
+
+    private func restoreWindow(_ action: DesktopAction, sessionID: String, authority: LiveExecutionAuthority,
+                               current: @escaping @MainActor () -> Bool,
+                               apply: (@escaping @MainActor () -> Bool) async -> DesktopResult) async -> DesktopResult {
+        guard let target = observedTarget, let entry = windowHistory.undoEntry(for: target),
+              entry.originID == action.args.value, entry.sessionID == sessionID,
+              WindowPlacement.matchesTarget(action, bundle: target.bundle),
+              let revision = authority.activeRevision, let permit = action.permit,
+              let grant = inputTargets.grant, let broker = isolatedBroker ?? ExecutionBroker.shared,
+              let consent = broker.undoConsent(grant, command: action.id, entry: entry.identity, authority: authority)
+        else { return .refused("No matching window move to undo.") }
+
+        let authorized = { @MainActor [self] in
+            !Task.isCancelled && authority.activeRevision == revision && observedTarget == target &&
+                !captureHeld && !scopeRevoked && !invalidated && !hasSecureControl &&
+                permit.expiresAt > Date().timeIntervalSince1970 &&
+                broker.undoConsent(grant, command: action.id, entry: entry.identity, authority: authority) == consent
+        }
+        let valid = { @MainActor [self] in
+            current() && authorized() && !authority.hasUnresolvedWrite &&
+                windowHistory.undoEntry(for: target)?.identity == entry.identity
+        }
+        guard valid() else { return .refused("Window approval expired.") }
+        if consent == .review || action.args.review != nil {
+            let request = ActionConfirmation(app: target.bundle, title: "Undo the last window move?",
+                detail: "Restore the previous position and size of this window.",
+                reason: "This changes only the highlighted window.", mark: entry.applied)
+            guard let confirmAction, await confirmAction(request, valid) else {
+                return .refused("Window restore was not approved.")
+            }
+        }
+        guard valid() else { return .refused("Window changed before Undo.") }
+        approvedActionID = action.id
+        return await apply(authorized)
+    }
+
     private func dispatch(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode, repeated: Bool,
                           askAboutTwin: Bool, authority: LiveExecutionAuthority,
                           requestedView: QuietMenu.RequestedView?, localRequest: String?) async -> DesktopResult {
@@ -2486,6 +2540,14 @@ public final class DesktopActionExecutor {
         }
         #if DEBUG
         if let synthetic {
+            if route == .window, action.kind == "move_window", action.args.position == "undo",
+               let press = synthetic.press {
+                return await restoreWindow(action, sessionID: sessionID, authority: authority,
+                    current: { self.syntheticWindow?.target == synthetic.target }) { authorized in
+                    guard authorized() else { return .refused("Window approval expired.") }
+                    return await press(action)
+                }
+            }
             guard route == .button, let press = synthetic.press, authority.commitWrite() else {
                 return .refused("No synthetic input")
             }
@@ -3088,6 +3150,13 @@ public final class DesktopActionExecutor {
             guard window.string(kAXRoleAttribute) == kAXWindowRole,
                   stillCurrent() else {
                 return .refused("Cannot change this window")
+            }
+            if action.kind == "move_window", action.args.position == "undo" {
+                return await restoreWindow(action, sessionID: sessionID, authority: authority,
+                    current: { stillCurrent() }) { authorized in
+                    await WindowPlacement.apply(action, to: window, bundle: bundle, history: windowHistory,
+                                                authority: authority, restoreAuthorized: authorized)
+                }
             }
             return await WindowPlacement.apply(action, to: window, bundle: bundle, history: windowHistory, authority: authority)
         case .activate, .newDocument:
