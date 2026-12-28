@@ -382,7 +382,7 @@ class _PlanObservation:
 
 # Bound the entire interruption, including missing finals and a missing Mac pause.
 _STROKE_HOLD_SECONDS = 35.0
-_BARE_STROKE_WAIT = re.compile(r"wait(?:[\s,.!।]+wait)?[,.!।]*", re.I)
+_BARE_STROKE_WAIT = re.compile(r"wait(?:[\s,.!?…।]+wait)*[,.!?…।]*", re.I)
 _STROKE_PAUSE = re.compile(
     r"^(?:please[, ]+)?(?:wait|pause|hold on|ek minute|ek second|thoda ruko|[zj]ara ruko|th[ae]hro|"
     r"पॉज़?|एक मिनट|एक सेकंड|थोड़ा रुको|ज़?रा रुको|जरा रुको|ठहरो)(?=$|[\s,.:!?।—–-])", re.I,

@@ -151,7 +151,8 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
 
     async def test_ordinary_speech_and_quoted_words_are_not_controls(self):
         await self.start_motion()
-        await self.check_non_controls(("I will wait here", '"wait"', '“stop”', "She said रुको"))
+        await self.check_non_controls(("I will wait here", '"wait"', '“stop”', "She said रुको",
+                                       '“Wait…”', '"Wait?"', "Wait, wait, wait for me"))
 
     async def test_low_confidence_wait_cannot_control_the_drawing(self):
         from canopy_brain.audio import STTResult
@@ -166,11 +167,13 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
 
     async def test_bare_wait_in_dictation_is_not_pause(self):
         await self.start_motion(dictation=True)
-        await self.check_non_controls(("Wait", "Wait.", "wait!", "Wait, wait", "Canopy, wait", "Please wait here"))
+        await self.check_non_controls(("Wait", "Wait.", "wait!", "Wait, wait", "Wait…", "Wait?",
+                                       "Wait, wait, wait", "Canopy, wait", "Please wait here"))
 
     async def test_addressed_literals_do_not_reach_stroke_pause_fallback(self):
         await self.start_motion()
-        await self.check_non_controls(("Canopy, dictate wait", "Canopy, dictate stop", "Canopy, say “wait”"))
+        await self.check_non_controls(("Canopy, dictate wait", "Canopy, dictate stop", "Canopy, say “wait”",
+                                       "Canopy, dictate Wait?", "Canopy, say “Wait…”"))
 
     async def test_hinglish_stop_during_drawing(self):
         await self.start_motion()
@@ -459,6 +462,15 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
 
     async def test_process_command_repeated_wait_preserves_checkpoint(self):
         await self.check_resumable_wait("Wait, wait")
+
+    async def test_process_command_ellipsis_wait_preserves_checkpoint(self):
+        await self.check_resumable_wait("Wait…")
+
+    async def test_process_command_question_wait_preserves_checkpoint(self):
+        await self.check_resumable_wait("Wait?")
+
+    async def test_process_command_triple_wait_preserves_checkpoint(self):
+        await self.check_resumable_wait("Wait, wait, wait")
 
     async def test_process_command_stop_does_not_report_an_unsent_keypress(self):
         await self.hold_process_command("press cmd+b")
