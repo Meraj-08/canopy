@@ -29,6 +29,43 @@ struct StoppedWriteTests {
         return (session, gate, socket)
     }
 
+    @Test(arguments: [false, true])
+    func withdrawnNoticeLeavesNativeFenceIntact(clickPending: Bool) throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writer = try ExecutionBroker(directory: directory)
+        let (session, gate, socket) = try fixture(writer: writer)
+        let grant = try #require(session.grant)
+        try #require(gate.commitWrite())
+        session.emergencyStop()
+        writer.returned(grant, verified: false)
+        let token = UUID()
+        let notice = HistoryCheck.check(token, "Check the app.", command: "stroke")
+        session.receiveHistoryCheck(notice)
+        if clickPending { session.checkingHistory = token }
+        let wire = #"{"type":"history.withdrawn","session":"s","data":{"token":"\#(token)"}}"#
+        #expect(HistoryCheck(wire: wire, session: "other") == nil)
+        #expect(HistoryCheck(wire: wire.replacingOccurrences(of: token.uuidString, with: "bad"), session: "s") == nil)
+        session.receiveHistoryCheck(.withdrawn(UUID()))
+        #expect(session.historyCheck == notice)
+        #expect(session.checkingHistory == (clickPending ? token : nil))
+        let withdrawal = try #require(HistoryCheck(wire: wire, session: "s"))
+        let status = session.statusLine
+        session.receiveHistoryCheck(withdrawal)
+        session.receiveHistoryCheck(.result(false, token: token))
+        #expect(session.historyCheck == nil && session.checkingHistory == nil)
+        #expect(session.statusLine == status && session.connection === socket)
+        let nextToken = UUID()
+        let newer = HistoryCheck.check(nextToken, "Check another action.")
+        session.receiveHistoryCheck(newer)
+        session.checkingHistory = nextToken
+        session.receiveHistoryCheck(withdrawal)
+        session.receiveHistoryCheck(.result(false, token: token))
+        #expect(session.historyCheck == newer && session.checkingHistory == nextToken)
+        #expect(session.stoppedWrite != nil && writer.hasBlockingReceipts)
+        session.emergencyStop()
+    }
+
     @Test func stopDuringStrokeAllowsCheckingTheWrite() throws {
         let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -49,6 +49,7 @@ class DesktopDispatch:
         self.send = send
         self.timeout = timeout
         self.pending: tuple[str, asyncio.Future] | None = None
+        self.timed_out_command: str | None = None
         self.drawing_command: str | None = None
         self.general = False
         self._privacy = PrivacyShield()
@@ -68,8 +69,8 @@ class DesktopDispatch:
 
     @property
     def gesture_timeout(self) -> float:
-        # Keep even a short custom dispatch timeout beyond the 35s permit.
-        return max(36.0, self.timeout + 30.0)
+        # Leave >= 4s post-permit headroom beyond the 35s permit for native settle + observeTarget.
+        return max(39.0, self.timeout + 30.0)
 
     def receive(self, event: Envelope) -> bool:
         if event.session != self.session_id or not self.pending:
@@ -84,6 +85,7 @@ class DesktopDispatch:
         if self.pending is not None:
             raise RuntimeError("dispatch already in flight")
         result = asyncio.get_running_loop().create_future()
+        self.timed_out_command = None
         self.pending = command["cmd_id"], result
         if command["kind"] == "canvas" and command["args"].get("canvas_op") in ("draw", "handwriting"):
             self.drawing_command = command["cmd_id"]
@@ -96,6 +98,7 @@ class DesktopDispatch:
                 await self.send(event.to_json())
                 data = await result
         except TimeoutError:
+            self.timed_out_command = command["cmd_id"]
             # Ambiguous delivery is never retried. The desktop may already have mutated.
             return {"ok": False, "status": "timeout", "reason": "No action result. Check the desktop.",
                     "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT, "_delivery_unknown": True}

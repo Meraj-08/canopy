@@ -236,8 +236,8 @@ GUARD = PromptInjectionGuard()
 _ANSWER_SCRUBBER = PrivacyShieldScrubber()
 # A reply may arrive in a code fence. The fence itself is never a command.
 FENCE = re.compile(r"\s*```\w*\s*")
-# Longer than a native 30s question and its 35s permit.
-NATIVE_QUESTION_S = 40.0
+# Longer than a native 30s question, 35s permit, and default 42s DesktopDispatch gesture_timeout.
+NATIVE_QUESTION_S = 44.0
 # A finished reply normally ends in the same packet. Never wait longer than reconnecting would take.
 REPLY_END_S = 0.05
 
@@ -1225,6 +1225,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                          preliminary_receipts: list[dict] | None = None) -> dict:
     history, results, receipts = [], [], []
     prepared_mail = None
+    mail_review_invalidated = False
     mail_goal = _masked_goal(goal)
     mail_clauses, live_mail, mail_example = mail.route_goal(goal, session.active_app)
     task.steps = task_steps(goal)
@@ -1851,8 +1852,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         return finish("blocked", mail.scope_refusal(mail_goal, wrong_count=True))
                     if keep != cmd.args["count"]:
                         return finish("blocked", mail.scope_refusal(mail_goal, wrong_count=True))
-                    if (cmd.args["operation"] == "archive" and prepared_mail is not None
-                            and prepared_mail != mail.archive_scope(cmd.args)):
+                    if cmd.args["operation"] == "archive" and (
+                        mail_review_invalidated
+                        or (prepared_mail is not None and prepared_mail != mail.archive_scope(cmd.args))
+                    ):
                         return finish("blocked", "The reviewed Mail scope changed. Start a fresh selection.")
                 if cmd.kind == K.EVERYDAY and (resuming or receipts or sent or len(task.steps) != 1
                                                or len(_clauses(goal)) != 1 or session.transient_layer
@@ -2019,7 +2022,15 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 marks = [work_at[k] for k in (key, name, effect[0]) if k in work_at]
                 worked = not text_step and bool(marks) and work > max(marks)
                 next_round = repeated and worked
-                needs_replan = repeated and key not in offered and not distinct_row and not next_round
+                fresh_mail_prepare = (
+                    mail_review_invalidated
+                    and cmd.kind == K.MAIL
+                    and cmd.args.get("operation") == "prepare"
+                )
+                needs_replan = (
+                    repeated and key not in offered and not distinct_row
+                    and not next_round and not fresh_mail_prepare
+                )
                 if needs_replan and rejected < 2:
                     replay_blocked |= replay
                     offered.add(key)
@@ -2166,6 +2177,12 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             minimized or selected or moved or (verified and cmd.kind == K.DISPLAY_FOCUS))):
                     return finish("stale", "Authorized target changed after dispatch")
                 if not result["ok"]:
+                    if cmd.kind == K.MAIL and cmd.args.get("operation") in ("prepare", "archive"):
+                        prepared_mail = None
+                        if archive is not None:
+                            archive.prepared = False
+                        if cmd.args.get("operation") == "archive":
+                            mail_review_invalidated = True
                     if live_mail or not (cmd.kind not in REVIEWED_GESTURES and fresh and result.get("status") not in ("timeout", "stopped")
                             and result.get("dispatch_certainty") == DispatchCertainty.NOT_SENT
                             and result.get("retryable") and rejected < 2 and
@@ -2290,6 +2307,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     gap.clause = None
                     if cmd.kind == K.MAIL and cmd.args["operation"] == "prepare":
                         prepared_mail = mail.archive_scope(cmd.args)
+                        mail_review_invalidated = False
                     if document_action:
                         receipts.append(receipt(cmd, app, session.active_app, safe, goal,
                                                 evidence_source="ax_readback", document_id=document_id,
