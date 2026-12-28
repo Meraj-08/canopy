@@ -376,6 +376,24 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
         self.assertEqual(task["status"], "stale", task)
         self.assertEqual([c["kind"] for c in self.commands], ["type", "type"])
 
+    async def test_other_window_growth_cannot_refresh_first_edit(self):
+        self.s.active_app = TEXTEDIT
+        body = editor(1, "Body")
+        grown = replace(body, ref=2, frame=(10, 40, 300, 250))
+        self.s.update_elements([body], window_id=41)
+        typed = verified("AX selection replacement matched")
+        # Even a contradictory native continuation must not override a known window change.
+        task = await self.run_goal(
+            ['type "Ready"', 'open Notes', 'open TextEdit', 'type "Set"', 'press cmd+s', 'done "Finished"', 'complete'],
+            [(dict(typed, edit_stamp="a" * 64), [body], TEXTEDIT, 41),
+             (verified("Foreground app verified"), [], NOTES, 52),
+             (verified("Foreground app verified"), [body], TEXTEDIT, 42),
+             (dict(typed, appended_to="a" * 64, edit_stamp="b" * 64), [grown], TEXTEDIT, 42),
+             (dict(verified("Saved document matched exact text"), edit_stamp="b" * 64), [grown], TEXTEDIT, 42)],
+            'First type "Ready", then open Notes, then open TextEdit, then type "Set", then save.')
+        self.assertEqual([c["kind"] for c in self.commands], ["type", "open", "open", "type"])
+        self.assertEqual(task["status"], "stale", task)
+
     async def test_save_requires_original_document_after_app_switch(self):
         for window in (41, 42):
             with self.subTest(window=window):
