@@ -1,4 +1,4 @@
-"""Offline Mail receipt tests using the real connection handler and a synthetic clock."""
+"""Offline Mail and drawing receipt tests using the real connection handler and a synthetic clock."""
 from __future__ import annotations
 
 import asyncio
@@ -26,6 +26,9 @@ MAIL = "com.apple.mail"
 FIGMA = "com.figma.Desktop"
 MAIL_SCOPE = '"Work" "Inbox" "failed PR"'
 MAIL_GOAL = 'In Mail, archive messages matching "failed PR" in "Inbox" of account "Work", keeping the newest 5.'
+STROKE_1 = "canvas draw 10 20 100 120"
+STROKE_2 = "canvas draw 30 40 200 230"
+HANDWRITING_1 = 'canvas handwriting 10 20 200 120 "Hello"'
 JPEG_STUB = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
 
 
@@ -1557,6 +1560,280 @@ class TestOverdueMailReceipts(_OfflineHarness):
         replay_done = await r2.drain_until("task.updated")
         self.assertEqual(replay_done[-1].data["task"]["status"], "blocked")
         self.assertEqual(r2.dispatched, [], "Replayed resume_id must never dispatch again")
+
+
+class TestUnresolvedDrawingWriteFence(_OfflineHarness):
+    """Unverified drawing receipts must fence subsequent strokes."""
+
+    UNVERIFIED_DRAW_RESULT = {
+        "ok": True,
+        "verified": False,
+        "partial_change": False,
+        "dispatch_certainty": "dispatched",
+        "change_observed": False,
+        "approved": True,
+        "evidence": "I sent the gesture but couldn’t verify the change on the canvas.",
+    }
+
+    async def test_unverified_canvas_draw_must_keep_write_fence_against_changed_second_stroke_same_session(self):
+        """When canvas draw completes input but CanvasVerification fails
+        (ManipulationDispatch.swift:325 returns ok=True, verified=False, dispatched,
+        change_observed=False), the write fence MUST stay up and block a changed second
+        stroke in the same session."""
+        client = await self.open_client(app=FIGMA, with_frame=True)
+        client.install_script([STROKE_1, STROKE_2, 'done "Finished"'])
+        client.send("input.text.append", {"text": "Draw two strokes on the canvas"})
+
+        first = (await client.read("action.execute", skip={"task.started", "task.progress"})).data
+        self.assertEqual(first["kind"], "canvas")
+        self.assertEqual(first["args"]["canvas_op"], "draw")
+        self.assertEqual(first["args"]["points"], "10,20;100,120")
+
+        client.send_observation(FIGMA, cmd_id=first["cmd_id"], with_frame=True)
+        client.send("action.result", {"cmd_id": first["cmd_id"], **self.UNVERIFIED_DRAW_RESULT})
+
+        # Observe whether the real handler dispatches the changed second stroke.
+        second_stroke_dispatched = False
+        while True:
+            ev = await client.next_event()
+            if ev.type == "action.execute":
+                second_stroke_dispatched = True
+                # Fail fast if a second stroke was dispatched; dismiss so cleanup finishes cleanly.
+                client.send("task.dismiss")
+                await client.drain_until("task.updated")
+                break
+            if ev.type == "task.updated":
+                break
+
+        self.assertFalse(
+            second_stroke_dispatched,
+            "Unverified drawing cleared the write fence and allowed a changed second stroke "
+            f"({STROKE_2!r}) to dispatch in the same session! Dispatched: {[c['args'].get('points') for c in client.dispatched]}",
+        )
+        self.assertEqual(len(client.dispatched), 1)
+        self.assertIsNotNone(
+            client.session.pending_effect,
+            "session.pending_effect must remain set after unverified drawing",
+        )
+        self.assertEqual(
+            self.server.journal.unresolved_count(),
+            1,
+            "ActionJournal must retain an unresolved fence after unverified drawing",
+        )
+
+    async def test_unverified_canvas_draw_must_keep_write_fence_across_reconnect_and_restart(self):
+        """O1 Finding 2 (cross-session/restart): Even after disconnect and server restart,
+        ActionJournal must block a changed second stroke on the same canvas window when
+        the prior drawing was unverified (reason must NOT be bypassed as 'accepted')."""
+        s1 = await self.open_client(app=FIGMA, with_frame=True)
+        s1.install_script([STROKE_1, 'done "Finished"'])
+        s1.send("input.text.append", {"text": "Draw the first stroke on the canvas"})
+
+        first = (await s1.read("action.execute", skip={"task.started", "task.progress"})).data
+        s1.send_observation(FIGMA, cmd_id=first["cmd_id"], with_frame=True)
+        s1.send("action.result", {"cmd_id": first["cmd_id"], **self.UNVERIFIED_DRAW_RESULT})
+        await s1.drain_until("task.updated")
+        await s1.close()
+
+        # Restart server on the same SQLite ActionJournal DB and try a changed second stroke.
+        self.start_server(action_timeout=6.0)
+        s2 = await self.open_client(app=FIGMA, with_frame=True)
+        s2.install_script([STROKE_2, 'done "Finished"'])
+        s2.send("input.text.append", {"text": "Draw a different second stroke on the canvas"})
+
+        second_dispatched = False
+        terminal_status = None
+        while True:
+            ev = await s2.next_event()
+            if ev.type == "action.execute":
+                second_dispatched = True
+                s2.send("task.dismiss")
+                await s2.drain_until("task.updated")
+                break
+            if ev.type == "task.updated":
+                terminal_status = ev.data["task"]["status"]
+                break
+
+        self.assertFalse(
+            second_dispatched,
+            "Unverified drawing bypassed ActionJournal.check_overlap (reason='accepted') "
+            "and allowed a changed second stroke after restart!",
+        )
+        self.assertEqual(terminal_status, "handoff")
+        self.assertEqual(s2.dispatched, [])
+
+    async def test_unverified_canvas_handwriting_must_keep_write_fence_against_changed_second_stroke(self):
+        """O1 Finding 2 (handwriting): Unverified canvas handwriting must also keep the
+        write fence and prevent a changed second stroke from dispatching."""
+        client = await self.open_client(app=FIGMA, with_frame=True)
+        client.install_script([HANDWRITING_1, STROKE_2, 'done "Finished"'])
+        client.send("input.text.append", {"text": "Write Hello and draw a stroke on the canvas"})
+
+        first = (await client.read("action.execute", skip={"task.started", "task.progress"})).data
+        self.assertEqual(first["kind"], "canvas")
+        self.assertEqual(first["args"]["canvas_op"], "handwriting")
+
+        client.send_observation(FIGMA, cmd_id=first["cmd_id"], with_frame=True)
+        client.send("action.result", {"cmd_id": first["cmd_id"], **self.UNVERIFIED_DRAW_RESULT})
+
+        second_dispatched = False
+        while True:
+            ev = await client.next_event()
+            if ev.type == "action.execute":
+                second_dispatched = True
+                client.send("task.dismiss")
+                await client.drain_until("task.updated")
+                break
+            if ev.type == "task.updated":
+                break
+
+        self.assertFalse(
+            second_dispatched,
+            "Unverified canvas handwriting cleared the write fence and dispatched a changed second stroke!",
+        )
+        self.assertEqual(len(client.dispatched), 1)
+        self.assertIsNotNone(client.session.pending_effect)
+
+    async def test_unresolved_drawing_stale_foreign_duplicate_receipts_never_clear_fence_for_second_stroke(self):
+        """Negative safety: after an overdue/timed-out drawing, stale observations,
+        foreign cmd_ids, foreign sessions, duplicate receipts, and late unverified
+        dispatched receipts must NEVER clear the fence or allow a changed second stroke."""
+        client = await self.open_client(app=FIGMA, with_frame=True)
+        client.install_script([STROKE_1, STROKE_2, 'done "Finished"'])
+        client.send("input.text.append", {"text": "Draw on the canvas"})
+
+        first = (await client.read("action.execute", skip={"task.started", "task.progress"})).data
+        cmd_id = first["cmd_id"]
+
+        # Advance synthetic clock past gesture_timeout so drawing times out as POSSIBLY_SENT.
+        await self.clock.advance(client.session.desktop.gesture_timeout)
+        events = await client.drain_until("task.updated")
+        self.assertEqual(events[-1].data["task"]["status"], "timeout")
+        while not client.socket.sent.empty():
+            client.socket.sent.get_nowait()
+        self.assertEqual(self.server.journal.unresolved_count(), 1)
+        self.assertIsNotNone(client.session.pending_effect)
+
+        # Stale observation (wrong window_id + wrong scope_id) must be rejected.
+        client.send_observation(FIGMA, window_id=999, scope_id=str(uuid.uuid4()), cmd_id=cmd_id)
+        self.assertEqual((await client.next_event()).type, "error")
+
+        # Foreign cmd_id, foreign session, duplicate, and late unverified dispatched receipts.
+        for session_override, payload in [
+            (None, {"cmd_id": "foreign-stroke", "ok": True, "verified": True, "partial_change": False,
+                    "dispatch_certainty": "observed_effect", "evidence": "I saw the drawing along the sent path."}),
+            ("foreign-session", {"cmd_id": cmd_id, "ok": True, "verified": True, "partial_change": False,
+                                 "dispatch_certainty": "observed_effect",
+                                 "evidence": "I saw the drawing along the sent path."}),
+            (None, {"cmd_id": cmd_id, **self.UNVERIFIED_DRAW_RESULT}),
+            (None, {"cmd_id": cmd_id, **self.UNVERIFIED_DRAW_RESULT}),
+        ]:
+            client.send("action.result", payload, session=session_override)
+            self.assertEqual((await client.next_event()).type, "error")
+            self.assertEqual(self.server.journal.unresolved_count(), 1)
+            self.assertIsNotNone(client.session.pending_effect)
+
+        # Prove a changed second stroke is blocked even after reconnect + restart.
+        await client.close()
+        self.start_server(action_timeout=6.0)
+        fresh = await self.open_client(app=FIGMA, with_frame=True)
+        fresh.install_script([STROKE_2, 'done "Finished"'])
+        fresh.send("input.text.append", {"text": "Draw a different second stroke"})
+        done = await fresh.drain_until("task.updated")
+        self.assertEqual(done[-1].data["task"]["status"], "handoff")
+        self.assertEqual(fresh.dispatched, [], "Changed second stroke must stay blocked while drawing is unresolved")
+
+    async def test_drawing_stop_fences_changed_second_stroke_until_matching_history_check(self):
+        """Stop during in-flight drawing fences a changed second stroke across sessions
+        until the exact cmd_id-bound history.checked token is acknowledged."""
+        client = await self.open_client(app=FIGMA, with_frame=True)
+        client.install_script([STROKE_1, 'done "Finished"'])
+        client.send("input.text.append", {"text": "Draw a short stroke on the canvas"})
+
+        first = (await client.read("action.execute", skip={"task.started", "task.progress"})).data
+        client.send("task.dismiss")
+        notice = (await client.read("history.check")).data
+        self.assertEqual(notice["kind"], "canvas")
+        self.assertEqual(notice["app"], FIGMA)
+        self.assertEqual(notice["cmd_id"], first["cmd_id"])
+        self.assertEqual((await client.read("task.updated")).data["task"]["status"], "stopped")
+        self.assertEqual(self.server.journal.unresolved_count(), 1)
+
+        # Before history.checked, a changed second stroke on a new session must be blocked.
+        blocked = await self.open_client(app=FIGMA, with_frame=True)
+        blocked.install_script([STROKE_2, 'done "Finished"'])
+        blocked.send("input.text.append", {"text": "Draw a different second stroke"})
+        self.assertEqual((await blocked.drain_until("task.updated"))[-1].data["task"]["status"], "handoff")
+        self.assertEqual(blocked.dispatched, [])
+        await blocked.close()
+
+        # Wrong token and duplicate result cannot clear.
+        client.send("history.checked", {"token": "not-the-token"})
+        self.assertFalse((await client.read("history.result")).data["released"])
+        client.send("action.result", {"cmd_id": first["cmd_id"], **self.UNVERIFIED_DRAW_RESULT})
+        self.assertEqual((await client.next_event()).type, "error")
+        self.assertEqual(self.server.journal.unresolved_count(), 1)
+
+        # Matching token releases the fence; a fresh session can now dispatch STROKE_2 with new cmd_id.
+        client.send("history.checked", {"token": notice["token"]})
+        self.assertTrue((await client.read("history.result")).data["released"])
+        self.assertEqual(self.server.journal.unresolved_count(), 0)
+        await client.close()
+
+        fresh = await self.open_client(app=FIGMA, with_frame=True)
+        fresh.install_script([STROKE_2, 'done "Finished"'])
+        fresh.send("input.text.append", {"text": "Draw a different second stroke"})
+        second = (await fresh.read("action.execute", skip={"task.started", "task.progress"})).data
+        self.assertNotEqual(second["cmd_id"], first["cmd_id"])
+        self.assertNotEqual(second["permit"]["permit_id"], first["permit"]["permit_id"])
+        self.assertEqual(second["args"]["points"], "30,40;200,230")
+        fresh.send("task.dismiss")
+        await fresh.drain_until("task.updated")
+
+    async def test_unverified_canvas_draw_recovers_only_after_explicit_history_check(self):
+        """After an unverified drawing fences a changed second stroke, explicit
+        history.checked reconciliation releases the fence once so a new stroke can run."""
+        s1 = await self.open_client(app=FIGMA, with_frame=True)
+        s1.install_script([STROKE_1, 'done "Finished"'])
+        s1.send("input.text.append", {"text": "Draw the first stroke on the canvas"})
+
+        first = (await s1.read("action.execute", skip={"task.started", "task.progress"})).data
+        s1.send_observation(FIGMA, cmd_id=first["cmd_id"], with_frame=True)
+        s1.send("action.result", {"cmd_id": first["cmd_id"], **self.UNVERIFIED_DRAW_RESULT})
+        await s1.drain_until("task.updated")
+        await s1.close()
+
+        # Second session hits the fence and receives a one-use history.check token.
+        s2 = await self.open_client(app=FIGMA, with_frame=True)
+        s2.install_script([STROKE_2, 'done "Finished"'])
+        s2.send("input.text.append", {"text": "Draw a different second stroke on the canvas"})
+        notice = (await s2.read("history.check", skip={"task.started", "task.progress"})).data
+        self.assertEqual(notice["kind"], "canvas")
+        self.assertEqual(notice["app"], FIGMA)
+        self.assertIsInstance(notice["token"], str)
+        blocked = await s2.drain_until("task.updated")
+        self.assertEqual(blocked[-1].data["task"]["status"], "handoff")
+        self.assertEqual(s2.dispatched, [])
+
+        # Explicit history.checked clears the fence once; a fresh session can then dispatch.
+        s2.send("history.checked", {"token": notice["token"]})
+        self.assertTrue((await s2.read("history.result", skip={"budget.update"})).data["released"])
+        self.assertEqual(self.server.journal.unresolved_count(), 0)
+        await s2.close()
+
+        s3 = await self.open_client(app=FIGMA, with_frame=True)
+        s3.install_script([STROKE_2, 'done "Finished"', "complete"])
+        s3.send("input.text.append", {"text": "Draw the second stroke now"})
+        second = (await s3.read("action.execute", skip={"task.started", "task.progress"})).data
+        self.assertEqual(second["args"]["points"], "30,40;200,230")
+        s3.send_observation(FIGMA, cmd_id=second["cmd_id"], with_frame=True)
+        s3.send("action.result", {
+            "cmd_id": second["cmd_id"], "ok": True, "verified": True, "approved": True,
+            "partial_change": False, "dispatch_certainty": "observed_effect",
+            "evidence": "I saw the drawing along the sent path.",
+        })
+        done = (await s3.drain_until("task.updated"))[-1].data["task"]
+        self.assertEqual(done["status"], "completed")
 
 
 if __name__ == "__main__":

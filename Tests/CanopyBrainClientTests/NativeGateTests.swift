@@ -268,7 +268,8 @@ struct NativeGateTests {
         if partial { #expect(!result.retryable && authority.hasUnresolvedWrite) }
         switch primitive {
         case "handwriting":
-            #expect(result.dispatchCertainty == .dispatched && !result.verified && approved == 1, "\(result)")
+            #expect(result.dispatchCertainty == .possiblySent && !result.ok && !result.verified && !result.retryable
+                    && authority.hasUnresolvedWrite && broker.hasBlockingReceipts && approved == 1, "\(result)")
             // JPEG (80, 100)-(230, 240) is this rectangle in desktop points, less a 1 pt edge.
             let area = CGRect(x: -410, y: 100, width: 75, height: 70).insetBy(dx: 0.99, dy: 0.99)
             let strokes = try CanvasStrokePlanner.handwriting("Hi!", in: area.insetBy(dx: 0.01, dy: 0.01))
@@ -294,8 +295,9 @@ struct NativeGateTests {
         case "draw_partial", "draw_shortened":
             #expect(result.message.contains("%") && !result.message.contains("100%") && !result.verified && ups == 1)
         case "draw", "draw_off_path":
-            #expect(result.dispatchCertainty == .dispatched && !result.verified && !result.retryable)
-            #expect(result.evidence.contains("couldn’t verify") && penDowns == 1)
+            #expect(result.dispatchCertainty == .possiblySent && !result.ok && !result.verified && !result.retryable)
+            #expect(authority.hasUnresolvedWrite && broker.hasBlockingReceipts)
+            #expect(result.message.contains("couldn’t verify") && penDowns == 1)
         case "draw_covered_at_end", "draw_stopped_at_end",
              "draw_capture_refused", "draw_moved", "draw_resized", "draw_lost", "draw_scrolled", "draw_verify_stop":
             // The last mouse-up was sent. The result is unknown, not partway.
@@ -305,7 +307,8 @@ struct NativeGateTests {
             #expect(result.dispatchCertainty == .notSent && transport.events.isEmpty, "\(result)")
             #expect(approved == (primitive == "handwriting_declined" ? 1 : 0))
         case "bench_triangle", "bench_wave":
-            #expect(result.dispatchCertainty == .dispatched && approved == 1 && penDowns == 1, "\(result)")
+            #expect(result.dispatchCertainty == .possiblySent && !result.ok && !result.verified
+                    && authority.hasUnresolvedWrite && broker.hasBlockingReceipts && approved == 1 && penDowns == 1, "\(result)")
             let drawn = transport.events.count { if case .mouseDragged = $0 { true } else { false } }
             #expect(drawn == 3)
         case "ax_first", "image_drift", "wrong_display", "decline", "unsafe_url":
@@ -354,6 +357,129 @@ struct NativeGateTests {
         default:
             #expect(result.dispatchCertainty == .dispatched && !transport.events.isEmpty, "\(result)")
         }
+    }
+
+    @Test func unverifiedDrawingKeepsWriteFenceUntilExplicitReconciliation() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let broker = try ExecutionBroker(directory: folder)
+        guard case .accepted(let grant) = try broker.admit(caller: "test", request: "r1", body: "draw1") else {
+            throw ExecutionBroker.Failure.unavailable
+        }
+        let authority = LiveExecutionAuthority(mode: .drive)
+        #expect(authority.admit { { true } })
+        let executor = DesktopActionExecutor(ownerToken: "token", authority: authority)
+        executor.isolatedBroker = broker
+        executor.generalActions = true
+        executor.generalConsent = { true }
+        executor.confirmAction = { _, _ in true }
+
+        let bundle = "com.figma.Desktop"
+        let display = WindowDisplay(cocoaBounds: CGRect(x: -500, y: 0, width: 500, height: 400),
+                                    visible: CGRect(x: -500, y: 0, width: 500, height: 400), primaryTop: 400,
+                                    id: 101, scale: 2, isPrimary: true)
+        let geometry = DisplayGeometry(id: 101, widthPt: 500, heightPt: 400, scale: 2, originX: -500)
+        let bounds = CGRect(x: -450, y: 50, width: 300, height: 250)
+        let scope = WindowCaptureScope(pid: 100, bundle: bundle, windowID: 51, bounds: bounds, display: geometry)
+        let generation = executor.bindObservationScope(scope, mediaRequirement: .imageRequired)
+        let frame = CapturedObservationFrame(seq: 1, jpeg: Data([1]), captureGeneration: generation,
+                                             scope: scope, imageSizePx: CGSize(width: 600, height: 500))
+        let image = VisualFrameBinding(frame, layoutRevision: 3)
+        let source = ManipulationBoundary.Window(
+            identity: InputTargetIdentity(bundleID: bundle, pid: 100, windowID: 51, windowBounds: bounds,
+                                          displayID: 101, captureGeneration: generation),
+            title: "Canvas", current: { true }, hit: { _ in .init(canvas: bounds.insetBy(dx: 10, dy: 10)) },
+            containsLabel: { _ in false }, focus: { true }
+        )
+        let transport = RecordingEventTransport(initialCursor: CGPoint(x: -410, y: 100))
+        let opens = RecordingOpenTargetTransport()
+        let blank = CanvasVerificationTests.frame { _, _ in false }
+        var emitVerified = false
+        var reads = 0
+        func makeBoundary(for targetGen: UInt64) -> ManipulationBoundary {
+            let genScope = WindowCaptureScope(pid: 100, bundle: bundle, windowID: 51, bounds: bounds, display: geometry)
+            let genFrame = CapturedObservationFrame(seq: 1, jpeg: Data([1]), captureGeneration: targetGen,
+                                                    scope: genScope, imageSizePx: CGSize(width: 600, height: 500))
+            let genSource = ManipulationBoundary.Window(
+                identity: InputTargetIdentity(bundleID: bundle, pid: 100, windowID: 51, windowBounds: bounds,
+                                              displayID: 101, captureGeneration: targetGen),
+                title: "Canvas", current: { true }, hit: { _ in .init(canvas: bounds.insetBy(dx: 10, dy: 10)) },
+                containsLabel: { _ in false }, focus: { true }
+            )
+            return ManipulationBoundary(
+                source: genSource,
+                image: .init(binding: VisualFrameBinding(genFrame, layoutRevision: 3), preview: genFrame,
+                             current: { true }, matchingTimestamp: { genFrame.timestamp }, refresh: { true },
+                             captureCanvas: { _ in
+                                 reads += 1
+                                 if !emitVerified || reads == 1 { return blank }
+                                 return CanvasVerificationTests.frame { x, y in
+                                     (80...100).contains(x) && y == 100 + (x - 80) * 25 / 20 ||
+                                     (100...230).contains(x) && y == 125 + (x - 100) * 115 / 130
+                                 }
+                             }),
+                displays: { [display] }, windowAt: { _, _ in genSource }, windowOn: { _, _ in genSource },
+                driver: LiveCGEventDriver(transport: transport, stepSleepMs: 0, approachTarget: false),
+                opener: SafeTargetOpener(transport: opens,
+                                         fileSystem: InMemoryFolderValidationFileSystem(), homeDirectory: "/Users/fixture"),
+                canPost: { true }
+            )
+        }
+        _ = (image, source)
+        executor.isolatedManipulation = makeBoundary(for: generation)
+
+        // 1. Unverified drawing stroke leaves BOTH authority and broker fenced.
+        let stroke1 = try signed("canvas", args: [
+            "canvas_op": "draw", "x": 80, "y": 100, "dx": 230, "dy": 240, "points": "80,100;100,125;230,240"
+        ], bundle: bundle, bound: true, id: "draw-1")
+        let firstResult = await executor.execute(stroke1, sessionID: "ss", mode: .drive, grant: grant)
+        #expect(!firstResult.ok && !firstResult.verified && firstResult.dispatchCertainty == .possiblySent)
+        #expect(authority.hasUnresolvedWrite)
+        #expect(broker.hasBlockingReceipts)
+
+        // 2. Changed second stroke is refused while the write fence is up.
+        let stroke2 = try signed("canvas", args: [
+            "canvas_op": "draw", "x": 90, "y": 110, "dx": 220, "dy": 230, "points": "90,110;220,230"
+        ], bundle: bundle, bound: true, id: "draw-2")
+        let blocked = await executor.execute(stroke2, sessionID: "ss", mode: .drive, grant: grant)
+        #expect(!blocked.ok && blocked.dispatchCertainty == .notSent)
+
+        // 3. Finishing the grant still leaves the broker fenced until explicit human acknowledgement.
+        broker.finish(grant)
+        #expect(broker.hasBlockingReceipts)
+        do {
+            _ = try broker.admit(caller: "test", request: "r2", body: "draw2")
+            Issue.record("Broker must reject new write admission before explicit reconciliation")
+        } catch ExecutionBroker.Failure.unavailable {
+            // Expected while unresolved drawing receipt is unacknowledged.
+        }
+
+        // 4. Explicit manual inspection clears the broker fence; a fresh verified stroke then settles cleanly.
+        let review = try #require(broker.beginUnresolvedIntentReview())
+        try broker.acknowledgeUnresolvedIntent(review, manuallyInspected: true)
+        #expect(!broker.hasBlockingReceipts)
+
+        guard case .accepted(let grant2) = try broker.admit(caller: "test", request: "r2", body: "draw2") else {
+            throw ExecutionBroker.Failure.unavailable
+        }
+        let authority2 = LiveExecutionAuthority(mode: .drive)
+        #expect(authority2.admit { { true } })
+        let executor2 = DesktopActionExecutor(ownerToken: "token", authority: authority2)
+        executor2.isolatedBroker = broker
+        executor2.generalActions = true
+        executor2.generalConsent = { true }
+        executor2.confirmAction = { _, _ in true }
+        let generation2 = executor2.bindObservationScope(scope, mediaRequirement: .imageRequired)
+        executor2.isolatedManipulation = makeBoundary(for: generation2)
+        emitVerified = true
+        reads = 0
+
+        let verifiedStroke = try signed("canvas", args: [
+            "canvas_op": "draw", "x": 80, "y": 100, "dx": 230, "dy": 240, "points": "80,100;100,125;230,240"
+        ], bundle: bundle, bound: true, id: "draw-3")
+        let verifiedResult = await executor2.execute(verifiedStroke, sessionID: "ss", mode: .drive, grant: grant2)
+        #expect(verifiedResult.ok && verifiedResult.verified && verifiedResult.dispatchCertainty == .observedEffect)
+        #expect(!authority2.hasUnresolvedWrite && !broker.hasBlockingReceipts)
     }
 
     // MARK: - A dialog that appears after the observation
