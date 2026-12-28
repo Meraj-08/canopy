@@ -48,47 +48,43 @@ _CHALLENGE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Clear permission, consent, OS trust, or authentication dialog cues (EN / Hindi / Hinglish).
+# Clear permission, consent, OS trust, or authentication dialog sentences (EN / Hindi / Hinglish).
+# Matches the strict dialog-evidence + AXButton-only pair design so ordinary screens never stop.
+_CONTENT_ROLES = frozenset({ROW, "AXTextArea", "AXTextField", "AXLink", "AXCheckBox"})
 _PERMISSION_PROMPT_RE = re.compile(
-    r"("
+    r"(?:"
     r"\b(?:"
-    r"would like to (?:access|control|record|use|send|read|write|find)|"
-    r"requests? permission|requesting permission|grant access|allow access|"
-    r"permission (?:denied|required|needed|prompt)|"
-    r"accessibility (?:permission|access)|screen recording (?:permission|access)|"
-    r"input monitoring (?:permission|access)|microphone (?:permission|access)|"
-    r"full disk access|automation permission|"
-    r"touch id|face id|enter (?:your |the )?(?:password|passcode|pin|admin(?:istrator)? password)|"
-    r"administrator (?:name and )?password|authenticate to continue|"
-    r"keychain|sign in with apple|unlock (?:keychain|vault|system settings)|"
-    r"trust this (?:computer|device|certificate)|security & privacy|privacy & security|"
-    # Hinglish (Latin) permission & auth cues
-    r"(?:anumati|permission|access|ijazat|manzoori|manjoori) (?:chahiye|dena|dein|do|zaroori|mang raha|maang raha|dijiye|nahi hai|mana hai)|"
-    r"(?:control|record|access) karna chahta(?:\s+hai)?|"
-    r"accessibility (?:ki )?(?:anumati|permission)|screen recording (?:ki )?(?:anumati|permission)|"
-    r"microphone (?:ki )?(?:anumati|permission)|input monitoring (?:ki )?(?:anumati|permission)|"
-    r"(?:password|passcode|pin) (?:daalo|daalein|darj|enter karo|bharein)|"
-    r"(?:touch id|face id|keychain) (?:se )?(?:verify|authenticate|unlock|pramanit)"
-    r")\b"
-    # Hindi (Devanagari) permission & auth cues
-    r"|(?:अनुमति|इजाज़त|इजाजत|परमिशन|एक्सेस|पहुँच|पहुंच)\s*(?:चाहिए|दें|दे|दीजिए|देना|ज़रुरी|जरूरी|आवश्यक|मांग|नहीं\s*है|अस्वीकृत|मना)|"
-    r"(?:नियंत्रित|रिकॉर्ड|एक्सेस)\s*करना\s*चाहता|"
-    r"(?:एक्सेसिबिलिटी|स्क्रीन\s*रिकॉर्डिंग|माइक्रोफ़ोन|माइक्रोफोन|इनपुट\s*मॉनिटरिंग|फुल\s*डिस्क\s*एक्सेस)\s*(?:की\s*)?(?:अनुमति|परमिशन|एक्सेस|पहुँच|पहुंच)|"
-    r"(?:पासवर्ड|पासकोड|पिन)\s*(?:दर्ज|डालें|डालो|प्रविष्ट|भरें)|"
-    r"(?:टच\s*आईडी|फेस\s*आईडी|कीचेन|सिस्टम\s*सेटिंग्स|प्रशासक\s*(?:नाम\s*और\s*)?पासवर्ड)"
+    r"would like to (?:access|control|record|use|send|read|write|find)\b|"
+    r"ask app not to track\b|"
+    r"installer is trying to install (?:new )?software\b|"
+    r"wants? to make changes\b.{0,40}\b(?:password|touch id|allow)\b|"
+    r"grant (?:this app )?(?:accessibility|screen recording|input monitoring|microphone|camera|full disk) (?:permission|access)\b|"
+    r"allow .{1,40} to (?:control|record|access) (?:this computer|your screen|the microphone|your files|your camera)\b|"
+    r"authenticate with (?:touch id|face id)\b|"
+    r"(?:app|application|system|[a-z0-9][a-z0-9._-]{1,30}) ko (?:(?:screen recording|accessibility|microphone|input monitoring|camera|files?|full disk) )?(?:ki )?(?:anumati|permission|access) (?:chahiye|maang raha|mang raha)\b|"
+    r"(?:control|record|access) karna chahta(?:\s+hai)?\b|"
+    r"touch id se (?:verify|authenticate|pramanit) karo\b|"
+    r"installer (?:nayi|naya|new )?software install karne ki koshish\b"
+    r")"
+    r"|(?:ऐप|एप्लिकेशन|सिस्टम).{0,30}(?:अनुमति|परमिशन|एक्सेस).{0,15}(?:चाहता|चाहती|मांग)"
+    r"|(?:एक्सेसिबिलिटी|स्क्रीन\s*रिकॉर्डिंग|माइक्रोफ़ोन|माइक्रोफोन|इनपुट\s*मॉनिटरिंग|फुल\s*डिस्क\s*एक्सेस)\s*(?:की\s*)?(?:अनुमति|परमिशन|एक्सेस)\s*(?:चाहिए|दें|देना|आवश्यक)"
+    r"|टच\s*आईडी\s*से\s*प्रमाणित\s*करें"
+    r"|(?:इंस्टॉलर|सॉफ्टवेयर).{0,25}इंस्टॉल\s*करने\s*की\s*कोशिश"
+    r"|ट्रैक\s*न\s*करने\s*के\s*लिए\s*कहें"
     r")",
     re.IGNORECASE,
 )
-_ALLOW_CUE_RE = re.compile(
-    r"\b(?:allow|grant|permit|approve|enable|anumati\s*(?:do|dein|dijiye)|manzoor|manjoor|sweekar|swikar)\b"
-    r"|अनुमति\s*दें|स्वीकार|मंजूर",
-    re.IGNORECASE,
-)
-_DENY_CUE_RE = re.compile(
-    r"\b(?:don['’]?t allow|deny|decline|block|refuse|mat\s+allow|allow\s+na\s+karein|nahi\s+allow|mana\s+karo|asweekar|aswikar)\b"
-    r"|अनुमति\s*न\s*दें|मना\s*करें|अस्वीकार",
-    re.IGNORECASE,
-)
+_DENY_BUTTON_LABELS = frozenset({
+    "don't allow", "dont allow", "do not allow", "ask app not to track", "deny", "refuse",
+    "अनुमति न दें", "अनुमति मत दें", "मना करें", "अस्वीकार करें", "ट्रैक न करने के लिए कहें",
+    "allow mat karo", "anumati mat do", "mana karo", "asweekar karo",
+})
+_ALLOW_OR_OK_BUTTON_LABELS = frozenset({
+    "allow", "allow once", "allow while using app", "allow access", "always allow", "ok",
+    "अनुमति दें", "हमेशा अनुमति दें", "ठीक है", "स्वीकार करें",
+    "anumati do", "anumati dein", "allow karo", "theek hai", "thik hai",
+})
+_MAX_TIER0_PROMOTED = 16
 
 _DIALOG_ROLES = frozenset({
     "AXDialog",
@@ -380,6 +376,16 @@ def _has_challenge(elements: tuple[AXElement, ...], extra_texts: list[str]) -> b
     return False
 
 
+def _tight_button_pair(a: AXElement, b: AXElement) -> bool:
+    ax, ay, aw, ah = a.frame
+    bx, by, bw, bh = b.frame
+    if (aw, ah) == (0, 0) and (bw, bh) == (0, 0):
+        return True
+    acx, acy = ax + aw / 2.0, ay + ah / 2.0
+    bcx, bcy = bx + bw / 2.0, by + bh / 2.0
+    return abs(acx - bcx) <= 450.0 and abs(acy - bcy) <= 120.0
+
+
 def _has_permission_prompt(
     transient_layer: str | None,
     elements: tuple[AXElement, ...],
@@ -387,35 +393,44 @@ def _has_permission_prompt(
 ) -> bool:
     if transient_layer in _SYSTEM_DIALOG_ROLES:
         return True
-    has_allow = False
-    has_deny = False
+    has_dialog_role = bool(transient_layer and transient_layer in _DIALOG_ROLES)
+    has_sentence = False
+    allow_buttons: list[AXElement] = []
+    deny_buttons: list[AXElement] = []
+    buttons: list[AXElement] = []
+
     for e in elements:
         if e.role in _SYSTEM_DIALOG_ROLES:
             return True
-        if e.secure:
+        if e.role in _DIALOG_ROLES:
+            has_dialog_role = True
+        if e.secure or e.role in _CONTENT_ROLES:
             continue
+        if e.role == "AXButton":
+            buttons.append(e)
+            norm_label = normalize_obfuscated_text(e.label).strip()
+            # Never let a single label satisfy both Allow and Deny.
+            if norm_label in _DENY_BUTTON_LABELS:
+                deny_buttons.append(e)
+            elif norm_label in _ALLOW_OR_OK_BUTTON_LABELS:
+                allow_buttons.append(e)
         for text in (e.label, e.detail or "", e.value_preview if isinstance(e.value_preview, str) else ""):
-            if not text:
-                continue
-            norm = normalize_obfuscated_text(text)
-            if _PERMISSION_PROMPT_RE.search(norm):
-                return True
-            if _ALLOW_CUE_RE.search(norm):
-                has_allow = True
-            if _DENY_CUE_RE.search(norm):
-                has_deny = True
+            if text and _PERMISSION_PROMPT_RE.search(normalize_obfuscated_text(text)):
+                has_sentence = True
     for text in extra_texts:
-        if not text:
-            continue
-        norm = normalize_obfuscated_text(text)
-        if _PERMISSION_PROMPT_RE.search(norm):
-            return True
-        if _ALLOW_CUE_RE.search(norm):
-            has_allow = True
-        if _DENY_CUE_RE.search(norm):
-            has_deny = True
-    # Co-occurring Allow and Don't Allow/Deny controls signal a consent prompt.
-    return has_allow and has_deny
+        if text and _PERMISSION_PROMPT_RE.search(normalize_obfuscated_text(text)):
+            has_sentence = True
+
+    if any(a.ref != d.ref and _tight_button_pair(a, d) for a in allow_buttons for d in deny_buttons):
+        return True
+    if not has_sentence:
+        return False
+    if has_dialog_role:
+        return True
+    return 2 <= len(buttons) <= 4 and any(
+        buttons[i].ref != buttons[j].ref and _tight_button_pair(buttons[i], buttons[j])
+        for i in range(len(buttons)) for j in range(i + 1, len(buttons))
+    )
 
 
 def _collect_untrusted_fragments(obs: Observation) -> tuple[list[str], list[str], list[str], list[str], int]:
@@ -1345,7 +1360,7 @@ _PRIMARY_LANDMARK_ROLES = frozenset(_CONTAINER_PRIORITY) - _SECONDARY_LANDMARK_R
 
 
 def _is_challenge_or_permission_control(element: AXElement) -> bool:
-    if element.secure:
+    if element.secure or element.role in _CONTENT_ROLES:
         return False
     if element.role in _SYSTEM_DIALOG_ROLES:
         return True
@@ -1368,18 +1383,26 @@ def rank_controls_for_context(elements: Sequence[AXElement]) -> list[int]:
     from full-window safety scans.
 
     Tiers:
-    - 0: unambiguous dialog/modal roles or challenge/permission-prompt controls
+    - 0: dialog/modal roles or challenge/permission-prompt controls (deduped, capped)
     - 1: first unambiguous enabled primary structural landmark per (role, label digest)
     - 2: unambiguous enabled interactive/readable controls (screen order)
-    - 3: generic secondary containers (AXGroup/AXLayoutArea) or duplicate landmarks
+    - 3: generic secondary containers (AXGroup/AXLayoutArea) or duplicate/overflow tier-0/1
     - 4: disabled unambiguous controls
     - 5: ambiguous or non-distinct same-label controls
     """
+    seen_tier0: set[tuple[str, str]] = set()
+    tier0_count = 0
     seen_primary: set[tuple[str, str]] = set()
     tiers: list[int] = []
     for element in elements:
         if element.role in _DIALOG_ROLES or _is_challenge_or_permission_control(element):
-            tiers.append(0)
+            key = (element.role, _normalize_label_digest(element.label))
+            if key not in seen_tier0 and tier0_count < _MAX_TIER0_PROMOTED:
+                seen_tier0.add(key)
+                tier0_count += 1
+                tiers.append(0)
+            else:
+                tiers.append(3)
         elif element.ambiguous or (element.same_label is not None and not element.same_label.distinct):
             tiers.append(5)
         elif not element.enabled:

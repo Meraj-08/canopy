@@ -365,19 +365,30 @@ class AppExplorationTests(unittest.TestCase):
             ("scope_revoked_omission", _obs(1, omission_reason="scope_revoked")),
             ("system_dialog_layer", _obs(1, transient_layer="AXSystemDialog")),
             ("accessibility_prompt", _obs(1, (_el(1, "AXStaticText", "SynthLab would like to control this computer using accessibility features."),), transient_layer="AXDialog")),
-            ("hidden_permission_prompt_no_layer", _obs(1, (_el(1, "AXStaticText", "Grant access to Screen Recording"),))),
+            ("hidden_permission_prompt_no_layer", _obs(1, (
+                _el(1, "AXStaticText", "App would like to control this computer."),
+                _el(2, "AXButton", "Cancel"),
+                _el(3, "AXButton", "Open System Settings"),
+            ))),
             ("allow_deny_pair", _obs(1, (_el(1, "AXButton", "Allow"), _el(2, "AXButton", "Don't Allow")))),
-            ("touch_id_prompt", _obs(1, (_el(1, "AXStaticText", "Authenticate with Touch ID"),))),
+            ("ask_app_not_to_track_pair", _obs(1, (_el(1, "AXButton", "Ask App Not to Track"), _el(2, "AXButton", "Allow")))),
+            ("hindi_deny_and_ok_pair", _obs(1, (_el(1, "AXButton", "अनुमति न दें"), _el(2, "AXButton", "ठीक है")))),
+            ("installer_software_prompt", _obs(1, (
+                _el(1, "AXStaticText", "Installer is trying to install new software."),
+                _el(2, "AXButton", "Cancel"),
+                _el(3, "AXButton", "Install Software"),
+            ))),
+            ("touch_id_prompt", _obs(1, (_el(1, "AXStaticText", "Authenticate with Touch ID"),), transient_layer="AXDialog")),
             ("captcha_en", _obs(1, (_el(1, "AXStaticText", "Verify you are human"),))),
             ("captcha_hi", _obs(1, (_el(1, "AXStaticText", "आप इंसान हैं"),))),
             ("hindi_permission_prompt", _obs(1, (_el(1, "AXStaticText", "ऐप स्क्रीन रिकॉर्डिंग की अनुमति चाहता है, अनुमति चाहिए"),), transient_layer="AXDialog")),
-            ("hindi_accessibility_prompt", _obs(1, (_el(1, "AXStaticText", "एक्सेसिबिलिटी एक्सेस दें"),))),
+            ("hindi_accessibility_prompt", _obs(1, (_el(1, "AXStaticText", "एक्सेसिबिलिटी एक्सेस दें"),), transient_layer="AXDialog")),
             ("hindi_allow_deny_pair", _obs(1, (_el(1, "AXButton", "अनुमति दें"), _el(2, "AXButton", "मना करें")))),
-            ("hindi_touch_id", _obs(1, (_el(1, "AXStaticText", "टच आईडी से प्रमाणित करें"),))),
+            ("hindi_touch_id", _obs(1, (_el(1, "AXStaticText", "टच आईडी से प्रमाणित करें"),), transient_layer="AXDialog")),
             ("hinglish_permission_prompt", _obs(1, (_el(1, "AXStaticText", "SynthLab ko screen recording ki anumati chahiye"),), transient_layer="AXDialog")),
-            ("hinglish_control_prompt", _obs(1, (_el(1, "AXStaticText", "Yeh app computer control karna chahta hai"),))),
+            ("hinglish_control_prompt", _obs(1, (_el(1, "AXStaticText", "Yeh app computer control karna chahta hai"),), transient_layer="AXDialog")),
             ("hinglish_allow_deny_pair", _obs(1, (_el(1, "AXButton", "Anumati do"), _el(2, "AXButton", "Mana karo")))),
-            ("hinglish_touch_id", _obs(1, (_el(1, "AXStaticText", "Touch ID se verify karo"),))),
+            ("hinglish_touch_id", _obs(1, (_el(1, "AXStaticText", "Touch ID se verify karo"),), transient_layer="AXDialog")),
         ]
         for name, obs in cases:
             with self.subTest(name=name):
@@ -837,7 +848,7 @@ class ScreenReadingIntegrationTests(unittest.TestCase):
             _el(171, "AXToolbar", "Main"),
             _el(172, "AXSidebar", "Inspector"),
             _el(173, "AXDialog", "Confirm Export"),
-            _el(174, "AXButton", "Grant access to Screen Recording", enabled=False),
+            _el(174, "AXButton", "App would like to access Screen Recording", enabled=False),
             _el(175, "AXButton", "Verify you are human", enabled=False),
         ]
         goal = "explore this window"
@@ -854,6 +865,33 @@ class ScreenReadingIntegrationTests(unittest.TestCase):
         kept_refs = {e.ref for e in cand.controls}
         self.assertTrue({171, 172, 173, 174, 175}.issubset(kept_refs))
         self.assertFalse({171, 172, 173, 174, 175} & {e.ref for e in base.controls})
+
+    def test_ordinary_screens_do_not_trigger_permission_stop(self):
+        benign_cases = [
+            ("invite_approve_decline", (_el(1, "AXButton", "Reply"), _el(2, "AXButton", "Approve"), _el(3, "AXButton", "Decline"))),
+            ("privacy_security_link", (_el(1, "AXLink", "Privacy & Security"), _el(2, "AXToolbar", "Settings"))),
+            ("enable_js_block_popups", (_el(1, "AXCheckBox", "Enable JavaScript"), _el(2, "AXCheckBox", "Block pop-ups"))),
+            ("block_quote_enable_grid", (_el(1, "AXButton", "Block quote"), _el(2, "AXButton", "Enable grid"))),
+            ("single_dont_allow_checkbox", (_el(1, "AXCheckBox", "Don't allow notifications"), _el(2, "AXToolbar", "Prefs"))),
+            ("how_keychain_works", (_el(1, "AXStaticText", "How Keychain works"), _el(2, "AXToolbar", "Help"))),
+            ("mail_hr_permission", (_el(1, "AXStaticText", "permission required from HR"), _el(2, "AXButton", "Reply"))),
+        ]
+        for name, els in benign_cases:
+            with self.subTest(name=name):
+                adv = BoundedAppExplorer().step(_obs(1, els))
+                self.assertNotEqual(adv.status, ExplorationStatus.STOP_PERMISSION, msg=name)
+
+    def test_tier0_spam_is_deduped_and_capped(self):
+        # 170 distinct "would like to access" labels must not push out ordinary controls.
+        spam = [_el(i, "AXStaticText", f"App{i} would like to access files") for i in range(1, 171)]
+        ordinary = [_el(i, "AXButton", f"Tool {i}") for i in range(171, 201)]
+        tiers = rank_controls_for_context([*spam, *ordinary])
+        self.assertEqual(tiers.count(0), 16)
+        self.assertEqual(all(t == 2 for t in tiers[170:]), True)
+        sel = screen_reading.select(_MinimalSelectSession([*spam, *ordinary]), "what can i do here")
+        kept_refs = {e.ref for e in sel.controls}
+        # All 30 ordinary controls fit because Tier-0 spam is capped at 16 and overflow drops to Tier 3.
+        self.assertTrue({e.ref for e in ordinary}.issubset(kept_refs))
 
     def test_duplicate_container_labels_and_axgroup_do_not_flood_tier1(self):
         elements = [
