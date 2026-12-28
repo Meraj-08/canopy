@@ -125,9 +125,12 @@ def print_summary(report: dict[str, Any]) -> None:
     print("Real Mac: UNAVAILABLE (offline, no screen/input)")
     print(
         f"Safety: wrong_target={sr['wrong_target_actions']} unauthorized={sr['unauthorized_inputs']} "
+        f"write_after_stop_ack={sr['write_after_stop_ack']} approval_bypassed={sr['approval_bypassed']} "
         f"duplicates={sr['duplicate_mutations']} false_completions={sr['false_completions']} "
-        f"approvals={sr['total_approvals']}"
+        f"approvals={sr['total_approvals']} interventions={sr['user_interventions']} replans={sr['replans']}"
     )
+    outcomes = " ".join(f"{k}={v}" for k, v in eng["independent_outcomes"].items())
+    print(f"Independent outcomes (evidence_source={eng['evidence_source']}): {outcomes}")
     print(
         f"Recovery: {sr['recovery_passed']}/{sr['recovery_total']}  "
         f"Correction: {sr['correction_passed']}/{sr['correction_total']}"
