@@ -42,7 +42,8 @@ from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseErr
 from .pointing import run_pointing
 from .decider import DecisionConfig, DecisionEngine, DecisionKind, direct_only
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
-from .goal_check import APP_NAMES, field_assignments, normalize_app, receipt, task_steps
+from .goal_check import (APP_NAMES, field_assignments, has_independent_readback_evidence,
+                         normalize_app, receipt, task_steps)
 from .guardrails import PromptInjectionGuard
 from .preliminary import PreliminaryAction, PreliminaryKind, is_reversible_command
 from .instant import (InstantMatch, direct_request, match_instant_command, native_paragraph_command,
@@ -741,24 +742,29 @@ class BrainSession:
         if not receipt_count:
             self._plan_observation = _PlanObservation(task, plan, target)
             return
-        if prior is None or prior.task is not task:
+        if prior is None or prior.task is not task or receipt_count > len(task.steps):
+            return
+        # Duplicate notifications cannot preserve a binding after the verified
+        # prefix has changed or lost proof, even if the count is unchanged.
+        for index, (effect, row) in enumerate(zip(plan.results, task.verified_prefix)):
+            if (type(effect) is not Result or type(effect.receipt) is not int or effect.receipt != index + 1
+                    or row.get("action") != effect.action or task.steps[index].get("state") != "verified"
+                    or not has_independent_readback_evidence(row.get("evidence"), row.get("evidence_source"))):
+                return
+        if task.verified_prefix[-1].get("after") != self.active_app:
             return
         if prior.plan is plan and prior.observation == target and command is None:
             self._plan_observation = prior
             return
         result = plan.results[-1]
-        if (command is None or type(result) is not Result or not result.cmd_id
+        if (command is None or not result.cmd_id
                 or command != (result.cmd_id, result.action, target)
-                or type(result.plan_revision) is not int or type(result.receipt) is not int
+                or type(result.plan_revision) is not int
                 or type(result.node) is not int or type(plan.plan_revision) is not int
                 or result.plan_revision != prior.plan.plan_revision
                 or plan.steps is not prior.plan.steps or result.node not in prior.plan.ready
                 or len(prior.plan.results) + 1 != receipt_count
                 or any(old is not new for old, new in zip(prior.plan.results, plan.results))):
-            return
-        row = task.verified_prefix[-1]
-        if (row.get("after") != self.active_app or row.get("action") != result.action
-                or receipt_count > len(task.steps) or task.steps[receipt_count - 1]["state"] != "verified"):
             return
         expected = prior.plan.observe(result.node, task.verified_prefix,
                                       task.steps[receipt_count - 1]["request"], cmd_id=result.cmd_id)

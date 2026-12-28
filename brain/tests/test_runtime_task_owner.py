@@ -2,6 +2,7 @@
 import asyncio
 from dataclasses import replace
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 if __package__:
     from .test_edit_review import ReviewFixture
@@ -10,7 +11,9 @@ else:
     from test_edit_review import ReviewFixture
     from test_general_act import verified
 
+from canopy_brain.realtime.live_contract import LiveScope
 from canopy_brain.task_plan import TaskPlan
+from canopy_brain.task_references import TaskReferences
 from canopy_brain.protocol import make_owner_proof
 from canopy_brain.storage.journal import JournalStatus
 
@@ -58,6 +61,9 @@ class RuntimeOwnerTests(ReviewFixture):
         paused = (await self.read("task.paused")).data
         self.assertEqual(paused, dict(resume_id=token, uncertain=False))
         self.assertIsNone(self.session._plan_observation)
+        if probe:
+            self.session.observe_task_plan(task, observed, 1)
+            self.assertIsNone(self.session._plan_observation)
         self.assertIsNone(self.session.mail_selection)
         self.assertEqual(self.session.permits.consume(unused), (False, "permit_session_revoked"))
         self.post("action.result", cmd_id=action["cmd_id"], **verified("Foreground app verified"))
@@ -181,5 +187,73 @@ class RuntimeOwnerTests(ReviewFixture):
             self.assertIsNotNone(self.session._verified_command)
             self.session.observe_task_plan(task, observed, 2)
             self.assertIsNone(self.session._plan_observation)
+
+        await self.park(probe=probe)
+
+    async def test_duplicate_is_idempotent_but_equal_replacement_cannot_inherit(self):
+        def probe(task, observed):
+            self.session.observe_task_plan(task, observed, 1)
+            original = self.session._plan_observation
+            self.assertIsNotNone(original)
+            self.session.observe_task_plan(task, observed, 1)
+            self.assertIs(self.session._plan_observation, original)
+            self.assertIsNone(self.session._verified_command)
+            self.session.observe_task_plan(task, replace(observed), 1)
+            self.assertIsNone(self.session._plan_observation)
+            self.session.observe_task_plan(task, observed, 1)
+            self.assertIsNone(self.session._plan_observation)
+
+        await self.park(probe=probe)
+
+    async def test_replaced_plan_before_binding_rejects_late_result(self):
+        def probe(task, observed):
+            replacement = self.plan.revise('[[],[["app","Notes",[]],["text","Thursday",[1]]]]')
+            self.session.observe_task_plan(task, replacement, 1)
+            self.assertIsNone(self.session._plan_observation)
+            self.session.observe_task_plan(task, observed, 1)
+            self.assertIsNone(self.session._plan_observation)
+
+        await self.park(probe=probe)
+
+    async def test_duplicate_cannot_keep_binding_after_loss_of_receipt_proof(self):
+        def probe(task, observed):
+            self.session.observe_task_plan(task, observed, 1)
+            self.assertIsNotNone(self.session._plan_observation)
+            row = task.verified_prefix[-1]
+            task.verified_prefix[-1] = dict(row, evidence="")
+            try:
+                self.session.observe_task_plan(task, observed, 1)
+                self.assertIsNone(self.session._plan_observation)
+            finally:
+                task.verified_prefix[-1] = row
+
+        await self.park(probe=probe)
+
+    async def test_missing_prefix_cannot_be_rebuilt_from_plan_count(self):
+        def probe(task, observed):
+            row = task.verified_prefix.pop()
+            try:
+                self.session.observe_task_plan(task, observed, 1)
+                self.assertIsNone(self.session._plan_observation)
+            finally:
+                task.verified_prefix.append(row)
+            self.session.observe_task_plan(task, observed, 1)
+            self.assertIsNone(self.session._plan_observation)
+
+        await self.park(probe=probe)
+
+    async def test_verified_result_without_native_revalidation_refuses_handle(self):
+        def probe(task, observed):
+            self.session.observe_task_plan(task, observed, 1)
+            binding = self.session._plan_observation
+            self.assertIsNotNone(binding)
+            scope = LiveScope("com.apple.Notes", 42, task.task_id, self.session.scope_id, 1, "offline")
+            checks = []
+            refs = TaskReferences(scope, 1, current_plan=lambda _: binding.plan,
+                                  revalidate=lambda *args: checks.append(args))
+            cmd = binding.result.cmd_id
+            self.assertFalse(refs.remember(cmd, UUID(int=1), scope=scope, plan_revision=1))
+            self.assertEqual(len(checks), 1)
+            self.assertIsNone(refs.resolve(cmd, scope=scope, plan_revision=1))
 
         await self.park(probe=probe)
