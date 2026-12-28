@@ -2386,6 +2386,14 @@ public final class DesktopActionExecutor {
         let dispatched = await dispatch(action, sessionID: sessionID, mode: mode, repeated: repeated,
                                         askAboutTwin: askAboutTwin, authority: authority, requestedView: view, localRequest: localRequest)
         var result = authority.endCommand(dispatched)
+        // endCommand distinguishes pre-write failures from committed, uncertain input.
+        // WindowPlacement owns recording an inverse or popping a verified restoration.
+        let placement = action.kind == "move_window" || action.kind == "maximize"
+        let retainedPlacement = placement && (result.settledPartial ||
+            (result.verified && result.dispatchCertainty == .observedEffect))
+        if result.dispatchCertainty != .notSent && !retainedPlacement {
+            windowHistory.invalidate()
+        }
         result.approved = approvedActionID == action.id
         let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
         broker.returned(grant, result: result, verifiedAppTransition: action.kind == "open" &&
