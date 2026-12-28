@@ -351,6 +351,7 @@ def _retry_identity(session: BrainSession, editor: AXElement | None) -> tuple | 
             or not session.scope_id or not session.observed_window_id
             or session.scan_status != "complete" or session.transient_layer
             or not editor or not editor.focused or editor.secure or editor.ambiguous
+            or editor.value_preview not in (None, "")
             or not editor.enabled or editor.same_label or editor.role not in ("AXTextField", "AXTextArea")
             or sum(e.focused for e in session.elements.values()) != 1
             or sum(e.label == editor.label for e in session.elements.values()) != 1):
@@ -1699,8 +1700,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("stale", "Capture binding changed during planning")
                 if cmd is None:
                     return finish("blocked", "Empty plan")
-                if (sent and plan and any(plan.steps[n - 1].output == "text" for n in plan.sent)
-                        and cmd.kind not in (K.SAY, K.DONE, K.ANSWER)):
+                if (plan and cmd.kind in (K.TYPE, K.AX_SET)
+                        and any(row["action"] in ("type", "ax_set") for row in pending_proof)):
                     return finish("handoff", "Check whether the field changed before continuing.")
                 if resuming:
                     if cmd.kind.value == "mail" and cmd.args.get("operation") in ("prepare", "archive"):
@@ -2118,7 +2119,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         or (cmd.kind == K.AX_PRESS and bool(control) and control.label == "New Reminder")
                     )
                 )
-                before_edit = _retry_identity(session, edit_target) if general and text_step else None
+                before_edit = (_retry_identity(session, edit_target)
+                               if general and text_step and turn.plan and turn.node is not None else None)
                 result = await session.process_command(
                     cmd, provider_name=used, task=task, trace_context=active_turn_ctx,
                     live_turn=turn if turn.risk else None,
@@ -2220,11 +2222,13 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                 and before_edit == _retry_identity(session, session.elements.get(edit_target.ref))):
                             rejection = Rejection.capture(task.task_id, turn.plan, turn.node, cmd, result, projection)
                         if rejection is None:
-                            return finish("blocked", "Please confirm the exact field and replacement text.")
+                            return finish("blocked", "The edit was not sent. Check the intended field and "
+                                          "confirm the exact text before trying again.")
                         # A complete AX rescan identifies a candidate, but native field
                         # contents are withheld. Neither the old creation receipt nor
                         # an empty preview attests current blankness.
-                        return finish("blocked", "Please check that the original field is still blank before continuing.")
+                        return finish("blocked", "The edit was not sent. Check that the original document "
+                                      "and field are still open and blank before requesting another edit.")
                     evidence = "Stale control rejected before input. Re-evaluate the new controls."
                     if general:
                         evidence = "No input sent. " + str(result.get("reason") or "")

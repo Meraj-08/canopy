@@ -1,8 +1,13 @@
+"""Synthetic commands and command-tagged observations through General Act."""
 from dataclasses import replace
 import json
 from unittest.mock import patch
 
-from canopy_brain.task_replanning import Rejection
+from canopy_brain.capability_registry import CompositionContext, Fact
+from canopy_brain.commands import CommandKind as K, parse_command
+from canopy_brain.task_correction import Decision
+from canopy_brain.task_plan import Obstacle
+from canopy_brain.task_replanning import Rejection, replan
 
 if __package__:
     from .test_general_act import GeneralActFixture, button, refused, sent, verified
@@ -18,10 +23,10 @@ GOALS = (
 
 class AmberTests(GeneralActFixture):
     async def amber(self, goal, *, candidate="31 amber tiles", reject=True, first='type "23 amber tiles"',
-                    after=None, constraints=True, result=None):
+                    after=None, constraints=True, result=None, preview=None):
         self.s.scan_status = "complete"
         self.s.scope_id = "1" * 36
-        field = button(42, "Body", "AXTextArea", focused=True, value_preview="")
+        field = button(42, "Body", "AXTextArea", focused=True, value_preview=preview)
         window = ("com.apple.TextEdit", 51)
         bounds = [["quantity", "23"], ["destination", "Body"]] if constraints else []
         payload = json.dumps([bounds, [
@@ -60,6 +65,19 @@ class AmberTests(GeneralActFixture):
                     self.assertEqual(task["commands_verified"], 1)
                     self.assertEqual(task["status"], "blocked")
                     self.assertIsNone(self.s.pending_effect)
+                    self.assertEqual(len(self.prompts), 2)
+                    self.assertIn("edit was not sent", task["summary"])
+                    self.assertNotIn("amber", task["summary"])
+
+    async def test_preview_is_never_blankness_proof(self):
+        for preview in ("", "private existing text"):
+            with self.subTest(preview=preview):
+                self.setUp()
+                task = await self.amber(GOALS[0], preview=preview, candidate="23 amber tiles")
+                self.assertEqual(task["status"], "blocked")
+                self.assertEqual(len(self.prompts), 2)
+                self.assertEqual(len(self.permits), 2)
+                self.assertNotIn("private existing text", task["summary"])
 
     async def test_negation_condition_and_missing_constraints(self):
         for goal, negate, condition in zip(GOALS, ("do not ", "मत ", "mat "),
@@ -98,8 +116,8 @@ class AmberTests(GeneralActFixture):
             ["app", "TextEdit", []], ["document", "create a new blank document", [1]],
             ["text", "23 amber tiles", [2]],
         ]])
-        for before, after in ((42, 42), (43, 42)):
-            with self.subTest(before=before):
+        for before, after, preview in ((42, 42, None), (43, 42, None), (42, 42, "existing")):
+            with self.subTest(before=before, preview=preview):
                 self.setUp()
                 self.s.scan_status = "complete"
                 self.s.scope_id = "1" * 36
@@ -109,7 +127,7 @@ class AmberTests(GeneralActFixture):
                 capture = Rejection.capture
 
                 def record(*args):
-                    captured.append(capture(*args))
+                    captured.append((args[1], capture(*args)))
                     return captured[-1]
 
                 with patch.object(Rejection, "capture", side_effect=record):
@@ -119,18 +137,37 @@ class AmberTests(GeneralActFixture):
                          'node 3 :: type "23 amber tiles"', 'node 3 :: ax_set #42 "23 amber tiles"'],
                         [(verified("Foreground app verified"), [button(1)], app, 50),
                          (verified("AX verified a new focused blank unsaved TextEdit document"), [field], app, 51),
-                         (refused("Moved", retryable=True), [replace(field, ref=after)], app, 51)], goal)
+                         (refused("Moved", retryable=True), [replace(field, ref=after, value_preview=preview)], app, 51)], goal)
                 self.assertEqual(task["status"], "blocked", task)
                 self.assertEqual([c["kind"] for c in self.commands], ["open", "new_document", "ax_set"])
                 self.assertEqual(task["commands_verified"], 2)
                 self.assertEqual(self.prompts[-1]["task_plan"]["ready"], [3])
-                if before != after:
+                if before != after or preview:
                     self.assertFalse(captured)
                     continue
-                rejection, = captured
+                (plan, rejection), = captured
                 self.assertEqual(rejection.task_id, task["task_id"])
                 self.assertEqual(rejection.step.cmd_id, self.commands[-1]["cmd_id"])
                 self.assertEqual(rejection.step.depends_on, (self.commands[1]["cmd_id"],))
                 self.assertEqual(rejection.step.plan_revision, 1)
                 self.assertIsNone(rejection.step.receipt)
                 self.assertNotIn("amber", repr(rejection))
+
+                # The native observation does not expose blankness. Exercise
+                # both owner answers independently of the production caller.
+                rejected = replace(plan, obstacle=Obstacle.REJECTED)
+                for blank, value, decision in (
+                    (False, "23 amber tiles", Decision.CLARIFY),
+                    (True, "31 amber tiles", Decision.UNSUPPORTED),
+                    (True, "23 amber tiles", Decision.RECHECK),
+                ):
+                    advice = replan(
+                        task["task_id"], rejected, rejection, outstanding=(), receipt_count=2,
+                        context=CompositionContext(initial_app="TextEdit", initial_facts={Fact.WINDOW, Fact.FOCUSED}),
+                        available=frozenset({K.TYPE}), target=field, same_blank_field=blank,
+                        candidates=((parse_command(f'type "{value}"'),),),
+                    )
+                    self.assertEqual(advice.decision, decision)
+                    self.assertEqual(advice.route, (K.TYPE,) if decision == Decision.RECHECK else ())
+                    self.assertEqual(rejected.ready, (3,))
+                    self.assertEqual(len(self.permits), 3)
