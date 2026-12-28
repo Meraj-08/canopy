@@ -16,7 +16,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+import os
 import sqlite3
+import weakref
 from threading import RLock
 
 from .storage.journal import ActionJournal, JournalStatus
@@ -24,25 +26,63 @@ from .task_correction import Correction, Decision, Intent, reconcile
 from .task_plan import Node, Result, TaskPlan
 
 
-def _deletion_fence(db: sqlite3.Connection, *, install: bool = False) -> tuple[int, int]:
-    """One connection-local scalar, no action data or persistent schema changes.
+_TRIGGER = ("pause_count_delete AFTER DELETE ON main.action_journal "
+            "BEGIN SELECT pause_observe_delete(1); END")
 
-    The trigger also sees deletes by forget_hidden_receipt. Track TEMP schema
-    changes so losing and reinstalling the trigger cannot reset a live fence.
-    Call under the journal lock. Other connections are covered by data_version.
+
+def _install_monitor(journal: ActionJournal) -> None:
+    """Synthetic connections only. Keep the callback installed until close.
+
+    Never name the disposable table in trigger SQL. SQLite compiles that SQL
+    even for unrelated writes. A nested update participates in the deleting
+    transaction, including savepoint rollback. Failure retires the monitor.
     """
-    if install:
-        db.execute("CREATE TEMP TABLE IF NOT EXISTS pause_deletions AS SELECT 0 AS n")
-        db.execute("""
-            CREATE TEMP TRIGGER IF NOT EXISTS pause_count_delete
-            AFTER DELETE ON main.action_journal
-            BEGIN UPDATE pause_deletions SET n = n + 1; END
-        """)
-    version = db.execute("PRAGMA temp.schema_version").fetchone()[0]
-    (count,), = db.execute("SELECT n FROM temp.pause_deletions")
-    if type(count) is not int or count < 0:
-        raise ValueError("Invalid deletion counter")
-    return version, count
+    db = journal._conn
+    owner = weakref.ref(journal)
+    identity = os.urandom(16)
+
+    def observe(deleted):
+        nonlocal identity
+        if deleted and identity is not None:
+            try:
+                current = owner()
+                if current is None or current._conn.execute(
+                    "UPDATE temp.pause_deletions SET n = n + 1"
+                ).rowcount != 1:
+                    identity = None
+            except sqlite3.Error:
+                # A missing counter must never reject the underlying write.
+                identity = None
+        return identity
+
+    db.execute("CREATE TEMP TABLE IF NOT EXISTS pause_deletions AS SELECT 0 AS n")
+    db.create_function("pause_observe_delete", 1, observe)
+    db.execute("CREATE TEMP TRIGGER IF NOT EXISTS " + _TRIGGER)
+
+
+def _deletion_fence(journal: ActionJournal, *, install: bool = False) -> tuple[bytes, int]:
+    """Read under the journal lock. Other connections are covered by data_version."""
+    db = journal._conn
+    if install and db.in_transaction:
+        raise ValueError("Uncommitted journal baseline")
+    objects = set(db.execute("""
+        SELECT type, name FROM temp.sqlite_schema
+        WHERE name IN ('pause_count_delete', 'pause_deletions')
+    """))
+    if objects != {("trigger", "pause_count_delete"), ("table", "pause_deletions")}:
+        if not install:
+            raise ValueError("Missing deletion monitor")
+        _install_monitor(journal)
+    # A replacement trigger with the same name may no longer report deletes.
+    (definition,), = db.execute("""
+        SELECT sql FROM temp.sqlite_schema WHERE type='trigger' AND name='pause_count_delete'
+    """)
+    if definition != "CREATE TRIGGER " + _TRIGGER:
+        raise ValueError("Unexpected deletion trigger")
+    (identity, count), = db.execute("SELECT pause_observe_delete(0), n FROM temp.pause_deletions")
+    if type(identity) is not bytes or len(identity) != 16 or type(count) is not int or count < 0:
+        raise ValueError("Invalid deletion monitor")
+    return identity, count
 
 
 @dataclass
@@ -53,7 +93,7 @@ class _RunState:
     consumed: bool = False
     observed: set[str] = field(default_factory=set)
     incomplete: bool = False
-    deletion_fence: tuple[int, int] | None = None
+    deletion_fence: tuple[bytes, int] | None = None
     data_version: int = 0
 
 
@@ -80,7 +120,7 @@ class Run:
                 if initial:
                     db = self.journal._conn
                     self._state.data_version = db.execute("PRAGMA data_version").fetchone()[0]
-                    self._state.deletion_fence = _deletion_fence(db, install=True)
+                    self._state.deletion_fence = _deletion_fence(self.journal, install=True)
                 records = self.journal.unresolved()
         except (sqlite3.Error, OSError, ValueError, TypeError):
             with self._state.lock:
@@ -171,7 +211,7 @@ def _journal_gap(run: Run, rows: tuple[Receipt, ...]) -> Outcome | None:
                 return Outcome.UNKNOWN
             records = journal._records("1", ())
             state = run._state
-            fence = _deletion_fence(journal._conn)
+            fence = _deletion_fence(journal)
             version = journal._conn.execute("PRAGMA data_version").fetchone()[0]
             if version != state.data_version or journal.generation != run.generation:
                 return Outcome.UNKNOWN

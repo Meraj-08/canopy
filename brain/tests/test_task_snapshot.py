@@ -320,3 +320,43 @@ class SnapshotTests(unittest.TestCase):
             finally:
                 second.close()
                 first.close()
+
+    def test_run_inside_delete_transaction_cannot_establish_baseline(self):
+        key = self.write("before", Status.NOT_SENT, "mail")
+        db = self.db._conn
+        db.execute("BEGIN")
+        db.execute("DELETE FROM action_journal WHERE action_id=?", (key,))
+        run = replace(self.run)
+        self.assertTrue(db.in_transaction)
+        db.rollback()
+        self.assertTrue(self.db.release_checked(self.write("after", Status.UNCERTAIN, "mail")))
+        self.owner = PauseOwner(run)
+        self.assertEqual(self.decide(receipts=tuple(replace(r, run=run) for r in self.rows)), Outcome.UNKNOWN)
+
+    def test_lost_counter_never_breaks_journal_writes(self):
+        self.db._conn.execute("DROP TABLE temp.pause_deletions")
+        self.assertTrue(self.db.release_checked(self.write("released", Status.UNCERTAIN, "mail")))
+        self.assertTrue(self.db.reconcile(self.write("settled", Status.UNCERTAIN, "mail"), Status.NOT_SENT))
+        hidden = self.write("hidden", Status.UNCERTAIN, "mail")
+        self.db.clear_history()
+        self.assertTrue(self.db.reconcile(hidden, Status.VERIFIED))
+        self.assertEqual(self.db.unresolved_count(), 0)
+        self.assertEqual(self.decide(), Outcome.UNKNOWN)
+
+    def test_monitor_replacement_does_not_restore_prior_baseline(self):
+        db = self.db._conn
+        db.execute("DROP TRIGGER temp.pause_count_delete")
+        db.execute("DROP TABLE temp.pause_deletions")
+        self.assertTrue(self.db.release_checked(self.write("late", Status.UNCERTAIN, "mail")))
+        fresh = replace(self.run)
+        self.assertEqual(self.decide(), Outcome.UNKNOWN)
+        self.owner = PauseOwner(fresh)
+        self.assertEqual(self.decide(receipts=tuple(replace(r, run=fresh) for r in self.rows)), Outcome.RECHECK)
+
+    def test_same_name_trigger_without_observation_cannot_clear_fence(self):
+        db = self.db._conn
+        db.execute("DROP TRIGGER temp.pause_count_delete")
+        db.execute("CREATE TEMP TRIGGER pause_count_delete AFTER DELETE ON main.action_journal "
+                   "BEGIN SELECT 1; END")
+        self.assertTrue(self.db.release_checked(self.write("late", Status.UNCERTAIN, "mail")))
+        self.assertEqual(self.decide(), Outcome.UNKNOWN)
