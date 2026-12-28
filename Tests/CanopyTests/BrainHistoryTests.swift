@@ -51,7 +51,7 @@ extension BrainHistoryTests {
         let wire = #"{"type":"history.check","session":"s","data":{"kind":"canvas","app":"com.example.Draw","token":"\#(id)"}}"#
         #expect(HistoryCheck(wire: wire, session: "other") == nil)
         #expect(HistoryCheck(wire: wire.replacingOccurrences(of: "history.check", with: "assistant.text"), session: "s") == nil)
-        guard case .check(let token, let message) = HistoryCheck(wire: wire, session: "s") else {
+        guard case .check(let token, let message, _) = HistoryCheck(wire: wire, session: "s") else {
             Issue.record("Missing check")
             return
         }

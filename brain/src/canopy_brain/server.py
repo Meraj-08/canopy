@@ -180,6 +180,7 @@ class HistoryOffer:
     kind: str
     app: str
     token: str = field(default_factory=lambda: str(uuid.uuid4()))
+    expires_at: float = field(default_factory=lambda: time.monotonic() + 120)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2716,6 +2717,8 @@ class CanopyBrainServer:
                     session.history_offer = HistoryOffer(session.journal, effect.journal_id, effect.kind.value, effect.app)
                 if offer := session.history_offer:
                     notice = dict(token=offer.token, kind=offer.kind, app=offer.app)
+                    if session.stopped and effect and effect.journal_id == offer.action_id:
+                        notice["cmd_id"] = effect.command_id
                     await websocket.send(Envelope("history.check", notice, session=sid).to_json())
             await websocket.send(Envelope(kind, data, session=sid).to_json())
 
@@ -3751,6 +3754,7 @@ class CanopyBrainServer:
                     offer = session.history_offer
                     released = False
                     if (session.history_controls and env.session == session.session_id and offer
+                            and (not session.stopped or time.monotonic() < offer.expires_at)
                             and env.data == {"token": offer.token} and (not worker or worker.done())
                             and not any(s.pending_effect and s.pending_effect.journal_id == offer.action_id
                                         and s.desktop and s.desktop.pending for s in self.sessions.values())):
@@ -3763,7 +3767,13 @@ class CanopyBrainServer:
                             # Retire the entire turn, including queued speech and
                             # resume grants. Only a new request can act again.
                             await shutdown("history.checked")
-                    await emit("history.result", {"released": released})
+                    result = {"released": released}
+                    if session.stopped and offer:
+                        result["token"] = offer.token
+                    await emit("history.result", result)
+                    continue
+                if session.stopped and session.history_controls:
+                    await emit("error", {"code": "inactive", "message": "Session stopped"})
                     continue
                 if session.scoped_background:
                     if (env.type not in BACKGROUND_MESSAGES or (env.type == "input.text.append" and (
