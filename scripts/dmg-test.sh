@@ -550,6 +550,38 @@ detail = msg.split("): ", 1)[1]
 assert len(detail) == 300, (len(detail), detail)
 ' "$VERIFY_UTF8_JSON"
 
+# 20b. Malformed raw bytes inside the retained diagnostic prefix decode with U+FFFD replacement before truncation under LC_ALL=C.
+cat > "$TMP_ROOT/verify-malformed-hdiutil" <<'STUB'
+#!/bin/bash
+if [[ "$1" == verify ]]; then
+    /usr/bin/python3 -c '
+import sys
+# Place malformed bytes before the 297-char cutoff plus a trailing multi-byte char crossing it.
+payload = (b"hdiutil: verify failed - bad\xff\xfe " + b"x" * 265 + "é".encode("utf-8") + b"overflow\n")
+sys.stderr.buffer.write(payload)
+'
+    exit 1
+fi
+exec /usr/bin/hdiutil "$@"
+STUB
+chmod +x "$TMP_ROOT/verify-malformed-hdiutil"
+VERIFY_MALFORMED_JSON="$(env LC_ALL=C CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" CANOPY_DMG_HDIUTIL="$TMP_ROOT/verify-malformed-hdiutil" \
+    CANOPY_DMG_HDIUTIL_RETRY_SLEEP=0 STUB_SIGN_CLASS=developer-id STUB_NOTARY_PASS=1 \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_REL" --mode release --json || true)"
+assert_ok "LC_ALL=C malformed bytes in retained diagnostic decode with replacement and survive JSON truncation" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "fail", d
+by_id = {c["id"]: c for c in d["checks"]}
+msg = by_id["dmg_hdiutil_verify"]["message"]
+assert by_id["dmg_hdiutil_verify"]["status"] == "fail", by_id
+assert "exit=1" in msg and "attempts=1" in msg, msg
+assert "\ufffd\ufffd" in msg and "é..." in msg, msg
+detail = msg.split("): ", 1)[1]
+assert len(detail) == 300, (len(detail), detail)
+' "$VERIFY_MALFORMED_JSON"
+
 # 21. Incidental diskimagesiod mention in warnings/logs before deterministic checksum failure does not trigger retries.
 VERIFY_WARN_LOG="$TMP_ROOT/verify-warn.log"
 cat > "$TMP_ROOT/verify-warn-hdiutil" <<'STUB'
@@ -608,6 +640,60 @@ assert by_id["dmg_hdiutil_verify"]["status"] == "pass", by_id
 assert "attempt 2" in by_id["dmg_hdiutil_verify"]["message"], by_id
 ' "$VERIFY_XPC_JSON"
 assert_ok "transient diskimagesiod XPC failure ran exactly 2 attempts" test "$(wc -l < "$VERIFY_XPC_LOG")" -eq 2
+
+# 23. Empty diagnostic and warning-only output fail closed on attempt 1 without retrying.
+VERIFY_EMPTY_LOG="$TMP_ROOT/verify-empty.log"
+cat > "$TMP_ROOT/verify-empty-hdiutil" <<'STUB'
+#!/bin/bash
+if [[ "$1" == verify ]]; then
+    echo attempt >> "$VERIFY_EMPTY_LOG"
+    exit 1
+fi
+exec /usr/bin/hdiutil "$@"
+STUB
+chmod +x "$TMP_ROOT/verify-empty-hdiutil"
+VERIFY_EMPTY_JSON="$(env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" CANOPY_DMG_HDIUTIL="$TMP_ROOT/verify-empty-hdiutil" \
+    CANOPY_DMG_HDIUTIL_RETRY_SLEEP=0 VERIFY_EMPTY_LOG="$VERIFY_EMPTY_LOG" \
+    STUB_SIGN_CLASS=developer-id STUB_NOTARY_PASS=1 \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_REL" --mode release --json || true)"
+assert_ok "empty hdiutil verify failure fails closed on attempt 1 with no-output diagnostic" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "fail", d
+by_id = {c["id"]: c for c in d["checks"]}
+msg = by_id["dmg_hdiutil_verify"]["message"]
+assert by_id["dmg_hdiutil_verify"]["status"] == "fail", by_id
+assert "exit=1" in msg and "attempts=1" in msg and "no output" in msg, msg
+' "$VERIFY_EMPTY_JSON"
+assert_ok "empty hdiutil verify failure ran exactly 1 attempt" test "$(wc -l < "$VERIFY_EMPTY_LOG")" -eq 1
+
+VERIFY_WARNONLY_LOG="$TMP_ROOT/verify-warnonly.log"
+cat > "$TMP_ROOT/verify-warnonly-hdiutil" <<'STUB'
+#!/bin/bash
+if [[ "$1" == verify ]]; then
+    echo attempt >> "$VERIFY_WARNONLY_LOG"
+    echo "hdiutil: WARNING: diskimagesiod Resource busy" >&2
+    exit 1
+fi
+exec /usr/bin/hdiutil "$@"
+STUB
+chmod +x "$TMP_ROOT/verify-warnonly-hdiutil"
+VERIFY_WARNONLY_JSON="$(env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" CANOPY_DMG_HDIUTIL="$TMP_ROOT/verify-warnonly-hdiutil" \
+    CANOPY_DMG_HDIUTIL_RETRY_SLEEP=0 VERIFY_WARNONLY_LOG="$VERIFY_WARNONLY_LOG" \
+    STUB_SIGN_CLASS=developer-id STUB_NOTARY_PASS=1 \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_REL" --mode release --json || true)"
+assert_ok "warning-only output mentioning diskimagesiod fails closed on attempt 1 while preserving warning text" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "fail", d
+by_id = {c["id"]: c for c in d["checks"]}
+msg = by_id["dmg_hdiutil_verify"]["message"]
+assert by_id["dmg_hdiutil_verify"]["status"] == "fail", by_id
+assert "exit=1" in msg and "attempts=1" in msg and "diskimagesiod" in msg, msg
+' "$VERIFY_WARNONLY_JSON"
+assert_ok "warning-only hdiutil verify failure ran exactly 1 attempt" test "$(wc -l < "$VERIFY_WARNONLY_LOG")" -eq 1
 
 echo "Offline DMG tests: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]
