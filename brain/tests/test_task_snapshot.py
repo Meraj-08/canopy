@@ -230,6 +230,7 @@ class SnapshotTests(unittest.TestCase):
 
     def test_contradictory_journal_time_cannot_support_receipt_order(self):
         self.db._conn.execute("UPDATE action_journal SET created_at=CASE rowid WHEN 1 THEN 200 ELSE 100 END")
+        self.db._conn.commit()
         self.assertEqual(self.decide(), Outcome.GAP)
 
     def test_pre_wait_release_among_settled_zero_dispatch_rows(self):
@@ -401,3 +402,19 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(self.decide(receipts=rows), expected)
         self.assertTrue(self.db.release_checked(self.write("later", Status.UNCERTAIN, "mail")))
         self.assertEqual(self.decide(receipts=rows), Outcome.GAP)
+
+    def test_continue_rejects_uncommitted_mail_settlement(self):
+        key = self.write("late", Status.UNCERTAIN, "mail")
+        shot = self.capture()
+        db = self.db._conn
+        db.execute("BEGIN")
+        try:
+            db.execute("UPDATE action_journal SET status='not_sent' WHERE action_id=?", (key,))
+            self.assertEqual(self.owner.continue_once(shot.pause, shot), Outcome.UNKNOWN)
+            self.assertTrue(db.in_transaction)
+        finally:
+            db.rollback()
+        self.assertEqual(self.owner.continue_once(shot.pause, shot), Outcome.STALE)
+        self.assertEqual(self.decide(), Outcome.UNSETTLED)
+        self.assertTrue(self.db.reconcile(key, Status.NOT_SENT))
+        self.assertEqual(self.decide(), Outcome.RECHECK)

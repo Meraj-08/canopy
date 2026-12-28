@@ -209,6 +209,8 @@ def _journal_gap(run: Run, rows: tuple[Receipt, ...]) -> Outcome | None:
     journal = run.journal
     try:
         with journal._lock:
+            if journal._conn.in_transaction:
+                return Outcome.UNKNOWN
             if type(run.generation) is not int or journal.generation != run.generation:
                 return Outcome.UNKNOWN
             records = journal._records("1", ())
