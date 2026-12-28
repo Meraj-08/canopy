@@ -1829,7 +1829,9 @@ public struct LocalObservationTracker: Sendable {
             }
         }
 
-        // Like WindowFrameStream samples, event stamps share the host time domain.
+        // WindowFrameStream stamps frames as Date wall time minus the host-clock
+        // sample age. The caller must supply frame, AX, event and delivery times
+        // in a single clock domain for these comparisons to be meaningful.
         // Delayed events are valid, but delivery cannot precede the event or a
         // previously accepted read. Never persist an untrusted event time as a cutoff.
         let lastRead = max(latestEvidenceReceivedAt ?? -.infinity, minimumEvidenceTimestamp ?? -.infinity)
