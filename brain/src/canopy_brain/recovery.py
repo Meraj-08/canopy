@@ -8,7 +8,7 @@ import shlex
 import sqlite3
 from contextlib import AsyncExitStack, aclosing
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from . import mail_workflow as mail
 from .commands import (Command, CommandKind as K, CommandParseError, GENERAL_STEPS, MANIPULATION_STEPS,
@@ -19,6 +19,7 @@ from .redirect import ArchiveRevision
 from .instant import DirectRequest
 from .instant_shortcuts import browser_request
 from .dispatch import DispatchCertainty
+from .egress.policy import EgressViolation
 from .goal_check import (_FIXED_EVIDENCE, _QUOTED, _clauses, _masked_goal, CheckNeedsText, ReviewGap, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, explicit_presses, field_assignments, goal_activation_requirement, label_literal_ids,
                          normalize_app, NOTE_CREATION, receipt, requested_app, requested_input, requests_document, verify_goal,
@@ -837,6 +838,10 @@ def prompt_chars(router, prompt: str) -> int:
     return (getattr(router, "last_timing", None) or {}).get("prompt_chars", len(prompt))
 
 
+class _StalePlannerPicture(EgressViolation):
+    """Stop the router before an obsolete picture can be sent."""
+
+
 class _LiveTurn:
     """Own the provider and checks for exactly one observation and one possible action."""
 
@@ -845,6 +850,7 @@ class _LiveTurn:
         self.goal = goal
         self.snapshot_ready_ns = snapshot_ready_ns
         self.scoped: PlanningTurn | None = None
+        self.picture_scope_current: Callable[[], bool] | None = None
         self.risk: StreamingRiskPipeline | None = None
         self.producer: asyncio.Task | None = None
         self.ready = asyncio.Event()
@@ -928,6 +934,33 @@ class _LiveTurn:
         audited = getattr(stream, "__func__", None) is ModelRouter.stream_plan_lines
         if audited:
             self.scoped = self.session.planning_turn(task)
+            session = self.session
+            scoped = self.scoped
+            if frame and (scoped is None or scoped.planner is session.live_bridge):
+                # Later pictures can replace the current image without an AX update.
+                # The lazy live fallback must retain its scope after self.scoped clears.
+                snapshot = session._subscription_snapshot()
+                binding = session.current_capture_binding()
+                target = session.target_app
+                sharing = session.sharing, session.screen_authorized, session.window_shared
+                picture = session.latest_frame_seq, session.vision.revision
+
+                def scope_current() -> bool:
+                    return (session.router is router and not session.stopped and task.status == "running"
+                            and session._subscription_snapshot() == snapshot
+                            and session.current_capture_binding() == binding and session.target_app == target
+                            and (session.sharing, session.screen_authorized, session.window_shared) == sharing
+                            and not session.is_visual_turn_blocked() and not session.has_secure_control()
+                            and session.frame_observation == session.observation_id
+                            and (scoped is None or scoped.can_refresh()))
+
+                def check_picture() -> None:
+                    if (not scope_current() or picture != (session.latest_frame_seq, session.vision.revision)
+                            or session.latest_frame_jpeg != frame or (scoped and not scoped.still_current())):
+                        raise _StalePlannerPicture("Planner picture changed before submission")
+
+                self.picture_scope_current = scope_current
+                params["check_current"] = check_picture
             if self.scoped is None:
                 source = await router.prepare_plan_lines(**params, on_submit=audit)
             else:
@@ -1613,6 +1646,15 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         with previewing(session.reply_stream):
                             used, cmd, latency = await turn.propose(cleanup, task, prompt, session.vision.sequence(frame),
                                                                    redactions)
+                except _StalePlannerPicture:
+                    if session.stopped or task.status == "stopped":
+                        return finish("stopped", "Stopped")
+                    if (turn.picture_scope_current and turn.picture_scope_current()
+                            and session.vision.revision != picture and replans < MAX_REPLANS):
+                        replans += 1
+                        record_plan_attempt("stale")
+                        continue
+                    return finish("stale", "Planner picture or scope changed")
                 except StaleProposal:
                     if session.stopped or task.status == "stopped":
                         return finish("stopped", "Stopped")
