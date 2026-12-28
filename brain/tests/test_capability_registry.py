@@ -4,6 +4,7 @@ Run with --catalog to emit the deterministic JSON descriptor array for Swift par
 """
 import json
 from pathlib import Path
+import subprocess
 import sys
 import unittest
 
@@ -28,6 +29,14 @@ SCROLL = step("s", "scroll", "b", x=10, y=50, dx=0, dy=-4000)
 
 
 class CapabilityTests(unittest.TestCase):
+    def test_server_imports_in_fresh_interpreter(self):
+        subprocess.run(
+            [sys.executable, "-c", "import canopy_brain.server"],
+            cwd=Path(__file__).resolve().parents[1] / "src",
+            check=True,
+            timeout=30,
+        )
+
     def test_catalog_covers_existing_command_shapes(self):
         examples = [
             "open TextEdit", "inspect TextEdit", "focus #1", 'type "Sample"',
@@ -194,7 +203,8 @@ class CapabilityTests(unittest.TestCase):
                     validate_parameters("ax_set", {"element_ref": 1, "value": text})
 
     def test_unpaired_surrogates_raise_invalid_plan(self):
-        for text in ("a\ud800b", "a\udfffb"):
+        for payload in (r'"a\ud800b"', r'"a\udfffb"'):
+            text = json.loads(payload)
             with self.subTest(text=text), self.assertRaises(InvalidPlan):
                 validate_parameters("type", {"text": text})
 
