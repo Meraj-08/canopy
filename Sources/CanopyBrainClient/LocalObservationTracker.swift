@@ -1051,7 +1051,12 @@ public struct LocalObservationTracker: Sendable {
     private var ownActionStartedAt: Double?
     private var deferredOwnActionNotice: Bool = false
     private var requiresRereadAfterMissedEvents: Bool = false
-    private var requiresReplacementFrame = false
+    // Recovery belongs to the affected binding, even across A → B → A.
+    private var pendingWindowPairs: Set<ScopeWindowKey> = []
+    private var currentWindowKey: ScopeWindowKey? {
+        guard let boundScopeID, let boundScope else { return nil }
+        return ScopeWindowKey(scopeID: boundScopeID, windowID: boundScope.windowID)
+    }
     private var gridResetAXCutoff: Double?
     private var minimumEvidenceTimestamp: Double?
     private var boundAt: Double?
@@ -1273,7 +1278,7 @@ public struct LocalObservationTracker: Sendable {
         if isHeld {
             return makeState(.invalidated, pairingOverride: .unknown, reason: .captureHeld)
         }
-        if requiresRereadAfterMissedEvents || requiresReplacementFrame {
+        if requiresRereadAfterMissedEvents || currentWindowKey.map(pendingWindowPairs.contains) == true {
             return makeState(.invalidated, pairingOverride: .unknown, reason: .staleGeneration)
         }
         if let startedAt = ownActionStartedAt {
@@ -1430,7 +1435,7 @@ public struct LocalObservationTracker: Sendable {
         }
 
         lastFrameIdentity = sample.identity
-        requiresReplacementFrame = false
+        if lastAXIdentity != nil, let key = currentWindowKey { pendingWindowPairs.remove(key) }
         latestEvidenceReceivedAt = max(latestEvidenceReceivedAt ?? now, now)
 
         if baselineLuma.isEmpty || gridWidth != sample.gridWidth || gridHeight != sample.gridHeight {
@@ -1737,6 +1742,7 @@ public struct LocalObservationTracker: Sendable {
         }
 
         lastAXIdentity = snapshot.identity
+        if lastFrameIdentity != nil, let key = currentWindowKey { pendingWindowPairs.remove(key) }
         gridResetAXCutoff = nil
         latestEvidenceReceivedAt = max(latestEvidenceReceivedAt ?? now, now)
         requiresRereadAfterMissedEvents = false
@@ -2153,7 +2159,7 @@ public struct LocalObservationTracker: Sendable {
 
     private mutating func requireFreshWindowEvidence(now: Double) {
         // An AX-only notice must not release the outstanding frame requirement.
-        requiresReplacementFrame = true
+        if let key = currentWindowKey { pendingWindowPairs.insert(key) }
         // A malformed or regressing delivery clock cannot erase the bind or the
         // latest accepted read.
         if let receivedAt = latestEvidenceReceivedAt {

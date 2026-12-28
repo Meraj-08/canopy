@@ -796,6 +796,41 @@ struct LocalObservationTrackerTests {
         #expect(tracker.trackedTarget?.currentFrame.minX == 340)
     }
 
+    @Test func replacementPairStaysWithAffectedWindowAndScope() {
+        let other = WindowCaptureScope(pid: editorScope.pid, bundle: editorScope.bundle, windowID: 8802,
+                                       bounds: editorScope.bounds, display: editorScope.display)
+        let move = ObservationWindowEvent.Kind.windowMoved(bounds: editorScope.bounds.offsetBy(dx: 40, dy: 0), display: nil)
+        for (kind, stamp) in [(move, 9.95), (.eventsCoalescedOrMissed, 10.05)] {
+            for (id, scope) in [(scopeID, other), (UUID(), editorScope), (UUID(), other)] {
+                var tracker = LocalObservationTracker()
+                tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10)
+                tracker.ingestWindowEvent(.init(kind: kind, timestamp: stamp, sourcePID: 501,
+                                                sourceWindowID: 7701), now: 10.05)
+                tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 4, layoutRevision: 2, now: 10.06)
+                tracker.ingestAXSnapshot(.init(scopeID: scopeID, captureGeneration: 5, layoutRevision: 2,
+                                               timestamp: 10.07, scope: editorScope, elements: []), now: 10.07)
+                #expect(!tracker.freshness(now: 10.08).freshForRereadOnly)
+                tracker.bind(scopeID: id, scope: scope, captureGeneration: 1, layoutRevision: 2, now: 10.1)
+                tracker.ingestAXSnapshot(.init(scopeID: id, captureGeneration: 1, layoutRevision: 2,
+                                               timestamp: 10.11, scope: scope, elements: []), now: 10.11)
+                #expect(tracker.freshness(now: 10.12).freshForRereadOnly)
+                for axFirst in [true, false] {
+                    var back = tracker
+                    back.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 6, layoutRevision: 2, now: 10.2)
+                    let ax = LocalAXObservationSnapshot(scopeID: scopeID, captureGeneration: 6, layoutRevision: 2,
+                                                        timestamp: 10.21, scope: editorScope, elements: [])
+                    let frame = makeFrame(seq: 1, generation: 6, layoutRevision: 2, timestamp: 10.21, luma: flatGrid(30))
+                    if axFirst { back.ingestAXSnapshot(ax, now: 10.21) }
+                    else { back.ingestFrame(frame, now: 10.21) }
+                    #expect(!back.freshness(now: 10.22).freshForRereadOnly)
+                    if axFirst { back.ingestFrame(frame, now: 10.23) }
+                    else { back.ingestAXSnapshot(ax, now: 10.23) }
+                    #expect(back.freshness(now: 10.24).freshForRereadOnly)
+                }
+            }
+        }
+    }
+
     @Test func item14LateIntermediateMovePredatingBindWithoutWeakeningSafety() {
         func ax(_ gen: UInt64, _ ts: Double, layout: UInt64 = 2) -> LocalAXObservationSnapshot {
             LocalAXObservationSnapshot(
