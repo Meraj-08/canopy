@@ -273,6 +273,36 @@ class LocalPlanning(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"Use short labels", first.content)
         self.assertNotIn(b"Use short labels", second.content)
 
+    async def test_picture_retry_rechecks_frame_even_with_unchanged_ax_snapshot(self):
+        session = BrainSession(target_app=SCOPE.app_id)
+        session.latest_frame_seq = 1
+        snapshot = session._subscription_snapshot()
+
+        async def handle(request):
+            if len(self.requests) == 1:
+                session.latest_frame_seq = 2
+                raise httpx.ConnectError("connection failed", request=request)
+            return reply()
+
+        self.install(PRIMARY, BACKUP, handle=handle, subscription_snapshot=session._subscription_snapshot)
+        with self.assertRaisesRegex(EgressViolation, "Local planning scope changed"):
+            await self.plan(frame_jpeg=b"synthetic", still_current=lambda: session.latest_frame_seq == 1)
+        self.assertEqual(session._subscription_snapshot(), snapshot)
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.audit, [PRIMARY])
+        self.assertEqual(self.router.budget.reservations[-1].status, "released")
+
+    async def test_current_picture_retry_keeps_one_audit(self):
+        async def handle(request):
+            if len(self.requests) == 1:
+                raise httpx.ConnectError("connection failed", request=request)
+            return reply()
+
+        self.install(PRIMARY, BACKUP, handle=handle)
+        self.assertEqual(await self.plan(frame_jpeg=b"synthetic"), (PRIMARY, ["focus #1"]))
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(self.audit, [PRIMARY])
+
     async def test_picture_never_follows_text_backup(self):
         async def handle(_):
             return httpx.Response(503)
