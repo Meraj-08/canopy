@@ -188,6 +188,56 @@ class LifecycleTests(unittest.TestCase):
         self.assertIsNone(self.life.interrupt(CONTINUE)[1])
         self.frozen()
 
+    def test_interrupted_registration_preserves_only_valid_prior_bindings(self):
+        second = UUID(int=2)
+        rows = [dict(action="inspect", evidence="observed", evidence_source="ax_readback")] * 2
+        plan = TaskPlan.parse("chart", json.dumps([[], [
+            ["observation", "chart", []], ["observation", "chart", []], ["observation", "chart", []],
+        ]]))
+        plan = plan.observe(1, rows[:1], "chart", cmd_id="chart").observe(2, rows, "chart", cmd_id="copy")
+        state = OwnerSnapshot(plan, SCOPE, 1, (), 2)
+        for blocked, outcome in (("copy", "valid"), ("chart", "valid"), ("copy", "mismatch"), ("copy", "stop")):
+            with self.subTest(blocked=blocked, outcome=outcome):
+                started, release = Event(), Event()
+                calls = []
+
+                def check(cmd, handle, *_):
+                    calls.append(cmd)
+                    if len(calls) > 1 and cmd == blocked and not started.is_set():
+                        started.set()
+                        self.assertTrue(release.wait(5))
+                        if outcome == "mismatch":
+                            return ReferenceEvidence((HANDLE,), True, True)
+                    return ReferenceEvidence((handle,), True, True)
+
+                life = TaskLifecycle(SCOPE, plan, snapshot=lambda: state, retire_approvals=lambda: None,
+                                     revalidate=check, clock=lambda: self.now)
+                self.assertTrue(life.remember("chart", HANDLE))
+                with ThreadPoolExecutor(1) as pool:
+                    pending = pool.submit(life.remember, "copy", second, parent="chart")
+                    try:
+                        self.assertTrue(started.wait(5))
+                        life.interrupt(WAIT)
+                        self.assertIsNone(life.resolve("chart"))
+                        _, inspection = life.interrupt(CONTINUE)
+                        self.assertTrue(life.checked(Evidence(inspection, True, True, True)))
+                        if outcome == "stop":
+                            life.interrupt(STOP)
+                    finally:
+                        release.set()
+                    self.assertFalse(pending.result())
+                self.assertEqual(calls, ["chart", "chart"] + (["copy"] if blocked == "copy" else []))
+                before = len(calls)
+                self.assertIsNone(life.resolve("copy"))
+                self.assertEqual(len(calls), before)
+                if outcome == "valid":
+                    self.assertEqual(life.resolve("chart"), HANDLE)
+                    self.assertEqual(calls[before:], ["chart"])
+                    self.assertTrue(life.remember("copy", second, parent="chart"))
+                else:
+                    self.assertIsNone(life.resolve("chart"))
+                    self.assertEqual(len(calls), before)
+
     def test_stop_or_wait_during_reference_lookup(self):
         for request, mismatch in ((STOP, False), (EDIT, False), (WAIT, False), (WAIT, True)):
             self.now = 0

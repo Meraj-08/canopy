@@ -24,7 +24,7 @@ from .realtime.live_contract import LiveScope
 from .task_correction import Advice, Correction, Decision, Intent, Outstanding, reconcile
 from .task_plan import TaskPlan
 from .task_preparation import Change, Hint, Preparation, Ticket
-from .task_references import ReferenceEvidence, TaskReferences
+from .task_references import ReferenceEvidence, TaskReferences, _Reference
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -58,6 +58,21 @@ class Evidence:
     provider_consent: bool
 
 
+class _LifecycleReferences(TaskReferences):
+    """Cancel superseded checks before remember can advance or insert."""
+
+    def __init__(self, owner: TaskLifecycle, revision: int):
+        self._owner = owner
+        super().__init__(owner._scope, revision, current_plan=lambda _: owner._plan,
+                         revalidate=owner._check_reference, clock=owner._clock)
+
+    def _checked(self, cmd_id: str, ref: _Reference, scope: LiveScope) -> bool:
+        generation = self._owner._generation
+        # Let the graph purge on failed proof or expiry even for a late
+        # callback. A valid but superseded check merely ends this operation.
+        return super()._checked(cmd_id, ref, scope) and generation == self._owner._generation
+
+
 class TaskLifecycle:
     def __init__(self, scope: LiveScope, plan: TaskPlan, *,
                  snapshot: Callable[[], OwnerSnapshot | None],
@@ -78,9 +93,7 @@ class TaskLifecycle:
         self._revalidate = revalidate
         self._clock = clock
         self._started = clock()
-        self._refs = TaskReferences(scope, plan.plan_revision,
-                                    current_plan=lambda _: self._plan,
-                                    revalidate=self._check_reference, clock=clock)
+        self._refs = _LifecycleReferences(self, plan.plan_revision)
         initial = self._read()
         if initial is None:
             raise ValueError("Inactive task")
@@ -244,11 +257,8 @@ class TaskLifecycle:
             self._lock.acquire()
         if type(proof) is ReferenceEvidence and proof.provider_consent is not True:
             self.close()
-        if generation != self._generation or self._active() is None:
-            # A read cannot install a binding. Let the graph check the real
-            # proof (purging on failure), then discard the superseded result
-            # in resolve. A stale remember must still fail before insertion.
-            return None if self._remembering else proof
+        if generation == self._generation:
+            self._active()  # Re-read owner fences before the graph checks generation.
         return proof
 
     def remember(self, cmd_id: str, handle: UUID, *, parent: str | None = None) -> bool:
