@@ -189,24 +189,29 @@ class LifecycleTests(unittest.TestCase):
         self.frozen()
 
     def test_stop_or_wait_during_reference_lookup(self):
-        for request in (STOP, WAIT, EDIT):
+        for request, mismatch in ((STOP, False), (EDIT, False), (WAIT, False), (WAIT, True)):
+            self.now = 0
             started, release = Event(), Event()
 
             def check(*args):
                 if self.calls:
                     started.set()
                     self.assertTrue(release.wait(5))
+                    if mismatch and len(self.calls) == 1:
+                        self.calls.append(args)
+                        return replace(self.proof, matches=(UUID(int=2),))
                 return self.check(*args)
 
             self.calls.clear()
             life = TaskLifecycle(SCOPE, self.plan, snapshot=lambda: self.state,
-                                 retire_approvals=lambda: None, revalidate=check)
+                                 retire_approvals=lambda: None, revalidate=check, clock=lambda: self.now)
             self.assertTrue(life.remember("chart", HANDLE))
             with ThreadPoolExecutor(1) as pool:
                 lookup = pool.submit(life.resolve, "chart")
                 try:
                     self.assertTrue(started.wait(5))
                     self.assertIsNone(life.resolve("chart"))
+                    self.now = 60
                     life.interrupt(request)
                     if request == WAIT:
                         _, pending = life.interrupt(CONTINUE)
@@ -214,6 +219,15 @@ class LifecycleTests(unittest.TestCase):
                 finally:
                     release.set()
                 self.assertIsNone(lookup.result())
+            self.now = 119
+            if request == WAIT and not mismatch:
+                self.assertEqual(life.resolve("chart"), HANDLE)
+                self.assertEqual(len(self.calls), 3)
+                self.now = 120
+                self.assertIsNone(life.resolve("chart"))
+            else:
+                self.assertIsNone(life.resolve("chart"))
+                self.assertEqual(len(self.calls), 2)
 
     def test_late_registry_discovery_cannot_replace_successor(self):
         started, release = Event(), Event()

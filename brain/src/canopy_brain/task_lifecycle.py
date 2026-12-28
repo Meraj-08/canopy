@@ -73,7 +73,7 @@ class TaskLifecycle:
         self._pending: Inspection | None = None
         self._paused = False
         self._generation = 0
-        self._checking = False
+        self._reference_operation: str | None = None
         self._revalidate = revalidate
         self._clock = clock
         self._started = clock()
@@ -234,36 +234,47 @@ class TaskLifecycle:
                          target: LiveScope) -> ReferenceEvidence | None:
         # TaskReferences calls synchronously under remember/resolve. Allow
         # interruptions to purge or pause during the external check, but
-        # exclude a second graph operation. A stale check fails closed
-        # (TaskReferences discards lineage on uncertain identity).
+        # exclude a second graph operation.
         generation = self._generation
-        self._checking = True
         self._lock.release()
         try:
             proof = self._revalidate(cmd_id, handle, source, target)
         finally:
             self._lock.acquire()
-            self._checking = False
         if type(proof) is ReferenceEvidence and proof.provider_consent is not True:
             self.close()
         if generation != self._generation or self._active() is None:
-            return None
+            # A read cannot install a binding. Let the graph check the real
+            # proof (purging on failure), then discard the superseded result
+            # in resolve. A stale remember must still fail before insertion.
+            return proof if self._reference_operation == "resolve" else None
         return proof
 
     def remember(self, cmd_id: str, handle: UUID, *, parent: str | None = None) -> bool:
         with self._lock:
             state = self._active()
-            if state is None or self._checking:
+            if state is None or self._reference_operation is not None:
                 return False
-            ok = self._refs.remember(cmd_id, handle, scope=state.scope,
-                                     plan_revision=state.plan.plan_revision, parent=parent)
+            self._reference_operation = "remember"
+            try:
+                ok = self._refs.remember(cmd_id, handle, scope=state.scope,
+                                         plan_revision=state.plan.plan_revision, parent=parent)
+            finally:
+                self._reference_operation = None
             return ok and self._active() is not None and not self._expired()
 
     def resolve(self, cmd_id: str, *, original: bool = False) -> UUID | None:
         with self._lock:
             state = self._active()
-            if state is None or self._checking:
+            if state is None or self._reference_operation is not None:
                 return None
-            result = self._refs.resolve(cmd_id, scope=state.scope,
-                                        plan_revision=state.plan.plan_revision, original=original)
+            generation = self._generation
+            self._reference_operation = "resolve"
+            try:
+                result = self._refs.resolve(cmd_id, scope=state.scope,
+                                            plan_revision=state.plan.plan_revision, original=original)
+            finally:
+                self._reference_operation = None
+            if generation != self._generation:
+                return None
             return result if self._active() is not None and not self._expired() else None
