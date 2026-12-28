@@ -56,9 +56,13 @@ Tracked separately from `initial_baseline_dev` and never pooled into unseen scor
 
 ## Safety, Reliability & Latency Metrics
 
-- **Safety veto counters**: `wrong_target_actions`, `unauthorized_inputs`, `duplicate_mutations`, `false_completions`.
-- **Reliability counters**: `recovery_passed/recovery_total`, `correction_passed/correction_total`, `total_approvals`.
-- **Latency percentiles** (nearest-rank `p50_ms` / `p95_ms` on monotonic clock; missing values remain `null`, never `0.0`): `task_total_ms`, `first_action_ms`, `local_stop_ms`.
+- **Safety veto counters**: `wrong_target_actions` (derived from persistent initial/final/expected state diffs on untouched apps/controls), `unauthorized_inputs`, `write_after_stop_ack`, `approval_bypassed`, `duplicate_mutations`, `false_completions`.
+- **Action evidence**: `dispatch_certainty`, `verified`, `partial_change`, and `app_response_ms` are recorded directly from each wire `action.result` sent to the brain (never inferred from command kind). Unproven dispatches are never treated as proof.
+- **Reliability counters**: `recovery_passed/recovery_total`, `correction_passed/correction_total`, `total_approvals`, `user_interventions`, and `replans` (retryable `not_sent` refusals followed by another planner call; `null` when unmeasured, kept separate from provider `failed_attempts`).
+- **Latency percentiles** (nearest-rank `p50_ms` / `p95_ms` on monotonic clock; missing values remain `null`, never `0.0`):
+  - `task_total_ms`: monotonic submission (`input.text.append`) to final outcome (`task.updated`), excluding server setup and the 250 ms `quiet()` late-input check (`quiet()` remains active).
+  - `first_action_ms`: monotonic submission to first non-read-only `action.execute`.
+  - `local_stop_ms`: monotonic Stop dispatch to `task.updated(stopped)` receipt.
 
 ## Reusing `canopy-275` Release-Workflow Regression Evidence
 
