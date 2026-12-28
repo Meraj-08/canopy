@@ -383,6 +383,12 @@ class _PlanObservation:
 # Bound the entire interruption, including missing finals and a missing Mac pause.
 _STROKE_HOLD_SECONDS = 35.0
 _BARE_STROKE_WAIT = re.compile(r"wait(?:[\s,.!?…।]+wait)*[,.!?…।]*", re.I)
+# CommandIntentParser.parseWaitOrRuko excludes these space-separated
+# tails. Never send them to the Mac's unrecognized-stroke pause fallback.
+_STROKE_NON_COMMAND = re.compile(
+    r"^(?:please[, ]+)?(?:wait|pause|hold on|ek minute|thoda ruko|एक मिनट|थोड़ा रुको) "
+    r"(?:for|until|till|a|an|the|here|there|mat|मत)(?=$|[\s,.:!?…।—–-])", re.I,
+)
 _STROKE_PAUSE = re.compile(
     r"^(?:please[, ]+)?(?:wait(?: a (?:moment|second))?|pause(?: here| the task| karo| kar do)?|"
     r"hold on|ek minute|ek second|thoda ruko|[zj]ara ruko|th[ae]hro|"
@@ -3723,17 +3729,18 @@ class CanopyBrainServer:
                          and not context.evidence.rejection_reason() and not session.privacy.scrub_request(text)[1])
                 if not correction_paused:
                     phrase = " ".join(command.split())
+                    pause = _STROKE_PAUSE.fullmatch(phrase.rstrip(",.:!?…।—–- "))
                     if valid and not addressed and _BARE_STROKE_WAIT.fullmatch(text.strip()):
                         pause_for_correction()
                     elif stroke_command != drawing_command():
                         # No native parser remains to distinguish a correction
                         # prefix from ordinary speech such as "wait for me".
-                        if valid and addressed and (_STROKE_PAUSE.fullmatch(phrase.rstrip(",.:!?…।—–- "))
-                                                    or _BARE_STROKE_WAIT.fullmatch(phrase)):
+                        if valid and addressed and (pause or _BARE_STROKE_WAIT.fullmatch(phrase)):
                             pause_for_correction()
                         else:
                             release_stroke()
-                    elif not valid or not addressed or len(text.encode()) > 200:
+                    elif (not valid or not addressed or len(text.encode()) > 200
+                          or (not pause and _STROKE_NON_COMMAND.match(phrase))):
                         release_stroke()
                         await voice_feedback("Start with Canopy and repeat, or type the change.")
                     else:

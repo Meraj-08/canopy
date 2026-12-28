@@ -113,6 +113,18 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
         self.assertIsNone(self.session.desktop.pending)
         self.assertEqual(dispatched, [], "Dispatched while Hindi final was unresolved")
 
+    async def test_addressed_wait_for_me_before_receipt_releases_next_drawing_once(self):
+        await self.start_motion()
+        await self.check_non_controls(("Canopy, wait for me",))
+        self.submit("action.result", cmd_id="first", ok=True, verified=True, evidence="Readback")
+        self.assertEqual((await self.read("action.execute")).data["cmd_id"], "next")
+        self.assertTrue(self.socket.sent.empty())
+
+    async def test_ordinary_wait_tails_do_not_reach_native_pause_fallback(self):
+        await self.start_motion()
+        await self.check_non_controls(("Canopy, please wait until tomorrow", "Canopy, wait here",
+                                       "Canopy, wait a little longer", "Canopy, wait for the next bus"))
+
     async def test_recognized_wait_blocks_dispatch_before_mac_pause(self):
         await self.start_motion()
         self.stt.canned_text = "Canopy, wait"
@@ -199,7 +211,9 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
     async def test_addressed_wait_stays_bound_to_current_drawing(self):
         # The Mac handles the pause from live.stroke, not a new planner turn.
         await self.start_motion()
-        for seq, text in enumerate(("Canopy, wait", "कैनोपी, एक मिनट", "Canopy, thoda ruko"), 1):
+        for seq, text in enumerate(("Canopy, wait", "कैनोपी, एक मिनट", "Canopy, thoda ruko",
+                                    "Canopy, wait a second.", "Canopy, pause the task",
+                                    "Canopy, wait, actually move left"), 1):
             with self.subTest(text=text):
                 self.stt.canned_text = text
                 self.feed(seq)
