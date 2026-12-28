@@ -424,6 +424,7 @@ _DIGITS = r"0|[1-9][0-9]{0,2}|1000|०|[१-९][०-९]{0,2}|१०००"
 _RESERVED = set("""
 for search prepare all old older oldest the ones rest unread read flagged unflagged starred from before after since until
 with attachments attachment week today yesterday tomorrow only sender subject dated messages emails
+aaj kal आज कल
 पुराने पुरानी पुराना अपठित पिछले पहले बाद सिर्फ केवल साथ सभी खोजो सर्च संदेश ईमेल
 purane purana purani pichle pehle baad sirf bas sab saare messages emails
 in of account and or then but keep keeping leaving latest newest last recent matching archive

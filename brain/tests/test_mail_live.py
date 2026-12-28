@@ -149,6 +149,36 @@ class LiveMailGrammar(unittest.TestCase):
 
 
 class LiveMailDispatch(GeneralActFixture):
+    async def test_relative_days_are_not_unquoted_mail_filters(self):
+        for day, search, archive in [
+            ("aaj", "wale messages dhundo", "wale messages archive karo, newest five rakho"),
+            ("kal", "wale messages dhundo", "wale messages archive karo, newest five rakho"),
+            ("आज", "वाले संदेश खोजो", "वाले संदेश आर्काइव करो, सबसे नए पाँच रखो"),
+            ("कल", "वाले संदेश खोजो", "वाले संदेश आर्काइव करो, सबसे नए पाँच रखो"),
+        ]:
+            for verb in (search, archive):
+                with self.subTest(day=day, verb=verb):
+                    self.setUp()
+                    self.s.active_app = mail.APP
+                    task = await self.run_goal([], [], f"{day} {verb}")
+                    self.assertEqual(task["status"], "blocked", task)
+                    self.assertFalse(self.prompts or self.commands)
+
+    async def test_quoted_relative_days_are_literal_mail_searches(self):
+        for day, template in [
+            ("aaj", '"Work" account ke "Inbox" mein "{}" wale messages dhundo'),
+            ("kal", '"Work" account ke "Inbox" mein "{}" wale messages dhundo'),
+            ("आज", '"Work" खाते के "Inbox" में "{}" वाले संदेश खोजो'),
+            ("कल", '"Work" खाते के "Inbox" में "{}" वाले संदेश खोजो'),
+        ]:
+            with self.subTest(day=day):
+                self.setUp()
+                self.s.active_app = mail.APP
+                task = await self.run_goal([f'mail search Work Inbox "{day}"', "done finished", "complete"],
+                                           [approved("search matched 1", True)], template.format(day))
+                self.assertEqual(task["status"], "completed", task)
+                self.assertEqual([cmd["args"]["text"] for cmd in self.commands], [day])
+
     async def test_natural_scoped_archive_search_and_prepare(self):
         for archive, verb, search, prepare in [
             (NATURAL_ARCHIVES[0], "आर्काइव करो", "खोजो", "आर्काइव के लिए चुनो"),
