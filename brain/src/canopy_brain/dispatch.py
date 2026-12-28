@@ -95,7 +95,7 @@ class DesktopDispatch:
             general = self.general and command["kind"] in GENERAL_STEPS
             # The Mac decides whether a restore has button consent or needs a
             # 30-second inline review. Both use the same signed command shape.
-            undo = command["kind"] == "move_window" and command["args"].get("position") == "undo"
+            undo = command["kind"] == "move_window" and command.get("args", {}).get("position") == "undo"
             # The native executor prompts inline before it may send any input.
             async with asyncio.timeout(self.gesture_timeout if gesture or general or undo else self.timeout):
                 await self.send(event.to_json())
