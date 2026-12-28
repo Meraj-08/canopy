@@ -13,7 +13,7 @@ struct ParagraphFormattingTests {
     }
 
     @Test(arguments: ["bold", "italic", "AXBold", "AXItalic", "underline", "link", "font", "size",
-                      "colour", "list", "listPrefix", "attachment", "mixed"])
+                      "colour", "list", "listPrefix", "paragraphStyleList", "attachment", "mixed"])
     func detectsFormatting(_ kind: String) {
         let contents = NSMutableAttributedString(string: text, attributes: [fontKey: font("Helvetica")])
         switch kind {
@@ -36,6 +36,10 @@ struct ParagraphFormattingTests {
             contents.addAttribute(.init("AXListItemLevel"), value: 0, range: first)
         case "listPrefix":
             contents.addAttribute(.init("AXListItemPrefix"), value: NSAttributedString(string: "•"), range: first)
+        case "paragraphStyleList":
+            let style = NSMutableParagraphStyle()
+            style.textLists = [NSTextList(markerFormat: .disc, options: 0)]
+            contents.addAttribute(.paragraphStyle, value: style, range: first)
         case "attachment":
             contents.addAttribute(.init("AXAttachment"), value: "synthetic attachment", range: first)
         case "mixed":
@@ -60,18 +64,12 @@ struct ParagraphFormattingTests {
         #expect(ParagraphFormatting.assess(unreadable) == .unreadable)
     }
 
-    @Test func appKitListAndSystemItalicUseNativeAttributes() {
+    @Test func appKitPlainAndSystemItalicUseNativeAttributes() {
         let view = NSTextView(frame: .zero)
         let range = NSRange(location: 0, length: text.utf16.count)
         let font = NSFont.systemFont(ofSize: 12)
         view.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: [.font: font]))
         #expect(ParagraphFormatting.assess(view.accessibilityAttributedString(for: range)) == .plain)
-
-        let style = NSMutableParagraphStyle()
-        style.textLists = [NSTextList(markerFormat: .disc, options: 0)]
-        view.textStorage?.setAttributedString(NSAttributedString(
-            string: text, attributes: [.font: font, .paragraphStyle: style]))
-        #expect(ParagraphFormatting.assess(view.accessibilityAttributedString(for: range)) == .loss)
 
         let italic = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
         view.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: [.font: italic]))
