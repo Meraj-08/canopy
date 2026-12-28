@@ -13,6 +13,7 @@ final class LocalWindowObservation {
     private var lastDecision: LocalObservationDecision?
     private var lastReportedTargetMovement: TargetMovementState = .untracked
     private var deliveredUnsettled: (generation: UInt64, revision: UInt64, sequence: UInt32)?
+    private var lastResetReason: CaptureInvalidationReason?
     private var source: (generation: UInt64, revision: UInt64, started: Double)?
     private var published: (sequence: UInt32, time: Double)?
     private var pendingRead: (id: UUID, started: Double, consent: UInt64)?
@@ -22,7 +23,12 @@ final class LocalWindowObservation {
     /// Record the native source boundary before capture starts. The AX scope
     /// ID arrives later, but its frame must come from this exact source.
     func attach(generation: UInt64, revision: UInt64) {
-        reset(.captureHeld(reason: .captureHeld))
+        if let scope = tracker.boundScope {
+            let now = Self.now
+            tracker.ingestWindowEvent(.init(kind: .captureHeld(reason: .captureHeld), timestamp: now,
+                                            sourcePID: scope.pid, sourceWindowID: scope.windowID), now: now)
+        }
+        discardEvidence(through: Self.now)
         source = (generation, revision, cutoff)
     }
 
@@ -48,6 +54,18 @@ final class LocalWindowObservation {
             let now = Self.now
             tracker.ingestWindowEvent(.init(kind: kind, timestamp: now, sourcePID: scope.pid,
                                             sourceWindowID: scope.windowID), now: now)
+        }
+        switch kind {
+        case .stopRequested, .consentRevoked:
+            lastResetReason = .scopeRevoked
+        case .secureContentDetected:
+            lastResetReason = .secureControlDetected
+        case .captureHeld(let reason):
+            if lastResetReason != .scopeRevoked && lastResetReason != .secureControlDetected {
+                lastResetReason = reason
+            }
+        default:
+            break
         }
         discardEvidence(through: Self.now)
     }
@@ -219,6 +237,9 @@ final class LocalWindowObservation {
                                                         layoutRevision: revision, timestamp: started, scope: frame.scope,
                                                         elements: ax.elements, scanStatus: ax.scanStatus), now: now)
         paired = tracker.lastAXIdentity?.timestamp == started
+        if paired {
+            lastResetReason = nil
+        }
         if paired, (policy == nil || policyConsent != consent || rebound) {
             stopPolicy()
             let binding = NativeObservationIdentity(
@@ -334,12 +355,35 @@ final class LocalWindowObservation {
               skew <= LocalObservationConfig.maxAllowedCrossModalSkewSeconds else {
             return false
         }
-        deliveredUnsettled = key
         return true
+    }
+
+    /// Records that an unsettled single-frame change was ACKed/bound by the peer.
+    func markUnsettledDelivered(_ frame: CapturedObservationFrame, revision: UInt64) {
+        deliveredUnsettled = (frame.captureGeneration, revision, frame.seq)
     }
 
     /// Exposes the tracker's latest freshness state for tests and diagnostics without mutating policy.
     func currentFreshness() -> ObservationFreshnessState {
-        tracker.freshness(now: Self.now)
+        let state = tracker.freshness(now: Self.now)
+        if let reason = lastResetReason, state.invalidationReason == nil {
+            return ObservationFreshnessState(
+                status: .invalidated,
+                pairing: .unknown,
+                invalidationReason: reason,
+                scopeID: state.scopeID,
+                windowID: state.windowID,
+                captureGeneration: state.captureGeneration,
+                layoutRevision: state.layoutRevision,
+                frameIdentity: state.frameIdentity,
+                axIdentity: state.axIdentity,
+                frameAgeSeconds: state.frameAgeSeconds,
+                axAgeSeconds: state.axAgeSeconds,
+                crossModalSkewSeconds: state.crossModalSkewSeconds,
+                requiresNativePrecommitCheck: true,
+                freshForRereadOnly: false
+            )
+        }
+        return state
     }
 }

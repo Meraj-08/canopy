@@ -695,6 +695,10 @@ package final class WindowFrameStream {
         )
     }
 
+    package func markFreshUnsettledDelivered(_ frame: CapturedObservationFrame) {
+        localObservation.markUnsettledDelivered(frame, revision: layoutRevision)
+    }
+
     package var localObservationFreshness: ObservationFreshnessState {
         localObservation.currentFreshness()
     }

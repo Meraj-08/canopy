@@ -643,4 +643,88 @@ struct LocalWindowObservationTests {
         #expect(!stream.hasFreshLocalPair)
         #expect(stream.selectLocalFrame(second) == nil)
     }
+
+    @Test func resetPreservesHardReasonUntilReauthorized() async throws {
+        let window = SuppliedWindow()
+        let stream = window.stream()
+        defer { stream.close() }
+        let owner = LocalWindowObservation()
+        let frame = try await publish(start(window, stream), pixels(0))
+        let scan = DesktopObservation(bundleID: window.target.bundle, elements: [])
+        owner.attach(generation: frame.captureGeneration, revision: 0)
+        owner.publish(frame, time: LocalWindowObservation.now, revision: 0)
+        owner.finishRead(scan, read: owner.beginRead(consent: 1), frame: frame, revision: 0, consent: 1)
+        #expect(owner.currentFreshness().invalidationReason == nil)
+
+        owner.reset(.secureContentDetected(detail: "AX"))
+        #expect(owner.currentFreshness().invalidationReason == .secureControlDetected)
+        // A softer hold reset must never downgrade a harder security reason.
+        owner.reset(.captureHeld(reason: .captureHeld))
+        #expect(owner.currentFreshness().invalidationReason == .secureControlDetected)
+
+        owner.reset(.stopRequested)
+        #expect(owner.currentFreshness().invalidationReason == .scopeRevoked)
+
+        // Fresh post-cutoff pair on a new authorized generation clears the reset reason.
+        owner.attach(generation: frame.captureGeneration + 1, revision: 1)
+        let recovery = CapturedObservationFrame(seq: frame.seq + 1, jpeg: frame.jpeg,
+                                                captureGeneration: frame.captureGeneration + 1,
+                                                scope: frame.scope, sample: frame.sample,
+                                                timestamp: frame.timestamp + 0.1)
+        owner.publish(recovery, time: LocalWindowObservation.now, revision: 1)
+        owner.finishRead(scan, read: owner.beginRead(consent: 2), frame: recovery, revision: 1, consent: 2)
+        #expect(owner.isFresh(sequence: recovery.seq))
+        #expect(owner.currentFreshness().invalidationReason == nil)
+    }
+
+    #if DEBUG
+    @Test func trackLocalTargetDetectsTargetOnlyTransition() async throws {
+        let window = SuppliedWindow()
+        let stream = window.stream()
+        defer { stream.close() }
+        _ = try start(window, stream)
+        let grid = [UInt8](repeating: 40, count: 256)
+        let provider = try #require(CGDataProvider(data: Data(grid) as CFData))
+        let image = try #require(CGImage(width: 16, height: 16, bitsPerComponent: 8,
+            bitsPerPixel: 8, bytesPerRow: 16, space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: [], provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        stream.syntheticStill = { image }
+        let button = AXElementSnapshot(ref: 7, role: "AXButton", label: "Save", frame: [20, 20, 80, 30])
+        let movedButton = AXElementSnapshot(ref: 7, role: "AXButton", label: "Save", frame: [60, 20, 80, 30])
+        let f1 = try #require(try await stream.frame())
+        stream.finishLocalAXRead(.init(bundleID: window.target.bundle, elements: [button]),
+                                 read: stream.beginLocalAXRead(), frame: f1)
+        try #require(stream.hasFreshLocalPair)
+        #expect(stream.trackLocalTarget(id: "save", element: button) == .stationary)
+        #expect(stream.selectLocalFrame(f1)?.frameSeq == f1.seq)
+
+        // Same pixels via still refresh, moved target AX frame triggers a target-only transition.
+        let f2 = try #require(try await stream.frame(since: f1.timestamp.nextUp))
+        stream.finishLocalAXRead(.init(bundleID: window.target.bundle, elements: [movedButton]),
+                                 read: stream.beginLocalAXRead(), frame: f2)
+        let state = stream.localObservationFreshness
+        #expect(state.frameIdentity?.frameSeq == f2.seq)
+        #expect(stream.selectLocalFrame(f2)?.frameSeq == f2.seq)
+        #expect(stream.selectLocalFrame(f2) == nil)
+    }
+    #endif
+
+    @Test func noticeBetweenFinishReadAndScreenSendInvalidatesPair() async throws {
+        let window = SuppliedWindow()
+        let stream = window.stream()
+        defer { stream.close() }
+        let output = try start(window, stream)
+        let watch = PinnedWindowWatch(pinnedPID: 42, overlayPIDs: [], ownAction: { false })
+        watch.endSettlingForTesting()
+        stream.localPinnedWatch = watch
+        let scan = DesktopObservation(bundleID: window.target.bundle, elements: [])
+        let f1 = try await publish(output, pixels(0))
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: f1)
+        try #require(stream.hasFreshLocalPair && !stream.hasPendingLocalNotice)
+
+        // Notice arrives during suspended AX/voice send await, before sendScreenFrame.
+        watch.note(.layout, sourcePID: 42)
+        #expect(stream.hasPendingLocalNotice)
+        #expect(!stream.hasFreshLocalPair)
+    }
 }
