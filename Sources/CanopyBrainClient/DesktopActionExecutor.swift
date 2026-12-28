@@ -2453,9 +2453,9 @@ public final class DesktopActionExecutor {
         guard let route = ActionRisk.route(action, bundle: bundle, general: generalActions, reviewedEdit: lease != nil) else {
             return .refused("Unsupported action or protected target.")
         }
-        if let intent = localRequest.flatMap(CommandIntentParser.everyday), bundle == (intent.finder ? "com.apple.finder" : "com.apple.Notes"),
+        if let intent = localRequest.flatMap(CommandIntentParser.everyday), bundle == intent.bundle,
            route != .everyday && route != .inspection {
-            return .refused("Use the exact Notes or Finder action.")
+            return .refused("Use the exact action for this app.")
         }
         if isolated, route == .mail, let isolatedMail {
             return await performMail(action, using: isolatedMail, authority: authority, repeated: repeated)
@@ -2723,7 +2723,7 @@ public final class DesktopActionExecutor {
                   mode == .drive, !fromBehind, target.isActive, isAppleSigned(target, bundle: bundle),
                   windowIsClear(window), !hasSensitiveContent, readsText, !repeated,
                   let readGate, readGate.isConnected(to: self) else {
-                return .refused("Use one exact request in a clear Notes or Finder window.")
+                return .refused("Use one exact request in a clear Notes, Finder or TextEdit window.")
             }
             let identity = binding, task = readGate.task
             let adapter = EverydayAccessibility(root: root, window: window, scanWindow: { [self] window in
@@ -2781,7 +2781,7 @@ public final class DesktopActionExecutor {
                         contains: { list, hit in
                             self.path(hit, through: list, budget: .init(deadline: .now + .milliseconds(150))) != nil
                         })
-                }, readSelectedRows: adapter.readSelectedRows)
+                }, liveMailbox: adapter.liveMailbox, readSelectedRows: adapter.readSelectedRows)
             return await performMail(action, using: workflow, authority: authority, repeated: repeated)
         case .manipulation:
             return await performManipulation(action, in: context, repeated: repeated)

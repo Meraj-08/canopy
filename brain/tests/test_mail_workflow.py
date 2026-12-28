@@ -1,13 +1,15 @@
 """Signed, offline Mail workflow. Neither a Mail process nor a provider is used."""
 if __package__:
     from .test_routine_scope import LocalPlanFixture
-    from .test_general_act import GeneralActFixture, button, verified, sent
+    from .test_general_act import GeneralActFixture, button, verified, sent, refused
 else:
     from test_routine_scope import LocalPlanFixture
-    from test_general_act import GeneralActFixture, button, verified, sent
+    from test_general_act import GeneralActFixture, button, verified, sent, refused
 
+from canopy_brain import mail_workflow as mail
 from canopy_brain.commands import CommandParseError, parse_command
-from canopy_brain.goal_check import _evidence_covers_goal, advance_step, normalize_app, task_steps
+from canopy_brain.goal_check import _clauses, _QUOTED, _evidence_covers_goal, advance_step, normalize_app, task_steps
+from canopy_brain.redirect import ArchiveRevision, revise_remaining
 from canopy_brain.protocol import ExecutionMode
 from canopy_brain.safety import SafetyDecision, SafetyGate
 
@@ -44,6 +46,81 @@ class MailTests(GeneralActFixture):
                                    [(verified("Foreground app verified"), [button()], MAIL)], "Open Mail.")
         self.assertEqual(task["status"], "completed", task)
         self.assertEqual(self.commands[0]["args"]["target"], "Mail")
+
+    def test_keep_words_and_digits(self):
+        for phrase, words in [
+            ("keep the newest {}", "zero one two three four five six seven eight nine ten eleven twelve"),
+            ("सबसे नए {} रखो", "शून्य एक दो तीन चार पाँच छह सात आठ नौ दस ग्यारह बारह"),
+            ("latest {} rakho", "zero ek do teen chaar paanch chhe saat aath nau das gyarah baarah"),
+        ]:
+            for count, word in enumerate(words.split()):
+                self.assertEqual(mail.requested_keep(phrase.format(word)), count)
+                self.assertEqual(mail.requested_keep(phrase.format(count)), count)
+            if "keep" not in phrase:
+                self.assertEqual(mail.requested_keep(phrase.format("१२")), 12)
+
+    async def test_scoped_languages(self):
+        cases = [
+            ('"failed PR" in "Inbox" of account "Work"', 'search for {}',
+             'read selected messages matching {}', 'archive all messages matching {}',
+             'keep the newest five', 'keep the newest 2', 'do not', 'except', 'or 6'),
+            ('"Work" खाते के "Inbox" में "failed PR"', '{} खोजो',
+             '{} से मेल खाते चुने हुए संदेश पढ़ो', '{} से मेल खाते सभी संदेश आर्काइव करो',
+             'सबसे नए पाँच रखो', 'सबसे नए २ रखो', 'मत', 'छोड़कर', 'या ६'),
+            ('"Work" account ke "Inbox" mein "failed PR"', '{} search karo',
+             '{} se matching selected messages padho', '{} se matching sab messages archive karo',
+             'latest paanch rakho', 'latest 2 rakho', 'mat', 'ke alawa', 'ya 6'),
+        ]
+        for scope, search, read, archive, keep, prior, negative, exclusion, extra in cases:
+            literal = "archive करो archive karo keep the newest 2"
+            request = search.format(scope.replace("failed PR", literal))
+            literals = [m[0][1:-1] for m in _QUOTED.finditer(request)]
+            args = dict(text=literal, value="Inbox", target="Work")
+            self.assertTrue(mail.matches_scope(_clauses(request), literals, dict(args, operation="search")))
+            self.assertFalse(mail.matches_scope(_clauses(request), literals, dict(args, operation="archive")))
+            self.assertFalse(mail.requires_mail(_clauses(f'"{literal}"')[0]))
+            base = archive.format(scope)
+            goal = base + ', ' + keep
+            self.assertTrue(mail.requires_mail(_clauses(base)[0]))
+            self.assertEqual(mail.requested_keep(_clauses(goal)[0]), 5)
+            self.assertEqual(mail.scope_refusal(_clauses(base)[0]).count('"PR"'), 1)
+            for op, request, count, proof in [
+                ('search', search.format(scope), '', 'search matched 3'),
+                ('read', read.format(scope), '', 'read matched 1'),
+                ('archive', base, ' 0', 'archive verified 8, kept 0'),
+                ('archive', goal, ' 5', 'archive verified 3, kept 5'),
+            ]:
+                with self.subTest(request=request):
+                    self.setUp()
+                    plan = [f"mail {op} {SCOPE}{count}", "done finished", "complete"]
+                    outcomes = [(reviewed("Mail " + proof, op != "archive"), [button(3)])]
+                    if op == "archive":
+                        plan.insert(0, f"mail prepare {SCOPE}{count}")
+                        selection = proof.replace("archive", "selection")
+                        outcomes.insert(0, (reviewed("Mail " + selection), [button(2)]))
+                    task = await self.run_goal(plan, outcomes, request)
+                    self.assertEqual(task["status"], "completed", task)
+            for bad in [negative + ' ' + base, base.replace('"failed PR"', '"failed PR" ' + exclusion),
+                        goal + ' ' + extra, base + ', ' + prior + ', ' + keep, goal.replace('"Work"', ''),
+                        search.format(scope.replace('failed PR', 'archive करो archive karo')),
+                        base.replace('"failed PR"', '"failed PR" नहीं'), goal]:
+                with self.subTest(refused=bad):
+                    self.setUp()
+                    if bad != goal:
+                        literals = [m[0][1:-1] for m in _QUOTED.finditer(bad)]
+                        args = dict(text="failed PR", value="Inbox", target="Work", operation="prepare")
+                        self.assertFalse(mail.matches_scope(_clauses(bad), literals, args))
+                    task = await self.run_goal([f"mail prepare {SCOPE} 0"], [], bad)
+                    self.assertEqual(task["status"], "blocked", task)
+                    self.assertEqual(self.commands, [])
+                    if bad == goal or bad == negative + ' ' + base:
+                        example = mail.scope_refusal(_clauses(base)[0], wrong_count=bad == goal)
+                        self.assertIn(example, task["summary"])
+            with self.subTest(correction=keep):
+                remaining = task_steps(base + ', ' + prior)[0]['request']
+                revised = revise_remaining(MAIL, remaining, keep)
+                self.assertEqual(ArchiveRevision.from_remaining(revised), ArchiveRevision("Work", "Inbox", "failed PR", 5))
+                self.assertIsNone(revise_remaining(MAIL, remaining, keep + ' ' + extra))
 
     async def test_signed_workflow(self):
         task = await self.run_goal(
@@ -136,6 +213,54 @@ class MailTests(GeneralActFixture):
             task = await self.run_goal([line], [], goal)
             self.assertEqual(task["status"], "blocked", task)
             self.assertEqual(self.commands, [])
+
+    def test_qualified_organization_names(self):
+        for name in ("Archive", "Search", "Old", "Keep"):
+            for verb in ("open", "show", "select", "switch to", "add"):
+                for kind in ("category", "smart", "favorite"):
+                    if (verb == "add") != (kind == "favorite"):
+                        continue
+                    noun = {"category": "category", "smart": "Smart Mailbox",
+                            "favorite": "Smart Mailbox to Favorites"}[kind]
+                    for frame in ("In Mail, {}", "in Apple Mail {}", "{} in Mail", "open Mail then {}",
+                                  "मेल में, {}", "Mail mein {}", "मेल खोलो फिर {}", "Mail kholo phir {}"):
+                        goal = frame.format(f"{verb} the {name} {noun}")
+                        args = dict(operation=kind, text=name, target="Smart Mailboxes", value=name)
+                        with self.subTest(goal=goal):
+                            self.assertIsNone(mail.unclear_live_request(goal))
+                            self.assertTrue(mail.matches_organization(_clauses(goal), [], args))
+                            self.assertFalse(mail.matches_organization(_clauses(goal), [], dict(args, text="Other")))
+
+    async def test_organization_names_are_data(self):
+        for name in ("Archive", "Search", "Old", "Keep"):
+            for template, line, proof in [
+                ("Switch to the {} category in Mail", "mail category Work Inbox {}", "Mail category verified"),
+                ("In Mail, open the {} Smart Mailbox", "mail smart Work Inbox {}", "Mail Smart Mailbox verified"),
+                ("Open the {} Smart Mailbox", "mail smart Work Inbox {}", "Mail Smart Mailbox verified"),
+                ("Open {} Smart Mailbox", "mail smart Work Inbox {}", "Mail Smart Mailbox verified"),
+                ('Open the "{}" Smart Mailbox', "mail smart Work Inbox {}", "Mail Smart Mailbox verified"),
+                ('Show the "{}" Smart Mailbox', "mail smart Work Inbox {}", "Mail Smart Mailbox verified"),
+                ("Add the {} Smart Mailbox to Favorites", 'mail favorite "Smart Mailboxes" {0} {0}', "Mail favorite verified"),
+            ]:
+                with self.subTest(name=name, template=template):
+                    self.setUp()
+                    task = await self.run_goal([line.format(name), "done finished", "complete"],
+                                               [(reviewed(proof), [button(2)])], template.format(name))
+                    self.assertEqual(task["status"], "completed", task)
+                    self.assertEqual(len(self.commands), 1)
+
+    async def test_unqualified_archive_cannot_get_a_planner_count(self):
+        for goal in ('archive messages matching "failed PR" in "Inbox" of account "Work"',
+                     'archive messages matching "failed PR" in "Inbox" of account "Work" keep the newest zero',
+                     'archive messages matching "all" in "Inbox" of account "Work"',
+                     '"Work" खाते के "Inbox" में "failed PR" से मेल खाते संदेश आर्काइव करो',
+                     '"Work" account ke "Inbox" mein "failed PR" se matching messages archive karo'):
+            for count in (0, 5):
+                self.setUp()
+                scope = SCOPE.replace("failed PR", "all") if '"all"' in goal else SCOPE
+                task = await self.run_goal([f"mail prepare {scope} {count}"], [(refused(), None)], goal)
+                self.assertEqual(task["status"], "blocked")
+                self.assertFalse(self.commands)
 
     async def test_management_needs_distinct_readback(self):
         for goal, line, proof in [

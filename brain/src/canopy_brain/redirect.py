@@ -5,11 +5,11 @@ import re
 from dataclasses import dataclass
 
 from .commands import Command, CommandKind
-from .goal_check import TASK_PREFIX
+from .goal_check import _CORRECTION_PREFIX, _masked_goal, _QUOTED
+from . import mail_workflow as mail
 
 MAIL = "com.apple.mail"
 _NUMBERS = "one two three four five six seven eight nine ten eleven twelve".split()
-_CORRECTION_PREFIX = re.compile(rf"^(?:(?:actually|instead|{TASK_PREFIX})[,\s]+)+", re.I)
 _KEEP = re.compile(r"keep(?:ing)? (?:the )?(?:latest|newest|most recent) ", re.I)
 # task_steps splits the original comma-separated request into clauses. Match
 # the unfinished scope as a whole, never quoted dictation or a second action.
@@ -18,6 +18,20 @@ _ARCHIVE = re.compile(
     r'archive (?:all )?(?:messages|emails) matching "(?P<query>[^"]+)" '
     r'in "(?P<mailbox>[^"]+)" of account "(?P<account>[^"]+)"'
     r'(?: (?:then |while )?(?P<keep>keep(?:ing)? .+))?', re.I)
+
+
+def mail_negation_refusal(goal: str, correction: str = "", *, active_app: str | None,
+                          parked_archive: bool = False) -> str | None:
+    """Check the complete request before a verified step can split off the cue."""
+    masked = _masked_goal(goal)
+    leading = mail.NEGATIVE.match(_masked_goal(correction)) or mail.NEGATIVE.match(masked)
+    if not leading and not mail.NEGATIVE.search(masked):
+        return None
+    for clause in mail.walk_goal(masked, active_app=active_app, negative_replacement=bool(leading)):
+        if ((leading or clause.negative) and mail.is_mail_clause(
+                clause.affirmative, destination=clause.destination, parked_archive=parked_archive)):
+            return mail.scope_refusal(masked)
+    return None
 
 
 def _count(text: str) -> int | None:
@@ -37,14 +51,22 @@ def revise_remaining(app: str, remaining: str, change: str) -> str | None:
     # Match task_steps prefixes and nested correction cues before deciding
     # whether this is a new goal. Preserve the original text for other edits.
     exclusion = _CORRECTION_PREFIX.sub("", change.strip())
-    if not re.match(r"keep\s+(?:the\s+)?(?:latest|newest|most\s+recent)\b", exclusion, re.I):
-        return change
-    count = _count(exclusion)
-    match = _ARCHIVE.fullmatch(remaining)
-    if app != MAIL or not count or not match or (match["keep"] and _count(match["keep"]) is None):
+    live = mail.live_request(remaining)
+    if live and live.operation in {"prepare", "archive"}:
+        if (count := mail.live_count(exclusion)) is not None:
+            return live.corrected(count) if app == MAIL and count > 0 else None
+        if re.search(r"\b(?:keep|leaving|rakho|rakhte)\b|रखो|रखते", _masked_goal(exclusion), re.I) and not mail.live_request(change):
+            return None
+    count = mail.localized_correction(exclusion)
+    if count is None:
+        if not re.match(r"keep\s+(?:the\s+)?(?:latest|newest|most\s+recent)\b", exclusion, re.I):
+            return change
+        count = _count(exclusion)
+    scope = ArchiveRevision.from_remaining(remaining)
+    if app != MAIL or not count or count < 1 or not scope:
         return None
-    return (f'archive messages matching "{match["query"]}" in "{match["mailbox"]}" '
-            f'of account "{match["account"]}" while keeping the newest {count}')
+    return (f'archive messages matching "{scope.query}" in "{scope.mailbox}" '
+            f'of account "{scope.account}" while keeping the newest {count}')
 
 
 @dataclass
@@ -53,27 +75,39 @@ class ArchiveRevision:
     account: str
     mailbox: str
     query: str
-    count: int
+    count: int | None
     prepared: bool = False
     archived: bool = False
+    prepare_only: bool = False
 
     @classmethod
     def from_remaining(cls, remaining: str) -> ArchiveRevision | None:
+        if live := mail.live_request(remaining):
+            if live.operation == "search":
+                return None
+            return cls(live.account, live.mailbox, live.query, live.keep, prepare_only=live.operation == "prepare")
+        if "\ufffc" not in remaining and (parsed := mail.localized_request(_masked_goal(remaining))):
+            operation, match, _ = parsed
+            keep = mail.requested_keep(_masked_goal(remaining))
+            literals = [m[0][1:-1] for m in _QUOTED.finditer(remaining)]
+            if operation != "archive" or any('"' in value or not value for value in literals):
+                return None
+            return cls(*(literals[int(match[key])] for key in ("account", "mailbox", "query")), keep)
         match = _ARCHIVE.fullmatch(remaining)
         if not match:
             return None
-        count = _count(match["keep"]) if match["keep"] else 0
-        if count is None:
+        count = mail.requested_keep(_masked_goal(remaining))
+        if match["keep"] and _count(match["keep"]) is None:
             return None
         return cls(match["account"], match["mailbox"], match["query"], count)
 
     def permits(self, cmd: Command, app: str) -> bool:
         if cmd.kind == CommandKind.DONE:
-            return self.archived
+            return self.archived or (self.prepare_only and self.prepared)
         if cmd.is_read_only:
             return True
         args = cmd.args
-        if (app != MAIL or self.archived or cmd.kind.value != "mail"
+        if (app != MAIL or self.archived or (self.prepare_only and self.prepared) or cmd.kind.value != "mail"
                 or args.get("target") != self.account or args.get("value") != self.mailbox
                 or args.get("text") != self.query):
             return False

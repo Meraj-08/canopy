@@ -507,6 +507,10 @@ _NEW_DOCUMENT = re.compile(
 
 _DICTATION = re.compile(r"(?:type|लिखो|likho) ([\w\-]+(?: [\w\-]+){0,12})", re.I)
 TASK_PREFIX = r"(?:please|first|next|then|finally|and|फिर|और|phir|aur)"
+_INLINE_APP = re.compile(
+    rf"^in (?:apple )?({_NAMED.pattern})(?: |$)| in (?:apple )?({_NAMED.pattern})$"
+    rf"|^({_NAMED.pattern}|मेल) (?:में|mein|me)(?: |$)", re.I)
+_CORRECTION_PREFIX = re.compile(rf"^(?:(?:actually|instead|{TASK_PREFIX})[,\s]+)+", re.I)
 _PREFIX = re.compile(rf"^(?:{TASK_PREFIX} )+", re.I)
 _WRITE_TARGET = re.compile(r"(?:^| )(?:in|into|to) (?:the )?(" + _NAMED.pattern + ")")
 _DOCUMENT_INSERT = re.compile(r"(?:type|insert|enter|write|append|लिखो|likho) (.+)", re.I)
@@ -522,12 +526,17 @@ def _masked_goal(goal: str) -> str:
 
 def _clauses(goal: str) -> list[str]:
     # Preserve case for literal comparison. Separators are case-insensitive.
+    if mail.parse_live_clause(goal):
+        return [" ".join(goal.split()).rstrip(".!।")]
     parts: list[str] = []
     for clause in _SPLIT.split(_masked_goal(goal)):
         part = _PREFIX.sub("", clause)
         # A Mail qualifier and its preservation count describe one action.
         # They have no separate receipt and must stay with that step on resume.
         if parts and parts[-1].casefold() in {"in mail", "in apple mail"} and mail.requested_operation(part):
+            parts[-1] += " " + part
+        elif (parts and mail.localized_correction(part) is not None
+              and mail.localized_request(parts[-1] + " " + part)):
             parts[-1] += " " + part
         elif (parts and mail.requested_operation(parts[-1]) == "archive"
               and re.match(r"^(?:keep(?:ing)?|preserv(?:e|ing)|except|excluding|but|without|not) ", part, re.I)):
@@ -811,7 +820,8 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
 
         # A Smart Mailbox can be named after an app, e.g. "Notes".
         op = mail.requested_operation(part)
-        if op in {"smart", "favorite"} and mail.organization_target(part, op) is not None:
+        if ((op in {"smart", "favorite"} and mail.organization_target(part, op) is not None)
+                or (receipts[0]["before"] == mail.APP and mail.live_request(part))):
             target = mail.APP
         else:
             named = _NAMED.search(part)
@@ -1364,7 +1374,7 @@ def task_steps(goal: str) -> list[dict]:
 
 
 def _mail_step_matches(row: dict, operation: str, masked_request: str) -> bool:
-    keep = mail.requested_keep(masked_request) if operation == "archive" else None
+    keep = mail.requested_keep(masked_request) if operation in {"prepare", "archive"} else None
     return (row["action"] == "mail" and row["before"] == row["after"] == mail.APP
             and mail.proof_matches(operation, row["evidence"], keep))
 

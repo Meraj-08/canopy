@@ -35,7 +35,7 @@ struct MailArchiveReportTests {
         let archived = matching - keeping
         var written = false
         var selected: [Int] = []
-        let mail = Mail(snapshot: { _ in
+        let mail = Mail(snapshot: { _, _ in
             var selection = SelectionReading<Int>(complete: true)
             selection.add(10, selected: [20]) { _ in "Inbox" }
             selection.add(30, selected: selected) { _ in "Selected" }
@@ -44,7 +44,7 @@ struct MailArchiveReportTests {
                 Mail.Message(row: $0, header: $0 > matching ? "Passed PR" : "Failed PR",
                              received: Date(timeIntervalSince1970: Double($0)))
             }
-            return .init(account: "Work", mailbox: "Inbox", sidebar: 10, mailboxRow: 20, list: 30,
+            return .init(account: "Work", mailbox: "Inbox", window: 100, sidebar: 10, mailboxRow: 20, list: 30,
                          messages: rows, selection: selection, target: 40,
                          undo: written ? "Undo Archive Messages" : "other")
         }, write: { input in
@@ -57,7 +57,8 @@ struct MailArchiveReportTests {
             }
             return .delivered
         }, selectionReady: { true }, current: { true }, grounded: { true }, reviewState: .init(),
-           makeHold: { _, _ in { nil } }, readSelectedRows: { $0 == 30 ? selected : nil })
+           makeHold: { _, _ in { nil } }, liveMailbox: { _, _ in ("Work", "Inbox") },
+           readSelectedRows: { $0 == 30 ? selected : [20] })
         func execute(_ action: DesktopAction) async throws -> DesktopResult {
             let revision = try #require(authority.activeRevision)
             let expiresAt = try #require(action.permit?.expiresAt)

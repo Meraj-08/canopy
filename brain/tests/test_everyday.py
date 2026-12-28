@@ -9,7 +9,10 @@ from canopy_brain.storage.journal import ActionJournal, JournalStatus, Unresolve
 
 class EverydayCommandTests(unittest.TestCase):
     def test_invalid(self):
-        for line in ("everyday", "everyday delete Trip", "everyday copy_other Trip Work", "everyday move_other", "everyday rename Trip",
+        for line in ("everyday", "everyday replace_selection Tea", "everyday italic extra",
+                     'everyday replace_selection "Tea" ""', "everyday replace_selection Tea Coffee extra",
+                     "everyday copy_other Trip Work", "everyday move_other",
+                     "everyday delete Trip", "everyday rename Trip",
                      "everyday trash Trip extra", 'everyday append ""', "everyday new_note extra",
                      "everyday append " + "a" * 1025, "everyday select " + "a" * 256):
             with self.subTest(line=line), self.assertRaises(CommandParseError):
@@ -17,6 +20,7 @@ class EverydayCommandTests(unittest.TestCase):
 
     def test_fields(self):
         operations = {
+            "com.apple.TextEdit": ("heading_size", "italic", "underline", "replace_selection Tea चाय"),
             "com.apple.Notes": ("new_note", "open Trip", "append Tea", "insert Tea", "heading",
                                 "bold", "checklist", "tick Tea"),
             "com.apple.finder": ("select Trip", "rename Trip Plan", "new_folder Trip",
@@ -57,7 +61,8 @@ class EverydayCommandTests(unittest.TestCase):
 
     def test_overlap(self):
         for app, op in (("com.apple.finder", "move_other"), ("com.apple.finder", "copy_other"),
-                        ("com.apple.finder", "trash"), ("com.apple.Notes", "append")):
+                        ("com.apple.finder", "trash"), ("com.apple.Notes", "append"),
+                        ("com.apple.TextEdit", "replace_selection Day")):
             with self.subTest(app=app), TemporaryDirectory() as directory:
                 first = parse_command(f'everyday {op} "Trip"').fingerprint
                 self.assertEqual(first, parse_command(f"everyday {op} Trip").fingerprint)
@@ -85,6 +90,15 @@ class EverydayTests(GeneralActFixture):
     def setUp(self):
         super().setUp()
         self.s.scan_status = "complete"
+
+    async def test_textedit_selection(self):
+        self.s.active_app = "com.apple.TextEdit"
+        receipt = dict(verified("TextEdit result verified."), approved=True)
+        task = await self.run_goal(['everyday replace_selection "Tea" "चाय"'], [(receipt, [button()])],
+                                   "selection mein Tea ko चाय se badlo")
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual(self.commands[0]["args"], dict(operation="replace_selection", item="Tea",
+                                                        payload="चाय", review="required"))
 
     async def test_partial_scan(self):
         self.s.scan_status = "partial"

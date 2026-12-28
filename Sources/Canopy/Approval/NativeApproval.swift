@@ -2,7 +2,7 @@ import CanopyBrainClient
 import Foundation
 
 extension ApprovalCard {
-    static func native(_ request: ActionConfirmation) -> Self? {
+    static func native(_ request: ActionConfirmation, notice: String? = nil) -> Self? {
         if request.everyday {
             return Self(situation: .everyday(step: request.title, text: request.text), app: request.app,
                         mayHaveWorked: request.repeated, reasons: [request.detail, request.reason])
@@ -42,10 +42,12 @@ extension ApprovalCard {
             }
         }
         guard !request.counted || request.mark != nil else { return nil }
+        var reasons = (request.text == nil ? [] : [Self.othersMaySee]) + [request.reason]
+        if let notice { reasons.append(notice) }
         return Self(situation: situation, app: request.app, window: request.detail,
                     control: .init(name: request.controlName ?? request.title, row: request.place, isOutlined: request.mark != nil),
                     address: request.isLink ? (request.address.map(Address.known) ?? .unreadable) : nil,
                     press: request.counted ? .init(index: request.index, total: request.total) : nil,
-                    mayHaveWorked: request.repeated, reasons: (request.text == nil ? [] : [Self.othersMaySee]) + [request.reason])
+                    mayHaveWorked: request.repeated, reasons: reasons)
     }
 }

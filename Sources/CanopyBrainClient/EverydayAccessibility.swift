@@ -21,6 +21,8 @@ struct EverydayAccessibility {
         let verified: () -> Bool
         var transfer: FinderTransfer? = nil
         var selection: NoteSelectionGuard<AXUIElement>? = nil
+        var textEditSelection: TextEditSelection? = nil
+        var replacement: String? = nil
     }
 
     private struct List {
@@ -187,7 +189,7 @@ struct EverydayAccessibility {
         let rows: [AXUIElement]
     }
 
-    private func format(_ intent: EverydayIntent) -> AXUIElement? {
+    func format(_ intent: EverydayIntent) -> AXUIElement? {
         guard let bar = root.element(kAXMenuBarAttribute),
               let heading = AXPresentationControls.child(bar, role: kAXMenuBarItemRole, title: "Format"),
               let menu = AXPresentationControls.child(heading, role: kAXMenuRole) else { return nil }
@@ -195,10 +197,12 @@ struct EverydayAccessibility {
         switch intent {
         case .heading: item = AXPresentationControls.child(menu, role: kAXMenuItemRole, title: "Heading")
         case .checklist: item = AXPresentationControls.child(menu, role: kAXMenuItemRole, title: "Checklist")
-        case .bold:
+        case .bold, .style:
+            let title: String
+            if case .style(let style) = intent { title = style.command } else { title = "Bold" }
             guard let font = AXPresentationControls.child(menu, role: kAXMenuItemRole, title: "Font"),
                   let submenu = AXPresentationControls.child(font, role: kAXMenuRole) else { return nil }
-            item = AXPresentationControls.child(submenu, role: kAXMenuItemRole, title: "Bold")
+            item = AXPresentationControls.child(submenu, role: kAXMenuItemRole, title: title)
         default: return nil
         }
         guard let item, item.bool(kAXEnabledAttribute) == true, !item.sensitive, item.supports(kAXPressAction)
@@ -389,7 +393,10 @@ extension EverydayAccessibility {
              grounded: () -> Bool, hold: (AXUIElement, String, [Double]) -> DesktopResult?) async -> DesktopResult {
         let step: Step
         do {
-            step = try intent.finder ? finderStep(intent) : notesStep(intent)
+            switch intent {
+            case .style, .replaceSelection: step = try textEditStep(intent)
+            default: step = try intent.finder ? finderStep(intent) : notesStep(intent)
+            }
         } catch let failure as EverydayFailure {
             return .refused(failure.message)
         } catch { return .refused("Check access to the selected item.") }
@@ -399,8 +406,11 @@ extension EverydayAccessibility {
         if !intent.finder {
             let field = RiskControl(role: role, label: step.control.rawLabel,
                                     hints: [step.control.string(kAXDescriptionAttribute), step.control.string(kAXHelpAttribute)],
-                                    bundle: "com.apple.Notes", secure: step.control.sensitive)
+                                    bundle: intent.bundle, secure: step.control.sensitive)
             switch intent {
+            case .replaceSelection:
+                guard let text = step.replacement else { return .refused("Check the replacement.") }
+                risk = ActionRisk.text(text, into: field, replaces: true).raised(to: risk)
             case .append(let text), .insert(let text):
                 risk = ActionRisk.text(text, into: field, replaces: false).raised(to: risk)
             case .newNote, .tick:
@@ -408,10 +418,19 @@ extension EverydayAccessibility {
             default: break
             }
         }
-        let proof = intent.finder ? "Finder result verified." : "Notes result verified."
+        let proof: String
+        switch intent {
+        case .style, .replaceSelection: proof = "TextEdit result verified."
+        default: proof = intent.finder ? "Finder result verified." : "Notes result verified."
+        }
         func precommit(atEnd: Bool) -> DesktopResult? {
             if let transfer = step.transfer {
                 return transfer.precommit { hold(step.control, role, frame) }
+            }
+            if intent.bundle == "com.apple.TextEdit" {
+                return TextEditSelection.precommit(step.textEditSelection, hold: {
+                    hold(step.control, role, frame)
+                }, read: { $0.current(step.control) })
             }
             return NoteSelectionGuard.precommit(intent, gate: step.selection, atEnd: atEnd) {
                 hold(step.control, role, frame)
