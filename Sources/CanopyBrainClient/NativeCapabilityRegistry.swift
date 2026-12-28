@@ -708,8 +708,14 @@ public enum NativeCapabilityRegistry {
             if let mode, !descriptor.allowedModes.contains(mode) {
                 return false
             }
-            if let generalActions, !generalActions, descriptor.requiresGeneralActions {
-                guard descriptor.allowsReviewedEditLease && reviewedEditLease else { return false }
+            if let generalActions {
+                // DesktopActionExecutor.dispatch:2473 refuses general sessions outside Drive mode.
+                if generalActions, let mode, mode != .drive {
+                    return false
+                }
+                if !generalActions, descriptor.requiresGeneralActions {
+                    guard descriptor.allowsReviewedEditLease && reviewedEditLease else { return false }
+                }
             }
             if let bundle, !descriptor.allowsBundle(bundle) {
                 return false
@@ -944,8 +950,8 @@ public enum NativeCapabilityValidator {
                     return .failure(.requiresGeneralActions(cmdID: step.cmdID, capability: step.capability))
                 }
             }
-            // In general mode, text/everyday/mail/manipulation require Drive mode (DesktopActionExecutor:2470).
-            if descriptor.requiresGeneralActions && context.generalActions && context.mode != .drive {
+            // DesktopActionExecutor.dispatch:2473 refuses every non-isolated route in general mode unless mode == .drive.
+            if context.generalActions && context.mode != .drive {
                 return .failure(.modeNotAllowed(cmdID: step.cmdID, capability: step.capability, mode: context.mode))
             }
 
@@ -1120,6 +1126,8 @@ public enum NativeCapabilityValidator {
                 let windowProducer = producedBy[.observedWindow]
                 let textSharingProducer = producedBy[.textSharing]
                 let preparedProducer = producedBy[.mailPrepared]
+                let keepWindow = (descriptor.capability == "mail" && step.parameters["operation"]?.stringValue == "prepare")
+                    || descriptor.capability == "move_window" || descriptor.capability == "maximize"
                 producedBy.removeAll()
                 if let activeProducer { producedBy[.activeApp] = activeProducer }
                 if let textSharingProducer { producedBy[.textSharing] = textSharingProducer }
@@ -1127,12 +1135,17 @@ public enum NativeCapabilityValidator {
                 if descriptor.capability == "mail" && step.parameters["operation"]?.stringValue == "prepare" {
                     if let windowProducer { producedBy[.observedWindow] = windowProducer }
                     producedBy[.mailPrepared] = step.cmdID
+                    ambientFacts.remove(.lessonReview)
                 } else if descriptor.capability == "mail" && step.parameters["operation"]?.stringValue == "archive" {
-                    // Consumes mailPrepared; do not carry it forward.
+                    // Consumes mailPrepared (both produced and ambient); do not carry it forward.
                     _ = preparedProducer
-                } else if let windowProducer, descriptor.capability == "move_window" || descriptor.capability == "maximize" {
+                    ambientFacts.subtract([.observedWindow, .mailPrepared, .lessonReview])
+                } else if keepWindow {
                     // Window remains observed in the same app for subsequent placement/undo checks.
-                    producedBy[.observedWindow] = windowProducer
+                    if let windowProducer { producedBy[.observedWindow] = windowProducer }
+                    ambientFacts.subtract([.mailPrepared, .lessonReview])
+                } else {
+                    ambientFacts.subtract([.observedWindow, .mailPrepared, .lessonReview])
                 }
                 ambientFacts.remove(.focusedField)
                 if descriptor.capability != "inspect" {
@@ -1440,8 +1453,17 @@ public enum NativeCapabilityValidator {
                                              reason: "visual_act drag requires distinct non-negative end pixels.")
                 }
             }
-            if parameters["value"] != nil && parameters["display"] == nil {
-                return .missingParameter(cmdID: cmdID, capability: "visual_act", parameter: "display")
+            if parameters["value"] != nil {
+                guard parameters["display"] != nil else {
+                    return .missingParameter(cmdID: cmdID, capability: "visual_act", parameter: "display")
+                }
+                guard let button = parameters["button"]?.stringValue else {
+                    return .missingParameter(cmdID: cmdID, capability: "visual_act", parameter: "button")
+                }
+                guard MouseClickRequest.allowedButtons.contains(button) else {
+                    return .invalidParameter(cmdID: cmdID, capability: "visual_act", parameter: "button",
+                                             reason: "visual_act coordinate-space click requires a supported button.")
+                }
             }
             if parameters["display"] != nil && !["click", "double", "triple", "right", "middle"].contains(op) {
                 return .invalidParameter(cmdID: cmdID, capability: "visual_act", parameter: "display",
@@ -1459,13 +1481,29 @@ public enum NativeCapabilityValidator {
                     return .invalidParameter(cmdID: cmdID, capability: "canvas", parameter: "dy",
                                              reason: "Canvas zoom delta must be non-zero within -2000...2000.")
                 }
-                if let mod = parameters["modifiers"]?.stringValue, !zoomModifiers.contains(mod) {
+                guard let mod = parameters["modifiers"]?.stringValue else {
+                    return .missingParameter(cmdID: cmdID, capability: "canvas", parameter: "modifiers")
+                }
+                guard zoomModifiers.contains(mod) else {
                     return .invalidParameter(cmdID: cmdID, capability: "canvas", parameter: "modifiers",
                                              reason: "Canvas zoom modifier must be cmd, ctrl, or alt.")
                 }
             case "draw":
-                guard parameters["points"] != nil else {
+                guard let dx = parameters["dx"]?.intValue else {
+                    return .missingParameter(cmdID: cmdID, capability: "canvas", parameter: "dx")
+                }
+                guard let dy = parameters["dy"]?.intValue else {
+                    return .missingParameter(cmdID: cmdID, capability: "canvas", parameter: "dy")
+                }
+                guard let raw = parameters["points"]?.stringValue else {
                     return .missingParameter(cmdID: cmdID, capability: "canvas", parameter: "points")
+                }
+                guard let x = parameters["x"]?.intValue, let y = parameters["y"]?.intValue,
+                      let coords = parsePointsList(raw),
+                      let first = coords.first, let last = coords.last,
+                      first == (x, y), last == (dx, dy) else {
+                    return .invalidParameter(cmdID: cmdID, capability: "canvas", parameter: "points",
+                                             reason: "Canvas draw points must start at (x, y) and end at (dx, dy).")
                 }
             case "handwriting":
                 guard let x = parameters["x"]?.intValue, let y = parameters["y"]?.intValue,
@@ -1482,7 +1520,14 @@ public enum NativeCapabilityValidator {
                 guard parameters["dx"] != nil, parameters["dy"] != nil else {
                     return .missingParameter(cmdID: cmdID, capability: "canvas", parameter: "dx")
                 }
-                if let mode = parameters["value"]?.stringValue, !canvasPanModes.contains(mode) {
+                guard parameters["modifiers"] == nil else {
+                    return .invalidParameter(cmdID: cmdID, capability: "canvas", parameter: "modifiers",
+                                             reason: "Canvas pan does not accept modifiers.")
+                }
+                guard let mode = parameters["value"]?.stringValue else {
+                    return .missingParameter(cmdID: cmdID, capability: "canvas", parameter: "value")
+                }
+                guard canvasPanModes.contains(mode) else {
                     return .invalidParameter(cmdID: cmdID, capability: "canvas", parameter: "value",
                                              reason: "Canvas pan mode must be space, middle, or scroll.")
                 }
@@ -1554,14 +1599,22 @@ public enum NativeCapabilityValidator {
         return true
     }
 
-    private static func isValidPointsList(_ raw: String) -> Bool {
+    private static func parsePointsList(_ raw: String) -> [(Int, Int)]? {
+        guard raw.utf8.count <= 4096 else { return nil }
         let pairs = raw.split(separator: ";", omittingEmptySubsequences: false)
-        guard (2...256).contains(pairs.count) else { return false }
+        guard (2...CanvasRequest.maxDrawPoints).contains(pairs.count) else { return nil }
+        var result: [(Int, Int)] = []
+        result.reserveCapacity(pairs.count)
         for pair in pairs {
             let coords = pair.split(separator: ",", omittingEmptySubsequences: false)
-            guard coords.count == 2, Int(coords[0]) != nil, Int(coords[1]) != nil else { return false }
+            guard coords.count == 2, let px = Int(coords[0]), let py = Int(coords[1]) else { return nil }
+            result.append((px, py))
         }
-        return true
+        return result
+    }
+
+    private static func isValidPointsList(_ raw: String) -> Bool {
+        parsePointsList(raw) != nil
     }
 
     /// Pure offline syntactic check mirroring `OpenTargetValidator` without touching the filesystem.

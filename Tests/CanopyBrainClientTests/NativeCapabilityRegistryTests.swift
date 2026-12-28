@@ -222,6 +222,18 @@ struct NativeCapabilityRegistryTests {
         #expect(openURL.recovery == .reobserveNoRetry)
         #expect(openURL.recoveryDirective(for: .dispatched) == .reobserveWithoutRetry)
         #expect(openURL.recoveryDirective(for: .possiblySent) == .stopAndReview)
+
+        // Completed read-only inspection (DesktopResult.inspection) must return .none,
+        // while refusals keep .replan / .reobserve.
+        let inspected = DesktopResult.inspection("Active window com.apple.TextEdit")
+        let inspectDesc = try #require(NativeCapabilityRegistry.descriptor(for: "inspect"))
+        let verifyDesc = try #require(NativeCapabilityRegistry.descriptor(for: "verify"))
+        #expect(inspectDesc.recoveryDirective(for: inspected.dispatchCertainty, retryable: inspected.retryable, verified: inspected.verified) == .none)
+        #expect(verifyDesc.recoveryDirective(for: inspected.dispatchCertainty, retryable: inspected.retryable, verified: inspected.verified) == .none)
+        #expect(inspectDesc.recoveryDirective(for: .notSent, retryable: false, verified: false) == .replan)
+        #expect(inspectDesc.recoveryDirective(for: .notSent, retryable: true, verified: false) == .reobserve)
+        // A mutation reporting .notSent must never become .none even if verified is erroneously true.
+        #expect(typeDesc.recoveryDirective(for: .notSent, retryable: false, verified: true) == .replan)
     }
 
     // MARK: - 4. Representative cross-app compositions
@@ -704,6 +716,141 @@ struct NativeCapabilityRegistryTests {
             } else {
                 Issue.record("Expected ActionRisk.text to refuse \(String(reflecting: bad))")
             }
+        }
+    }
+
+    @Test func generalBackgroundModeAmbientInvalidationAndManipulationRulesMatchDispatch() {
+        // 1) General sessions outside Drive mode must reject non-isolated routes in both validatePlan and discover.
+        let bgPlan: [CapabilityPlanStep] = [
+            .init(cmdID: "i1", capability: "inspect", parameters: ["app": .string("safari")]),
+            .init(cmdID: "p1", capability: "ax_press", parameters: ["element_ref": .int(2)], dependsOn: ["i1"]),
+        ]
+        #expect(
+            NativeCapabilityValidator.validatePlan(
+                bgPlan,
+                context: .init(mode: .background, generalActions: true, initialApp: "safari")
+            ) == .failure(.modeNotAllowed(cmdID: "i1", capability: "inspect", mode: .background))
+        )
+        #expect(
+            NativeCapabilityRegistry.discover(mode: .background, generalActions: true).isEmpty
+        )
+
+        // 2) Facts supplied via initialFacts must be invalidated by mutations just like produced facts.
+        let doublePress: [CapabilityPlanStep] = [
+            .init(cmdID: "a1", capability: "ax_press", parameters: ["element_ref": .int(2)]),
+            .init(cmdID: "a2", capability: "ax_press", parameters: ["element_ref": .int(3)], dependsOn: ["a1"]),
+        ]
+        #expect(
+            NativeCapabilityValidator.validatePlan(
+                doublePress,
+                context: .init(
+                    mode: .drive,
+                    generalActions: true,
+                    initialFacts: [.observedWindow],
+                    initialApp: "safari"
+                )
+            ) == .failure(.missingPrerequisite(cmdID: "a2", capability: "ax_press", fact: .observedWindow))
+        )
+        let doubleArchive: [CapabilityPlanStep] = [
+            .init(cmdID: "m1", capability: "mail", parameters: [
+                "operation": .string("archive"), "target": .string("Work"), "value": .string("Inbox"),
+                "text": .string("invoice"), "count": .int(2),
+            ]),
+            .init(cmdID: "m2", capability: "mail", parameters: [
+                "operation": .string("archive"), "target": .string("Work"), "value": .string("Inbox"),
+                "text": .string("invoice"), "count": .int(2),
+            ], dependsOn: ["m1"]),
+        ]
+        #expect(
+            NativeCapabilityValidator.validatePlan(
+                doubleArchive,
+                context: .init(
+                    mode: .drive,
+                    generalActions: true,
+                    initialFacts: [.observedWindow, .textSharing, .mailPrepared],
+                    initialApp: "mail"
+                )
+            ) == .failure(.missingPrerequisite(cmdID: "m2", capability: "mail", fact: .observedWindow))
+        )
+        // Even after re-inspecting, ambient mailPrepared was consumed by m1 and must not be reused.
+        let archiveInspectArchive: [CapabilityPlanStep] = [
+            .init(cmdID: "m1", capability: "mail", parameters: [
+                "operation": .string("archive"), "target": .string("Work"), "value": .string("Inbox"),
+                "text": .string("invoice"), "count": .int(2),
+            ]),
+            .init(cmdID: "mi", capability: "inspect", parameters: ["app": .string("mail")], dependsOn: ["m1"]),
+            .init(cmdID: "m2", capability: "mail", parameters: [
+                "operation": .string("archive"), "target": .string("Work"), "value": .string("Inbox"),
+                "text": .string("invoice"), "count": .int(2),
+            ], dependsOn: ["mi"]),
+        ]
+        #expect(
+            NativeCapabilityValidator.validatePlan(
+                archiveInspectArchive,
+                context: .init(
+                    mode: .drive,
+                    generalActions: true,
+                    initialFacts: [.observedWindow, .textSharing, .mailPrepared],
+                    initialApp: "mail"
+                )
+            ) == .failure(.missingPrerequisite(cmdID: "m2", capability: "mail", fact: .mailPrepared))
+        )
+
+        // 3) ManipulationDispatch required fields for canvas draw/zoom/pan and visual_act coordinate-space clicks.
+        if case .failure(.missingParameter(_, capability: "canvas", parameter: "dx")) =
+            NativeCapabilityValidator.validateParameters(
+                capability: "canvas",
+                parameters: ["canvas_op": .string("draw"), "x": .int(10), "y": .int(10), "points": .string("10,10;50,50")]
+            ) {
+        } else {
+            Issue.record("Expected canvas draw without dx/dy to be rejected")
+        }
+        if case .failure(.invalidParameter(_, capability: "canvas", parameter: "points", _)) =
+            NativeCapabilityValidator.validateParameters(
+                capability: "canvas",
+                parameters: ["canvas_op": .string("draw"), "x": .int(10), "y": .int(10), "dx": .int(60), "dy": .int(60), "points": .string("10,10;50,50")]
+            ) {
+        } else {
+            Issue.record("Expected canvas draw with mismatched end point to be rejected")
+        }
+        if case .failure(.missingParameter(_, capability: "canvas", parameter: "modifiers")) =
+            NativeCapabilityValidator.validateParameters(
+                capability: "canvas",
+                parameters: ["canvas_op": .string("zoom"), "x": .int(10), "y": .int(10), "dy": .int(120)]
+            ) {
+        } else {
+            Issue.record("Expected canvas zoom without modifier to be rejected")
+        }
+        if case .failure(.missingParameter(_, capability: "canvas", parameter: "value")) =
+            NativeCapabilityValidator.validateParameters(
+                capability: "canvas",
+                parameters: ["canvas_op": .string("pan"), "x": .int(10), "y": .int(10), "dx": .int(40), "dy": .int(40)]
+            ) {
+        } else {
+            Issue.record("Expected canvas pan without value to be rejected")
+        }
+        if case .failure(.invalidParameter(_, capability: "canvas", parameter: "modifiers", _)) =
+            NativeCapabilityValidator.validateParameters(
+                capability: "canvas",
+                parameters: ["canvas_op": .string("pan"), "x": .int(10), "y": .int(10), "dx": .int(40), "dy": .int(40), "value": .string("space"), "modifiers": .string("cmd")]
+            ) {
+        } else {
+            Issue.record("Expected canvas pan with modifiers to be rejected")
+        }
+        if case .failure(.missingParameter(_, capability: "visual_act", parameter: "button")) =
+            NativeCapabilityValidator.validateParameters(
+                capability: "visual_act",
+                parameters: ["operation": .string("click"), "x": .int(10), "y": .int(10), "target": .string("OK"), "value": .string("normalized"), "display": .string("primary")]
+            ) {
+        } else {
+            Issue.record("Expected visual_act coordinate-space click without button to be rejected")
+        }
+        if case .success = NativeCapabilityValidator.validateParameters(
+            capability: "canvas",
+            parameters: ["canvas_op": .string("draw"), "x": .int(10), "y": .int(10), "dx": .int(50), "dy": .int(50), "points": .string("10,10;50,50")]
+        ) {
+        } else {
+            Issue.record("Expected valid canvas draw matching start/end points to succeed")
         }
     }
 }
