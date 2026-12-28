@@ -1,0 +1,153 @@
+"""Synthetic planning only. No desktop, network, provider or dispatch.
+
+Run with --catalog to emit the deterministic JSON descriptor array for Swift parity.
+"""
+import json
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from canopy_brain.capability_registry import (
+    Fact, InvalidPlan, Risk, describe, discover, validate_parameters, validate_plan,
+)
+from canopy_brain.commands import parse_command
+
+
+def step(key, capability, *deps, **params):
+    return dict(cmd_id=key, capability=capability, depends_on=list(deps), parameters=params)
+
+
+OPEN = step("a", "open", target="TextEdit")
+INSPECT = step("b", "inspect", "a", app="TextEdit")
+FOCUS = step("c", "focus", "b", element_ref=1)
+TYPE = step("d", "type", "c", text="Sample")
+SCROLL = step("s", "scroll", "b", x=10, y=50, dx=0, dy=-4000)
+
+
+class CapabilityTests(unittest.TestCase):
+    def test_catalog_covers_existing_command_shapes(self):
+        examples = [
+            "open TextEdit", "inspect TextEdit", "focus #1", 'type "Sample"',
+            'ax_set #1 "Sample"', "maximize TextEdit", "scroll 10 50 0 -4000",
+            "new_document", 'verify "Document"',
+        ]
+        kinds = []
+        for line in examples:
+            command = parse_command(line)
+            params = command.args.copy()
+            if command.element_ref is not None:
+                params["element_ref"] = command.element_ref
+            descriptor = validate_parameters(command.kind.value, params)
+            kinds.append(descriptor.capability)
+            wire = json.loads(json.dumps(descriptor.to_dict()))
+            self.assertEqual(set(wire), {
+                "capability", "parameters", "requires", "produces", "risk",
+                "undo_supported", "verification", "recovery", "alternatives",
+            })
+            self.assertTrue(wire["verification"] and wire["recovery"] and wire["produces"])
+            self.assertIs(type(wire["undo_supported"]), bool)
+            for alternative in wire["alternatives"]:
+                self.assertEqual(describe(alternative).produces, descriptor.produces)
+        self.assertCountEqual(kinds, [d.capability for d in discover()])
+
+    def test_typed_discovery_and_independent_alternatives(self):
+        self.assertEqual(discover(available=set()), (describe("open"),))
+        self.assertEqual(discover(available={Fact.WINDOW}, risk=Risk.READ),
+                         (describe("verify"),))
+        self.assertEqual(discover(produces=Fact.EDITED, available={Fact.FOCUSED}),
+                         (describe("type"),))
+        self.assertEqual(describe("type").alternatives, ("ax_set",))
+        with self.assertRaises(InvalidPlan):
+            validate_parameters("ax_set", {"text": "Sample"})
+        with self.assertRaises(TypeError):
+            describe("type").parameters["approval"] = True
+        describe("type").to_dict()["parameters"].clear()
+        self.assertEqual(list(describe("type").parameters), ["text"])
+
+    def test_recovery_contracts_are_conditional(self):
+        self.assertEqual([d.capability for d in discover() if d.undo_supported], ["maximize"])
+        self.assertEqual(describe("maximize").recovery, "undo_if_recorded")
+        for edit in discover(risk=Risk.EDIT):
+            self.assertFalse(edit.undo_supported)
+            self.assertEqual(edit.recovery, "stop_and_review")
+
+    def test_compose_unseen_sequences_from_discovery(self):
+        # Cross product of independently discovered edits and window operations.
+        for window in [SCROLL, step("s", "maximize", "b", target="TextEdit")]:
+            for edit in discover(produces=Fact.EDITED):
+                steps = [OPEN, INSPECT, window, step("fresh", "inspect", "s", app="TextEdit")]
+                if Fact.FOCUSED in edit.requires:
+                    steps.extend([step("f", "focus", "fresh", element_ref=3),
+                                  step("e", edit.capability.value, "f", text="Sample")])
+                else:
+                    steps.append(step("e", edit.capability.value, "fresh",
+                                      element_ref=3, value="Sample"))
+                steps.extend([step("again", "inspect", "e", app="TextEdit"),
+                              step("v", "verify", "again", expect="Document")])
+                self.assertEqual([d.capability for d in validate_plan(steps)],
+                                 [s["capability"] for s in steps])
+
+    def test_multiple_apps_and_transitive_dependencies(self):
+        steps = [OPEN, step("c", "new_document", "a"), TYPE,
+                 step("x", "open", "d", target="Finder"),
+                 step("y", "inspect", "x", app="Finder"),
+                 step("z", "verify", "y", "d", expect="Downloads")]
+        self.assertEqual(validate_plan(steps)[-1].produces, (Fact.VERIFIED,))
+
+    def test_rejects_missing_mismatched_and_stale_inputs(self):
+        for steps in [
+            [INSPECT], [OPEN, INSPECT, TYPE | {"depends_on": ["b"]}],
+            [OPEN, INSPECT, FOCUS | {"depends_on": ["a"]}],
+            [OPEN, step("b", "inspect", "a", app="Notes")],
+            [OPEN, step("b", "maximize", "a", target="Notes")],
+            [step("a", "open", target="Finder"), step("b", "new_document", "a")],
+            [OPEN, INSPECT, step("x", "open", "b", target="Finder"), FOCUS],
+            [OPEN, INSPECT, SCROLL, FOCUS],
+            [OPEN, INSPECT, step("v", "verify", "b", expect="Document"),
+             FOCUS | {"depends_on": ["v"]}],
+            [OPEN, INSPECT, SCROLL, step("x", "inspect", "a", app="TextEdit")],
+            [OPEN, INSPECT, SCROLL, FOCUS | {"depends_on": ["s"]}],
+            [OPEN, INSPECT, FOCUS, TYPE, TYPE | {"cmd_id": "e"}],
+            [OPEN, INSPECT, step("x", "inspect", "b", app="TextEdit"), FOCUS],
+            [OPEN, INSPECT, step("x", "document.insert_image", "b")],
+        ]:
+            with self.subTest(steps=steps), self.assertRaises(InvalidPlan):
+                validate_plan(steps)
+
+    def test_rejects_malformed_graph_and_authority_fields(self):
+        for steps in [
+            None, [], [None], [OPEN, OPEN], [OPEN | {"cmd_id": ""}],
+            [OPEN | {"depends_on": ["b"]}, INSPECT],
+            [OPEN, INSPECT | {"depends_on": ["a", "a"]}],
+            [OPEN, INSPECT | {"depends_on": "a"}],
+            [OPEN, INSPECT | {"depends_on": [[]]}],
+            [OPEN | {"approved": True}], [OPEN | {"risk": "read_only"}],
+            [OPEN | {"capability": []}], [OPEN | {"parameters": None}],
+            [step(str(i), "open", target="Notes") for i in range(129)],
+        ]:
+            with self.subTest(steps=steps), self.assertRaises(InvalidPlan):
+                validate_plan(steps)
+
+    def test_strict_parameter_shapes_and_native_bounds(self):
+        for name, params in [
+            ("focus", {"element_ref": True}), ("focus", {"element_ref": 0}),
+            ("focus", {"element_ref": 1.0}), ("type", {"text": " "}),
+            ("type", {"text": "a\nb"}), ("verify", {"expect": 1}),
+            ("open", {"target": "https://example.invalid"}),
+            ("open", {"target": "unknown"}), ("inspect", {}),
+            ("new_document", {"approved": True}),
+            ("ax_set", {"element_ref": 1, "text": "Sample"}),
+            *[("scroll", SCROLL["parameters"] | change)
+              for change in ({"dx": 1}, {"dy": 0}, {"dy": 4001}, {"x": False})],
+        ]:
+            with self.subTest(name=name, params=params), self.assertRaises(InvalidPlan):
+                validate_parameters(name, params)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--catalog"]:
+        catalog = sorted(discover(), key=lambda d: d.capability.value)
+        print(json.dumps([d.to_dict() for d in catalog], sort_keys=True, indent=2))
+    else:
+        unittest.main()
