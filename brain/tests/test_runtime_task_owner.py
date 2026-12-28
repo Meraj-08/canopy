@@ -1,7 +1,7 @@
 """Real connection loop, synthetic observations and in-memory journals only."""
 import asyncio
 from dataclasses import replace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
 if __package__:
@@ -25,7 +25,7 @@ class RuntimeOwnerTests(ReviewFixture):
     payload = '[[],[["app","Notes",[]],["text","Thursday",[1]]]]'
     paired = False
 
-    async def park(self, *, probe=None, plain_action=False):
+    async def park(self, *, probe=None, plain_action=False, binding_error=False):
         target = dict(active_app="com.apple.Notes", window_id=42, elements=[], scan_status="complete",
                       scope_id="11111111-1111-1111-1111-111111111111")
         self.post("ax.elements", **dict(target, active_app="com.apple.TextEdit", window_id=41))
@@ -80,9 +80,12 @@ class RuntimeOwnerTests(ReviewFixture):
             self.assertEqual([event[2] for event in self.notifications], [0, 1])
             owner, observed, _, binding = self.notifications[-1]
             self.assertIs(owner, task)
-            self.assertIs(binding.plan, observed)
-            self.assertIs(binding.result, observed.results[0])
-            self.assertEqual(binding.result.cmd_id, action["cmd_id"])
+            if binding_error:
+                self.assertIsNone(binding)
+            else:
+                self.assertIs(binding.plan, observed)
+                self.assertIs(binding.result, observed.results[0])
+            self.assertEqual(observed.results[0].cmd_id, action["cmd_id"])
             self.assertIsNone(self.session._verified_command)
         elif probe:
             observed = self.plan.observe(1, task.verified_prefix, cmd_id=action["cmd_id"])
@@ -296,3 +299,19 @@ class RuntimeOwnerTests(ReviewFixture):
             self.assertIsNone(refs.resolve(cmd, scope=scope, plan_revision=1))
 
         await self.park(probe=probe)
+
+    async def test_observer_error_drops_binding_without_losing_verified_step(self):
+        def probe(task, observed):
+            if not self.paired:
+                self.session.observe_task_plan(task, observed, 1)
+            self.assertIsNone(self.session._plan_observation)
+            self.assertIsNone(self.session._verified_command)
+            self.assertEqual(len(task.verified_prefix), 1)
+            self.assertEqual(task.commands_dispatched, 1)
+            self.assertEqual(task.steps[0]["state"], "verified")
+
+        with patch("canopy_brain.server.has_independent_readback_evidence",
+                   side_effect=RuntimeError("unavailable")) as check:
+            token, _ = await self.park(probe=probe, binding_error=True)
+        check.assert_called_once()
+        self.assertIn(token, self.server.paused)

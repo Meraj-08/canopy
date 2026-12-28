@@ -726,6 +726,14 @@ class BrainSession:
         identity or stopped-write proof is available here: never issue a handle,
         authorize a command or interpret a plan as goal completion.
         """
+        try:
+            self._bind_task_plan(task, plan, receipt_count)
+        except Exception:
+            # Optional advice must not interrupt receipt accounting after
+            # dispatch. Drop both halves of the binding without retrying.
+            self._forget_task_plan()
+
+    def _bind_task_plan(self, task: TaskRecord, plan: TaskPlan | None, receipt_count: int) -> None:
         prior, command = self._plan_observation, self._verified_command
         self._forget_task_plan()
         if (self.stopped or self.scope_revoked or self.capture_held or self.pending_effect
