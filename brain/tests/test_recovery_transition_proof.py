@@ -198,6 +198,33 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
         self.assertEqual(task["status"], "completed", task)
         self.assertEqual([s["state"] for s in task["steps"]], ["verified"] * 3)
 
+    async def test_chrome_field_identity_when_native_scan_withholds_values(self):
+        name = button(1, "Name", role="AXTextField")
+        city = replace(button(2, "City", role="AXTextField"), frame=(1, 30, 100, 20))
+        refreshed = replace(name, ref=3)
+        for clause, command, after, kept in (
+            ('set "City" to "Paris"', 'ax_set #2 "Paris"', [refreshed, city], True),
+            ('enter "Paris"', 'ax_set #2 "Paris"', [refreshed, city], True),
+            ('enter "Bob"', 'ax_set #1 "Bob"', [refreshed, city], False),
+            ('enter "Paris"', 'ax_set #2 "Paris"', [city], False),
+            ('enter "Paris"', 'ax_set #2 "Paris"', [name, refreshed, city], False),
+            ('enter "Paris"', 'ax_set #2 "Paris"', [replace(refreshed, ambiguous=True), city], False),
+            ('enter "Paris"', 'ax_set #2 "Paris"', [refreshed, replace(city, ambiguous=True)], False),
+        ):
+            with self.subTest(clause=clause, after=after):
+                self.setUp()
+                self.s.active_app = "com.google.Chrome"
+                self.s.update_elements([name, city])
+                task = await self.run_goal(
+                    ['ax_set #1 "Ada"', command, "open TextEdit", 'done "Finished"', "complete"],
+                    [(verified("AX field value matched"), [name, city]),
+                     (verified("AX field value matched"), after),
+                     (verified("Foreground app verified"), [], TEXTEDIT)],
+                    f'Enter "Ada", then {clause}, then open TextEdit.')
+                self.assertEqual(task["status"], "completed" if kept else "unverified", task)
+                self.assertEqual([s["state"] for s in task["steps"]],
+                                 ["verified" if kept else "skipped", "verified", "verified"])
+
     async def test_plain_reminder_label_is_not_a_literal_id(self):
         self.s.active_app = REMINDERS
         controls = [checkbox(1, "lit:priority"), checkbox(2, "Pack")]

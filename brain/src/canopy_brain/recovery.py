@@ -6,6 +6,7 @@ import json
 import re
 import shlex
 import sqlite3
+from collections import Counter
 from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
@@ -1639,19 +1640,34 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     # their own outcome is verified (e.g. a label appeared after a drop).
     disruptive_actions = {K.CROSS_DRAG, K.CANVAS, K.DRAG, K.REVIEWED_DRAG, K.PIXEL_CLICK, K.SELECT}
 
+    def usable_editor(field: AXElement) -> bool:
+        return (field.role in ("AXTextField", "AXTextArea") and field.enabled
+                and not (field.secure or field.ambiguous or field.same_label))
+
+    def current_editor(target: AXElement | None) -> AXElement | None:
+        if target is None or not usable_editor(target):
+            return None
+        matches = [e for e in session.elements.values()
+                   if (e.role, e.label, e.frame) == (target.role, target.label, target.frame)]
+        return matches[0] if len(matches) == 1 and usable_editor(matches[0]) else None
+
     def editor_snapshot(field: AXElement) -> str:
-        # Local equality only. AX references can change on each refresh.
-        if (field.secure or field.ambiguous or field.same_label or not field.enabled
-                or not field.value_preview or len(field.value_preview) >= 96):
+        # Native text scans omit values. Include the preview when supplied so
+        # a changed or subsequently withheld value cannot match visible proof.
+        if field.value_preview is not None and (not field.value_preview or len(field.value_preview) >= 96):
             return ""
         return fingerprint((session.active_app, session.observed_window_id, session.scope_id,
                             field.role, field.label, field.frame, field.value_preview))
 
-    def other_editors(target: AXElement | None) -> set[str]:
-        if target is None:
+    def other_editors(target: AXElement | None, *, allow_withheld: bool) -> set[str]:
+        current = current_editor(target)
+        if current is None:
             return set()
+        identities = Counter((e.role, e.label, e.frame) for e in session.elements.values())
         return {editor_snapshot(field) for field in session.elements.values()
-                if field.role in ("AXTextField", "AXTextArea") and field.frame != target.frame}
+                if field.frame != current.frame and usable_editor(field)
+                and (allow_withheld or field.value_preview is not None)
+                and identities[field.role, field.label, field.frame] == 1}
 
     def invalidate_prior_writes(bundle: str, command: Command, prior_cursor: int,
                                 preserved: set[str] | None = None) -> None:
@@ -2402,7 +2418,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if cmd.kind == K.TYPE:
                     focused = [e for e in session.elements.values() if e.focused]
                     edit_target = focused[0] if len(focused) == 1 else None
-                untouched = (other_editors(edit_target)
+                untouched = (other_editors(edit_target, allow_withheld=cmd.kind == K.AX_SET)
                              if watched_steps and cmd.kind in (K.TYPE, K.AX_SET) else set())
                 label = edit_target.label if edit_target and not edit_target.secure and not edit_target.ambiguous else None
                 unique_control = bool(
@@ -2913,12 +2929,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             task.resumable = previously_safe and not document_action and not archived
                     if (verified and text_step and edit_target and cursor == prior_cursor + 1
                             and prior_cursor in watched_steps):
-                        matches = [field for field in session.elements.values()
-                                   if (field.role, field.label, field.frame)
-                                   == (edit_target.role, edit_target.label, edit_target.frame)]
+                        field = current_editor(edit_target)
                         written = cmd.args["text" if cmd.kind == K.TYPE else "value"]
-                        if len(matches) == 1 and written and (matches[0].value_preview or "").endswith(written):
-                            watched_steps[prior_cursor] = _WriteWatch(app, editor_snapshot(matches[0]))
+                        if field and written and (field.value_preview is None or field.value_preview.endswith(written)):
+                            watched_steps[prior_cursor] = _WriteWatch(app, editor_snapshot(field))
                     # AX_SET replaces a field. Typing over visible text also
                     # needs a preserved prefix, even when the next clause advances.
                     if (verified and cmd.kind not in disruptive_actions
@@ -2927,7 +2941,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                      and not rec.appended))):
                         preserved = None
                         if untouched and cursor == prior_cursor + 1:
-                            preserved = untouched & other_editors(edit_target)
+                            preserved = untouched & other_editors(edit_target, allow_withheld=cmd.kind == K.AX_SET)
                         invalidate_prior_writes(app, cmd, prior_cursor, preserved)
                     if verified and turn.plan and turn.node is not None:
                         clause = (task.steps[prior_cursor]["request"] if cursor == prior_cursor + 1
