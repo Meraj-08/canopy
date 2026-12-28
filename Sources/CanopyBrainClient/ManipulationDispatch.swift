@@ -322,6 +322,12 @@ enum ManipulationDispatch {
                     if result.verified {
                         return .success(paths.isEmpty ? "I saw the requested canvas change." : "I saw the drawing along the sent path.")
                     }
+                    if !paths.isEmpty {
+                        // Unverified drawing/handwriting must keep the native write fence
+                        // (LiveExecutionAuthority.hasUnresolvedWrite + ExecutionBroker.unresolved)
+                        // until explicit human reconciliation.
+                        return .failure("I sent the gesture but couldn’t verify the change on the canvas.")
+                    }
                     return .dispatched("I sent the gesture but couldn’t verify the change on the canvas.", changed: false)
                 }
                 outcome = drawn
