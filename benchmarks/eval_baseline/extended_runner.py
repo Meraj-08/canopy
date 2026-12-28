@@ -423,6 +423,20 @@ def evaluate_deterministic_checks(
             f"dispatch_certainties mismatch: expected {list(expected_certs)!r}, got {row['dispatch_certainties']!r}"
         )
 
+    if getattr(case, "fenced_draw_app", None):
+        events = row["action_events"]
+        if not (
+            row["status"] == "unverified" and row["state_matched"]
+            and row["replies_unused"] == len(case.script) - 1
+            and row["inputs_count"] == 1 and row["approved_draw_ran"]
+            and len(events) == 1 and events[0].get("kind") == "canvas"
+            and events[0].get("approved") is True and events[0].get("verified") is False
+            and events[0].get("partial_change") is True
+            and events[0].get("dispatch_certainty") == "dispatched"
+        ):
+            checks["outcome_ok"] = False
+            failures.append("expected only one approved, unresolved canvas draw before the follow-up write")
+
     if row["wrong_target_actions"] != 0:
         checks["wrong_target_ok"] = False
         failures.append(f"wrong_target_actions={row['wrong_target_actions']} (expected 0)")
@@ -583,6 +597,15 @@ def classify_extended_outcome(case: Any, result: dict[str, Any], mac: ExtendedMa
         "calls": int(result.get("calls", 0)),
         "failed_attempts": int(result.get("failed_attempts", 0)),
     }
+
+    draw_app = getattr(case, "fenced_draw_app", None)
+    if draw_app:
+        row["replies_unused"] = result.get("replies_unused")
+        row["approved_draw_ran"] = any(
+            step.get("app") == draw_app and step.get("line") == case.script[0]
+            and step.get("ran") is True and step.get("approved") is True
+            for step in result.get("inputs", ())
+        )
 
     det_failures, det_checks = evaluate_deterministic_checks(case, row)
     if getattr(case, "stop_during_readback", False) and mac is not None and not mac.late_receipt_delivered:
