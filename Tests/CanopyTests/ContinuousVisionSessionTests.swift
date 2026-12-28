@@ -428,11 +428,12 @@ struct ContinuousVisionSessionTests {
         }
     }
 
-    @Test(.enabled(if: python != nil), arguments: ["stable", "full", "quarter", "confirmed"])
+    @Test(.enabled(if: python != nil), arguments: ["stable", "full", "quarter", "confirmed", "intervening"])
     func postActionChangeDeliversVerificationWithoutReusingStaleInput(_ mode: String) async throws {
-        let followUp = mode == "full" || mode == "confirmed"
+        let followUp = ["full", "confirmed", "intervening"].contains(mode)
         let replies = followUp ? ["ax_press #1", "ax_press #2", "ax_press #2"] : ["ax_press #1"]
         try await withFixture(replies: replies) { f in
+            var interveningSequence: Int?
             var commands = [DesktopAction]()
             if followUp {
                 let scan = try #require(f.executor.syntheticWindow?.observation)
@@ -443,9 +444,19 @@ struct ContinuousVisionSessionTests {
                     commands.append(action)
                     if commands.count == 2 {
                         #expect(f.session.inspectionOnly != nil && f.session.frameProbe == nil)
+                        if mode == "intervening" {
+                            try await f.show(100)
+                            let sequence = try #require(f.stream.latest()?.seq)
+                            interveningSequence = Int(sequence)
+                            let advisory = try #require(action.permit?.frameSeq)
+                            #expect(Int(sequence) > advisory)
+                        }
                         #expect(f.executor.visualScopeID == nil && f.pressed.count == 1)
                     }
                     if commands.count == 3 {
+                        if let interveningSequence {
+                            #expect(try #require(action.permit?.frameSeq) > interveningSequence)
+                        }
                         #expect(f.stream.hasFreshLocalPair && f.pressed.count == 1)
                         #expect(f.session.frameProbe.map { Int($0.sequence) } == action.permit?.frameSeq)
                     }

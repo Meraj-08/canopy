@@ -295,8 +295,11 @@ final class LocalWindowObservation {
     }
 
     func retirePendingComparison(sequence: UInt32) -> Bool {
-        guard published?.sequence == sequence, pendingRead == nil, lastResetReason == nil,
-              lastDecision?.freshness.frameIdentity?.frameSeq == sequence,
+        // The picture can change again while the advisory command is in flight.
+        // Retire only the current publication's pending comparison on this stream.
+        guard let current = published?.sequence, current >= sequence,
+              pendingRead == nil, lastResetReason == nil,
+              lastDecision?.freshness.frameIdentity?.frameSeq == current,
               lastDecision?.visualChange?.kind == .transientAnimation,
               tracker.freshness(now: Self.now).invalidationReason == .staleGeneration else { return false }
         discardEvidence(through: Self.now)
