@@ -157,7 +157,7 @@ public struct LocalObservationConfig: Codable, Sendable, Equatable {
     public static let maxAllowedVisualSettleSeconds: Double = 1.0
     public static let defaultVisualSettleSeconds: Double = 0.35
     public static let minAllowedTargetMoveThresholdPt: Double = 0.5
-    public static let maxAllowedTargetMoveThresholdPt: Double = 48.0
+    public static let maxAllowedTargetMoveThresholdPt: Double = 2.0
 
     // Configuration may increase visual sensitivity, but cannot weaken the defaults.
     public static let maxAllowedCellDeltaThreshold = 20
@@ -203,7 +203,7 @@ public struct LocalObservationConfig: Codable, Sendable, Equatable {
         minPersistentCells: Int = LocalObservationConfig.maxAllowedMinPersistentCells,
         largeSceneChangeFraction: Double = 0.35,
         unexpectedRegionMinCells: Int = LocalObservationConfig.maxAllowedUnexpectedRegionMinCells,
-        targetMoveThresholdPt: Double = 2.0,
+        targetMoveThresholdPt: Double = LocalObservationConfig.maxAllowedTargetMoveThresholdPt,
         blockMatchSearchRadiusCells: Int = 2
     ) {
         self.maxFrameAgeSeconds = Self.bounded(
@@ -1053,6 +1053,7 @@ public struct LocalObservationTracker: Sendable {
     private var requiresRereadAfterMissedEvents: Bool = false
     private var minimumEvidenceTimestamp: Double?
     private var boundAt: Double?
+    private var latestEvidenceReceivedAt: Double?
     private var invalidatedDuringHold: CaptureInvalidationReason?
     private var retiredHighWater: [ScopeWindowKey: HighWaterTuple] = [:]
     private var pendingVisualChange: (sample: LocalFrameSample, report: VisualChangeReport, firstSeenAt: Double)?
@@ -1165,6 +1166,7 @@ public struct LocalObservationTracker: Sendable {
         self.captureGeneration = captureGeneration
         self.layoutRevision = layoutRevision
         self.boundAt = now
+        latestEvidenceReceivedAt = now
         recordHighWater(scopeID: scopeID, windowID: scope.windowID, captureGeneration: captureGeneration, layoutRevision: layoutRevision)
         isHeld = false
         isRevoked = false
@@ -1426,6 +1428,7 @@ public struct LocalObservationTracker: Sendable {
         }
 
         lastFrameIdentity = sample.identity
+        latestEvidenceReceivedAt = max(latestEvidenceReceivedAt ?? now, now)
 
         if baselineLuma.isEmpty || gridWidth != sample.gridWidth || gridHeight != sample.gridHeight {
             pendingVisualChange = nil
@@ -1719,6 +1722,7 @@ public struct LocalObservationTracker: Sendable {
         }
 
         lastAXIdentity = snapshot.identity
+        latestEvidenceReceivedAt = max(latestEvidenceReceivedAt ?? now, now)
         requiresRereadAfterMissedEvents = false
 
         if let target = trackedTarget {
@@ -1867,9 +1871,7 @@ public struct LocalObservationTracker: Sendable {
             return invalidate(reason: .scopeRevoked, now: now, revoke: true, summary: "Stop requested; cleared own-action suppression and revoked scope")
 
         case .eventsCoalescedOrMissed:
-            requiresRereadAfterMissedEvents = true
-            clearEvidenceAndLuma()
-            advanceMinimumEvidenceTimestamp(now)
+            requireFreshWindowEvidence(event: event, now: now)
             lastTargetMovement = .unknownReread
             axRechecksRequestedCount += 1
             return decision(
@@ -2008,10 +2010,8 @@ public struct LocalObservationTracker: Sendable {
                     )
                 }
                 if let boundAt = self.boundAt, event.timestamp < boundAt {
-                    // The scope and samples may predate this move. Keep the stream's
-                    // tuple, but require both observations to postdate delivery.
-                    clearEvidenceAndLuma()
-                    requireFreshAXReread(now: now)
+                    // The scope and samples may predate this move. Keep the stream's tuple.
+                    requireFreshWindowEvidence(event: event, now: now)
                     axRechecksRequestedCount += 1
                     return decision(
                         .recheckAXLocal,
@@ -2109,6 +2109,17 @@ public struct LocalObservationTracker: Sendable {
         }
     }
 
+    private mutating func requireFreshWindowEvidence(event: ObservationWindowEvent, now: Double) {
+        // A malformed or regressing delivery clock cannot erase the bind or the
+        // latest accepted read. The event itself may be newer than either.
+        if let receivedAt = latestEvidenceReceivedAt {
+            advanceMinimumEvidenceTimestamp(receivedAt)
+        }
+        advanceMinimumEvidenceTimestamp(event.timestamp)
+        clearEvidenceAndLuma()
+        requireFreshAXReread(now: now)
+    }
+
     private mutating func requireFreshAXReread(now: Double) {
         lastAXIdentity = nil
         requiresRereadAfterMissedEvents = true
@@ -2150,6 +2161,7 @@ public struct LocalObservationTracker: Sendable {
             boundScope = nil
             boundScopeID = nil
             boundAt = nil
+            latestEvidenceReceivedAt = nil
             trackedTarget = nil
         }
         invalidationsCount += 1

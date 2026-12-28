@@ -651,6 +651,55 @@ struct LocalObservationTrackerTests {
         #expect(LocalObservationConfig(visualSettleSeconds: .nan).visualSettleSeconds == 0.35)
     }
 
+    @Test func badDeliveryCannotReplayWindowEvidenceAndFreshPairRecovers() {
+        func frame(_ seq: UInt32, _ timestamp: Double) -> LocalFrameSample {
+            makeFrame(seq: seq, generation: 5, layoutRevision: 2, timestamp: timestamp, luma: flatGrid(30))
+        }
+        func ax(_ timestamp: Double) -> LocalAXObservationSnapshot {
+            .init(scopeID: scopeID, captureGeneration: 5, layoutRevision: 2, timestamp: timestamp,
+                  scope: editorScope, elements: [])
+        }
+        let move = ObservationWindowEvent.Kind.windowMoved(bounds: editorScope.bounds.offsetBy(dx: 40, dy: 0), display: nil)
+        for (kind, eventTime, cutoff) in [(move, 9.95, 10.04), (.eventsCoalescedOrMissed, 10.05, 10.05)] {
+            for delivery in [Double.nan, .infinity, -.infinity, 9.0, 10.01] {
+                var tracker = LocalObservationTracker()
+                tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10)
+                tracker.ingestFrame(frame(1, 10.01), now: 10.04)
+                tracker.ingestAXSnapshot(ax(10.02), now: 10.03)
+                let event = ObservationWindowEvent(kind: kind, timestamp: eventTime, sourcePID: 501, sourceWindowID: 7701)
+                tracker.ingestWindowEvent(event, now: delivery)
+                for stale in [9.94, 10.0, 10.03, cutoff] {
+                    tracker.ingestFrame(frame(2, stale), now: 10.06)
+                    tracker.ingestAXSnapshot(ax(stale), now: 10.07)
+                    #expect(tracker.lastFrameIdentity == nil)
+                    #expect(tracker.lastAXIdentity == nil)
+                    #expect(!tracker.freshness(now: 10.08).freshForRereadOnly)
+                }
+                tracker.ingestFrame(frame(3, 10.09), now: 10.09)
+                #expect(!tracker.freshness(now: 10.09).freshForRereadOnly)
+                tracker.ingestAXSnapshot(ax(10.10), now: 10.10)
+                let recovered = tracker.freshness(now: 10.11)
+                #expect(recovered.pairing == .paired && recovered.freshForRereadOnly)
+            }
+        }
+    }
+
+    @Test func excessiveThresholdCannotHideFortyPointTargetMovement() {
+        var tracker = LocalObservationTracker(config: .init(targetMoveThresholdPt: 48))
+        tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10)
+        func button(_ x: Double) -> AXElementSnapshot {
+            .init(ref: 1, role: "AXButton", label: "Apply", frame: [x, 240, 100, 80])
+        }
+        _ = tracker.trackTarget(id: "apply", element: button(300), timestamp: 10.01)
+        let result = tracker.ingestAXSnapshot(
+            .init(scopeID: scopeID, captureGeneration: 5, layoutRevision: 2, timestamp: 10.1,
+                  scope: editorScope, elements: [button(340)]), now: 10.1
+        )
+        #expect(result.route == .recheckAXLocal)
+        #expect(result.sceneNotice?.kind == .moved)
+        #expect(tracker.trackedTarget?.currentFrame.minX == 340)
+    }
+
     @Test func item14LateIntermediateMovePredatingBindWithoutWeakeningSafety() {
         func ax(_ gen: UInt64, _ ts: Double, layout: UInt64 = 2) -> LocalAXObservationSnapshot {
             LocalAXObservationSnapshot(
@@ -807,7 +856,7 @@ struct LocalObservationTrackerTests {
         #expect(huge.minPersistentCells == 1)
         #expect(huge.largeSceneChangeFraction == 1.0)
         #expect(huge.unexpectedRegionMinCells == 2)
-        #expect(huge.targetMoveThresholdPt == 48.0)
+        #expect(huge.targetMoveThresholdPt == 2.0)
         #expect(huge.blockMatchSearchRadiusCells == 4)
 
         let capped = LocalObservationConfig(
@@ -865,7 +914,8 @@ struct LocalObservationTrackerTests {
             ("unexpected_region_min_cells", 1),
             ("unexpected_region_min_cells", 13),
             ("target_move_threshold_pt", 0.1),
-            ("target_move_threshold_pt", 49.0),
+            ("target_move_threshold_pt", 2.0.nextUp),
+            ("target_move_threshold_pt", 48.0),
             ("block_match_search_radius_cells", 0),
             ("block_match_search_radius_cells", 5)
         ]
