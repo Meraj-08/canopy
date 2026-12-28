@@ -145,6 +145,20 @@ public struct SceneEventNotice: Codable, Sendable, Equatable {
 
 /// Configuration for local-only continuous visual and AX observation tracking.
 public struct LocalObservationConfig: Codable, Sendable, Equatable {
+    public static let minAllowedFrameAgeSeconds: Double = 0.1
+    public static let maxAllowedFrameAgeSeconds: Double = 1.5
+    public static let minAllowedAXAgeSeconds: Double = 0.1
+    public static let maxAllowedAXAgeSeconds: Double = 1.5
+    public static let minAllowedCrossModalSkewSeconds: Double = 0.05
+    public static let maxAllowedCrossModalSkewSeconds: Double = 0.75
+    public static let minAllowedOwnActionSuppressionSeconds: Double = 0.05
+    public static let maxAllowedOwnActionSuppressionSeconds: Double = 2.0
+    public static let minAllowedVisualSettleSeconds: Double = 0.05
+    public static let maxAllowedVisualSettleSeconds: Double = 1.0
+    public static let defaultVisualSettleSeconds: Double = 0.35
+    public static let minAllowedTargetMoveThresholdPt: Double = 0.5
+    public static let maxAllowedTargetMoveThresholdPt: Double = 48.0
+
     public let maxFrameAgeSeconds: Double
     public let maxAXAgeSeconds: Double
     public let maxCrossModalSkewSeconds: Double
@@ -187,18 +201,94 @@ public struct LocalObservationConfig: Codable, Sendable, Equatable {
         targetMoveThresholdPt: Double = 2.0,
         blockMatchSearchRadiusCells: Int = 2
     ) {
-        self.maxFrameAgeSeconds = max(0.1, maxFrameAgeSeconds)
-        self.maxAXAgeSeconds = max(0.1, maxAXAgeSeconds)
-        self.maxCrossModalSkewSeconds = max(0.05, maxCrossModalSkewSeconds)
-        self.maxOwnActionSuppressionSeconds = max(0.05, maxOwnActionSuppressionSeconds)
-        self.visualSettleSeconds = visualSettleSeconds.isFinite ? min(max(0.05, visualSettleSeconds), 1.0) : 0.35
-        self.cellDeltaThreshold = max(1, cellDeltaThreshold)
-        self.stabilityTolerance = max(0, stabilityTolerance)
+        self.maxFrameAgeSeconds = Self.bounded(
+            maxFrameAgeSeconds,
+            min: Self.minAllowedFrameAgeSeconds,
+            max: Self.maxAllowedFrameAgeSeconds
+        )
+        self.maxAXAgeSeconds = Self.bounded(
+            maxAXAgeSeconds,
+            min: Self.minAllowedAXAgeSeconds,
+            max: Self.maxAllowedAXAgeSeconds
+        )
+        self.maxCrossModalSkewSeconds = Self.bounded(
+            maxCrossModalSkewSeconds,
+            min: Self.minAllowedCrossModalSkewSeconds,
+            max: Self.maxAllowedCrossModalSkewSeconds
+        )
+        self.maxOwnActionSuppressionSeconds = Self.bounded(
+            maxOwnActionSuppressionSeconds,
+            min: Self.minAllowedOwnActionSuppressionSeconds,
+            max: Self.maxAllowedOwnActionSuppressionSeconds
+        )
+        self.visualSettleSeconds = visualSettleSeconds.isFinite
+            ? min(max(Self.minAllowedVisualSettleSeconds, visualSettleSeconds), Self.maxAllowedVisualSettleSeconds)
+            : Self.defaultVisualSettleSeconds
+        self.cellDeltaThreshold = max(1, min(255, cellDeltaThreshold))
+        self.stabilityTolerance = max(0, min(255, stabilityTolerance))
         self.minPersistentCells = max(1, minPersistentCells)
-        self.largeSceneChangeFraction = min(1.0, max(0.05, largeSceneChangeFraction))
+        self.largeSceneChangeFraction = Self.bounded(largeSceneChangeFraction, min: 0.05, max: 1.0)
         self.unexpectedRegionMinCells = max(2, unexpectedRegionMinCells)
-        self.targetMoveThresholdPt = max(0.5, targetMoveThresholdPt)
+        self.targetMoveThresholdPt = Self.bounded(
+            targetMoveThresholdPt,
+            min: Self.minAllowedTargetMoveThresholdPt,
+            max: Self.maxAllowedTargetMoveThresholdPt
+        )
         self.blockMatchSearchRadiusCells = max(1, min(4, blockMatchSearchRadiusCells))
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let maxFrameAge = try container.decode(Double.self, forKey: .maxFrameAgeSeconds)
+        let maxAXAge = try container.decode(Double.self, forKey: .maxAXAgeSeconds)
+        let maxSkew = try container.decode(Double.self, forKey: .maxCrossModalSkewSeconds)
+        let maxOwnAction = try container.decode(Double.self, forKey: .maxOwnActionSuppressionSeconds)
+        let settle = try container.decode(Double.self, forKey: .visualSettleSeconds)
+        let cellDelta = try container.decode(Int.self, forKey: .cellDeltaThreshold)
+        let stability = try container.decode(Int.self, forKey: .stabilityTolerance)
+        let minPersistent = try container.decode(Int.self, forKey: .minPersistentCells)
+        let largeFraction = try container.decode(Double.self, forKey: .largeSceneChangeFraction)
+        let unexpectedMin = try container.decode(Int.self, forKey: .unexpectedRegionMinCells)
+        let targetMove = try container.decode(Double.self, forKey: .targetMoveThresholdPt)
+        let searchRadius = try container.decode(Int.self, forKey: .blockMatchSearchRadiusCells)
+        guard maxFrameAge.isFinite, maxFrameAge >= Self.minAllowedFrameAgeSeconds, maxFrameAge <= Self.maxAllowedFrameAgeSeconds,
+              maxAXAge.isFinite, maxAXAge >= Self.minAllowedAXAgeSeconds, maxAXAge <= Self.maxAllowedAXAgeSeconds,
+              maxSkew.isFinite, maxSkew >= Self.minAllowedCrossModalSkewSeconds, maxSkew <= Self.maxAllowedCrossModalSkewSeconds,
+              maxOwnAction.isFinite, maxOwnAction >= Self.minAllowedOwnActionSuppressionSeconds, maxOwnAction <= Self.maxAllowedOwnActionSuppressionSeconds,
+              settle.isFinite, settle >= Self.minAllowedVisualSettleSeconds, settle <= Self.maxAllowedVisualSettleSeconds,
+              cellDelta >= 1, cellDelta <= 255,
+              stability >= 0, stability <= 255,
+              minPersistent >= 1,
+              largeFraction.isFinite, largeFraction >= 0.05, largeFraction <= 1.0,
+              unexpectedMin >= 2,
+              targetMove.isFinite, targetMove >= Self.minAllowedTargetMoveThresholdPt, targetMove <= Self.maxAllowedTargetMoveThresholdPt,
+              searchRadius >= 1, searchRadius <= 4 else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "LocalObservationConfig limits must be finite and within safe bounds."
+                )
+            )
+        }
+        self.init(
+            maxFrameAgeSeconds: maxFrameAge,
+            maxAXAgeSeconds: maxAXAge,
+            maxCrossModalSkewSeconds: maxSkew,
+            maxOwnActionSuppressionSeconds: maxOwnAction,
+            visualSettleSeconds: settle,
+            cellDeltaThreshold: cellDelta,
+            stabilityTolerance: stability,
+            minPersistentCells: minPersistent,
+            largeSceneChangeFraction: largeFraction,
+            unexpectedRegionMinCells: unexpectedMin,
+            targetMoveThresholdPt: targetMove,
+            blockMatchSearchRadiusCells: searchRadius
+        )
+    }
+
+    static func bounded(_ value: Double, min lower: Double, max upper: Double) -> Double {
+        guard value.isFinite, value > 0 else { return lower }
+        return Swift.min(upper, Swift.max(lower, value))
     }
 }
 
@@ -957,6 +1047,7 @@ public struct LocalObservationTracker: Sendable {
     private var deferredOwnActionNotice: Bool = false
     private var requiresRereadAfterMissedEvents: Bool = false
     private var minimumEvidenceTimestamp: Double?
+    private var boundAt: Double?
     private var invalidatedDuringHold: CaptureInvalidationReason?
     private var retiredHighWater: [ScopeWindowKey: HighWaterTuple] = [:]
     private var pendingVisualChange: (sample: LocalFrameSample, report: VisualChangeReport, firstSeenAt: Double)?
@@ -1068,6 +1159,7 @@ public struct LocalObservationTracker: Sendable {
         self.boundScope = scope
         self.captureGeneration = captureGeneration
         self.layoutRevision = layoutRevision
+        self.boundAt = now
         recordHighWater(scopeID: scopeID, windowID: scope.windowID, captureGeneration: captureGeneration, layoutRevision: layoutRevision)
         isHeld = false
         isRevoked = false
@@ -1176,12 +1268,15 @@ public struct LocalObservationTracker: Sendable {
             return makeState(.invalidated, pairingOverride: .unknown, reason: .staleGeneration)
         }
         if let startedAt = ownActionStartedAt {
-            if !now.isFinite || now < startedAt || (now - startedAt) > config.maxOwnActionSuppressionSeconds {
+            let maxOwnAction = min(LocalObservationConfig.maxAllowedOwnActionSuppressionSeconds, config.maxOwnActionSuppressionSeconds)
+            if !now.isFinite || !startedAt.isFinite || !maxOwnAction.isFinite || now < startedAt || (now - startedAt) > maxOwnAction {
                 return makeState(.invalidated, pairingOverride: .unknown, reason: .staleGeneration)
             }
             return makeState(.unknownOwnActionInFlight, pairingOverride: .unknown)
         }
-        if let pending = pendingVisualChange, now.isFinite, (now - pending.firstSeenAt) >= config.visualSettleSeconds {
+        // Any pending unconfirmed visual change (>= minPersistentCells) immediately pauses
+        // freshness at the tracker boundary until it reverts, confirms, or settles + rereads AX.
+        if pendingVisualChange != nil {
             return makeState(.invalidated, pairingOverride: .unknown, reason: .staleGeneration)
         }
         guard let boundScope, let boundScopeID, now.isFinite else {
@@ -1190,6 +1285,10 @@ public struct LocalObservationTracker: Sendable {
         guard lastFrameIdentity != nil || lastAXIdentity != nil else {
             return makeState(.uninitialized, pairingOverride: .unknown)
         }
+
+        let maxFrameAge = min(LocalObservationConfig.maxAllowedFrameAgeSeconds, config.maxFrameAgeSeconds)
+        let maxAXAge = min(LocalObservationConfig.maxAllowedAXAgeSeconds, config.maxAXAgeSeconds)
+        let maxSkew = min(LocalObservationConfig.maxAllowedCrossModalSkewSeconds, config.maxCrossModalSkewSeconds)
 
         // One-sided and paired native identity checks.
         if let frameID = lastFrameIdentity {
@@ -1204,7 +1303,7 @@ public struct LocalObservationTracker: Sendable {
             if let minTS = minimumEvidenceTimestamp, frameID.timestamp <= minTS {
                 return makeState(.staleFrame, pairingOverride: .unknown)
             }
-            guard let frameAge, frameAge.isFinite, frameAge >= 0, frameAge <= config.maxFrameAgeSeconds else {
+            guard let frameAge, frameAge.isFinite, frameAge >= 0, maxFrameAge.isFinite, frameAge <= maxFrameAge else {
                 return makeState(.staleFrame, pairingOverride: .unknown)
             }
             if !frameID.satisfiesPostWriteCutoff(
@@ -1228,7 +1327,7 @@ public struct LocalObservationTracker: Sendable {
             if let minTS = minimumEvidenceTimestamp, axID.timestamp <= minTS {
                 return makeState(.staleAX, pairingOverride: .unknown)
             }
-            guard let axAge, axAge.isFinite, axAge >= 0, axAge <= config.maxAXAgeSeconds else {
+            guard let axAge, axAge.isFinite, axAge >= 0, maxAXAge.isFinite, axAge <= maxAXAge else {
                 return makeState(.staleAX, pairingOverride: .unknown)
             }
             if !axID.satisfiesPostWriteCutoff(
@@ -1244,7 +1343,7 @@ public struct LocalObservationTracker: Sendable {
             guard pairing == .paired else {
                 return makeState(.unpairedEvidence, pairingOverride: .unknown)
             }
-            if let skew, skew > config.maxCrossModalSkewSeconds {
+            guard let skew, skew.isFinite, maxSkew.isFinite, skew <= maxSkew else {
                 return makeState(.crossModalSkewExceeded, pairingOverride: .unknown)
             }
         }
@@ -1315,7 +1414,8 @@ public struct LocalObservationTracker: Sendable {
             return decision(.ignoreLocal, notice: nil, now: now, visual: nil, summary: "Dropped out-of-order frame")
         }
         let age = now - sample.timestamp
-        if age < 0 || age > config.maxFrameAgeSeconds {
+        let maxFrameAge = min(LocalObservationConfig.maxAllowedFrameAgeSeconds, config.maxFrameAgeSeconds)
+        if !age.isFinite || age < 0 || !maxFrameAge.isFinite || age > maxFrameAge {
             staleFramesDroppedCount += 1
             return decision(.ignoreLocal, notice: nil, now: now, visual: nil, summary: "Dropped expired frame")
         }
@@ -1427,9 +1527,12 @@ public struct LocalObservationTracker: Sendable {
     /// `config.visualSettleSeconds` have elapsed with no newer differing frame.
     @discardableResult
     public mutating func checkPendingVisualChange(now: Double) -> LocalObservationDecision? {
+        let settleSeconds = min(LocalObservationConfig.maxAllowedVisualSettleSeconds, config.visualSettleSeconds)
         guard !isRevoked, !isHeld, invalidationReason == nil,
               let boundScope, let pending = pendingVisualChange,
-              now.isFinite, (now - pending.firstSeenAt) >= config.visualSettleSeconds else {
+              now.isFinite, pending.firstSeenAt.isFinite, settleSeconds.isFinite,
+              (now - pending.firstSeenAt).isFinite,
+              (now - pending.firstSeenAt) >= settleSeconds else {
             return nil
         }
         pendingVisualChange = nil
@@ -1571,7 +1674,8 @@ public struct LocalObservationTracker: Sendable {
             return decision(.ignoreLocal, notice: nil, now: now, visual: nil, summary: "Rejected out-of-order AX snapshot")
         }
         let age = now - snapshot.timestamp
-        if age < 0 || age > config.maxAXAgeSeconds {
+        let maxAXAge = min(LocalObservationConfig.maxAllowedAXAgeSeconds, config.maxAXAgeSeconds)
+        if !age.isFinite || age < 0 || !maxAXAge.isFinite || age > maxAXAge {
             staleAXDroppedCount += 1
             return decision(
                 .recheckAXLocal,
@@ -1805,7 +1909,7 @@ public struct LocalObservationTracker: Sendable {
                     summary: "Refused captureResumed: window invalidated during hold (\(holdInvalidation.rawValue)); native rebind required"
                 )
             }
-            guard isHeld, !isRevoked, invalidationReason == .captureHeld, boundScope != nil else {
+            guard isHeld, !isRevoked, invalidationReason == .captureHeld, boundScope != nil, now.isFinite else {
                 let activeReason = invalidationReason ?? (isRevoked ? .scopeRevoked : .windowAmbiguousOrMissing)
                 return decision(
                     .invalidateAndBlock(activeReason),
@@ -1880,22 +1984,33 @@ public struct LocalObservationTracker: Sendable {
                 return decision(.ignoreLocal, notice: nil, now: now, visual: nil, summary: "Ignored unrelated window geometry event")
             }
             let effectiveDisplay = newDisplay ?? boundScope.display
-            // Ignore late or duplicate move/resize events whose bounds and effective display
-            // already match the active bound scope after WindowFrameStream layout recovery.
-            if !isHeld && !isRevoked && invalidationReason == nil
-                && WindowPlacement.matches(newBounds, boundScope.bounds)
-                && effectiveDisplay == boundScope.display {
-                return decision(
-                    .ignoreLocal,
-                    notice: nil,
-                    now: now,
-                    visual: nil,
-                    summary: "Ignored late/duplicate window geometry event matching current bound scope"
-                )
-            }
             if let currentDisplay = boundScope.display, let effectiveDisplay,
                currentDisplay.hasMixedScaleOrDisplayChange(comparedTo: effectiveDisplay) {
                 return invalidate(reason: .displayScaleChanged, now: now, summary: "Window moved across mixed-scale display")
+            }
+            // Ignore late/duplicate or intermediate move/resize events ONLY while actively bound and
+            // unblocked, with a finite timestamp and matching display. Never lift hold/Stop/invalidation.
+            if !isHeld && !isRevoked && invalidationReason == nil
+                && event.timestamp.isFinite
+                && effectiveDisplay == boundScope.display {
+                if WindowPlacement.matches(newBounds, boundScope.bounds) {
+                    return decision(
+                        .ignoreLocal,
+                        notice: nil,
+                        now: now,
+                        visual: nil,
+                        summary: "Ignored late/duplicate window geometry event matching current bound scope"
+                    )
+                }
+                if let boundAt = self.boundAt, event.timestamp < boundAt {
+                    return decision(
+                        .ignoreLocal,
+                        notice: nil,
+                        now: now,
+                        visual: nil,
+                        summary: "Ignored late intermediate window geometry event predating current bind"
+                    )
+                }
             }
             let windowDelta = CGVector(
                 dx: newBounds.minX - boundScope.bounds.minX,
@@ -2024,6 +2139,7 @@ public struct LocalObservationTracker: Sendable {
             isHeld = false
             boundScope = nil
             boundScopeID = nil
+            boundAt = nil
             trackedTarget = nil
         }
         invalidationsCount += 1

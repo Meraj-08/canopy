@@ -651,6 +651,247 @@ struct LocalObservationTrackerTests {
         #expect(LocalObservationConfig(visualSettleSeconds: .nan).visualSettleSeconds == 0.35)
     }
 
+    @Test func item14LateIntermediateMovePredatingBindWithoutWeakeningSafety() {
+        func ax(_ gen: UInt64, _ ts: Double, layout: UInt64 = 2) -> LocalAXObservationSnapshot {
+            LocalAXObservationSnapshot(
+                scopeID: scopeID,
+                captureGeneration: gen,
+                layoutRevision: layout,
+                timestamp: ts,
+                scope: editorScope,
+                elements: [AXElementSnapshot(ref: 1, role: "AXButton", label: "Apply", frame: [300, 240, 100, 80])],
+                scanStatus: "complete"
+            )
+        }
+        func ev(_ kind: ObservationWindowEvent.Kind, _ ts: Double) -> ObservationWindowEvent {
+            ObservationWindowEvent(kind: kind, timestamp: ts, sourcePID: 501, sourceWindowID: 7701)
+        }
+        func boundFresh() -> LocalObservationTracker {
+            var t = LocalObservationTracker()
+            t.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10.0)
+            _ = t.ingestFrame(makeFrame(seq: 1, generation: 5, layoutRevision: 2, timestamp: 10.01, luma: flatGrid(30)), now: 10.01)
+            _ = t.ingestAXSnapshot(ax(5, 10.02), now: 10.02)
+            return t
+        }
+
+        // Exact O1 item 14 repro: late intermediate move (ts=9.8) predating current bind (now=10.0).
+        var tLate = boundFresh()
+        let lateMove = tLate.ingestWindowEvent(
+            ev(.windowMoved(bounds: editorScope.bounds.offsetBy(dx: -40, dy: 0), display: nil), 9.8),
+            now: 10.05
+        )
+        #expect(lateMove.route == .ignoreLocal)
+        _ = tLate.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10.1)
+        _ = tLate.ingestFrame(makeFrame(seq: 2, generation: 5, layoutRevision: 2, timestamp: 10.15, luma: flatGrid(30)), now: 10.15)
+        _ = tLate.ingestAXSnapshot(ax(5, 10.16), now: 10.16)
+        #expect(tLate.freshness(now: 10.17).freshForRereadOnly)
+
+        // Late same-display move predating bind is also ignored even without calling bind again.
+        var tLateSameDisplay = boundFresh()
+        let lateSame = tLateSameDisplay.ingestWindowEvent(
+            ev(.windowMoved(bounds: editorScope.bounds.offsetBy(dx: -24, dy: 0), display: retina), 9.9),
+            now: 10.05
+        )
+        #expect(lateSame.route == .ignoreLocal)
+        #expect(tLateSameDisplay.invalidationReason == nil)
+        #expect(tLateSameDisplay.freshness(now: 10.06).freshForRereadOnly)
+
+        // Safety control: move at exact bind timestamp or after bind STILL invalidates.
+        for moveTS in [10.0, 10.04] {
+            var tReal = boundFresh()
+            let real = tReal.ingestWindowEvent(
+                ev(.windowMoved(bounds: editorScope.bounds.offsetBy(dx: -40, dy: 0), display: nil), moveTS),
+                now: 10.05
+            )
+            #expect(real.route == .recheckAXLocal)
+            #expect(tReal.invalidationReason == .windowMoved)
+            #expect(!tReal.freshness(now: 10.06).freshForRereadOnly)
+        }
+
+        // Safety control: mixed-scale display change with old timestamp STILL invalidates.
+        var tDisplay = boundFresh()
+        let mixedDisplay = tDisplay.ingestWindowEvent(
+            ev(.windowMoved(bounds: editorScope.bounds.offsetBy(dx: -40, dy: 0), display: external), 9.8),
+            now: 10.05
+        )
+        #expect(mixedDisplay.route == .invalidateAndBlock(.displayScaleChanged))
+        #expect(tDisplay.invalidationReason == .displayScaleChanged)
+
+        // Safety control: non-finite timestamp on move (even when bounds match) STILL invalidates.
+        var tNonFinite = boundFresh()
+        let badTS = tNonFinite.ingestWindowEvent(
+            ev(.windowMoved(bounds: editorScope.bounds.offsetBy(dx: -40, dy: 0), display: nil), .nan),
+            now: 10.05
+        )
+        #expect(badTS.route == .recheckAXLocal)
+        #expect(tNonFinite.invalidationReason == .windowMoved)
+
+        var tDupNonFinite = boundFresh()
+        let dupBadTS = tDupNonFinite.ingestWindowEvent(
+            ev(.windowMoved(bounds: editorScope.bounds, display: retina), .nan),
+            now: 10.05
+        )
+        #expect(dupBadTS.route == .recheckAXLocal)
+        #expect(tDupNonFinite.invalidationReason == .windowMoved)
+
+        // Safety control: captureResumed with non-finite `now` MUST NOT lift hold.
+        var tHoldNonFinite = boundFresh()
+        _ = tHoldNonFinite.ingestWindowEvent(ev(.captureHeld(reason: .captureHeld), 10.03), now: 10.03)
+        let badResume = tHoldNonFinite.ingestWindowEvent(ev(.captureResumed(captureGeneration: 6), 10.1), now: .nan)
+        #expect(badResume.route == .invalidateAndBlock(.captureHeld))
+        #expect(tHoldNonFinite.isHeld)
+
+        // Safety control: late move while stopped, held, or minimized stays blocked and never lifts hold/Stop.
+        for blocking: ObservationWindowEvent.Kind in [.stopRequested, .captureHeld(reason: .captureHeld), .windowMinimized] {
+            var tBlocked = boundFresh()
+            _ = tBlocked.ingestWindowEvent(ev(blocking, 10.03), now: 10.03)
+            _ = tBlocked.ingestWindowEvent(
+                ev(.windowMoved(bounds: editorScope.bounds.offsetBy(dx: -40, dy: 0), display: nil), 9.8),
+                now: 10.05
+            )
+            #expect(tBlocked.invalidationReason != nil)
+            #expect(!tBlocked.freshness(now: 10.06).freshForRereadOnly)
+            if case .captureHeld = blocking {
+                let resume = tBlocked.ingestWindowEvent(ev(.captureResumed(captureGeneration: 6), 10.1), now: 10.1)
+                #expect(resume.route == .invalidateAndBlock(.windowMoved))
+                #expect(tBlocked.invalidationReason == .windowMoved)
+            }
+            if case .stopRequested = blocking {
+                #expect(tBlocked.isRevoked)
+                #expect(tBlocked.invalidationReason == .scopeRevoked)
+            }
+        }
+    }
+
+    @Test func configValidationFromInitAndJSONEnforcesFiniteBounds() throws {
+        // Init bounds aligned with #299 (BoundedMotionPolicy) and WindowFrameCache.maxAge (1.5s).
+        let huge = LocalObservationConfig(
+            maxFrameAgeSeconds: 999.0,
+            maxAXAgeSeconds: .infinity,
+            maxCrossModalSkewSeconds: 50.0,
+            maxOwnActionSuppressionSeconds: 120.0,
+            visualSettleSeconds: 999.0,
+            cellDeltaThreshold: 999,
+            stabilityTolerance: 999,
+            minPersistentCells: 0,
+            largeSceneChangeFraction: 5.0,
+            unexpectedRegionMinCells: 0,
+            targetMoveThresholdPt: 500.0,
+            blockMatchSearchRadiusCells: 99
+        )
+        #expect(huge.maxFrameAgeSeconds == 1.5)
+        #expect(huge.maxAXAgeSeconds == 0.1)
+        #expect(huge.maxCrossModalSkewSeconds == 0.75)
+        #expect(huge.maxOwnActionSuppressionSeconds == 2.0)
+        #expect(huge.visualSettleSeconds == 1.0)
+        #expect(huge.cellDeltaThreshold == 255)
+        #expect(huge.stabilityTolerance == 255)
+        #expect(huge.minPersistentCells == 1)
+        #expect(huge.largeSceneChangeFraction == 1.0)
+        #expect(huge.unexpectedRegionMinCells == 2)
+        #expect(huge.targetMoveThresholdPt == 48.0)
+        #expect(huge.blockMatchSearchRadiusCells == 4)
+
+        let nonFinite = LocalObservationConfig(
+            maxFrameAgeSeconds: .nan,
+            maxAXAgeSeconds: -1.0,
+            maxCrossModalSkewSeconds: .infinity,
+            maxOwnActionSuppressionSeconds: .nan,
+            visualSettleSeconds: .nan,
+            largeSceneChangeFraction: .nan,
+            targetMoveThresholdPt: .infinity
+        )
+        #expect(nonFinite.maxFrameAgeSeconds == 0.1)
+        #expect(nonFinite.maxAXAgeSeconds == 0.1)
+        #expect(nonFinite.maxCrossModalSkewSeconds == 0.05)
+        #expect(nonFinite.maxOwnActionSuppressionSeconds == 0.05)
+        #expect(nonFinite.visualSettleSeconds == 0.35)
+        #expect(nonFinite.largeSceneChangeFraction == 0.05)
+        #expect(nonFinite.targetMoveThresholdPt == 0.5)
+
+        // Valid config round-trips cleanly through JSON.
+        let valid = LocalObservationConfig()
+        let encoded = try JSONEncoder().encode(valid)
+        let decoded = try JSONDecoder().decode(LocalObservationConfig.self, from: encoded)
+        #expect(decoded == valid)
+
+        // Out-of-bounds JSON payloads MUST throw DecodingError.
+        let baseDict = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        let badOverrides: [(String, Any)] = [
+            ("max_frame_age_seconds", 1.51),
+            ("max_frame_age_seconds", 0.0),
+            ("max_frame_age_seconds", -1.0),
+            ("max_ax_age_seconds", 10.0),
+            ("max_ax_age_seconds", 0.05),
+            ("max_cross_modal_skew_seconds", 0.76),
+            ("max_cross_modal_skew_seconds", 0.0),
+            ("max_own_action_suppression_seconds", 2.01),
+            ("max_own_action_suppression_seconds", 0.01),
+            ("visual_settle_seconds", 1.01),
+            ("visual_settle_seconds", 0.01),
+            ("cell_delta_threshold", 0),
+            ("cell_delta_threshold", 256),
+            ("stability_tolerance", -1),
+            ("stability_tolerance", 256),
+            ("min_persistent_cells", 0),
+            ("large_scene_change_fraction", 0.01),
+            ("large_scene_change_fraction", 1.5),
+            ("unexpected_region_min_cells", 1),
+            ("target_move_threshold_pt", 0.1),
+            ("target_move_threshold_pt", 49.0),
+            ("block_match_search_radius_cells", 0),
+            ("block_match_search_radius_cells", 5)
+        ]
+        for (key, value) in badOverrides {
+            var dict = baseDict
+            dict[key] = value
+            let data = try JSONSerialization.data(withJSONObject: dict)
+            #expect(throws: DecodingError.self, "Expected JSON rejection for \(key)=\(value)") {
+                _ = try JSONDecoder().decode(LocalObservationConfig.self, from: data)
+            }
+        }
+    }
+
+    @Test func pendingVisualChangePausesFreshnessImmediatelyAtTrackerBoundary() {
+        var t = LocalObservationTracker(config: LocalObservationConfig(visualSettleSeconds: 0.35))
+        t.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10.0)
+        _ = t.ingestFrame(makeFrame(seq: 1, generation: 5, layoutRevision: 2, timestamp: 10.01, luma: flatGrid(30)), now: 10.01)
+        _ = t.ingestAXSnapshot(
+            LocalAXObservationSnapshot(
+                scopeID: scopeID, captureGeneration: 5, layoutRevision: 2, timestamp: 10.02,
+                scope: editorScope, elements: [AXElementSnapshot(ref: 1, role: "AXButton", label: "Apply", frame: [300, 240, 100, 80])]
+            ),
+            now: 10.02
+        )
+        #expect(t.freshness(now: 10.03).freshForRereadOnly)
+
+        var dialogGrid = flatGrid(30)
+        paintRect(in: &dialogGrid, cols: 10...13, rows: 10...13, luma: 240)
+        let first = t.ingestFrame(makeFrame(seq: 2, generation: 5, layoutRevision: 2, timestamp: 10.1, luma: dialogGrid), now: 10.1)
+        #expect(first.route == .ignoreLocal)
+
+        // Immediately, mid-settle, clock-rollback, and non-finite `now` MUST pause freshness (fail closed).
+        for probeNow in [10.05, 10.1, 10.2, 10.44, 10.5, .nan] {
+            let f = t.freshness(now: probeNow)
+            #expect(f.status == .invalidated)
+            #expect(f.pairing == .unknown)
+            #expect(!f.freshForRereadOnly)
+        }
+        // Tracker itself is NOT permanently invalidated so a revert frame still clears the pause.
+        #expect(t.invalidationReason == nil)
+        let reverted = t.ingestFrame(makeFrame(seq: 3, generation: 5, layoutRevision: 2, timestamp: 10.25, luma: flatGrid(30)), now: 10.25)
+        #expect(reverted.route == .ignoreLocal)
+        #expect(t.freshness(now: 10.26).freshForRereadOnly)
+
+        // Re-trigger pending dialog and verify settle still escalates and requires fresh complete AX.
+        _ = t.ingestFrame(makeFrame(seq: 4, generation: 5, layoutRevision: 2, timestamp: 10.3, luma: dialogGrid), now: 10.3)
+        #expect(t.checkPendingVisualChange(now: 10.5) == nil)
+        #expect(!t.freshness(now: 10.5).freshForRereadOnly)
+        let settled = t.checkPendingVisualChange(now: 10.7)
+        #expect(settled?.route == .escalateSemantic(reason: "unexpected_visual_region"))
+        #expect(!t.freshness(now: 10.71).freshForRereadOnly)
+    }
+
     @Test func measuresSyntheticLocalLatencySeparatelyFromDeviceClaims() throws {
         var tracker = LocalObservationTracker()
         tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 1, layoutRevision: 0, now: 1.0)
