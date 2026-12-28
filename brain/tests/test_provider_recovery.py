@@ -248,36 +248,45 @@ class ProviderRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(requests), 1)
                 self.assertEqual(router.budget.reservations[0].status, "failed_pending")
 
-    async def test_keepalive_remote_protocol_error_before_open_does_not_double_audit(self):
-        requests = []
-        audit = []
+    async def test_ambiguous_keepalive_failure_preserves_pending_spend(self):
+        for error, event in (
+            (httpx.RemoteProtocolError, None),
+            (httpx.WriteError, None),
+            (httpx.ReadError, None),
+            (httpx.ReadError, "http11.send_request_body.complete"),
+            (httpx.ConnectError, "http11.send_request_body.complete"),
+            (httpx.PoolTimeout, "http2.send_request_headers.started"),
+        ):
+            for record in (False, True):
+                with self.subTest(error=error, event=event, record=record):
+                    requests, audit = [], []
 
-        def handle(request: httpx.Request) -> httpx.Response:
-            requests.append(request)
-            if len(requests) == 1:
-                raise httpx.RemoteProtocolError("stale keep-alive", request=request)
-            return httpx.Response(200, stream=_ChunkStream(_openai_ok_stream()))
+                    async def handle(request):
+                        requests.append(request)
+                        if event:
+                            await request.extensions["trace"](event, {})
+                        raise error("lost connection", request=request)
 
-        router = ModelRouter(
-            [parse_provider_spec("openai:test")],
-            transport=httpx.MockTransport(handle),
-        )
-        with patch.object(type(router.adapters[0]), "_keeps_connection", new_callable=PropertyMock, return_value=True):
-            capture = PlanUsage()
-            token = router.usage_plan.set(capture)
-            try:
-                name, lines, _ = await router.collect_plan(
-                    router.stream_plan_lines(prompt="hello", on_submit=audit.append)
-                )
-            finally:
-                router.usage_plan.reset(token)
-
-        self.assertEqual(name, "openai:test")
-        self.assertEqual(lines, ['answer "recovered"'])
-        self.assertEqual(len(requests), 2)
-        self.assertEqual(audit, ["openai:test"])
-        self.assertTrue(capture.complete)
-        self.assertEqual(len(capture.calls), 1)
+                    router = ModelRouter(
+                        [parse_provider_spec("openai:test"), parse_provider_spec("openai:backup")],
+                        transport=httpx.MockTransport(handle),
+                    )
+                    capture = PlanUsage()
+                    if record:
+                        router.usage_plan.set(capture)
+                    with patch.object(type(router.adapters[0]), "_keeps_connection",
+                                      new_callable=PropertyMock, return_value=True):
+                        with self.assertRaises(RuntimeError):
+                            await router.collect_plan(
+                                router.stream_plan_lines(prompt="hello", on_submit=audit.append)
+                            )
+                    self.assertEqual(len(requests), 1)
+                    self.assertEqual(audit, ["openai:test"])
+                    self.assertEqual([r.status for r in router.budget.reservations], ["failed_pending"])
+                    if record:
+                        confirmed = event == "http11.send_request_body.complete"
+                        self.assertEqual(capture.complete, confirmed)
+                        self.assertEqual(len(capture.calls), int(confirmed))
 
     async def test_cancellation_stops_without_retry(self):
         requests = []

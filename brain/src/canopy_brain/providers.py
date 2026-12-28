@@ -875,10 +875,13 @@ class _SSEAdapter(BaseAdapter):
                         call = capture.sent(self.spec.full_name)
 
                 opened = False
+                sending = False
                 sending_ns = time.monotonic_ns()
 
                 async def trace(event: str, _info: dict) -> None:
-                    nonlocal opened
+                    nonlocal opened, sending
+                    if ".send_request_headers." in event or ".send_request_body." in event:
+                        sending = True
                     opened = opened or event == "connection.connect_tcp.started"
                     if event.endswith(".send_request_body.complete"):
                         mark_sent()
@@ -890,6 +893,10 @@ class _SSEAdapter(BaseAdapter):
                         "POST", url, headers=headers, json=payload, extensions={"trace": trace}))
                     mark_sent()  # A response proves submission even without transport tracing.
                 except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                    # A reused connection or missing trace cannot prove a read/write
+                    # failure was unsent. Retry only pre-send connection acquisition.
+                    if sending:
+                        raise
                     unsent = True
                     if on_unsent:
                         on_unsent()
@@ -897,13 +904,6 @@ class _SSEAdapter(BaseAdapter):
                         retrying = True
                     else:
                         raise
-                except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError):
-                    if not (keep and self.spec.vendor not in LOCAL_VENDORS and not opened and attempt == 0):
-                        raise
-                    unsent = True
-                    if on_unsent:
-                        on_unsent()
-                    retrying = True
                 finally:
                     if capture is not None and call is None and not unsent:
                         # No proof that bytes left. Never report a guessed inventory.
@@ -1852,7 +1852,7 @@ class ModelRouter:
                 self._record_failure(name)
                 # A rejected request can fail over. Never replay a text prefix
                 # or an ambiguous failure while reading a successful response.
-                rejected = isinstance(exc, (httpx.HTTPStatusError, httpx.ConnectError))
+                rejected = isinstance(exc, httpx.HTTPStatusError)
                 if count or output_chars:
                     raise InterruptedPlannerReply("Planner failed after partial output") from None
                 if local_chain and isinstance(exc, (httpx.TransportError, _EmptyReply)):

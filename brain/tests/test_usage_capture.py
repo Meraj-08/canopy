@@ -70,7 +70,7 @@ class UsageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[1]["usage"], dict(ordinary_input_tokens=14, cache_read_input_tokens=2,
                                                  cache_creation_input_tokens=1, output_tokens=3))
 
-    async def test_retry_with_confirmed_send(self):
+    async def test_no_retry_with_confirmed_send(self):
         requests = []
 
         async def handle(request):
@@ -81,13 +81,14 @@ class UsageTests(unittest.IsolatedAsyncioTestCase):
             return reply(cached_tokens=0, cache_write_tokens=0)
 
         session = fixture(handle, "openai:gpt-6.2-sol")
-        await session.run_task(QUESTION)
+        with self.assertRaisesRegex(RuntimeError, "Planner failed .*ReadError"):
+            await session.run_task(QUESTION)
         await asyncio.gather(*session.router.close_connections())
-        calls, second = self.export(session)
-        self.assertEqual(second, [])
-        self.assertEqual(len(calls), 2)
+        calls, = self.export(session)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(len(calls), 1)
         self.assertIsNone(calls[0]["usage"])
-        self.assertEqual(calls[1]["usage"]["ordinary_input_tokens"], 17)
+        self.assertEqual(session.budget.reservations[0].status, "failed_pending")
         self.assertEqual(session.budget.calls, 1)
 
     async def test_missing_cache_is_not_zero(self):
