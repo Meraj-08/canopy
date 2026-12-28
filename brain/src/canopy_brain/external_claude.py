@@ -253,7 +253,9 @@ def build_external_agent_env(
     source = os.environ if base_env is None else base_env
     # Read only named configuration. Cloud sign-in stays with the CLI and its
     # native credential chain, even when new credential variables are added.
+    proxies = {"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"}
     permitted = {
+        *proxies, "NO_PROXY", "no_proxy", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR",
         "HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL",
         "TERM", "SHELL", "SYSTEMROOT", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
         "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
@@ -265,6 +267,11 @@ def build_external_agent_env(
         "ANTHROPIC_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL",
     }
     env = {key: source[key] for key in source if key in permitted}
+    # Never silently bypass a configured proxy or forward embedded userinfo.
+    if any("@" in env[key] for key in proxies if key in env):
+        raise ExternalClaudeError(
+            "proxy_credentials", "Configure the proxy without embedded credentials before using Claude Code.",
+        )
     path_parts: list[str] = []
     seen: set[str] = set()
     for part in (
@@ -561,7 +568,11 @@ async def inspect_auth_status(
         )
 
     runner = command_runner or _default_command_runner
-    child_env = build_external_agent_env(claude_binary=resolved, base_env=env)
+    try:
+        child_env = build_external_agent_env(claude_binary=resolved, base_env=env)
+    except ExternalClaudeError as exc:
+        return ClaudeAuthStatus(authenticated=None, auth_method=None, subscription_type=None,
+                                code=exc.code, detail=exc.detail)
     try:
         rc, stdout, _stderr = await runner((resolved, "auth", "status"), child_env, timeout)
     except TimeoutError:

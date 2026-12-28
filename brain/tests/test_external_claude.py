@@ -294,10 +294,28 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
             {"CLAUDE_CODE_USE_VERTEX": "1", "ANTHROPIC_VERTEX_PROJECT_ID": "fixture"},
             {"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "us-east-1", "AWS_PROFILE": "fixture"},
             {"ANTHROPIC_BASE_URL": "https://gateway.invalid"},
+            {"HTTP_PROXY": "http://proxy.invalid", "HTTPS_PROXY": "http://proxy.invalid:8080",
+             "NO_PROXY": "localhost,127.0.0.1"},
+            {"http_proxy": "http://proxy.invalid", "https_proxy": "http://proxy.invalid:8080",
+             "no_proxy": "localhost,127.0.0.1"},
+            {"NODE_EXTRA_CA_CERTS": "/tmp/extra.pem", "SSL_CERT_FILE": "/tmp/ca.pem",
+             "SSL_CERT_DIR": "/tmp/certs"},
         ):
             with self.subTest(settings=settings):
                 child = mod.build_external_agent_env(base_env=settings)
                 self.assertEqual({key: child[key] for key in settings}, settings)
+
+    async def test_proxy_credentials_block_launch_without_echoing_secrets(self):
+        runner = AsyncMock()
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            env = {name: "http://user:fixture-secret@proxy.invalid"}
+            with self.assertRaises(mod.ExternalClaudeError) as error:
+                mod.build_external_agent_env(base_env=env)
+            self.assertNotIn("fixture-secret", str(error.exception))
+            status = await mod.inspect_auth_status(claude_binary=sys.executable, env=env, command_runner=runner)
+            self.assertEqual(status.code, "proxy_credentials")
+            self.assertNotIn("fixture-secret", status.detail)
+        runner.assert_not_called()
 
     async def test_opt_in_disabled_by_default_blocks_login_and_acp_without_spawning(self):
         with (
