@@ -861,13 +861,21 @@ struct LocalObservationTrackerTests {
         }
     }
 
-    @Test func unusablePairCannotReleaseRecoveryOnRebind() {
+    @Test(arguments: [false, true])
+    func onlyFreshPairsReleaseRecoveryOnRebind(delayedMove: Bool) {
+        let move = ObservationWindowEvent.Kind.windowMoved(bounds: editorScope.bounds.offsetBy(dx: 40, dy: 0), display: nil)
+        let event = ObservationWindowEvent(kind: delayedMove ? move : .eventsCoalescedOrMissed,
+                                           timestamp: delayedMove ? 9.95 : 10.05, sourcePID: 501, sourceWindowID: 7701)
+        // The first sample is at 10.10. The default skew limit is inclusive at 0.75 seconds.
+        let cases: [(Double, ObservationFreshnessState.Status)] = [
+            (10.12, .fresh), (10.85, .fresh), (10.85.nextUp, .crossModalSkewExceeded),
+            (11.00, .crossModalSkewExceeded)
+        ]
         for axFirst in [false, true] {
-            for second in [11.0, 15.0] {
+            for (second, expected) in cases + [(15.0, axFirst ? .staleAX : .staleFrame)] {
                 var tracker = LocalObservationTracker()
                 tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10)
-                tracker.ingestWindowEvent(.init(kind: .eventsCoalescedOrMissed, timestamp: 10.05,
-                                                sourcePID: 501, sourceWindowID: 7701), now: 10.05)
+                tracker.ingestWindowEvent(event, now: 10.05)
                 func read(ax: Bool, generation: UInt64, time: Double) {
                     if ax {
                         tracker.ingestAXSnapshot(.init(scopeID: scopeID, captureGeneration: generation, layoutRevision: 2,
@@ -879,10 +887,12 @@ struct LocalObservationTrackerTests {
                 }
                 read(ax: axFirst, generation: 5, time: 10.10)
                 read(ax: !axFirst, generation: 5, time: second)
-                #expect(!tracker.freshness(now: second).freshForRereadOnly)
+                #expect(tracker.lastFrameIdentity != nil && tracker.lastAXIdentity != nil)
+                #expect(tracker.freshness(now: second).status == expected)
                 tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 6, layoutRevision: 2, now: second + 0.1)
                 read(ax: true, generation: 6, time: second + 0.12)
-                #expect(!tracker.freshness(now: second + 0.12).freshForRereadOnly)
+                #expect(tracker.freshness(now: second + 0.12).freshForRereadOnly == (expected == .fresh),
+                        "AX alone after rebind, first AX \(axFirst), second timestamp \(second)")
                 read(ax: false, generation: 6, time: second + 0.13)
                 #expect(tracker.freshness(now: second + 0.13).freshForRereadOnly)
                 tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 7, layoutRevision: 2, now: second + 0.2)
