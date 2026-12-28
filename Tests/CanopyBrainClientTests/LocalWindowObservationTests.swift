@@ -764,4 +764,53 @@ struct LocalWindowObservationTests {
         #expect(!stream.isAuthorizedForDelivery(f3))
         #expect(!stream.hasFreshLocalPair)
     }
+
+    @Test func privacyDeniedRejectsEvenFreshFrameDelivery() async throws {
+        let window = SuppliedWindow()
+        let stream = window.stream()
+        defer { stream.close() }
+        let output = try start(window, stream)
+        let scan = DesktopObservation(bundleID: window.target.bundle, elements: [])
+        let f1 = try await publish(output, pixels(0))
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: f1)
+        try #require(stream.hasFreshLocalPair)
+        #expect(stream.isAuthorizedForDelivery(f1, privacyAllowed: true))
+        #expect(!stream.isAuthorizedForDelivery(f1, privacyAllowed: false))
+        #expect(!stream.hasFreshLocalPair)
+        #expect(stream.localObservationFreshness.invalidationReason == .scopeRevoked)
+    }
+
+    @Test func postActionOwnNoticePreservesFrameCapturedAfterNotice() async throws {
+        let window = SuppliedWindow()
+        let stream = window.stream()
+        defer { stream.close() }
+        let output = try start(window, stream)
+        let watch = PinnedWindowWatch(pinnedPID: 42, overlayPIDs: [], ownAction: { true })
+        watch.endSettlingForTesting()
+        stream.localPinnedWatch = watch
+        let scan = DesktopObservation(bundleID: window.target.bundle, elements: [])
+
+        // Own action leaves a deferred notice, then a newer frame is captured 50 ms later.
+        watch.note(.layout, sourcePID: 42)
+        try await Task.sleep(for: .milliseconds(50))
+        let postNotice = try await publish(output, pixels(0))
+        let read = stream.beginLocalAXRead()
+        watch.rearm()
+        stream.finishLocalAXRead(scan, read: read, frame: postNotice)
+        #expect(stream.hasFreshLocalPair)
+        #expect(stream.isAuthorizedForDelivery(postNotice))
+
+        // Two notices before discard must retain the latest notice timestamp, blocking an in-between frame.
+        watch.endSettlingForTesting()
+        watch.note(.layout, sourcePID: 42)
+        try await Task.sleep(for: .milliseconds(25))
+        let between = try await publish(output, pixels(255))
+        try await Task.sleep(for: .milliseconds(25))
+        watch.note(.layout, sourcePID: 42)
+        let r2 = stream.beginLocalAXRead()
+        watch.rearm()
+        stream.finishLocalAXRead(scan, read: r2, frame: between)
+        #expect(!stream.hasFreshLocalPair)
+        #expect(!stream.isAuthorizedForDelivery(between))
+    }
 }

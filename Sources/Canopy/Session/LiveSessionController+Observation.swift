@@ -295,15 +295,24 @@ extension LiveSessionController {
                         try await refuseSharedWindow()
                         return
                     }
-                    // Ordinary pending/settled visual change or unpaired/stale evidence:
-                    // reject this observation without pausing the stream or stopping the task,
-                    // so a genuinely post-cutoff N+1 + AX pair can recover cleanly.
-                    lastLocalObservationRejection = freshness.invalidationReason ?? .staleGeneration
-                    retireTurnObservation()
-                    frameProbe = nil
-                    throw CancellationError()
-                }
-                if let selectedID = stream.selectLocalFrame(frame, backpressured: false, privacyAllowed: true) {
+                    // Keep unknown local evidence advisory on partial/ambiguous scans or
+                    // frames within WindowFrameCache.maxAge that exceed tracker's 0.75s skew:
+                    // skip selectLocalFrame and continue with existing stream.isCurrent & scope checks.
+                    let advisoryUnknown =
+                        rawObservation.scanStatus != "complete" ||
+                        freshness.status == .crossModalSkewExceeded
+                    if advisoryUnknown {
+                        lastLocalObservationRejection = freshness.invalidationReason ?? .staleGeneration
+                    } else {
+                        // Ordinary pending/settled visual change or settling-window notice:
+                        // reject this observation without pausing the stream or stopping the task,
+                        // so a genuinely post-cutoff N+1 + AX pair can recover cleanly.
+                        lastLocalObservationRejection = freshness.invalidationReason ?? .staleGeneration
+                        retireTurnObservation()
+                        frameProbe = nil
+                        throw CancellationError()
+                    }
+                } else if let selectedID = stream.selectLocalFrame(frame, backpressured: false, privacyAllowed: true) {
                     handleSelectedLocalFrame(selectedID)
                 }
             }
@@ -457,7 +466,7 @@ extension LiveSessionController {
                pending.seq == frame.seq,
                pending.scope == frame.scope,
                probe.sequence < frame.seq {
-                if !pendingLocal.unsettled || stream.allowsFreshUnsettledSingleFrame(frame, privacyAllowed: true) {
+                if stream.isAuthorizedForDelivery(frame, privacyAllowed: true) {
                     return .frame(frame)
                 }
                 pendingLocal.clear()
@@ -489,7 +498,10 @@ extension LiveSessionController {
                     !stream.hasPendingLocalNotice && stream.isAuthorizedForDelivery(frame) && stream.owns(probe)
             }
         }, bind: { [weak self] frame in
-            guard let self, isCurrent(), executor.replaceVisualFrame(with: frame, stream: stream) else {
+            guard let self, isCurrent(), stream.consentIsCurrent,
+                  !stream.hasPendingLocalNotice,
+                  stream.isAuthorizedForDelivery(frame),
+                  executor.replaceVisualFrame(with: frame, stream: stream) else {
                 pendingLocal.clear()
                 return false
             }

@@ -1152,5 +1152,142 @@ struct LiveSessionRuntimeTests {
         #expect(binds == 1)
         pump.stop()
     }
+
+    @Test(arguments: ["truncated", "ambiguous", "skew"])
+    func observeTargetKeepsOrdinaryPartialOrAgedFramesAdvisory(mode: String) async throws {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let pid = pid_t.max
+        let target = try #require(DesktopTarget(pid: pid, bundle: "com.example.app",
+                                                window: AXUIElementCreateApplication(pid)))
+        let display = DisplayGeometry(id: 3, widthPt: 1440, heightPt: 900, scale: 2)
+        let bounds = CGRect(x: 0, y: 0, width: 400, height: 300)
+        let scope = WindowCaptureScope(pid: pid, bundle: target.bundle, windowID: 15, bounds: bounds, display: display)
+
+        let session = LiveSessionController(defaults: defaults, foreground: { target })
+        let authority = LiveExecutionAuthority(mode: .drive)
+        let admitted = authority.admit(startMonitor: { { true } })
+        try #require(admitted)
+        let connection = BrainConnection(authority: authority)
+        let executor = DesktopActionExecutor(ownerToken: "fixture", authority: authority)
+        let status = mode == "skew" ? AXScanStatus.complete.rawValue : mode
+        executor.syntheticWindow = .init(
+            target: target, scope: scope,
+            observation: DesktopObservation(bundleID: target.bundle, elements: [],
+                                            scopeID: UUID(), scanStatus: status)
+        )
+        session.recordConnectedProviders(["anthropic:claude-sonnet-5-6"])
+        for kind in SharingKind.allCases { session.setSharing(kind, company: "Anthropic", enabled: true) }
+        session.activeMode = .drive
+        try #require(session.preferences.update { $0.driveConsent = true })
+        session.connection = connection
+        session.authority = authority
+        session.executor = executor
+        session.beginSharingForTask()
+        let stream = session.makeWindowStream(for: target, windows: WindowFacts(
+            permitted: { true },
+            focused: { _, _ in WindowCaptureScope(pid: pid, bundle: target.bundle, bounds: bounds, display: display) },
+            listed: { [[kCGWindowIsOnscreen as String: true, kCGWindowOwnerPID as String: pid,
+                        kCGWindowNumber as String: $0, kCGWindowName as String: "Editor"]] },
+            find: { _ in nil }
+        ))
+        defer { stream.close() }
+        session.windowStream = stream
+        session.screenCaptureEnabled = true
+        let pinned = try #require(stream.pin(scope))
+        let output = stream.makeOutput(for: pinned)
+        stream.deliver(from: output, scope: pinned)
+
+        var made: CVPixelBuffer?
+        CVPixelBufferCreate(nil, 64, 48, kCVPixelFormatType_32BGRA, nil, &made)
+        let buffer = try #require(made)
+        CVPixelBufferLockBaseAddress(buffer, [])
+        memset(CVPixelBufferGetBaseAddress(buffer), 96, CVPixelBufferGetDataSize(buffer))
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        let wall = Date().timeIntervalSince1970
+        let host = LocalWindowObservation.now
+        output.receive(status: .complete, pixels: buffer, age: 0, now: wall, hostTimestamp: host)
+        _ = try #require(await output.cache.awaitFreshFrame(since: wall, now: wall, timeout: .seconds(2)))
+        if mode == "skew" {
+            // Frame published after attach(), then ages 1.05s on a still window (within 1.5s cache maxAge, > 0.75s tracker skew).
+            try await Task.sleep(for: .milliseconds(1050))
+        }
+
+        session.isRunning = true
+        await #expect(throws: BrainProtocolError.invalidEnvelope("Not connected")) {
+            try await session.observeTarget(on: connection, target: target)
+        }
+        // Session stays alive and does not fabricate a policy selection for unknown local evidence.
+        #expect(session.isRunning)
+        #expect(stream.isStreaming)
+        #expect(session.selectedLocalFrameCount == 0)
+        #expect(executor.visualScopeID != nil)
+    }
+
+    @Test func delayedAckRejectsBindAfterPermissionLossOrNotice() async throws {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let pid = pid_t.max
+        let target = try #require(DesktopTarget(pid: pid, bundle: "com.example.app",
+                                                window: AXUIElementCreateApplication(pid)))
+        let display = DisplayGeometry(id: 3, widthPt: 1440, heightPt: 900, scale: 2)
+        let bounds = CGRect(x: 0, y: 0, width: 400, height: 300)
+        let scope = WindowCaptureScope(pid: pid, bundle: target.bundle, windowID: 15, bounds: bounds, display: display)
+
+        var permitted = true
+        let session = LiveSessionController(defaults: defaults, foreground: { target })
+        let authority = LiveExecutionAuthority(mode: .drive)
+        let admitted = authority.admit(startMonitor: { { true } })
+        try #require(admitted)
+        let executor = DesktopActionExecutor(ownerToken: "fixture", authority: authority)
+        let obs = DesktopObservation(bundleID: target.bundle, elements: [], scopeID: UUID(),
+                                     scanStatus: AXScanStatus.complete.rawValue)
+        executor.syntheticWindow = .init(target: target, scope: scope, observation: obs)
+        let stream = session.makeWindowStream(for: target, windows: WindowFacts(
+            permitted: { permitted },
+            focused: { _, _ in WindowCaptureScope(pid: pid, bundle: target.bundle, bounds: bounds, display: display) },
+            listed: { [[kCGWindowIsOnscreen as String: true, kCGWindowOwnerPID as String: pid,
+                        kCGWindowNumber as String: $0, kCGWindowName as String: "Editor"]] },
+            find: { _ in nil }
+        ))
+        defer { stream.close() }
+        session.authority = authority
+        session.executor = executor
+        session.windowStream = stream
+        session.screenCaptureEnabled = true
+        let pinned = try #require(stream.pin(scope))
+        let output = stream.makeOutput(for: pinned)
+        stream.deliver(from: output, scope: pinned)
+
+        var made: CVPixelBuffer?
+        CVPixelBufferCreate(nil, 64, 48, kCVPixelFormatType_32BGRA, nil, &made)
+        let buffer = try #require(made)
+        CVPixelBufferLockBaseAddress(buffer, [])
+        memset(CVPixelBufferGetBaseAddress(buffer), 40, CVPixelBufferGetDataSize(buffer))
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        let wall = Date().timeIntervalSince1970
+        output.receive(status: .complete, pixels: buffer, age: 0, now: wall)
+        let f1 = try #require(await output.cache.awaitFreshFrame(since: wall, now: wall, timeout: .seconds(2)))
+        stream.finishLocalAXRead(obs, read: stream.beginLocalAXRead(), frame: f1)
+        try #require(stream.isAuthorizedForDelivery(f1))
+
+        // Permission loss after receiver acceptance blocks bind.
+        permitted = false
+        #expect(!stream.isAuthorizedForDelivery(f1))
+        permitted = true
+        #expect(!stream.isAuthorizedForDelivery(f1))
+
+        // Pair retirement after receiver acceptance blocks bind on new frame.
+        let wall2 = Date().timeIntervalSince1970
+        CVPixelBufferLockBaseAddress(buffer, [])
+        memset(CVPixelBufferGetBaseAddress(buffer), 200, CVPixelBufferGetDataSize(buffer))
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        output.receive(status: .complete, pixels: buffer, age: 0, now: wall2)
+        let f2 = try #require(await output.cache.awaitFreshFrame(since: wall2, now: wall2, timeout: .seconds(2)))
+        stream.finishLocalAXRead(obs, read: stream.beginLocalAXRead(), frame: f2)
+        try #require(stream.isAuthorizedForDelivery(f2))
+        stream.noteLocalWindowChange(at: LocalWindowObservation.now)
+        #expect(!stream.isAuthorizedForDelivery(f2))
+    }
     #endif
 }

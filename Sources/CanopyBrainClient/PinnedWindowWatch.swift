@@ -39,10 +39,11 @@ final class PinnedWindowWatch: @unchecked Sendable {
     /// fence local observation freshness without forcing executor refreshes.
     let settledNoticeAt = OSAllocatedUnfairLock(initialState: -Double.infinity)
 
-    /// Called under lock. Normal takeStaleTimestamp delivery has its own fence.
+    /// Called under lock. Keep the notice's own timestamp so a newer frame
+    /// captured after the notice remains eligible when the watch is rearmed.
     private func discardPendingNotice() {
-        guard staleSince != nil else { return }
-        discardedNoticeAt.withLock { $0 = LocalWindowObservation.now }
+        guard let stamp = staleSince else { return }
+        discardedNoticeAt.withLock { $0 = max($0, stamp) }
         staleSince = nil
     }
 
@@ -116,7 +117,7 @@ final class PinnedWindowWatch: @unchecked Sendable {
         if notice == .document, let pinnedWindow, let sourceWindow, sourceWindow != pinnedWindow { return }
         // Our own write must not refresh the task in a loop. Keep one mark for afterwards.
         if ownAction() {
-            staleSince = staleSince ?? LocalWindowObservation.now
+            staleSince = max(staleSince ?? -Double.infinity, LocalWindowObservation.now)
             return
         }
         if notice != .document && (settling || quietUntil.map({ ContinuousClock.now < $0 }) == true) {
@@ -124,7 +125,7 @@ final class PinnedWindowWatch: @unchecked Sendable {
             settledNoticeAt.withLock { $0 = max($0, stamp) }
             return
         }
-        staleSince = staleSince ?? LocalWindowObservation.now
+        staleSince = max(staleSince ?? -Double.infinity, LocalWindowObservation.now)
     }
 
     /// One coalesced mark. Nothing is cleared while this task's own write is still in flight.

@@ -706,7 +706,7 @@ package final class WindowFrameStream {
     package func isAuthorizedForDelivery(_ frame: CapturedObservationFrame,
                                          privacyAllowed: Bool = true) -> Bool {
         applyDiscardedNotice()
-        guard !closed, authorized(), windows.permitted(), consentIsCurrent else {
+        guard privacyAllowed, !closed, authorized(), windows.permitted(), consentIsCurrent else {
             localObservation.reset(.consentRevoked)
             return false
         }
