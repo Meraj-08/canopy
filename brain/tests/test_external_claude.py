@@ -280,9 +280,21 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
                 return super().__getitem__(name)
 
         env = Environment(PATH="/bin", ANTHROPIC_API_KEY="fixture", ANTHROPIC_AUTH_TOKEN="fixture",
-                          CLAUDE_CODE_OAUTH_TOKEN="fixture", CANOPY_MCP_TOKEN="fixture")
+                          ANTHROPIC_FOUNDRY_API_KEY="fixture", ANTHROPIC_CUSTOM_HEADERS="fixture",
+                          CLAUDE_CODE_API_KEY_HELPER="fixture", CLAUDE_CODE_OAUTH_TOKEN="fixture",
+                          CANOPY_MCP_TOKEN="fixture")
         self.assertEqual(set(mod.build_external_agent_env(base_env=env)), {"PATH"})
 
+    def test_handoff_preserves_provider_selection_and_endpoints(self):
+        for settings in (
+            {"CLAUDE_CODE_USE_FOUNDRY": "1", "ANTHROPIC_FOUNDRY_RESOURCE": "fixture",
+             "ANTHROPIC_FOUNDRY_BASE_URL": "https://foundry.invalid"},
+            {"CLAUDE_CODE_USE_VERTEX": "1", "ANTHROPIC_VERTEX_PROJECT_ID": "fixture"},
+            {"ANTHROPIC_BASE_URL": "https://gateway.invalid"},
+        ):
+            with self.subTest(settings=settings):
+                child = mod.build_external_agent_env(base_env=settings)
+                self.assertEqual({key: child[key] for key in settings}, settings)
 
     async def test_opt_in_disabled_by_default_blocks_login_and_acp_without_spawning(self):
         with (

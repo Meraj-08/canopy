@@ -254,9 +254,12 @@ def build_external_agent_env(
     env = {
         key: source[key]
         for key in source
-        if not key.startswith(("CANOPY_", "ANTHROPIC_", "CLAUDE_CODE_OAUTH_TOKEN"))
-        and key != "CLAUDE_CODE_API_KEY_HELPER"
-        and key not in {"PYTHONPATH", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"}
+        if not key.startswith(("CANOPY_", "CLAUDE_CODE_OAUTH_TOKEN"))
+        and key not in {
+            "PYTHONPATH", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY",
+            "CLAUDE_CODE_API_KEY_HELPER", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_CUSTOM_HEADERS",
+        }
     }
     path_parts: list[str] = []
     seen: set[str] = set()
