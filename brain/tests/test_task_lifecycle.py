@@ -1,4 +1,8 @@
 """Synthetic owner snapshots only. No server, journal database or native calls."""
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from unittest.mock import patch
+from canopy_brain.capability_registry import discover
 from dataclasses import replace
 import json
 import unittest
@@ -164,3 +168,95 @@ class LifecycleTests(unittest.TestCase):
             self.assertFalse(self.life.checked(current))
             self.assertIsNone(self.life.interrupt(CONTINUE)[1])
             self.frozen()
+
+    def test_reference_consent_loss_closes_preparation_too(self):
+        ticket = self.ticket()
+        self.life.prepare(ticket)
+        self.proof = replace(self.proof, provider_consent=False)
+        self.assertIsNone(self.life.resolve("chart"))
+        self.assertEqual(self.life.take(ticket), ())
+        self.assertIsNone(self.life.interrupt(CONTINUE)[1])
+        self.frozen()
+
+    def test_stop_or_wait_during_reference_lookup(self):
+        for request in (STOP, WAIT):
+            started, release = Event(), Event()
+
+            def check(*args):
+                if self.calls:
+                    started.set()
+                    self.assertTrue(release.wait(5))
+                return self.check(*args)
+
+            self.calls.clear()
+            life = TaskLifecycle(SCOPE, self.plan, snapshot=lambda: self.state,
+                                 retire_approvals=lambda: None, revalidate=check)
+            self.assertTrue(life.remember("chart", HANDLE))
+            with ThreadPoolExecutor(1) as pool:
+                lookup = pool.submit(life.resolve, "chart")
+                try:
+                    self.assertTrue(started.wait(5))
+                    self.assertIsNone(life.resolve("chart"))
+                    life.interrupt(request)
+                    if request == WAIT:
+                        _, pending = life.interrupt(CONTINUE)
+                        self.assertTrue(life.checked(Evidence(pending, True, True, True)))
+                finally:
+                    release.set()
+                self.assertIsNone(lookup.result())
+
+    def test_late_registry_discovery_cannot_replace_successor(self):
+        started, release = Event(), Event()
+
+        def delayed():
+            started.set()
+            self.assertTrue(release.wait(5))
+            return discover()
+
+        old = self.ticket()
+        with ThreadPoolExecutor(1) as pool:
+            with patch("canopy_brain.task_preparation.discover", delayed):
+                worker = pool.submit(self.life.prepare, old)
+                self.assertTrue(started.wait(5))
+            try:
+                self.life.interrupt(WAIT)
+                self.assertTrue(self.life.checked(self.inspect()))
+                new = self.ticket()
+                self.life.prepare(new)
+            finally:
+                release.set()
+            worker.result()
+        self.assertEqual(self.life.take(old), ())
+        self.assertTrue(self.life.take(new))
+
+    def test_replacement_and_sharing_changes_close_binding(self):
+        for changes in (dict(plan=replace(self.plan)),
+                        dict(scope=replace(SCOPE, provider="other")),
+                        dict(scope=replace(SCOPE, scope_id="other"))):
+            before = self.state
+            self.life = self.create()
+            current = self.inspect()
+            self.state = replace(before, **changes)
+            self.assertFalse(self.life.checked(current))
+            self.state = before
+            self.assertIsNone(self.life.interrupt(CONTINUE)[1])
+            self.frozen()
+
+    def test_owner_epoch_change_invalidates_published_ticket(self):
+        old = self.ticket()
+        self.life.prepare(old)
+        self.state = replace(self.state, epoch=2)
+        self.assertEqual(self.life.take(old), ())
+        self.frozen()
+        self.assertTrue(self.life.checked(self.inspect()))
+        self.assertEqual(self.life.take(old), ())
+
+    def test_sent_without_journal_row_still_fences(self):
+        self.plan = self.plan.mark_sent(2)
+        self.state = replace(self.state, plan=self.plan)
+        self.life = self.create()
+        advice, check = self.life.interrupt(CONTINUE)
+        self.assertEqual(advice.decision, Decision.RECONCILE)
+        self.assertEqual(advice.sent, (2,))
+        self.assertIsNone(check)
+        self.frozen()

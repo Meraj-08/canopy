@@ -66,9 +66,12 @@ class TaskLifecycle:
         self._prep = Preparation()
         self._pending: Inspection | None = None
         self._paused = False
+        self._generation = 0
+        self._checking = False
+        self._revalidate = revalidate
         self._refs = TaskReferences(scope, plan.plan_revision,
                                     current_plan=lambda _: self._plan,
-                                    revalidate=revalidate, clock=clock)
+                                    revalidate=self._check_reference, clock=clock)
         initial = self._read()
         if initial is None:
             raise ValueError("Inactive task")
@@ -125,6 +128,7 @@ class TaskLifecycle:
             return advice, self._pending
 
     def _pause(self) -> None:
+        self._generation += 1
         self._pending = None
         self._paused = True
         self._prep.invalidate(Change.WAIT)
@@ -186,10 +190,30 @@ class TaskLifecycle:
                 return self._prep.take(ticket, state.plan, scope=self._epoch, provider=self._epoch)
             return ()
 
+    def _check_reference(self, cmd_id: str, handle: UUID, source: LiveScope,
+                         target: LiveScope) -> ReferenceEvidence | None:
+        # TaskReferences calls synchronously under remember/resolve. Allow
+        # interruptions to purge or pause during the external check, but
+        # exclude a second graph operation. A stale check fails closed
+        # (TaskReferences discards lineage on uncertain identity).
+        generation = self._generation
+        self._checking = True
+        self._lock.release()
+        try:
+            proof = self._revalidate(cmd_id, handle, source, target)
+        finally:
+            self._lock.acquire()
+            self._checking = False
+        if type(proof) is ReferenceEvidence and proof.provider_consent is not True:
+            self.close()
+        if generation != self._generation or self._active() is None:
+            return None
+        return proof
+
     def remember(self, cmd_id: str, handle: UUID, *, parent: str | None = None) -> bool:
         with self._lock:
             state = self._active()
-            if state is None:
+            if state is None or self._checking:
                 return False
             ok = self._refs.remember(cmd_id, handle, scope=state.scope,
                                      plan_revision=state.plan.plan_revision, parent=parent)
@@ -198,7 +222,7 @@ class TaskLifecycle:
     def resolve(self, cmd_id: str, *, original: bool = False) -> UUID | None:
         with self._lock:
             state = self._active()
-            if state is None:
+            if state is None or self._checking:
                 return None
             result = self._refs.resolve(cmd_id, scope=state.scope,
                                         plan_revision=state.plan.plan_revision, original=original)
