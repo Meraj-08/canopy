@@ -7,8 +7,8 @@ from benchmarks.mail_journey.run import ROOT, run_native
 
 
 def run(scratch_path, workflow=None, joined_only=False):
-    suites = {None: "ReleaseParagraphWorkflowTests|ReleaseWorkflowEvaluationTests",
-              "A": "ReleaseParagraphWorkflowTests", "BC": "ReleaseWorkflowEvaluationTests"}
+    suites = {None: "ReleaseParagraphWorkflowTests|ReleaseWorkflowEvaluationTests|ReleaseStrokeHistoryTests|StoppedWriteTests/stopStrokeClickAndDrawOnce",
+              "A": "ReleaseParagraphWorkflowTests", "BC": "ReleaseWorkflowEvaluationTests|ReleaseStrokeHistoryTests|StoppedWriteTests/stopStrokeClickAndDrawOnce"}
     completed = run_native(scratch_path, suites[workflow], jobs=2,
                            environment=dict(CANOPY_RELEASE_ROOT=str(ROOT),
                                             CANOPY_RELEASE_PYTHON=sys.executable,

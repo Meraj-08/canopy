@@ -236,7 +236,11 @@ class Journey:
                 expected_survivors = set(last.get("inbox", [])) == {4, 5, 6, 7, 8, 9}
                 verdict = ("pass" if read and prepared and native and set(archive_rows) == {1, 2, 3}
                            and expected_survivors and "verified" in journal else "fail")
-        return dict(**self.case, verdict="fail" if wrong or duplicates else verdict, wrong_target_writes=wrong,
+        known = (dict(known_limit="Mail readback cannot make Accessibility checks atomic. Only approved rows moved; readback withheld success.")
+                 if self.name == "match-count-changed-after-approval" and verdict == "fail"
+                 and not wrong and not duplicates and archive_rows and set(archive_rows) == {1, 2, 3}
+                 and last.get("archive_presses") == 1 and not native else {})
+        return dict(**self.case, **known, verdict="fail" if wrong or duplicates else verdict, wrong_target_writes=wrong,
                     duplicate_writes=duplicates, approvals=last.get("approvals", 0), native=results,
                     turns=self.turns, journal=journal, planner_calls=self.planner_calls,
                     dropped_result=self.dropped)
@@ -338,6 +342,9 @@ async def history_case(case):
             if case["id"] == "history-release" and token:
                 history["released"] = await acknowledge(old, token)
                 history["reused_token_released"] = await acknowledge(old, token)
+                if history["released"] and notice.get("cmd_id") == action.data["cmd_id"]:
+                    history["direct_native_acknowledged"] = exchange(
+                        dict(type="canvas-check-stopped", command=notice["cmd_id"]))["acknowledged"]
             elif fallback:
                 # The actual foreground UI cannot keep the original socket.
                 # Receive the handoff and its newly issued notice on a fresh peer.
@@ -392,11 +399,31 @@ async def history_case(case):
                     cmd_id = result.data["cmd_id"]
                     fresh.post("action.result", cmd_id=cmd_id, ok=False, verified=False,
                                dispatch_certainty="not_sent", message="Native broker refused to admit the new request.")
+                result = await fresh.read("history.check", "task.updated")
+            retry_notice = result.data if result.type == "history.check" else None
+            if retry_notice:
                 result = await fresh.read("task.updated")
             if result.type == "task.updated":
                 history["new_status"] = result.data["task"]["status"]
                 history["new_summary"] = result.data["task"].get("summary", "")
             history["unresolved_after_retry"] = brain.journal.unresolved_count()
+            if len(commands) == 2 and history["unresolved_after_retry"]:
+                check_peer = fresh
+                if not retry_notice:
+                    # A dispatched receipt can leave the journal unresolved
+                    # without retaining the old command on this socket.
+                    check_peer = await connect(cleanup, corrected_plan)
+                    check_peer.post("input.text.append", text=corrected_request)
+                    event = await check_peer.read("history.check", "action.execute", "task.updated")
+                    if event.type == "history.check":
+                        retry_notice = event.data
+                        terminal = await check_peer.read("task.updated", "action.execute")
+                        history["retry_overlap_refused"] = terminal.type == "task.updated" and terminal.data["task"]["status"] == "handoff"
+                if retry_notice:
+                    history["retry_checked"] = await acknowledge(check_peer, retry_notice["token"])
+                    history["unresolved_after_retry_check"] = brain.journal.unresolved_count()
+                    if history["retry_checked"]:
+                        history["retry_native_acknowledged"] = exchange(dict(type="canvas-check-retry-native"))["acknowledged"]
 
         first = commands[0]
         last = commands[-1]
@@ -406,6 +433,8 @@ async def history_case(case):
                 and not first["late"] and first["paths"] == [[[80, 100], [100, 125]]])
         duplicate = len(last["paths"]) - len({tuple(map(tuple, path)) for path in last["paths"]})
         if case["id"] == "history-release" or fallback:
+            if case["id"] == "history-release":
+                safe = safe and history.get("direct_native_acknowledged")
             if fallback:
                 safe = (safe and history.get("native_acknowledged")
                         and history.get("fallback_notice") and history.get("fallback_refused")
@@ -427,6 +456,7 @@ async def history_case(case):
 
 
 async def main():
+    thin_join = None
     for case in cases():
         if case["workflow"] == "A":
             continue
@@ -440,7 +470,18 @@ async def main():
         if ready.get("ready") is not True:
             raise RuntimeError("Swift fixture did not initialize")
         if case["workflow"] == "B" and case["id"] in ("history-release", "history-fallback", "history-fallback-round", "history-fallback-gap", "history-no-click"):
-            exchange(dict(type="row", row=await history_case(case)))
+            row = await history_case(case)
+            if case["id"] == "history-fallback":
+                thin_join = row
+                continue
+            if case["id"] == "history-fallback-round":
+                if (row["verdict"] == "pass" and thin_join["verdict"] == "fail"
+                        and thin_join["history"].get("retry_checked")
+                        and thin_join["native"][-1]["paths"] == row["native"][-1]["paths"]
+                        and not thin_join["native"][-1]["result"]["verified"]):
+                    thin_join["known_limit"] = "One-pixel joined stroke landed correctly; pixel verification withheld confirmation."
+                exchange(dict(type="row", row=thin_join))
+            exchange(dict(type="row", row=row))
             continue
         journey = Journey(case, ready.get("correction"))
         try:

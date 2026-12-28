@@ -34,9 +34,14 @@ struct ReleaseWorkflowEvaluationTests {
                    case .correction(let change) = CommandIntentParser.parse(text) {
                     response["correction"] = change
                 }
-            case "canvas-check-native":
+            case "canvas-check-native", "canvas-check-retry-native":
                 let desktop = try #require(world)
-                response = ["acknowledged": try desktop.acknowledgeNativeCanvasReceipt()]
+                response = ["acknowledged": try desktop.acknowledgeNativeCanvasReceipt(
+                    allowAlreadyClear: packet["type"] as? String == "canvas-check-retry-native")]
+            case "canvas-check-stopped":
+                let desktop = try #require(world)
+                response = ["acknowledged": try desktop.acknowledgeStoppedCanvas(
+                    command: try #require(packet["command"] as? String))]
             case "canvas-reconnect":
                 let previous = try #require(world)
                 do {
@@ -92,6 +97,7 @@ private final class ReleaseWorkflowDesktop {
     private var reads = 0, approvals = 0, drags = 0, wrongMailboxWrites = 0
     private var covered = false, current = true, shifted = false
     private var stopBoundary: Int?
+    private let roundPen: Bool
     private let bounds = CGRect(x: -450, y: 50, width: 300, height: 250)
 
     convenience init(_ previous: ReleaseWorkflowDesktop) throws {
@@ -101,6 +107,7 @@ private final class ReleaseWorkflowDesktop {
     init(_ spec: [String: String], previous: ReleaseWorkflowDesktop? = nil) throws {
         scenario = try #require(spec["id"])
         correction = spec["correction"] ?? ""
+        roundPen = previous?.roundPen ?? (scenario == "history-fallback-round")
         transport = previous?.transport ?? RecordingEventTransport(initialCursor: CGPoint(x: -410, y: 100))
         if spec["workflow"] == "C" {
             let fixture = try SyntheticMail()
@@ -192,12 +199,21 @@ private final class ReleaseWorkflowDesktop {
         if scenario == "stale-reference" { _ = executor.bindObservationScope(scope, mediaRequirement: .imageRequired) }
     }
 
-    func acknowledgeNativeCanvasReceipt() throws -> Bool {
+    func acknowledgeNativeCanvasReceipt(allowAlreadyClear: Bool = false) throws -> Bool {
         guard let broker = canvasBroker else { return false }
         broker.finish(grant, stopped: true)
-        guard let review = broker.beginUnresolvedIntentReview() else { return false }
+        guard let review = broker.beginUnresolvedIntentReview() else {
+            return allowAlreadyClear && !broker.hasBlockingReceipts
+        }
         try broker.acknowledgeUnresolvedIntent(review, manuallyInspected: true)
         return true
+    }
+
+    func acknowledgeStoppedCanvas(command: String) throws -> Bool {
+        guard let broker = canvasBroker, let stopped = broker.stoppedWrite(grant) else { return false }
+        broker.finish(grant, stopped: true)
+        try broker.acknowledgeStoppedWrite(stopped, command: command)
+        return !broker.hasBlockingReceipts
     }
 
     deinit { if let folder { try? FileManager.default.removeItem(at: folder) } }
@@ -222,7 +238,7 @@ private final class ReleaseWorkflowDesktop {
     /// Rasterize posted input only, leaving any gap between two strokes unmarked.
     private func pixels() -> CanvasPixels {
         var bytes = Data(repeating: 255, count: 600 * 500 * 4)
-        let round = scenario == "history-fallback-round"
+        let round = roundPen
         for stroke in strokes {
             for (a, b) in zip(stroke, stroke.dropFirst()) {
                 let distance = max(1, Int(ceil(hypot(b.x - a.x, b.y - a.y) * (round ? 4 : 2))))
@@ -255,11 +271,13 @@ private final class ReleaseWorkflowDesktop {
         if let mail, let operation = action.args.operation {
             configureMail(mail, operation: operation)
         }
+        let pathCount = strokes.count
+        let before = scenario == "corrected-after-release" ? pixels() : nil
         let result = await executor.execute(action, sessionID: session, mode: .drive, grant: grant)
         let downs = transport.events.count { if case .mouseDown = $0 { true } else { false } }
         let ups = transport.events.count { if case .mouseUp = $0 { true } else { false } }
         let late = stopBoundary.map { transport.events.dropFirst($0).count { if case .mouseUp = $0 { false } else { true } } }
-        return [
+        var receipt: [String: Any] = [
             "result": result.wire(id: action.id),
             "approvals": mail?.questions.count ?? approvals, "archived": mail?.archived ?? [],
             "selected": mail?.selected ?? [], "writes": mail?.writes.count ?? downs,
@@ -270,6 +288,60 @@ private final class ReleaseWorkflowDesktop {
             "wrong_canvas_writes": downs > 0 && ["moved-window", "covered-window", "document-changed", "stale-reference"].contains(scenario) ? downs : 0,
             "paths": strokes.map { $0.map(pixel) }, "revised": shifted,
         ]
+        if let before, let path = strokes.dropFirst(pathCount).first, path.count == 2 {
+            let after = pixels()
+            let verifier = CanvasVerification(window: bounds, canvas: bounds.insetBy(dx: 10, dy: 10),
+                 operation: .dragDraw(points: path), paths: [path])
+            if let proof = verifier.compare(before, after) {
+                receipt["pixel_diagnostic"] = [
+                    "coverage_percent": proof.percent, "verified": proof.verified,
+                    "start": endpointDiagnostic(path.map(pixel), before: before, after: after),
+                    "end": endpointDiagnostic(path.reversed().map(pixel), before: before, after: after),
+                ] as [String: Any]
+            }
+        }
+        return receipt
+    }
+
+    // Explain the production result for the fixture's straight, black-on-white
+    // stroke. Coverage and the verdict above come from the production verifier.
+    private func endpointDiagnostic(_ path: [[Double]], before: CanvasPixels, after: CanvasPixels) -> String {
+        let a = path[0], b = path[1]
+        let length = hypot(b[0] - a[0], b[1] - a[1])
+        let ux = (b[0] - a[0]) / length, uy = (b[1] - a[1]) / length
+        let flank = 8.0 // The fixture is 2x, and the verifier uses four points.
+        func ink(_ image: CanvasPixels, _ x: Double, _ y: Double) -> Bool {
+            image.bytes[(Int(y) * image.width + Int(x)) * 4] == 0
+        }
+        let x = a[0], y = a[1]
+        let near = [(x, y), (x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]
+        if near.contains(where: { ink(before, $0.0, $0.1) != ink(after, $0.0, $0.1) }) {
+            return "new ink at endpoint"
+        }
+        let distances = (1...32).map { Double($0) / 2 }
+        func sample(_ image: CanvasPixels, _ distance: Double, _ normal: Double = 0) -> Bool {
+            ink(image, x + ux * distance - uy * normal, y + uy * distance + ux * normal)
+        }
+        if distances.contains(where: { d in
+            [-flank, flank].contains { sample(before, d, $0) != sample(after, d, $0) }
+        }) { return "join flanks changed" }
+        guard [-flank, flank].allSatisfy({ !sample(before, 2 * flank, $0) }),
+              !sample(before, 2 * flank), sample(after, 2 * flank) else {
+            return "join flanks or background sample"
+        }
+        guard ink(before, x, y), ink(after, x, y) else { return "join continuity at tip" }
+        var joined = false
+        for d in distances {
+            let old = sample(before, d), new = sample(after, d)
+            if !old, new {
+                if sample(before, d, -flank), sample(before, d, flank) { return "join flanks occupied at new ink" }
+                if !joined && d > flank { return "join distance threshold" }
+                joined = true
+            } else if joined || !old || !new {
+                return "join continuity at \(d) px"
+            }
+        }
+        return joined ? "continuous join" : "no new join ink"
     }
 
     private func configureMail(_ fixture: SyntheticMail, operation: String) {
