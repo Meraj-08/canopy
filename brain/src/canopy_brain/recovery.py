@@ -1680,7 +1680,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         # Scope rotates on app switches. This local consistency check supplements
         # the native file/content stamp and never grants dispatch authority.
         editor = _document_editor(session)
-        if not editor or not editor[1]:
+        if not editor or not (editor[1] or editor[2]):
             return ""
         field = session.elements[editor[0]]
         if (not usable_editor(field) or sum(e.role == field.role and e.label == field.label
@@ -2613,8 +2613,14 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         if isinstance(watch, _WriteWatch) and watch.bundle == app:
                             if (not save_target or watch.document != save_target or not valid_stamp(watch.stamp)
                                     or (save_stamp and save_stamp != watch.stamp)):
-                                return finish("stale", "Check the edited TextEdit document before saving.")
+                                return finish("stale", "I couldn't verify the edited document. Check it in TextEdit "
+                                              "and choose a name and location if it hasn't been saved.")
                             save_stamp = watch.stamp
+                save_panel = bool(save_stamp and save_stamp.startswith("untitled:"))
+                if save_panel and not (step_masks and cursor < len(step_masks) and re.fullmatch(
+                        r"(?:please )?(?:save(?: (?:it|this|the document|this document|the file))?|"
+                        r"press (?:cmd|command)\+s)", step_masks[cursor], re.I)):
+                    return finish("handoff", "Choose Save in TextEdit to name the document and select a location.")
                 previous_refs = set(session.elements)
                 # Adjacent literal dictation shares a destination. The edit itself may
                 # change its value but cannot authorize another field.
@@ -2685,6 +2691,12 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     continue
                 if result["ok"]:
                     replans = 0
+                if save_panel:
+                    if result["ok"] and result.get("dispatch_certainty") == DispatchCertainty.DISPATCHED:
+                        return finish("handoff", "Choose a name and location in TextEdit's Save panel. "
+                                      "I haven't verified a save.")
+                    return finish("handoff", "I couldn't confirm the Save panel. Check the document in TextEdit "
+                                  "before choosing a name and location.")
                 if cmd.kind in MANIPULATION_HANDOFF_STEPS and result["ok"] and result.get("dispatch_certainty") == DispatchCertainty.DISPATCHED:
                     return finish("dispatched", "macOS accepted the approved open request.")
                 if (cmd.kind == K.CROSS_DRAG and result["ok"] and session.observation_id == revision
@@ -3033,7 +3045,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                 edit_receipt.get("edit_stamp", ""))
                         for index, watch in watched_steps.items():
                             if (isinstance(watch, _WriteWatch) and watch.stamp and watch.document
-                                    and index < len(task.verified_prefix)):
+                                    and not watch.stamp.startswith("untitled:") and index < len(task.verified_prefix)):
                                 task.verified_prefix[index] = dict(task.verified_prefix[index],
                                                                    edit_document=watch.document, edit_stamp=watch.stamp)
                     # A saved-state flag alone says nothing about the text on disk.

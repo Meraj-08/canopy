@@ -1498,7 +1498,8 @@ class BrainSession:
             # would ordinarily run without a question. A later pause keeps this restriction.
             needs_review = task and (task.redirected or (native_paragraph and cmd.kind == CommandKind.PRESS) or (
                 task.resumed and (save_stamp is not None or cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET))))
-            if provider_name == "local:pointing" or repeated or needs_review or unrequested or (assessment.decision == SafetyDecision.CONFIRM
+            panel_review = save_stamp is not None and save_stamp.startswith("untitled:")
+            if provider_name == "local:pointing" or repeated or needs_review or panel_review or unrequested or (assessment.decision == SafetyDecision.CONFIRM
                             and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET)
                             and not defer_return_to_mac):
                 cmd = replace(cmd, args={**cmd.args, "review": "required"})

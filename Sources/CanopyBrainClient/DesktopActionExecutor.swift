@@ -193,6 +193,8 @@ public final class DesktopActionExecutor {
     private var inputTargets: (grant: ExecutionBroker.Grant?, controls: [AXUIElement]) = (nil, [])
     private var createdDocument: (window: AXUIElement, field: AXUIElement)?
     /// The document this task made, for as long as every step in it could be read back.
+    // An untitled editor has no durable file identity. Never restore its AX handles.
+    private var untitledEdit: (window: AXUIElement, field: AXUIElement, id: UUID)?
     private var madeDocument: (pid: pid_t, window: AXUIElement, field: AXUIElement)?
     private var madeFolder: (pid: pid_t, window: AXUIElement, field: AXUIElement, folder: MadeFolder)?
     /// The compose window this task made with File > New Message in Mail.
@@ -1862,6 +1864,7 @@ public final class DesktopActionExecutor {
 
     package func clearNewDocumentBinding() {
         requestedView.clear()
+        untitledEdit = nil
         createdDocument = nil
         madeDocument = nil
         madeFolder = nil
@@ -3715,12 +3718,28 @@ public final class DesktopActionExecutor {
     private func textEditStamp(_ action: DesktopAction, in context: GeneralContext,
                                field: AXUIElement, text: String) -> String? {
         guard context.bundle == "com.apple.TextEdit", context.mode == .drive, !context.behind,
-              let windowID = action.permit?.windowID, boundScope?.windowID == windowID,
+              !ownerToken.isEmpty, let permit = action.permit, let scope = boundScope,
+              scope.pid == context.target.processIdentifier, scope.bundle == context.bundle,
+              AXTreeCrawler.frameAttribute(context.window) == scope.bounds,
+              let windowID = TextEditSaveProof.resolvedWindow(scope: scope, permit: permit.windowID,
+                                                               resolve: VerifiedTarget.resolve),
               field.string(kAXRoleAttribute) == kAXTextAreaRole, context.owns(field),
               context.root.element(kAXFocusedUIElementAttribute) == field,
               context.sameWindow() else { return nil }
-        return TextEditSaveProof.stamp(owner: ownerToken, window: windowID,
-                                       document: context.window.documentReference, text: text)
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(context.window, kAXDocumentAttribute as CFString, &value)
+        if NewDocumentPolicy.unsaved(result: status, path: value as? String) {
+            if untitledEdit?.window != context.window || untitledEdit?.field != field {
+                guard action.kind == "type" || action.kind == "ax_set" else { return nil }
+                untitledEdit = (context.window, field, UUID())
+            }
+            guard let edit = untitledEdit else { return nil }
+            return TextEditSaveProof.untitled(owner: ownerToken, window: windowID, identity: edit.id, text: text)
+        }
+        guard status == .success else { return nil }
+        untitledEdit = nil
+        let reference = (value as? URL)?.absoluteString ?? (value as? String) ?? ""
+        return TextEditSaveProof.stamp(owner: ownerToken, window: windowID, document: reference, text: text)
     }
 
     private func textGeneral(_ action: DesktopAction, field: AXUIElement, lease: EditLease?, line: String? = nil,
@@ -4397,10 +4416,12 @@ public final class DesktopActionExecutor {
         let docURL: URL? = keys == "cmd+s" ? ((window.read(kAXDocumentAttribute) as? URL)
             ?? (window.read(kAXDocumentAttribute) as? String).flatMap(URL.init(string:))) : nil
         let textBeforeSave = keys == "cmd+s" ? field?.editorText : nil
+        let untitledSave = action.args.save_stamp?.hasPrefix("untitled:") == true
         func matchesEdit() -> Bool {
             guard let stamp = action.args.save_stamp else { return true }
-            guard keys == "cmd+s", let field, let textBeforeSave, let docURL,
-                  docURL.absoluteString.utf8.elementsEqual(window.documentReference.utf8),
+            guard keys == "cmd+s", let field, let textBeforeSave,
+                  untitledSave ? action.args.review == "required" :
+                      docURL?.absoluteString.utf8.elementsEqual(window.documentReference.utf8) == true,
                   field.editorText?.utf8.elementsEqual(textBeforeSave.utf8) == true,
                   textEditStamp(action, in: context, field: field, text: textBeforeSave) == stamp,
                   context.sameFocus(), observationCurrent(identity) else { return false }
@@ -4422,7 +4443,7 @@ public final class DesktopActionExecutor {
             return movement == nil ? sited : sited.raised(to: .ask("Select the previous paragraph in TextEdit?"))
         }
         let stepRisk = reviewed()
-        let listCovered = movement == nil && !context.repeated && consumeListGrant(action: action, target: context.target,
+        let listCovered = !untitledSave && movement == nil && !context.repeated && consumeListGrant(action: action, target: context.target,
                                                                 bundle: context.bundle, window: window,
                                                                 control: field, currentText: field?.editorText, risk: stepRisk)
         var opening = GeneralAction.WindowOpening<AXUIElement>(menuItem)
@@ -4452,7 +4473,7 @@ public final class DesktopActionExecutor {
                 let fresh = reviewed()
                 return listCovered && fresh == stepRisk ? .run : fresh
             }, prepare: { before = AXChangeProbe(root: context.root, target: field) },
-            requireVerification: movement != nil || action.args.save_stamp != nil,
+            requireVerification: movement != nil || (action.args.save_stamp != nil && !untitledSave),
             grounded: { opening.grounded(context.groundedWindows()) },
             openedWindow: { context.openedWindow(opening) },
             precommit: {
@@ -4491,6 +4512,11 @@ public final class DesktopActionExecutor {
                     return .verified("AX newline insertion matched")
                 }
                 if keys == "cmd+s" {
+                    // The person must choose the name and location. Never credit a disk write here.
+                    if untitledSave {
+                        let sheets = window.read("AXSheets") as? [AXUIElement]
+                        return sheets?.isEmpty == false ? .changed : .none
+                    }
                     // Read-back without touching or closing any other open document.
                     if let docURL, docURL.isFileURL, let textBeforeSave,
                        let disk = try? String(contentsOf: docURL, encoding: .utf8),

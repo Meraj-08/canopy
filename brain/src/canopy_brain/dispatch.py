@@ -20,7 +20,7 @@ SAVE_KEYS = ("cmd+s", "command+s", "meta+s", "super+s")
 
 
 def valid_stamp(value: object) -> bool:
-    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+    return isinstance(value, str) and re.fullmatch("(?:untitled:)?[0-9a-f]{64}", value) is not None
 
 
 def _gesture_evidence(command: dict[str, Any], app: str) -> str:
@@ -152,15 +152,24 @@ class DesktopDispatch:
             data.get("approved") is True or command.get("args", {}).get("review") == "required") else {}
         private = {}
         stamp = data.get("edit_stamp")
-        bound = (permit.get("target_app") == "com.apple.TextEdit" and permit.get("window_id")
-                 and certainty == DispatchCertainty.OBSERVED_EFFECT and valid_stamp(stamp))
-        if "save_stamp" in command["args"]:
-            if not (bound and stamp == command["args"]["save_stamp"]
-                    and command["kind"] == "press" and command["args"].get("keys") in SAVE_KEYS
-                    and evidence == "Saved document matched exact text"):
+        # AX-only sessions may have no window number in the permit. The native
+        # stamp always binds a unique resolved window, even in that case.
+        args = command.get("args", {})
+        textedit = permit.get("target_app") == "com.apple.TextEdit"
+        bound = textedit and certainty == DispatchCertainty.OBSERVED_EFFECT and valid_stamp(stamp)
+        if "save_stamp" in args:
+            expected = args["save_stamp"]
+            save = textedit and command["kind"] == "press" and args.get("keys") in SAVE_KEYS
+            if save and valid_stamp(expected) and expected.startswith("untitled:"):
+                if not (args.get("review") == "required" and data.get("approved") is True
+                        and certainty == DispatchCertainty.DISPATCHED):
+                    return {"ok": False, "status": "unverified", "reason": "Check the TextEdit Save panel.",
+                            "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
+            elif save and bound and stamp == expected and evidence == "Saved document matched exact text":
+                private["edit_stamp"] = stamp
+            else:
                 return {"ok": False, "status": "unverified", "reason": "Check the edited document on disk.",
                         "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
-            private["edit_stamp"] = stamp
         elif bound and command["kind"] in ("type", "ax_set"):
             private["edit_stamp"] = stamp
             if command["kind"] == "type" and valid_stamp(data.get("appended_to")):

@@ -376,6 +376,82 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
         self.assertEqual(task["status"], "stale", task)
         self.assertEqual([c["kind"] for c in self.commands], ["type", "type"])
 
+    async def test_ax_only_textedit_uses_native_window_proof(self):
+        body = editor(1, "Body")
+        typed = verified("AX selection replacement matched")
+        for twice in (False, True):
+            with self.subTest(twice=twice):
+                self.setUp()
+                self.s.active_app = TEXTEDIT
+                self.s.scope_id = "ax-only"
+                self.s.update_elements([body], window_id=None)
+                last = "b" * 64 if twice else "a" * 64
+                plans = ['type "Ready"']
+                outcomes = [(dict(typed, edit_stamp="a" * 64), [body], TEXTEDIT, None)]
+                if twice:
+                    plans.append('type "Set"')
+                    outcomes.append((dict(typed, edit_stamp=last, appended_to="a" * 64), [body], TEXTEDIT, None))
+                saved = dict(verified("Saved document matched exact text"), edit_stamp=last)
+                task = await self.run_goal(
+                    [*plans, "press cmd+s", 'done "Finished"', "complete"],
+                    [*outcomes, (saved, [body], TEXTEDIT, None)],
+                    'First type "Ready", then ' + ('type "Set", then ' if twice else '') + 'save.')
+                self.assertEqual(task["status"], "completed", task)
+                self.assertTrue(all(not permit.get("window_id") for permit in self.permits))
+                self.assertEqual(self.commands[-1]["args"]["save_stamp"], last)
+                self.assertEqual(sum(c["kind"] == "press" for c in self.commands), 1)
+
+    async def test_new_untitled_document_stops_at_save_panel(self):
+        self.s.active_app = TEXTEDIT
+        self.s.scope_id = "original"
+        self.s.update_elements([editor(2)], window_id=41)
+        draft = editor(1, "Body")
+
+        async def created_scope(raw):
+            await self.native(raw)
+            self.s.scope_id = "draft"
+
+        self.s.desktop.send = created_scope
+        typed = dict(verified("AX selection replacement matched"), edit_stamp="untitled:" + "a" * 64)
+        task = await self.run_goal(
+            ["new_document", 'type "Ready"', "press cmd+s"],
+            [(verified("AX verified a new focused blank unsaved TextEdit document"), [draft], TEXTEDIT, 42),
+             (typed, [draft], TEXTEDIT, 42), (dict(sent(), approved=True), [draft], TEXTEDIT, 42)],
+            'Create a new document in TextEdit, then type "Ready", then save.')
+        self.assertEqual([c["kind"] for c in self.commands], ["new_document", "type", "press"])
+        self.assertEqual(self.commands[-1]["args"]["review"], "required")
+        self.assertEqual(task["status"], "handoff", task)
+        self.assertIn("name and location", task["summary"])
+        self.assertEqual([step["done"] for step in task["steps"]], [True, True, False])
+
+    async def test_untitled_save_only_hands_off_with_explicit_request_and_review(self):
+        field = editor(1, "Body")
+        stamp = "untitled:" + "a" * 64
+        typed = dict(verified("AX selection replacement matched"), edit_stamp=stamp)
+        for clause, response in (("save", dict(sent(), approved=True)), ("save it", refused()),
+                                 ("save", sent()), ("save", dict(verified("Saved document matched exact text"),
+                                                                 edit_stamp=stamp, approved=True)),
+                                 ("wait", None)):
+            with self.subTest(clause=clause, response=response):
+                self.setUp()
+                self.s.active_app = TEXTEDIT
+                self.s.scope_id = "ax-only"
+                self.s.update_elements([field], window_id=None)
+                task = await self.run_goal(
+                    ['type "Ready"', "press cmd+s", 'done "Finished"', "complete"],
+                    [(typed, [field], TEXTEDIT, None), (response, [field], TEXTEDIT, None)],
+                    'First type "Ready", then ' + clause + '.')
+                self.assertNotEqual(task["status"], "completed", task)
+                self.assertNotIn(stamp, repr(self.prompts))
+                if response is None:
+                    self.assertEqual([c["kind"] for c in self.commands], ["type"])
+                else:
+                    self.assertEqual([c["kind"] for c in self.commands], ["type", "press"])
+                    self.assertEqual(self.commands[-1]["args"]["review"], "required")
+                    self.assertEqual(self.commands[-1]["args"]["save_stamp"], stamp)
+                    self.assertEqual(task["status"], "handoff", task)
+                    self.assertFalse(task["steps"][-1]["done"], task)
+
     async def test_other_window_growth_cannot_refresh_first_edit(self):
         self.s.active_app = TEXTEDIT
         body = editor(1, "Body")
