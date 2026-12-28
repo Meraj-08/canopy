@@ -46,6 +46,7 @@ enum MenuPath {
     static func risk(_ item: RiskControl, parents: [String]) -> ActionRisk {
         guard !parents.isEmpty else { return .drivePress(item) }
         var item = item
+        if item.menuParents.isEmpty { item.menuParents = parents }
         item.hints += parents
         let known: Set<String> = ["view", "zoom", "sort by", "font", "text", "alignment", "format", "find"]
         guard parents.allSatisfy({ known.contains($0.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".… "))) })
