@@ -1257,8 +1257,12 @@ package final class WindowFrameStream {
 
     /// The replacement must be captured after retirement and paired with its own AX read.
     package func retirePendingComparison(sequence: UInt32) {
-        guard !hasPendingLocalNotice, consentIsCurrent,
-              localObservation.retirePendingComparison(sequence: sequence) else { return }
+        // An own-action notice predating the advisory read may still be pending.
+        // Leave it pending until the replacement passes its own AX check.
+        if hasPendingLocalNotice {
+            guard let read = latestRead, hasPriorActionNotice(for: read.id) else { return }
+        }
+        guard consentIsCurrent, localObservation.retirePendingComparison(sequence: sequence) else { return }
         latestRead = nil
     }
 

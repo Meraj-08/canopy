@@ -428,11 +428,13 @@ struct ContinuousVisionSessionTests {
         }
     }
 
-    @Test(.enabled(if: python != nil), arguments: ["stable", "full", "quarter", "confirmed", "intervening"])
+    @Test(.enabled(if: python != nil), arguments: ["stable", "full", "quarter", "confirmed", "intervening", "ownNotice"])
     func postActionChangeDeliversVerificationWithoutReusingStaleInput(_ mode: String) async throws {
-        let followUp = ["full", "confirmed", "intervening"].contains(mode)
+        let followUp = ["full", "confirmed", "intervening", "ownNotice"].contains(mode)
         let replies = followUp ? ["ax_press #1", "ax_press #2", "ax_press #2"] : ["ax_press #1"]
         try await withFixture(replies: replies) { f in
+            let watch = PinnedWindowWatch(pinnedPID: f.target.pid, overlayPIDs: [], ownAction: { true })
+            defer { watch.stop() }
             var interveningSequence: Int?
             var commands = [DesktopAction]()
             if followUp {
@@ -444,6 +446,7 @@ struct ContinuousVisionSessionTests {
                     commands.append(action)
                     if commands.count == 2 {
                         #expect(f.session.inspectionOnly != nil && f.session.frameProbe == nil)
+                        if mode == "ownNotice" { #expect(f.stream.hasPendingLocalNotice) }
                         if mode == "intervening" {
                             try await f.show(100)
                             let sequence = try #require(f.stream.latest()?.seq)
@@ -465,7 +468,16 @@ struct ContinuousVisionSessionTests {
             f.duringPress = { [unowned f] in
                 guard f.pressed.count == 1 else { return }
                 do {
+                    if mode == "ownNotice" {
+                        f.stream.localPinnedWatch = watch
+                        watch.endSettlingForTesting()
+                        watch.note(.layout, sourcePID: f.target.pid)
+                    }
                     try await f.show(mode == "stable" ? 20 : 200, streamCallback: false, quarterOnly: mode == "quarter")
+                    if mode == "ownNotice" {
+                        _ = try #require(try await f.stream.frame(since: Date().timeIntervalSince1970))
+                        watch.rearm()
+                    }
                     if mode == "confirmed" {
                         for _ in 0..<2 {
                             _ = try #require(try await f.stream.frame(since: Date().timeIntervalSince1970))
