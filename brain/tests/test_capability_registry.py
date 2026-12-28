@@ -72,6 +72,8 @@ class CapabilityTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             describe("type").parameters["approval"] = True
         with self.assertRaises(TypeError):
+            describe("type").optional_parameters["approval"] = True
+        with self.assertRaises(TypeError):
             describe("move_window").optional_parameters["approval"] = True
         describe("type").to_dict()["parameters"].clear()
         self.assertEqual(list(describe("type").parameters), ["text"])
@@ -190,6 +192,11 @@ class CapabilityTests(unittest.TestCase):
                     validate_parameters("type", {"text": text})
                 with self.assertRaises(InvalidPlan):
                     validate_parameters("ax_set", {"element_ref": 1, "value": text})
+
+    def test_unpaired_surrogates_raise_invalid_plan(self):
+        for text in ("a\ud800b", "a\udfffb"):
+            with self.subTest(text=text), self.assertRaises(InvalidPlan):
+                validate_parameters("type", {"text": text})
 
     def test_strict_parameter_shapes_and_native_bounds(self):
         for name, params in [

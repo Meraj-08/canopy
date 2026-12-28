@@ -10,7 +10,7 @@ to the command's top-level element, never a persistent object identity.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 import re
 from types import MappingProxyType
@@ -69,7 +69,6 @@ class InvalidPlan(ValueError):
 
 _DRIVE_ONLY = frozenset({ExecutionMode.DRIVE})
 _DRIVE_OR_BACKGROUND = frozenset({ExecutionMode.DRIVE, ExecutionMode.BACKGROUND})
-_EMPTY_PARAMS: Mapping[str, Parameter] = MappingProxyType({})
 _EVERYDAY_APPS = frozenset({"notes", "finder", "textedit"})
 _WINDOW_POSITIONS = frozenset({
     "left", "left half",
@@ -92,7 +91,7 @@ class Descriptor:
     undo_supported: bool
     recovery: str
     alternatives: tuple[Kind, ...] = ()
-    optional_parameters: Mapping[str, Parameter] = _EMPTY_PARAMS
+    optional_parameters: Mapping[str, Parameter] = field(default_factory=dict)
     allowed_modes: frozenset[ExecutionMode] = _DRIVE_ONLY
     requires_general_actions: bool = False
     allows_reviewed_edit_lease: bool = False
@@ -306,18 +305,24 @@ def _valid(kind: Parameter, value: object, *, edit: bool) -> bool:
         return type(value) is int and -(2**31) <= value < 2**31
     if kind == Parameter.COMMAND_ID:
         return _identifier(value)
-    if not isinstance(value, str) or not value.strip() or len(value.encode("utf-8")) > 4096:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        byte_length = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
+    if byte_length > 4096:
         return False
     if kind == Parameter.APP:
-        return (len(value.encode("utf-8")) <= 256 and value.isprintable()
+        return (byte_length <= 256 and value.isprintable()
                 and value.lower() in _APPS and not is_protected_app(value))
     if kind == Parameter.WINDOW_POSITION:
-        return (len(value.encode("utf-8")) <= 64 and value.isprintable()
+        return (byte_length <= 64 and value.isprintable()
                 and _normalize_window_position(value) in _WINDOW_POSITIONS)
     if kind in (Parameter.OPERATION, Parameter.DISPLAY_SELECTOR):
-        return len(value.encode("utf-8")) <= 64 and value.isprintable()
+        return byte_length <= 64 and value.isprintable()
     if kind == Parameter.MODIFIERS:
-        if len(value.encode("utf-8")) > 64 or not value.isprintable():
+        if byte_length > 64 or not value.isprintable():
             return False
         try:
             return bool(parse_modifiers(value))
