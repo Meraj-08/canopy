@@ -892,5 +892,137 @@ struct LiveSessionRuntimeTests {
         #expect(session.latestSelectedLocalFrame == nil)
         #expect(session.lastLocalObservationRejection != nil)
     }
+
+    @Test func continuousSingleFrameDeliveryRespectsFreshnessSupersessionStopAndConsent() async throws {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let pid = pid_t.max
+        let target = try #require(DesktopTarget(pid: pid, bundle: "com.example.app",
+                                                window: AXUIElementCreateApplication(pid)))
+        let display = DisplayGeometry(id: 3, widthPt: 1440, heightPt: 900, scale: 2)
+        let bounds = CGRect(x: 0, y: 0, width: 400, height: 300)
+        let scope = WindowCaptureScope(pid: pid, bundle: target.bundle, windowID: 15, bounds: bounds, display: display)
+        let scopeID = UUID()
+
+        var permitted = true
+        let session = LiveSessionController(defaults: defaults, foreground: { target })
+        let authority = LiveExecutionAuthority(mode: .drive)
+        let admitted = authority.admit(startMonitor: { { true } })
+        try #require(admitted)
+        let connection = BrainConnection(authority: authority)
+        let executor = DesktopActionExecutor(ownerToken: "fixture", authority: authority)
+        executor.syntheticWindow = .init(
+            target: target, scope: scope,
+            observation: DesktopObservation(bundleID: target.bundle, elements: [],
+                                            scopeID: scopeID, scanStatus: AXScanStatus.complete.rawValue)
+        )
+        session.recordConnectedProviders(["anthropic:claude-sonnet-5-6"])
+        for kind in SharingKind.allCases { session.setSharing(kind, company: "Anthropic", enabled: true) }
+        session.activeMode = .drive
+        try #require(session.preferences.update { $0.driveConsent = true })
+        session.connection = connection
+        session.authority = authority
+        session.executor = executor
+        session.continuousVision = true
+        session.beginSharingForTask()
+        try #require(session.picturesAllowed)
+
+        let stream = session.makeWindowStream(for: target, windows: WindowFacts(
+            permitted: { permitted },
+            focused: { _, _ in WindowCaptureScope(pid: pid, bundle: target.bundle, bounds: bounds, display: display) },
+            listed: { [[kCGWindowIsOnscreen as String: true, kCGWindowOwnerPID as String: pid,
+                        kCGWindowNumber as String: $0, kCGWindowName as String: "Editor"]] },
+            find: { _ in nil }
+        ))
+        defer { stream.close() }
+        session.windowStream = stream
+        session.screenCaptureEnabled = true
+        let pinned = try #require(stream.pin(scope))
+        let output = stream.makeOutput(for: pinned)
+        stream.deliver(from: output, scope: pinned)
+
+        func makeImage(_ level: UInt8) throws -> CGImage {
+            let grid = [UInt8](repeating: level, count: 256)
+            let provider = try #require(CGDataProvider(data: Data(grid) as CFData))
+            return try #require(CGImage(width: 16, height: 16, bitsPerComponent: 8,
+                bitsPerPixel: 8, bytesPerRow: 16, space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: [], provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        }
+        func enqueue(_ image: CGImage) throws -> Double {
+            let sample = ScreenFramePipeline.lumaSample16x16(image)
+            let host = LocalWindowObservation.now
+            let wall = Date().timeIntervalSince1970
+            try #require(output.cache.admit(timestamp: wall, sample: sample, now: wall))
+            output.channel.continuation.yield(WindowSample(image: image, hostTimestamp: host,
+                                                          timestamp: wall, sample: sample))
+            return wall
+        }
+
+        // Baseline observation f1 (luma 40).
+        let t0 = try enqueue(try makeImage(40))
+        _ = try #require(await output.cache.awaitFreshFrame(since: t0, now: t0, timeout: .seconds(2)))
+        session.isRunning = true
+        await #expect(throws: BrainProtocolError.invalidEnvelope("Not connected")) {
+            try await session.observeTarget(on: connection, target: target)
+        }
+        #expect(session.selectedLocalFrameCount == 1)
+
+        // 1. Fresh show(80) single-frame change (< 0.35s, no N+1):
+        // permitted exactly once via allowsFreshUnsettledSingleFrame without faking a policy selection.
+        let t1 = try enqueue(try makeImage(80))
+        let f80 = try #require(await output.cache.awaitFreshFrame(since: t1, now: t1, timeout: .seconds(2)))
+        try #require(executor.canReplaceVisualFrame(with: f80, stream: stream))
+        #expect(stream.selectLocalFrame(f80, backpressured: false, privacyAllowed: true) == nil)
+        #expect(session.selectedLocalFrameCount == 1)
+        let allowedFirst = stream.allowsFreshUnsettledSingleFrame(f80)
+        #expect(allowedFirst)
+        #expect(!stream.allowsFreshUnsettledSingleFrame(f80)) // duplicate blocked
+        #expect(stream.isCurrent(f80))
+
+        // 2. Real VisionFramePump invoked against live stream: starts on single-frame f80,
+        // exits cleanly (disconnected transport throws CancellationError in sendLaterFrame).
+        session.taskStarted = true
+        session.startContinuousVision(on: connection)
+        let pump = try #require(session.visionPump)
+        try await Task.sleep(for: .milliseconds(80))
+        pump.stop()
+        #expect(pump.sentCount == 0 || pump.sentCount == 1)
+
+        // 3. Settled single-frame change past 0.35s with NO N+1 must NEVER be promoted by elapsed time alone.
+        let img160 = try makeImage(160)
+        let t2 = try enqueue(img160)
+        let f160 = try #require(await output.cache.awaitFreshFrame(since: t2, now: t2, timeout: .seconds(2)))
+        try await Task.sleep(for: .milliseconds(420))
+        try #require(executor.canReplaceVisualFrame(with: f160, stream: stream))
+        #expect(stream.selectLocalFrame(f160, backpressured: false, privacyAllowed: true) == nil)
+        #expect(!stream.allowsFreshUnsettledSingleFrame(f160))
+
+        // 4. Post-cutoff recovery N+1 pairs and delivers once through policy consumer.
+        stream.syntheticStill = { img160 }
+        let recovery = try #require(try await stream.frame(since: f160.timestamp.nextUp))
+        try #require(executor.canReplaceVisualFrame(with: recovery, stream: stream))
+        let picked = try #require(stream.selectLocalFrame(recovery, backpressured: false, privacyAllowed: true))
+        session.handleSelectedLocalFrame(picked)
+        #expect(picked.frameSeq == recovery.seq)
+        #expect(session.selectedLocalFrameCount == 2)
+        #expect(stream.selectLocalFrame(recovery, backpressured: false, privacyAllowed: true) == nil)
+        #expect(stream.isCurrent(recovery))
+
+        // 5. Supersession before authorized recheck invalidates old frame (stream.isCurrent == false).
+        let t3 = try enqueue(try makeImage(240))
+        let newer = try #require(await output.cache.awaitFreshFrame(since: t3, now: t3, timeout: .seconds(2)))
+        #expect(!stream.isCurrent(recovery))
+        #expect(stream.isCurrent(newer))
+
+        // 6. Consent loss and Stop block delivery terminally.
+        permitted = false
+        #expect(!stream.allowsFreshUnsettledSingleFrame(newer))
+        #expect(stream.selectLocalFrame(newer, backpressured: false, privacyAllowed: true) == nil)
+        #expect(!stream.isCurrent(newer))
+        permitted = true
+        stream.close()
+        #expect(!stream.allowsFreshUnsettledSingleFrame(newer))
+        #expect(!stream.isCurrent(newer))
+    }
     #endif
 }

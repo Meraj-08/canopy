@@ -12,6 +12,7 @@ final class LocalWindowObservation {
     private var policyConsent: UInt64?
     private var lastDecision: LocalObservationDecision?
     private var lastReportedTargetMovement: TargetMovementState = .untracked
+    private var deliveredUnsettled: (generation: UInt64, revision: UInt64, sequence: UInt32)?
     private var source: (generation: UInt64, revision: UInt64, started: Double)?
     private var published: (sequence: UInt32, time: Double)?
     private var pendingRead: (id: UUID, started: Double, consent: UInt64)?
@@ -38,6 +39,7 @@ final class LocalWindowObservation {
         pendingRead = nil
         lastDecision = nil
         lastReportedTargetMovement = .untracked
+        deliveredUnsettled = nil
         paired = false
     }
 
@@ -61,6 +63,7 @@ final class LocalWindowObservation {
         pendingRead = nil
         lastDecision = nil
         lastReportedTargetMovement = .untracked
+        deliveredUnsettled = nil
         paired = false
     }
 
@@ -204,6 +207,7 @@ final class LocalWindowObservation {
         if rebound {
             stopPolicy()
             lastReportedTargetMovement = .untracked
+            deliveredUnsettled = nil
             tracker = LocalObservationTracker()
             tracker.bind(scopeID: ax.scopeID, scope: frame.scope, captureGeneration: frame.captureGeneration,
                          layoutRevision: revision, now: source.started)
@@ -283,6 +287,55 @@ final class LocalWindowObservation {
             privacyAllowed: privacyAllowed,
             now: now
         )
+    }
+
+    /// Permits one delivery of a genuinely fresh, AX-checked single-frame
+    /// change that is only awaiting `visualSettleSeconds` confirmation.
+    /// Never promotes stale, expired, superseded, settled/pre-cutoff, skewed,
+    /// unpaired, or duplicate evidence.
+    func allowFreshUnsettledSingleFrame(
+        _ frame: CapturedObservationFrame,
+        revision: UInt64,
+        consentRevision: UInt64,
+        consentIsCurrent: Bool,
+        privacyAllowed: Bool
+    ) -> Bool {
+        let now = Self.now
+        guard consentIsCurrent, privacyAllowed else {
+            reset(.consentRevoked)
+            return false
+        }
+        if let settled = tracker.checkPendingVisualChange(now: now) {
+            recordDecision(settled, consent: consentRevision, consentIsCurrent: consentIsCurrent,
+                           privacyAllowed: privacyAllowed, now: now, alwaysForward: true)
+            return false
+        }
+        guard paired,
+              let source, frame.captureGeneration == source.generation, revision == source.revision,
+              let published, published.sequence == frame.seq,
+              let lastDecision,
+              lastDecision.freshness.frameIdentity?.frameSeq == frame.seq,
+              lastDecision.visualChange?.kind == .transientAnimation else {
+            return false
+        }
+        let key = (frame.captureGeneration, revision, frame.seq)
+        guard deliveredUnsettled.map({ $0 != key }) ?? true else { return false }
+        let state = tracker.freshness(now: now)
+        guard state.status == .invalidated,
+              state.invalidationReason == .staleGeneration,
+              let frameID = state.frameIdentity, frameID.frameSeq == frame.seq,
+              let axID = state.axIdentity,
+              frameID.pairsWith(axID),
+              let frameAge = state.frameAgeSeconds, frameAge.isFinite, frameAge >= 0,
+              frameAge <= LocalObservationConfig.maxAllowedFrameAgeSeconds,
+              let axAge = state.axAgeSeconds, axAge.isFinite, axAge >= 0,
+              axAge <= LocalObservationConfig.maxAllowedAXAgeSeconds,
+              let skew = state.crossModalSkewSeconds, skew.isFinite,
+              skew <= LocalObservationConfig.maxAllowedCrossModalSkewSeconds else {
+            return false
+        }
+        deliveredUnsettled = key
+        return true
     }
 
     /// Exposes the tracker's latest freshness state for tests and diagnostics without mutating policy.

@@ -676,6 +676,25 @@ package final class WindowFrameStream {
         )
     }
 
+    package func allowsFreshUnsettledSingleFrame(_ frame: CapturedObservationFrame,
+                                                   privacyAllowed: Bool = true) -> Bool {
+        applyDiscardedNotice()
+        guard !closed, authorized(), windows.permitted(), consentIsCurrent else {
+            localObservation.reset(.consentRevoked)
+            return false
+        }
+        guard !hasPendingLocalNotice,
+              output?.cache.supersedes(frame) == false,
+              isCurrent(frame) else { return false }
+        return localObservation.allowFreshUnsettledSingleFrame(
+            frame,
+            revision: layoutRevision,
+            consentRevision: consentRevision,
+            consentIsCurrent: true,
+            privacyAllowed: privacyAllowed
+        )
+    }
+
     package var localObservationFreshness: ObservationFreshnessState {
         localObservation.currentFreshness()
     }

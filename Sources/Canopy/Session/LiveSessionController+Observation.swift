@@ -418,20 +418,19 @@ extension LiveSessionController {
             }
             if let selectedID = stream.selectLocalFrame(frame, backpressured: false, privacyAllowed: true) {
                 self.handleSelectedLocalFrame(selectedID)
-            } else if self.latestSelectedLocalFrame?.captureGeneration == frame.captureGeneration,
-                      self.latestSelectedLocalFrame?.layoutRevision == stream.currentLayoutRevision,
-                      self.latestSelectedLocalFrame?.frameSeq == frame.seq {
-                // Already selected and delivered for this exact binding.
-                return .unchanged
+                return .frame(frame)
             }
-            return .frame(frame)
+            if stream.allowsFreshUnsettledSingleFrame(frame, privacyAllowed: true) {
+                return .frame(frame)
+            }
+            return .unchanged
         }, send: { [weak self] frame in
             guard let self, let probe = self.frameProbe else { throw CancellationError() }
             self.readGate.pictureSent()
             try await conn.sendLaterFrame(frame, replacing: probe.sequence, scopeID: scopeID,
                                           binding: executor.currentCaptureBinding) {
                 !self.stopIfSharingWithdrawn() && isCurrent() && stream.consentIsCurrent &&
-                    !stream.hasPendingLocalNotice && stream.owns(probe)
+                    !stream.hasPendingLocalNotice && stream.isCurrent(frame) && stream.owns(probe)
             }
         }, bind: { [weak self] frame in
             guard let self, isCurrent(), executor.replaceVisualFrame(with: frame, stream: stream) else { return false }
