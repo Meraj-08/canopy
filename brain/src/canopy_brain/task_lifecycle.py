@@ -73,7 +73,8 @@ class TaskLifecycle:
         self._pending: Inspection | None = None
         self._paused = False
         self._generation = 0
-        self._reference_operation: str | None = None
+        self._remembering = False
+        self._lookups: set[int] = set()
         self._revalidate = revalidate
         self._clock = clock
         self._started = clock()
@@ -233,8 +234,8 @@ class TaskLifecycle:
     def _check_reference(self, cmd_id: str, handle: UUID, source: LiveScope,
                          target: LiveScope) -> ReferenceEvidence | None:
         # TaskReferences calls synchronously under remember/resolve. Allow
-        # interruptions to purge or pause during the external check, but
-        # exclude a second graph operation.
+        # registration exclusively. Only a new generation can start another
+        # read while a superseded lookup waits for external evidence.
         generation = self._generation
         self._lock.release()
         try:
@@ -247,34 +248,34 @@ class TaskLifecycle:
             # A read cannot install a binding. Let the graph check the real
             # proof (purging on failure), then discard the superseded result
             # in resolve. A stale remember must still fail before insertion.
-            return proof if self._reference_operation == "resolve" else None
+            return None if self._remembering else proof
         return proof
 
     def remember(self, cmd_id: str, handle: UUID, *, parent: str | None = None) -> bool:
         with self._lock:
             state = self._active()
-            if state is None or self._reference_operation is not None:
+            if state is None or self._remembering or self._lookups:
                 return False
-            self._reference_operation = "remember"
+            self._remembering = True
             try:
                 ok = self._refs.remember(cmd_id, handle, scope=state.scope,
                                          plan_revision=state.plan.plan_revision, parent=parent)
             finally:
-                self._reference_operation = None
+                self._remembering = False
             return ok and self._active() is not None and not self._expired()
 
     def resolve(self, cmd_id: str, *, original: bool = False) -> UUID | None:
         with self._lock:
             state = self._active()
-            if state is None or self._reference_operation is not None:
+            if state is None or self._remembering or self._generation in self._lookups:
                 return None
             generation = self._generation
-            self._reference_operation = "resolve"
+            self._lookups.add(generation)
             try:
                 result = self._refs.resolve(cmd_id, scope=state.scope,
                                             plan_revision=state.plan.plan_revision, original=original)
             finally:
-                self._reference_operation = None
+                self._lookups.remove(generation)
             if generation != self._generation:
                 return None
             return result if self._active() is not None and not self._expired() else None

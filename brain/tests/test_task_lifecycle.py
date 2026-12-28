@@ -229,6 +229,41 @@ class LifecycleTests(unittest.TestCase):
                 self.assertIsNone(life.resolve("chart"))
                 self.assertEqual(len(self.calls), 2)
 
+    def test_late_lookup_after_fresh_continue_lookup(self):
+        for revoked, expired in ((False, False), (True, False), (False, True)):
+            started, release = Event(), Event()
+            self.now = 0
+            self.calls.clear()
+
+            def check(*args):
+                proof = self.check(*args)
+                if len(self.calls) == 2:
+                    started.set()
+                    self.assertTrue(release.wait(5))
+                    return replace(proof, provider_consent=not revoked)
+                return proof
+
+            life = TaskLifecycle(SCOPE, self.plan, snapshot=lambda: self.state,
+                                 retire_approvals=lambda: None, revalidate=check, clock=lambda: self.now)
+            self.assertTrue(life.remember("chart", HANDLE))
+            with ThreadPoolExecutor(1) as pool:
+                old = pool.submit(life.resolve, "chart")
+                try:
+                    self.assertTrue(started.wait(5))
+                    life.interrupt(WAIT)
+                    self.now = 120 if expired else 119
+                    _, pending = life.interrupt(CONTINUE)
+                    self.assertTrue(life.checked(Evidence(pending, True, True, True)))
+                    self.assertEqual(life.resolve("chart"), None if expired else HANDLE)
+                    self.assertEqual(len(self.calls), 2 if expired else 3)
+                finally:
+                    release.set()
+                self.assertIsNone(old.result())
+            if revoked:
+                self.assertIsNone(life.begin(2))
+                self.assertIsNone(life.interrupt(CONTINUE)[1])
+            self.assertEqual(life.resolve("chart"), None if revoked or expired else HANDLE)
+
     def test_late_registry_discovery_cannot_replace_successor(self):
         started, release = Event(), Event()
 
