@@ -680,21 +680,39 @@ struct LocalObservationTrackerTests {
             ev(.windowMoved(bounds: editorScope.bounds.offsetBy(dx: -40, dy: 0), display: nil), 9.8),
             now: 10.05
         )
-        #expect(lateMove.route == .ignoreLocal)
-        _ = tLate.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10.1)
+        #expect(lateMove.route == .recheckAXLocal)
+        let rebound = tLate.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10.1)
+        #expect(rebound.route == .invalidateAndBlock(.staleGeneration))
         _ = tLate.ingestFrame(makeFrame(seq: 2, generation: 5, layoutRevision: 2, timestamp: 10.15, luma: flatGrid(30)), now: 10.15)
         _ = tLate.ingestAXSnapshot(ax(5, 10.16), now: 10.16)
         #expect(tLate.freshness(now: 10.17).freshForRereadOnly)
 
-        // Late same-display move predating bind is also ignored even without calling bind again.
-        var tLateSameDisplay = boundFresh()
-        let lateSame = tLateSameDisplay.ingestWindowEvent(
-            ev(.windowMoved(bounds: editorScope.bounds.offsetBy(dx: -24, dy: 0), display: retina), 9.9),
+        // A real move can occur between the scope read and bind, after both samples.
+        var tracker = LocalObservationTracker()
+        tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10)
+        func frame(_ seq: UInt32, _ timestamp: Double) -> LocalFrameSample {
+            makeFrame(seq: seq, generation: 5, layoutRevision: 2, timestamp: timestamp, luma: flatGrid(30))
+        }
+        tracker.ingestFrame(frame(1, 9.91), now: 10.01)
+        tracker.ingestAXSnapshot(ax(5, 9.92), now: 10.02)
+        #expect(tracker.freshness(now: 10.03).freshForRereadOnly)
+        let lateSame = tracker.ingestWindowEvent(
+            ev(.windowMoved(bounds: editorScope.bounds.offsetBy(dx: -24, dy: 0), display: retina), 9.95),
             now: 10.05
         )
-        #expect(lateSame.route == .ignoreLocal)
-        #expect(tLateSameDisplay.invalidationReason == nil)
-        #expect(tLateSameDisplay.freshness(now: 10.06).freshForRereadOnly)
+        #expect(lateSame.route == .recheckAXLocal)
+        #expect(lateSame.sceneNotice?.kind == .unknownReread)
+        #expect(tracker.invalidationReason == nil)
+        #expect(!tracker.freshness(now: 10.06).freshForRereadOnly)
+        tracker.ingestFrame(frame(2, 10.05), now: 10.07)
+        tracker.ingestAXSnapshot(ax(5, 10.05), now: 10.07)
+        #expect(tracker.lastFrameIdentity == nil)
+        #expect(tracker.lastAXIdentity == nil)
+        tracker.ingestFrame(frame(3, 10.08), now: 10.08)
+        #expect(!tracker.freshness(now: 10.09).freshForRereadOnly)
+        tracker.ingestAXSnapshot(ax(5, 10.1), now: 10.1)
+        #expect(tracker.freshness(now: 10.11).pairing == .paired)
+        #expect(tracker.freshness(now: 10.11).freshForRereadOnly)
 
         // Safety control: move at exact bind timestamp or after bind STILL invalidates.
         for moveTS in [10.0, 10.04] {
@@ -784,13 +802,18 @@ struct LocalObservationTrackerTests {
         #expect(huge.maxCrossModalSkewSeconds == 0.75)
         #expect(huge.maxOwnActionSuppressionSeconds == 2.0)
         #expect(huge.visualSettleSeconds == 1.0)
-        #expect(huge.cellDeltaThreshold == 255)
+        #expect(huge.cellDeltaThreshold == 20)
         #expect(huge.stabilityTolerance == 255)
         #expect(huge.minPersistentCells == 1)
         #expect(huge.largeSceneChangeFraction == 1.0)
         #expect(huge.unexpectedRegionMinCells == 2)
         #expect(huge.targetMoveThresholdPt == 48.0)
         #expect(huge.blockMatchSearchRadiusCells == 4)
+
+        let capped = LocalObservationConfig(
+            cellDeltaThreshold: .max, minPersistentCells: .max, unexpectedRegionMinCells: .max
+        )
+        #expect(capped == LocalObservationConfig())
 
         let nonFinite = LocalObservationConfig(
             maxFrameAgeSeconds: .nan,
@@ -830,13 +853,17 @@ struct LocalObservationTrackerTests {
             ("visual_settle_seconds", 1.01),
             ("visual_settle_seconds", 0.01),
             ("cell_delta_threshold", 0),
-            ("cell_delta_threshold", 256),
+            ("cell_delta_threshold", 21),
+            ("cell_delta_threshold", 255),
             ("stability_tolerance", -1),
             ("stability_tolerance", 256),
             ("min_persistent_cells", 0),
+            ("min_persistent_cells", 5),
+            ("min_persistent_cells", Int.max),
             ("large_scene_change_fraction", 0.01),
             ("large_scene_change_fraction", 1.5),
             ("unexpected_region_min_cells", 1),
+            ("unexpected_region_min_cells", 13),
             ("target_move_threshold_pt", 0.1),
             ("target_move_threshold_pt", 49.0),
             ("block_match_search_radius_cells", 0),

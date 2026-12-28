@@ -159,6 +159,11 @@ public struct LocalObservationConfig: Codable, Sendable, Equatable {
     public static let minAllowedTargetMoveThresholdPt: Double = 0.5
     public static let maxAllowedTargetMoveThresholdPt: Double = 48.0
 
+    // Configuration may increase visual sensitivity, but cannot weaken the defaults.
+    public static let maxAllowedCellDeltaThreshold = 20
+    public static let maxAllowedMinPersistentCells = 4
+    public static let maxAllowedUnexpectedRegionMinCells = 12
+
     public let maxFrameAgeSeconds: Double
     public let maxAXAgeSeconds: Double
     public let maxCrossModalSkewSeconds: Double
@@ -193,11 +198,11 @@ public struct LocalObservationConfig: Codable, Sendable, Equatable {
         maxCrossModalSkewSeconds: Double = 0.75,
         maxOwnActionSuppressionSeconds: Double = 2.0,
         visualSettleSeconds: Double = 0.35,
-        cellDeltaThreshold: Int = 20,
+        cellDeltaThreshold: Int = LocalObservationConfig.maxAllowedCellDeltaThreshold,
         stabilityTolerance: Int = 6,
-        minPersistentCells: Int = 4,
+        minPersistentCells: Int = LocalObservationConfig.maxAllowedMinPersistentCells,
         largeSceneChangeFraction: Double = 0.35,
-        unexpectedRegionMinCells: Int = 12,
+        unexpectedRegionMinCells: Int = LocalObservationConfig.maxAllowedUnexpectedRegionMinCells,
         targetMoveThresholdPt: Double = 2.0,
         blockMatchSearchRadiusCells: Int = 2
     ) {
@@ -224,11 +229,11 @@ public struct LocalObservationConfig: Codable, Sendable, Equatable {
         self.visualSettleSeconds = visualSettleSeconds.isFinite
             ? min(max(Self.minAllowedVisualSettleSeconds, visualSettleSeconds), Self.maxAllowedVisualSettleSeconds)
             : Self.defaultVisualSettleSeconds
-        self.cellDeltaThreshold = max(1, min(255, cellDeltaThreshold))
+        self.cellDeltaThreshold = max(1, min(Self.maxAllowedCellDeltaThreshold, cellDeltaThreshold))
         self.stabilityTolerance = max(0, min(255, stabilityTolerance))
-        self.minPersistentCells = max(1, minPersistentCells)
+        self.minPersistentCells = max(1, min(Self.maxAllowedMinPersistentCells, minPersistentCells))
         self.largeSceneChangeFraction = Self.bounded(largeSceneChangeFraction, min: 0.05, max: 1.0)
-        self.unexpectedRegionMinCells = max(2, unexpectedRegionMinCells)
+        self.unexpectedRegionMinCells = max(2, min(Self.maxAllowedUnexpectedRegionMinCells, unexpectedRegionMinCells))
         self.targetMoveThresholdPt = Self.bounded(
             targetMoveThresholdPt,
             min: Self.minAllowedTargetMoveThresholdPt,
@@ -256,11 +261,11 @@ public struct LocalObservationConfig: Codable, Sendable, Equatable {
               maxSkew.isFinite, maxSkew >= Self.minAllowedCrossModalSkewSeconds, maxSkew <= Self.maxAllowedCrossModalSkewSeconds,
               maxOwnAction.isFinite, maxOwnAction >= Self.minAllowedOwnActionSuppressionSeconds, maxOwnAction <= Self.maxAllowedOwnActionSuppressionSeconds,
               settle.isFinite, settle >= Self.minAllowedVisualSettleSeconds, settle <= Self.maxAllowedVisualSettleSeconds,
-              cellDelta >= 1, cellDelta <= 255,
+              cellDelta >= 1, cellDelta <= Self.maxAllowedCellDeltaThreshold,
               stability >= 0, stability <= 255,
-              minPersistent >= 1,
+              minPersistent >= 1, minPersistent <= Self.maxAllowedMinPersistentCells,
               largeFraction.isFinite, largeFraction >= 0.05, largeFraction <= 1.0,
-              unexpectedMin >= 2,
+              unexpectedMin >= 2, unexpectedMin <= Self.maxAllowedUnexpectedRegionMinCells,
               targetMove.isFinite, targetMove >= Self.minAllowedTargetMoveThresholdPt, targetMove <= Self.maxAllowedTargetMoveThresholdPt,
               searchRadius >= 1, searchRadius <= 4 else {
             throw DecodingError.dataCorrupted(
@@ -1988,7 +1993,7 @@ public struct LocalObservationTracker: Sendable {
                currentDisplay.hasMixedScaleOrDisplayChange(comparedTo: effectiveDisplay) {
                 return invalidate(reason: .displayScaleChanged, now: now, summary: "Window moved across mixed-scale display")
             }
-            // Ignore late/duplicate or intermediate move/resize events ONLY while actively bound and
+            // Ignore duplicate geometry ONLY while actively bound and
             // unblocked, with a finite timestamp and matching display. Never lift hold/Stop/invalidation.
             if !isHeld && !isRevoked && invalidationReason == nil
                 && event.timestamp.isFinite
@@ -2003,12 +2008,17 @@ public struct LocalObservationTracker: Sendable {
                     )
                 }
                 if let boundAt = self.boundAt, event.timestamp < boundAt {
+                    // The scope and samples may predate this move. Keep the stream's
+                    // tuple, but require both observations to postdate delivery.
+                    clearEvidenceAndLuma()
+                    requireFreshAXReread(now: now)
+                    axRechecksRequestedCount += 1
                     return decision(
-                        .ignoreLocal,
-                        notice: nil,
+                        .recheckAXLocal,
+                        notice: makeNotice(.unknownReread, timestamp: now),
                         now: now,
                         visual: nil,
-                        summary: "Ignored late intermediate window geometry event predating current bind"
+                        summary: "Window geometry changed before bind, requesting fresh frame and AX"
                     )
                 }
             }
