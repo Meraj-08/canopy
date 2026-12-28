@@ -414,8 +414,8 @@ _LIVE = {
         r"(?:(?P<account>.+?) (?:खाते|अकाउंट) (?:के |में ))?(?:(?P<mailbox>.+?) में )?(?P<query>.+)"),
     "hinglish": LiveWords(
         r"(?:mail (?:mein|me),? )?", r"(.+?)" + _HINGLISH_SEARCH,
-        rf"(.+) {_HINGLISH_MATCH} (?:sab |saare |all )?(?:messages|emails) archive karo",
-        r"(.+)" + _HINGLISH_PREPARE, r"search results archive karo",
+        rf"(.+?) {_HINGLISH_MATCH} (?:sab |saare |all )?(?:messages|emails) archive karo",
+        r"(.+?)" + _HINGLISH_PREPARE, r"search results archive karo",
         r"(?:(?:lekin|par|aur) )?(?:latest|newest|last|sabse naye|aakhri) {n}(?: messages)? (?:rakho|rakhte hue)",
         r"aur (.+) se matching baaki messages archive karo",
         r"(?:(?P<account>.+?) (?:account|khate) (?:ke |mein |me ))?(?:(?P<mailbox>.+?) (?:mein|me) )?(?P<query>.+)"),

@@ -37,6 +37,14 @@ NATURAL_ARCHIVES = (
 
 
 class LiveMailGrammar(unittest.TestCase):
+    def test_full_hinglish_matching_phrase_binds_scope(self):
+        scope = "Work account ke Inbox mein PR se match karne wale messages"
+        for verb, operation in (("archive karo", "archive"), ("archive ke liye select karo", "prepare")):
+            with self.subTest(operation=operation):
+                request = mail.live_request(f"{scope} {verb}, newest five rakho")
+                self.assertEqual((request.operation, request.account, request.mailbox, request.query, request.keep),
+                                 (operation, "Work", "Inbox", "PR", 5))
+
     def test_matching_spellings(self):
         for marker in ("waale", "wale", "vaale"):
             for prefix in ("", "Mail mein "):
