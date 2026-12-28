@@ -1555,6 +1555,11 @@ class _WindowWatch:
 _StepWatch = _WriteWatch | _ToggleWatch | _WindowWatch
 
 
+def _same_preview_target(expected: tuple[int | None, str | None],
+                         observed: tuple[int | None, str | None]) -> bool:
+    return bool(expected[0]) and expected == observed
+
+
 def _match_step_proof(
     steps: list[dict],
     masked_clauses: list[str] | None,
@@ -1807,11 +1812,14 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     step_masks = _masked_step_clauses(goal, task.steps)
     thumbnail_steps = {}
     for index, step in enumerate(task.steps):
-        match = re.fullmatch(r"(?:in Preview )?(show|hide) Thumbnails(?: in Preview)?",
-                             step["request"].strip(), re.I)
+        request = _QUOTED.sub(lambda m: m[0][1:-1] if m[0][1:-1].casefold() == "thumbnails" else m[0],
+                              step["request"].strip())
+        match = re.fullmatch(r"(?:in Preview )?(show|hide) (?:the )?Thumbnails(?: in Preview)?",
+                             request, re.I)
         if match and (_step_scope_bundle(task.steps, index) or session.active_app) == PREVIEW:
             thumbnail_steps[index] = match[1].casefold()
-    thumbnail_attempted = False
+    thumbnail_attempts = 0
+    thumbnail_retry = False
     preview_window = None
     verified_records: list[_StepProofRecord] = []
     proven_record_idx = 0
@@ -2839,12 +2847,16 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                  if next_input and next_input[0] == "edit" else None)
                 choosing_thumbnails = preview_thumbnails(app, cmd.kind.value, cmd.args)
                 if choosing_thumbnails:
-                    if not binding.window_id or (preview_window is not None and
-                                                 preview_window != (binding.window_id, scope)):
+                    if preview_window is None:
+                        preview_window = (binding.window_id, scope)
+                    if not _same_preview_target(preview_window, (binding.window_id, scope)):
                         return finish("stale", "Check the Preview window before selecting Thumbnails.")
-                    if thumbnail_attempted:
+                    if thumbnail_attempts and not thumbnail_retry:
                         return finish("unverified", "Check Preview before repeating the sidebar command.")
-                    thumbnail_attempted = True
+                    # A retry requires its own native approval, even after a clean refusal.
+                    repeated = repeated or thumbnail_retry
+                    thumbnail_attempts += 1
+                thumbnail_retry = False
                 pending_dispatch = not cmd.is_read_only
                 previously_safe = task.resumable
                 if general and (repeated or changed_again):
@@ -2973,6 +2985,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             and result.get("retryable") and rejected < 2 and
                             (session.active_app, session.mode, session.scope_id) == (app, mode, scope)):
                         return finish(result["status"], result.get("reason") or "Action rejected")
+                    if choosing_thumbnails and general and thumbnail_attempts == 1:
+                        thumbnail_retry = True
                     rejected += 1
                     task.resumable = previously_safe
                     if plan:
@@ -3054,7 +3068,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         verified_edits.add(effect)
                     else:
                         completed.add(key)
-                    if cmd.kind == K.OPEN and session.active_app == PREVIEW:
+                    if cmd.kind == K.OPEN and session.active_app == PREVIEW and not thumbnail_attempts:
                         preview_window = (session.observed_window_id, session.scope_id)
                     if cmd.kind == K.OPEN and session.active_app != app:
                         activation_revision += 1
@@ -3190,7 +3204,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     # Consume this fresh readback only for the current window and clause.
                     thumbnail_proof = (
                         choosing_thumbnails and thumbnail_steps.get(cursor) == "show" and result.get("cmd_id")
-                        and binding.window_id and not window_changed and not scope_changed
+                        and _same_preview_target((binding.window_id, scope),
+                                                 (session.observed_window_id, session.scope_id))
                         and ((verified and safe == THUMBNAILS_CHECKED)
                              or (safe == THUMBNAILS_ALREADY_CHECKED and certainty == DispatchCertainty.NOT_SENT))
                     )

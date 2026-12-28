@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 if __package__:
-    from .test_general_act import GeneralActFixture, button, verified
+    from .test_general_act import GeneralActFixture, button, refused, verified
 else:
-    from test_general_act import GeneralActFixture, button, verified
+    from test_general_act import GeneralActFixture, button, refused, verified
 
 PREVIEW = "com.apple.Preview"
 FINDER = "com.apple.finder"
@@ -105,3 +105,84 @@ class PreviewThumbnailTests(GeneralActFixture):
         task = await self.run_goal(["open Preview", MENU, MENU, MENU, *DONE],
                                    [OPEN, (verified(CHECKED), [], PREVIEW, 51)], GOAL)
         self.assertEqual(sum(c["kind"] == "menu" for c in self.commands), 1, task)
+
+    async def test_wording_needs_directional_proof(self):
+        for noun in ("the thumbnails", '"Thumbnails"', "'Thumbnails'", "the “Thumbnails”", "‘Thumbnails’"):
+            for verb, menu, completed in (("show", False, False), ("show", True, True), ("hide", True, False)):
+                with self.subTest(noun=noun, verb=verb, menu=menu):
+                    self.setUp()
+                    task = await self.run_goal(
+                        ["open Preview", *([MENU] if menu else []), *DONE],
+                        [OPEN, (verified(CHECKED), [], PREVIEW, 51)], f"Open Preview and {verb} {noun}.")
+                    self.assertEqual(task["status"], "completed" if completed else "unverified", task)
+                    self.assertEqual(task["steps"][1]["done"], completed, task)
+
+    async def test_retry_requires_fresh_approval_and_never_replays_uncertain_delivery(self):
+        stale = refused("Stale control", retryable=True)
+        for first, second, count, completed in (
+            (stale, dict(verified(CHECKED), approved=True), 2, True),
+            (stale, refused(), 2, False),
+            (stale, stale, 2, False),
+            (refused(), None, 1, False),
+            (dict(stale, dispatch_certainty="possibly_sent"), None, 1, False),
+        ):
+            with self.subTest(first=first, second=second):
+                self.setUp()
+                plans = ["open Preview", MENU, MENU] + ([] if completed else [MENU]) + DONE
+                task = await self.run_goal(plans, [OPEN, (first, [], PREVIEW, 51), (second, [], PREVIEW, 51)], GOAL)
+                menus = [c for c in self.commands if c["kind"] == "menu"]
+                self.assertEqual(len(menus), count, task)
+                if count == 2:
+                    self.assertEqual(menus[1]["args"]["review"], "required")
+                    self.assertNotEqual(menus[0]["cmd_id"], menus[1]["cmd_id"])
+                self.assertEqual(task["status"] == "completed", completed, task)
+
+    async def test_dispatch_binds_reserved_proof_before_recovery(self):
+        for app, window, kind, section, item, valid in (
+            (PREVIEW, 51, "menu", "View", "Thumbnails", True),
+            (PREVIEW, None, "menu", "View", "Thumbnails", False),
+            (PREVIEW, 0, "menu", "View", "Thumbnails", False),
+            (FINDER, 51, "menu", "View", "Thumbnails", False),
+            (PREVIEW, 51, "inspect", "View", "Thumbnails", False),
+            (PREVIEW, 51, "menu", "File", "Thumbnails", False),
+            (PREVIEW, 51, "menu", "View", "Table of Contents", False),
+        ):
+            for mark, certainty in ((CHECKED, "observed_effect"), (ALREADY, "not_sent")):
+                with self.subTest(window=window, app=app, kind=kind, section=section, item=item, mark=mark):
+                    self.setUp()
+                    self.outcomes = [(dict(verified(mark), dispatch_certainty=certainty), [], app, window)]
+                    result = await self.s.desktop.execute(
+                        {"cmd_id": "menu1", "kind": kind, "args": {"target": section, "value": item}},
+                        {"target_app": app, "window_id": window})
+                    self.assertEqual(result["ok"], valid, result)
+                    self.assertEqual(result["status"], "verified" if valid else "unverified")
+
+    def test_preview_binding_requires_same_nonzero_window_and_scope(self):
+        from canopy_brain.recovery import _same_preview_target
+
+        self.assertTrue(_same_preview_target((51, "doc"), (51, "doc")))
+        for other in ((52, "doc"), (None, "doc"), (51, None), (51, "other")):
+            self.assertFalse(_same_preview_target((51, "doc"), other))
+        self.assertFalse(_same_preview_target((None, None), (None, None)))
+
+    async def test_scope_change_on_same_window_rejects_checked_receipt(self):
+        original = self.s.desktop.send
+
+        async def switch_scope(raw):
+            await original(raw)
+            if self.commands[-1]["kind"] == "menu":
+                self.s.scope_id = "22222222-2222-2222-2222-222222222222"
+
+        self.s.desktop.send = switch_scope
+        task = await self.run_goal(["open Preview", MENU, *DONE], [OPEN, (verified(CHECKED), [], PREVIEW, 51)], GOAL)
+        self.assertEqual(task["status"], "stale", task)
+        self.assertFalse(task["steps"][1]["done"])
+
+    async def test_retry_does_not_survive_another_command(self):
+        task = await self.run_goal(
+            ["open Preview", MENU, 'menu "View" "Table of Contents"', MENU, *DONE],
+            [OPEN, (refused("Stale control", retryable=True), [], PREVIEW, 51),
+             (verified("AX menu checkmark changed"), [], PREVIEW, 51)], GOAL)
+        self.assertEqual(task["status"], "unverified", task)
+        self.assertEqual([c["args"]["value"] for c in self.commands if c["kind"] == "menu"],
+                         ["Thumbnails", "Table of Contents"])
