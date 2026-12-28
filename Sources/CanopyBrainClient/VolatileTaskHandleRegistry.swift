@@ -675,6 +675,10 @@ public final class VolatileTaskHandleRegistry {
 
     // MARK: - Async Issue, Reground, Resolve
 
+    private func copyAnchorAvailable(_ id: UUID) -> Bool {
+        !entries.values.contains { $0.anchor.anchorID == id }
+    }
+
     /// Issues an opaque UUID handle ONLY after verified completion at the current `planRevision`,
     /// complete source/active scopes, active consent, and unique non-secure anchor validation.
     public func issue(
@@ -707,7 +711,7 @@ public final class VolatileTaskHandleRegistry {
                   previous > 0, previous < next else {
                 return .fail(.resultMissingOrRevisionMismatch)
             }
-            guard ancestor.anchor.anchorID != anchor.anchorID else {
+            guard copyAnchorAvailable(anchor.anchorID) else {
                 return .fail(.duplicateCommandOrHandle)
             }
             let parentCheck = await verify(
@@ -738,7 +742,9 @@ public final class VolatileTaskHandleRegistry {
         if let fail = check.failureReason {
             return .fail(fail, evidence: check.evidence)
         }
-        guard entries[cmdID] == nil, entries.values.allSatisfy({ $0.handle != handle }) else {
+        // Another copy may have claimed this object during either resolver await.
+        guard entries[cmdID] == nil, entries.values.allSatisfy({ $0.handle != handle }),
+              parent == nil || copyAnchorAvailable(anchor.anchorID) else {
             return .fail(.duplicateCommandOrHandle)
         }
         entries[cmdID] = Entry(

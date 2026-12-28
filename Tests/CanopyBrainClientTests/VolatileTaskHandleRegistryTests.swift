@@ -624,6 +624,65 @@ extension VolatileTaskHandleRegistryTests {
         }
     }
 
+    private func copyRegistry() -> VolatileTaskHandleRegistry {
+        VolatileTaskHandleRegistry(
+            scope: browserScope, grant: grant, correctionEpoch: 0, approvalEpoch: 0,
+            planRevision: 1, goal: "Copy chart", verifiedResults: ["a": 1, "b": 1, "c": 1],
+            receipts: ["a": 1, "b": 2, "c": 3]
+        )!
+    }
+
+    @Test func copyCannotReuseGrandparentBeforeValidation() async {
+        let registry = copyRegistry()
+        let a = nativeAnchor(), b = nativeAnchor(id: copyAnchorID), c = nativeAnchor(id: UUID())
+        let anchors = ["a": a, "b": b, "c": c]
+        let consent = fullConsent()
+        let read: VolatileTaskHandleRegistry.FakeAnchorResolver = { request in
+            .init(observedSource: request.source, observedActiveScope: request.context.scope,
+                  observedAnchor: anchors[request.cmdID], consent: consent)
+        }
+        let root = await registry.issue(cmdID: "a", anchor: a, resolve: read)
+        #expect(root.value != nil)
+        let child = await registry.issue(cmdID: "b", parent: "a", anchor: b, resolve: read)
+        #expect(child.value != nil)
+        let duplicate = await registry.issue(cmdID: "c", parent: "b", anchor: a) { _ in
+            Issue.record("A duplicate copy must be rejected before either resolver call")
+            return nil
+        }
+        #expect(duplicate.failureReason == .duplicateCommandOrHandle)
+        let distinct = await registry.issue(cmdID: "c", parent: "b", anchor: c, resolve: read)
+        #expect(distinct.value != nil && registry.entryCount == 3)
+        let original = await registry.resolve(cmdID: "c", original: true, resolve: read)
+        #expect(original.value == root.value)
+    }
+
+    @Test func copyRechecksIdentityAfterConcurrentInsertion() async {
+        let a = nativeAnchor(), b = nativeAnchor(id: copyAnchorID)
+        let consent = fullConsent()
+        for sameObject in [true, false] {
+            let registry = copyRegistry()
+            let c = sameObject ? b : nativeAnchor(id: UUID())
+            let anchors = ["a": a, "b": b, "c": c]
+            let read: VolatileTaskHandleRegistry.FakeAnchorResolver = { request in
+                .init(observedSource: request.source, observedActiveScope: request.context.scope,
+                      observedAnchor: anchors[request.cmdID], consent: consent)
+            }
+            let root = await registry.issue(cmdID: "a", anchor: a, resolve: read)
+            #expect(root.value != nil)
+            let pending = await registry.issue(cmdID: "b", parent: "a", anchor: b) { request in
+                // Finish the competing copy after both prechecks, before b can commit.
+                if request.cmdID == "b" {
+                    let competing = await registry.issue(cmdID: "c", parent: "a", anchor: c, resolve: read)
+                    #expect(competing.value != nil)
+                }
+                return try await read(request)
+            }
+            #expect(pending.failureReason == (sameObject ? .duplicateCommandOrHandle : nil))
+            #expect(registry.entryCount == (sameObject ? 2 : 3))
+            #expect(!registry.isPurged)
+        }
+    }
+
     @Test func motionRequiresCompleteBoundTuple() async {
         let a = nativeAnchor()
         let r = registry()
