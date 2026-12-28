@@ -129,6 +129,32 @@ class OnlinePictureRetry(PlanningFixture):
         self.assertEqual(self.session.budget.reservations[0].status, "failed_pending")
         self.assertFalse(self.actions())
 
+    async def test_stop_during_connection_attempt_does_not_retry(self):
+        await self._start_retry()
+        self.submit("task.dismiss")
+        self.assertEqual((await self.result())["status"], "stopped")
+        self.resume.set()
+        await self.settle(lambda: not self.session.planner_producers)
+        self.assertEqual(self.attempts, [jpeg("start")])
+        self.assertEqual(self.session.budget.reservations[0].status, "failed_pending")
+        self.assertFalse(self.actions())
+
+    async def test_live_fallback_retries_current_picture_once(self):
+        await self._start_retry(live_fallback=True)
+        self.decline.assert_awaited_once()
+        count = len(self.session.budget.reservations)
+        self.resume.set()
+        await self.result()
+        self.assertEqual(self.attempts, [jpeg("start")] * 2)
+        self.assertEqual(len(self.session.budget.reservations), count)
+        self.assertEqual(self.session.budget.reservations[-1].status, "settled")
+
+    async def test_live_fallback_requires_current_authorization(self):
+        await self._start_retry(live_fallback=True)
+        self.decline.assert_awaited_once()
+        self.session.screen_authorized = False
+        await self._assert_stale()
+
     async def test_changed_scope_stops_retry(self):
         await self._start_retry()
         self.session.scope_id = "another-window"
@@ -149,7 +175,7 @@ class OnlinePictureRetry(PlanningFixture):
         task = await self.result()
         self.assertEqual(self.attempts, [jpeg("start")])
         self.assertEqual(task["status"], "stale")
-        self.assertEqual(self.session.budget.reservations[0].status, "released")
+        self.assertEqual(self.session.budget.reservations[-1].status, "released")
         self.assertFalse(self.actions())
 
 
