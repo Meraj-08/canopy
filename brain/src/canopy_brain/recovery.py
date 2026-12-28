@@ -1370,6 +1370,7 @@ def _record_from_receipt(row: dict, index: int) -> _StepProofRecord:
 class _WriteWatch:
     bundle: str
     snapshot: str = ""
+    document: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1673,6 +1674,17 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             return ""
         return fingerprint((session.active_app, session.observed_window_id, session.scope_id,
                             field.role, field.label, field.frame, field.value_preview))
+
+    def save_document() -> str:
+        # The native save receipt compares disk with the focused document at
+        # save time. Bind that document to the earlier edit within this run.
+        editor = _document_editor(session)
+        if not editor or not (editor[1] or editor[2]):
+            return ""
+        field = session.elements[editor[0]]
+        if not usable_editor(field):
+            return ""
+        return fingerprint((editor[1:], field.label, field.frame, field.value_preview))
 
     def other_editors(target: AXElement | None) -> set[str]:
         current = current_editor(target)
@@ -2574,6 +2586,12 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if not superseded(cmd):
                         return finish("stale", MOVING_WINDOW)
                     continue
+                saving = app == "com.apple.TextEdit" and cmd.kind == K.PRESS and cmd.args.get("keys") == "cmd+s"
+                save_target = save_document() if saving else ""
+                if saving and any(isinstance(watch, _WriteWatch) and watch.bundle == app
+                                  and (not save_target or watch.document != save_target)
+                                  for watch in watched_steps.values()):
+                    return finish("stale", "Check the edited TextEdit document before saving.")
                 previous_refs = set(session.elements)
                 # Adjacent literal dictation shares a destination. The edit itself may
                 # change its value but cannot authorize another field.
@@ -2972,14 +2990,14 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             and prior_cursor in watched_steps):
                         field = current_editor(edit_target)
                         written = cmd.args["text" if cmd.kind == K.TYPE else "value"]
-                        if field and written and field.value_preview and field.value_preview.endswith(written):
-                            watched_steps[prior_cursor] = _WriteWatch(app, editor_snapshot(field))
+                        if field and written and (field.value_preview is None or field.value_preview.endswith(written)):
+                            watched_steps[prior_cursor] = _WriteWatch(
+                                app, editor_snapshot(field), save_document() if field.focused else "")
+                    # A saved-state flag alone says nothing about the text on disk.
+                    exact_save = (saving and save_target and safe == "Saved document matched exact text"
+                                  and save_target == save_document())
                     # AX_SET replaces a field. Typing over visible text also
                     # needs a preserved prefix, even when the next clause advances.
-                    # A saved-state flag alone says nothing about the text on disk.
-                    exact_save = (app == "com.apple.TextEdit" and cmd.kind == K.PRESS
-                                  and cmd.args.get("keys") == "cmd+s"
-                                  and safe == "Saved document matched exact text")
                     if (verified and not exact_save and cmd.kind not in disruptive_actions
                             and (cursor != prior_cursor + 1 or cmd.kind == K.AX_SET
                                  or (cmd.kind == K.TYPE and edit_target and edit_target.value_preview

@@ -295,6 +295,40 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
                 self.assertEqual(task["status"], status, task)
                 self.assertEqual(task["steps"][0]["state"], "verified" if status == "completed" else "skipped")
 
+    async def test_save_requires_original_document_after_app_switch(self):
+        for window in (41, 42):
+            with self.subTest(window=window):
+                self.setUp()
+                self.s.active_app = TEXTEDIT
+                field = editor(1, "Body")
+                self.s.update_elements([field], window_id=41)
+                task = await self.run_goal(
+                    ['type "Ready"', "open Notes", "open TextEdit", "press cmd+s", 'done "Finished"', "complete"],
+                    [(verified("AX selection replacement matched"), [field], TEXTEDIT, 41),
+                     (verified("Foreground app verified"), [], NOTES, 52),
+                     (verified("Foreground app verified"), [replace(field, ref=2)], TEXTEDIT, window),
+                     (verified("Saved document matched exact text"), [replace(field, ref=3)], TEXTEDIT, window)],
+                    'First type "Ready", then open Notes, then open TextEdit, then save.')
+                self.assertEqual(task["status"], "completed" if window == 41 else "stale", task)
+                self.assertEqual(sum(c["kind"] == "press" for c in self.commands), int(window == 41))
+
+    async def test_contradictory_or_unverified_save_cannot_prove_typing(self):
+        field = editor(1, "Body")
+        exact = "Saved document matched exact text"
+        for result, after in ((verified(exact), replace(field, value_preview="Gone")),
+                              (verified(exact), replace(field, label="Other")),
+                              (sent(text=exact), field)):
+            with self.subTest(result=result, after=after):
+                self.setUp()
+                self.s.active_app = TEXTEDIT
+                self.s.update_elements([field], window_id=41)
+                task = await self.run_goal(
+                    ['type "Ready"', "press cmd+s", 'done "Finished"', "complete", 'say "Check the document"'],
+                    [(verified("AX selection replacement matched"), [field], TEXTEDIT, 41),
+                     (result, [after], TEXTEDIT, 41)], 'First type "Ready", then save.')
+                self.assertNotEqual(task["status"], "completed", task)
+                self.assertEqual(task["steps"][0]["state"], "skipped")
+
     async def test_verified_next_clause_replaces_prior_append(self):
         for command, evidence, value, preserved in (
             ('ax_set #1 "Done"', "AX field value matched", "Done", False),
