@@ -1406,6 +1406,7 @@ def _match_step_proof(
         if bundle is None:
             return None
         lit_id = int(m["lit"])
+        folder_commits = ("AX renamed item matched", "The new folder has its name")
         new_folder_idx = None
         typed_idx = None
         for i in range(start_idx, len(records)):
@@ -1425,11 +1426,11 @@ def _match_step_proof(
                 typed_idx = i
             elif (typed_idx is not None and rec.action == "press"
                   and rec.keys in ("return", "enter")
-                  and rec.evidence == "AX renamed item matched"):
+                  and rec.evidence in folder_commits):
                 return i + 1, 3, False, ("write", bundle, "")
             elif rec.action in ("type", "ax_set"):
                 typed_idx = None
-            elif rec.evidence == "AX renamed item matched":
+            elif rec.evidence in folder_commits:
                 new_folder_idx = typed_idx = None
         return None
 
@@ -1667,7 +1668,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 task.summary = "The verified steps no longer match. Check the target before starting a new request."
                 return {"task": task.to_dict(), "results": []}
             cursor += 1
-            receipts.append(row)
+            receipts.append({k: v for k, v in row.items() if k != "unique_control"})
             history.append(dict(action=row["action"], status="verified", after=row["after"]))
 
     def remaining_archive() -> ArchiveRevision | None:
@@ -2749,8 +2750,6 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                                 readback_matched=True))
                     else:
                         receipts.append(receipt(cmd, app, session.active_app, safe, goal, control_label=label))
-                    if unique_control and cmd.kind in (K.AX_PRESS, K.CLICK):
-                        receipts[-1]["unique_control"] = True
                     already_placed = (cmd.kind == K.MOVE_WINDOW and result.get("dispatch_certainty")
                                       == DispatchCertainty.NOT_SENT and safe == "AX placement already matched")
                     if matched:
@@ -2864,13 +2863,22 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             stalled = waits = rejected = 0
                         if (cursor == prior_cursor + 1 and prefix_replayable
                                 and len(task.verified_prefix) == prior_cursor):
-                            task.verified_prefix.append(receipts[-1])
+                            # Uniqueness is local replay evidence, outside the goal review schema.
+                            replay_row = receipts[-1]
+                            if unique_control and cmd.kind in (K.AX_PRESS, K.CLICK):
+                                replay_row = dict(replay_row, unique_control=True)
+                            task.verified_prefix.append(replay_row)
                             task.verified_inputs.append(effect)
                             # An editor binding cannot survive a new Drive connection.
                             # A completed archive cannot become a resumable write.
                             archived = cmd.kind == K.MAIL and cmd.args["operation"] == "archive"
                             task.resumable = previously_safe and not document_action and not archived
-                    if verified and cmd.kind not in disruptive_actions and cursor != prior_cursor + 1:
+                    # AX_SET replaces a field. Typing over visible text also
+                    # needs a preserved prefix, even when the next clause advances.
+                    if (verified and cmd.kind not in disruptive_actions
+                            and (cursor != prior_cursor + 1 or cmd.kind == K.AX_SET
+                                 or (cmd.kind == K.TYPE and edit_target and edit_target.value_preview
+                                     and not rec.appended))):
                         invalidate_prior_writes(app, cmd, prior_cursor)
                     if verified and turn.plan and turn.node is not None:
                         clause = (task.steps[prior_cursor]["request"] if cursor == prior_cursor + 1

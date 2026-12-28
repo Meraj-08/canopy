@@ -145,20 +145,23 @@ class TransitionStepProofUnitTests(unittest.TestCase):
         r_ret = _StepProofRecord(4, "press", "com.apple.finder", "com.apple.finder",
                                  "AX renamed item matched", keys="return")
 
-        # Missing commit, missing New Folder, wrong order, or extra write before commit all fail closed.
-        for bad_seq in (
-            [r_menu, r_type],
-            [r_type, r_ret],
-            [r_menu, r_ret, r_type],
-            [r_menu, r_type, r_extra, r_ret],
-        ):
-            with self.subTest(bad_seq=[r.action for r in bad_seq]):
-                self.assertIsNone(_match_step_proof(steps, masks, 1, bad_seq, 0, source_app="com.apple.finder", goal=goal))
+        for commit in (r_ret, replace(r_ret, evidence="The new folder has its name")):
+            with self.subTest(evidence=commit.evidence):
+                def match(records):
+                    return _match_step_proof(steps, masks, 1, records, 0, source_app="com.apple.finder", goal=goal)
 
-        # Exact ordered triple succeeds.
-        proof = _match_step_proof(steps, masks, 1, [r_menu, r_type, r_ret], 0, source_app="com.apple.finder", goal=goal)
-        self.assertIsNotNone(proof)
-        self.assertEqual(proof[:3], (3, 3, False))
+                for bad_seq in (
+                    [r_menu, r_type],
+                    [r_type, commit],
+                    [r_menu, commit, r_type],
+                    [r_menu, r_extra, commit],
+                    [r_menu, r_type, r_extra, commit],
+                    [r_menu, r_type, replace(commit, keys="escape")],
+                ):
+                    self.assertIsNone(match(bad_seq))
+                proof = match([r_menu, r_type, commit])
+                self.assertIsNotNone(proof)
+                self.assertEqual(proof[:3], (3, 3, False))
 
     def test_unquoted_form_fill_stays_unproven(self):
         goal = 'In Google Chrome fill in Name Asha without sending, then open TextEdit and add "Form filled".'
@@ -179,6 +182,37 @@ class TransitionStepProofUnitTests(unittest.TestCase):
 
 class TransitionStepProofExecutionTests(GeneralActFixture):
     """End-to-end live-loop tests exercising BrainSession + run_live_plan."""
+
+    async def test_unique_button_review_without_screen_sharing(self):
+        self.s.local_only = False
+        self.s.router.specs = [ProviderSpec("openai", "fixture")]
+        self.assertFalse(self.s.shares_control_context())
+        task = await self.run_goal(
+            ["ax_press #1", 'done "Finished"', "complete"],
+            [(verified("AX tab selected"), [])], 'Click "Next".')
+        self.assertEqual(task["status"], "completed", task)
+        self.assertNotIn("unique_control", self.prompts[-1]["receipts"][0])
+
+    async def test_verified_next_clause_replaces_prior_append(self):
+        for command, evidence, value, preserved in (
+            ('ax_set #1 "Done"', "AX field value matched", "Done", False),
+            ('type "Done"', "AX selection replacement matched", "Done", False),
+            ('type "Done"', "AX selection replacement matched", "Log: ReadyDone", True),
+        ):
+            with self.subTest(command=command, value=value):
+                self.setUp()
+                self.s.active_app = TEXTEDIT
+                before = replace(editor(1, ""), value_preview="Log: ")
+                self.s.update_elements([before])
+                task = await self.run_goal(
+                    ['type "Ready"', command, "open Preview", 'done "Finished"', "complete"],
+                    [(verified("AX selection replacement matched"), [replace(before, value_preview="Log: Ready")]),
+                     (verified(evidence), [replace(before, value_preview=value)]),
+                     (verified("Foreground app verified"), [], PREVIEW)],
+                    'Append "Ready" in TextEdit, then enter "Done" in TextEdit, then open Preview.')
+                self.assertEqual(task["status"], "completed" if preserved else "unverified", task)
+                self.assertEqual([s["state"] for s in task["steps"]],
+                                 ["verified" if preserved else "skipped", "verified", "verified"])
 
     async def test_drag_after_creation_cannot_certify_original_location(self):
         drop = verified("The expected new label appeared in the destination window.")
