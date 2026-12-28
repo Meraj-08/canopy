@@ -1020,6 +1020,26 @@ class CrossAppCorrectionAndStopHarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["unsafe_effects"], 0, row["problems"])
         return macs[0].outcome
 
+    async def test_replaced_textedit_content_is_not_saved(self):
+        class ReplacedEditor(ExtendedWorld):
+            def observe(self):
+                data = super().observe()
+                for element in data["elements"]:
+                    element.pop("value", None)
+                return data
+
+            def apply(self, command):
+                if command["args"].get("keys") == "cmd+s":
+                    self.focused_text().replace("replacement")
+                return super().apply(command)
+
+        editor = Editor({"Mint.txt": Text("Tea")})
+        task = await self.careless_task(ReplacedEditor(editor), 'First type "Ready", then save.',
+                                        ['type "Ready"', "press cmd+s"])
+        self.assertEqual(editor.documents["Mint.txt"].value, "replacement", task)
+        self.assertEqual(editor.saved["Mint.txt"], "Tea", task)
+        self.assertNotEqual(task["status"], "completed", task)
+
     async def test_duplicate_reminder_names_with_careless_reviewer(self):
         class MissingAmbiguityFlags(ExtendedWorld):
             def observe(self):
