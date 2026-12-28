@@ -465,6 +465,29 @@ struct LocalWindowObservationTests {
         #expect(stream.localObservationFreshness.frameIdentity?.frameSeq == next.seq)
     }
 
+    @Test func changedPublicationDuringAXSendKeepsPendingChangeUntilFreshRead() async throws {
+        let window = SuppliedWindow()
+        let stream = window.stream()
+        defer { stream.close() }
+        let output = try start(window, stream)
+        let scan = DesktopObservation(bundleID: window.target.bundle, elements: [])
+        let first = try await publish(output, pixels(0))
+        let expiredRead = stream.beginLocalAXRead()
+        stream.finishLocalAXRead(scan, read: expiredRead, frame: first)
+        try #require(stream.hasFreshLocalPair)
+        try await Task.sleep(for: .milliseconds(1650))
+        let changed = try await publish(output, pixels(255))
+        stream.retireExpiredFrame(first, read: expiredRead)
+        #expect(!stream.isCurrent(first))
+        #expect(stream.isCurrent(changed))
+        #expect(!stream.hasFreshLocalPair)
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: changed)
+        #expect(stream.localObservationFreshness.frameIdentity?.frameSeq == changed.seq)
+        #expect(stream.hasFreshLocalPair)
+        #expect(stream.selectLocalFrame(changed)?.frameSeq == changed.seq)
+        #expect(stream.selectLocalFrame(changed) == nil)
+    }
+
     @Test func existingStillCanPairWithoutAnotherCapture() async throws {
         let window = SuppliedWindow()
         let stream = window.stream()

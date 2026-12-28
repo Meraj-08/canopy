@@ -35,9 +35,11 @@ extension LiveSessionController {
         }
     }
 
-    func handOffUnverifiedWindow() {
-        emergencyStop(reason: "Pip couldn’t verify a fresh view. Check the window and finish this step yourself.",
-                      interrupted: true)
+    func handOffUnverifiedWindow(after actionID: String? = nil) {
+        let reason = actionID == nil
+            ? "Pip couldn’t verify a fresh view. Check the window and finish this step yourself."
+            : "Pip couldn’t verify the result. Check whether the action already happened before repeating it."
+        emergencyStop(reason: reason, interrupted: true)
     }
 
     func observeTarget(on conn: BrainConnection, target: DesktopTarget?, allowWindowChange: Bool = false,
@@ -95,7 +97,7 @@ extension LiveSessionController {
                   selected.seq > recovering.sequence, selected.scope == recovering.scope,
                   mediaRequirement == .imageRequired, picturesAllowed, !executor.hasSensitiveContent,
                   !executor.captureHeld, !executor.scopeRevoked else {
-                handOffUnverifiedWindow()
+                handOffUnverifiedWindow(after: actionID)
                 throw CancellationError()
             }
             executor.resetVisualHold()
@@ -132,7 +134,7 @@ extension LiveSessionController {
         }
         guard gate.activeRevision == turn else { throw CancellationError() }
         if let recovering, rawObservation.scopeID != recovering.surface || observed != target {
-            handOffUnverifiedWindow()
+            handOffUnverifiedWindow(after: actionID)
             throw CancellationError()
         }
         if scoped {
@@ -312,7 +314,7 @@ extension LiveSessionController {
 
         let scope = executor.captureScope()
         if selected == nil, stream?.consentIsCurrent == true, scope != nil, !executor.hasSensitiveContent {
-            handOffUnverifiedWindow()
+            handOffUnverifiedWindow(after: actionID)
             throw CancellationError()
         }
         func expired(_ frame: CapturedObservationFrame) -> Bool {
@@ -335,10 +337,10 @@ extension LiveSessionController {
                   !routed, !allowWindowChange, !executor.hasSensitiveContent, !executor.captureHeld,
                   !executor.scopeRevoked, !stream.hasPendingLocalNotice, identity.matches(stream),
                   executor.currentCaptureBinding == identity.binding else {
-                handOffUnverifiedWindow()
+                handOffUnverifiedWindow(after: actionID)
                 throw CancellationError()
             }
-            stream.retireExpiredFrame(frame)
+            stream.retireExpiredFrame(frame, read: sentMetadata ? localRead : nil)
             executor.holdForVisualInspection()
             if sentMetadata {
                 guard await retireObservation(on: conn) else { throw CancellationError() }
@@ -346,7 +348,7 @@ extension LiveSessionController {
             guard captureIsCurrent(), windowStream === stream else { throw CancellationError() }
             guard identity.matches(stream), executor.currentCaptureBinding == identity.binding,
                   !stream.hasPendingLocalNotice else {
-                handOffUnverifiedWindow()
+                handOffUnverifiedWindow(after: actionID)
                 throw CancellationError()
             }
             return try await observeTarget(on: conn, target: target, frameSince: frame.timestamp.nextUp,
@@ -382,7 +384,7 @@ extension LiveSessionController {
                         return
                     }
                     if recovering != nil {
-                        handOffUnverifiedWindow()
+                        handOffUnverifiedWindow(after: actionID)
                         throw CancellationError()
                     }
                     // The first picture of an action's effect can arrive before the

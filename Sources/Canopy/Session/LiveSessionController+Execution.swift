@@ -151,6 +151,7 @@ extension LiveSessionController {
         pendingApproval = nil
         conversation?.pending(id: action.id, review: false, kind: action.kind)
         let localGoal = !external && !lastGoalText.isEmpty
+        let request = localGoal && activeEntryID == conversation?.entryID ? activeRequest : nil
         let recovery = inspectionOnly
         if let recovery {
             guard let stream = windowStream, recovery.matches(stream),
@@ -161,9 +162,12 @@ extension LiveSessionController {
                 return handOffUnverifiedWindow()
             }
         }
-        // Never execute a proposal from an inspection-only picture. The Brain must
-        // issue a new command bound to the verified replacement.
-        let superseded = recovery != nil || visualPlanSuperseded(action)
+        // Only a standalone, locally requested activation is independent of the
+        // incomplete window. A window operation needs a new command on a fresh pair.
+        let independentApp = recovery != nil && activeMode == .drive && !micEnabled && !isLiveStreaming &&
+            !backgroundSchedule.running && paragraph == nil && paragraphEdit == nil
+            ? executor.standaloneOpenBundle(action, request: request) : nil
+        let superseded = (recovery != nil && independentApp == nil) || visualPlanSuperseded(action)
         guard superseded || validateVisualPlan() else { return }
         if let frameProbe, action.permit?.frameSeq != Int(frameProbe.sequence) {
             emergencyStop(reason: "Action does not match the shared frame", interrupted: true)
@@ -310,7 +314,6 @@ extension LiveSessionController {
             let watch = observeAction(action, on: conn, executor: executor, probe: actionProbe,
                                       previousWrite: previousWrite)
             defer { watch?.stop() }
-            let request = localGoal && activeEntryID == conversation?.entryID ? activeRequest : nil
             result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant,
                                             localRequest: request)
         }
@@ -390,6 +393,22 @@ extension LiveSessionController {
             return emergencyStop(reason: result.message, interrupted: true)
         }
         do {
+            if let independentApp {
+                // An app transition does not transfer the source window's sharing grant.
+                endSharing()
+                executor.revokeCaptureScope()
+                boundTarget = nil
+                if result.verified, foreground()?.bundle == independentApp {
+                    try await conn.sendAXElements([], activeApp: independentApp, after: action.id,
+                                                  screenAuthorized: false, windowShared: false)
+                } else if result.dispatchCertainty != .notSent {
+                    return handOffUnverifiedWindow(after: action.id)
+                }
+                guard connection === conn, generation == actionGeneration, currentTurn === conversation,
+                      authority === gate, gate?.activeRevision == revision, !Task.isCancelled else { return }
+                try await conn.sendActionResult(id: action.id, result: result)
+                return
+            }
             let openHandoff = result.ok && ["open_url", "open_folder"].contains(action.kind)
             let target = executor.targetAfter(action, result: result)
             let crossDragHandoff = result.verified && action.kind == "cross_drag" && foreground() != target

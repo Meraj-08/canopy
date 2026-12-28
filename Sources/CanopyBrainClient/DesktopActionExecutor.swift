@@ -413,6 +413,27 @@ public final class DesktopActionExecutor {
         visualHold && visualFrame == nil && visualStream === stream && verifiedWindowScope() == scope
     }
 
+    /// The local request names the destination. No AX element, picture or planner
+    /// suggestion supplies an app name. The ordinary permit and launch checks still apply.
+    package func standaloneOpenBundle(_ action: DesktopAction, request: String?) -> String? {
+        guard visualHold, visualFrame == nil, !invalidated, !requiresHuman, !hasSensitiveContent,
+              !scopeRevoked, !captureHeld, !worksBehind, requiredPID == nil, requiredDocument == nil,
+              activeLayer == nil, lastObservation?.scanStatus == "truncated",
+              action.kind == "open", action.element == nil, !action.id.hasPrefix("review-"),
+              action.args.review == nil, !action.args.hasRepeat, !action.args.hasExtendedManipulation,
+              action.args.everydayFields.allSatisfy({ $0 == nil }),
+              [action.args.text, action.args.value, action.args.keys, action.args.app, action.args.position,
+               action.args.button, action.args.expect].allSatisfy({ $0 == nil }),
+              [action.args.x, action.args.y, action.args.dx, action.args.dy, action.args.count, action.args.ms]
+                .allSatisfy({ $0 == nil }),
+              let name = action.args.target?.lowercased(), let request,
+              request.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "open " + name,
+              let stream = visualStream, stream.consentIsCurrent, !stream.hasPendingLocalNotice,
+              let frame = stream.latest(), frame.scope == boundScope, stream.isCurrent(frame),
+              action.permit?.frameSeq == Int(frame.seq), authority?.hasUnresolvedWrite == false else { return nil }
+        return DesktopAppLauncher.applications[name]
+    }
+
     package func bindVisualFrame(_ frame: CapturedObservationFrame, stream: WindowFrameStream) {
         referenceSession = UUID()
         pointing.bind(frame, layout: stream.currentLayoutRevision, sameStream: visualStream === stream)
@@ -700,6 +721,7 @@ public final class DesktopActionExecutor {
         var observation: DesktopObservation
         var sensitive = false
         var hitTest: (@MainActor (Int, CGPoint) -> Bool)?
+        var openApp: (@MainActor (String) -> DesktopResult)?
         var reviewPress: (@MainActor (DesktopAction) async -> Bool)?
         /// Takes the place of the final input, once the permit, grant and authority have allowed it.
         var press: (@MainActor (DesktopAction) async -> DesktopResult)?
@@ -2504,7 +2526,14 @@ public final class DesktopActionExecutor {
         guard let bundle = isolated ? (isolatedMailBundle ?? isolatedManipulation?.source?.identity.bundleID ?? "com.example.fixture") : targeted else {
             return .refused("Application no longer targeted")
         }
-        guard !visualHold || action.kind == "inspect" else {
+        let independentApp = mode == .drive && lease == nil && !repeated && !askAboutTwin
+            ? standaloneOpenBundle(action, request: localRequest) : nil
+        func launchStillAllowed() -> Bool {
+            guard let independentApp else { return !visualHold }
+            return self.standaloneOpenBundle(action, request: localRequest) == independentApp &&
+                (!generalActions || generalConsent?() == true)
+        }
+        guard !visualHold || action.kind == "inspect" || independentApp != nil else {
             return .refused("Visual change has no independently bound AX target")
         }
         let enforcedBinding: CaptureGrantBinding? = (boundScope != nil || action.permit?.captureGeneration != nil)
@@ -2541,6 +2570,10 @@ public final class DesktopActionExecutor {
         }
         #if DEBUG
         if let synthetic {
+            if route == .activate, let independentApp, let open = synthetic.openApp,
+               launchStillAllowed(), authority.commitWrite() {
+                return open(independentApp)
+            }
             guard route == .button, let press = synthetic.press else { return .refused("No synthetic input") }
             if let review = synthetic.reviewPress {
                 guard let ref = action.element, let (frame, generation) = visualFrame,
@@ -2621,7 +2654,7 @@ public final class DesktopActionExecutor {
         }
         if route == .activate, activeLayer == nil, mode == .drive, requiredDocument == nil, requiredPID == nil {
             createdDocument = nil
-            return await DesktopAppLauncher.open(action, authority: authority)
+            return await DesktopAppLauncher.open(action, authority: authority, stillAllowed: launchStillAllowed)
         }
         if route == .newDocument {
             // A recognized standalone Open panel can supply its own New

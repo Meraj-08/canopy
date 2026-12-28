@@ -70,9 +70,18 @@ final class LocalWindowObservation {
         discardEvidence(through: Self.now)
     }
 
-    func discardPublication(sequence: UInt32) -> Bool {
-        guard let published, published.sequence == sequence else { return false }
-        discardEvidence(through: published.time)
+    func discardPublication(sequence: UInt32, expiredReadStarted: Double?) -> Bool {
+        guard let current = published else { return false }
+        if current.sequence == sequence {
+            discardEvidence(through: current.time)
+            return true
+        }
+        // The expired AX read may have yielded while its successor was encoded.
+        // Keep only the new publication. It still needs its own complete AX scan.
+        guard let expiredReadStarted, current.sequence > sequence, current.time > expiredReadStarted,
+              pendingRead == nil, !paired, lastResetReason == nil else { return false }
+        discardEvidence(through: current.time)
+        published = current
         return true
     }
 

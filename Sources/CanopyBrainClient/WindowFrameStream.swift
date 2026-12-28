@@ -1242,10 +1242,12 @@ package final class WindowFrameStream {
 
     /// Drop the expired baseline before asking for a new pair. A later
     /// publication may already have arrived during the metadata send.
-    package func retireExpiredFrame(_ frame: CapturedObservationFrame) {
+    package func retireExpiredFrame(_ frame: CapturedObservationFrame, read: UUID? = nil) {
         let age = frame.freshness()
         guard age.ageSeconds > age.maxAgeSeconds, frame.captureGeneration == generation,
-              frame.scope == pinned, localObservation.discardPublication(sequence: frame.seq) else { return }
+              frame.scope == pinned, read == nil || latestRead?.id == read,
+              localObservation.discardPublication(sequence: frame.seq,
+                  expiredReadStarted: read == nil ? nil : latestRead?.started) else { return }
         latestRead = nil
     }
 

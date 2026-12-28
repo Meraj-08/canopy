@@ -30,6 +30,11 @@ struct ContinuousVisionSessionTests {
         let domain = "ContinuousVisionSession." + UUID().uuidString
         let defaults: UserDefaults
         let target: DesktopTarget
+        private final class Foreground {
+            var target: DesktopTarget?
+        }
+        private let front = Foreground()
+        private(set) var opened = [String]()
         let session: LiveSessionController
         let executor: DesktopActionExecutor
         let stream: WindowFrameStream
@@ -57,7 +62,9 @@ struct ContinuousVisionSessionTests {
                                                     window: AXUIElementCreateApplication(pid)))
             self.target = target
             let broker = try ExecutionBroker(directory: folder.appending(path: "broker"))
-            session = LiveSessionController(defaults: defaults, foreground: { target }, isolatedWriter: broker)
+            front.target = target
+            session = LiveSessionController(defaults: defaults, foreground: { [front] in front.target },
+                                            conversations: ConversationStore(inMemory: true), isolatedWriter: broker)
             let scope = WindowCaptureScope(pid: pid, bundle: target.bundle, windowID: 15, bounds: bounds, display: display)
 
             let gate = LiveExecutionAuthority(mode: .drive)
@@ -110,6 +117,11 @@ struct ContinuousVisionSessionTests {
             stream.deliver(from: output, scope: pinned)
             permission = { [unowned self] in permitted }
             stream.syntheticStill = { [unowned self] in surface }
+            executor.syntheticWindow?.openApp = { [unowned self] bundle in
+                opened.append(bundle)
+                front.target = DesktopTarget(pid: pid - 1, bundle: bundle, window: AXUIElementCreateApplication(pid - 1))
+                return .success("Verified synthetic application")
+            }
             executor.syntheticWindow?.press = { [unowned self] in
                 pressed.append($0)
                 await duringPress()
@@ -119,13 +131,17 @@ struct ContinuousVisionSessionTests {
         }
 
         /// Start the task the way the app does: observe, ask, then follow the Brain's events.
-        func start(inspectionOnly: Bool = false) async throws {
+        func start(inspectionOnly: Bool = false, goal: String? = nil) async throws {
             let connection = try #require(session.connection)
+            if let goal {
+                try #require(session.beginTurn(goal: goal, target: target, mode: .drive))
+                session.beginHandoffProgress(goal: goal, mode: .drive)
+            }
             try await show(20)
             session.isRunning = true
             try await session.observeTarget(on: connection, target: target)
             #expect(session.visionPump == nil)
-            try await connection.sendTextRequest("Press Show Sidebar when the export has finished")
+            try await connection.sendTextRequest(goal ?? "Press Show Sidebar when the export has finished")
             let events = await connection.eventStream(onHistory: { [weak session] notice in
                 if session?.connection === connection { session?.receiveHistoryCheck(notice) }
             }, immediate: { [weak session] event in
@@ -224,6 +240,52 @@ struct ContinuousVisionSessionTests {
         }
     }
 
+    @Test(.enabled(if: python != nil), arguments: ["open", "differentGoal", "scroll", "stop", "consent", "expired", "noGrant"])
+    func truncatedWindowOnlyAllowsExplicitStandaloneOpen(_ mode: String) async throws {
+        let command = mode == "scroll" ? "scroll down" : "open Notes"
+        try await withFixture(replies: [command]) { f in
+            let complete = try #require(f.executor.syntheticWindow?.observation)
+            f.executor.syntheticWindow?.observation = DesktopObservation(
+                bundleID: complete.bundleID, elements: complete.elements, scopeID: complete.scopeID, scanStatus: "truncated")
+            var commands = [DesktopAction]()
+            f.beforeAction = { [unowned f] action in
+                commands.append(action)
+                #expect(f.session.inspectionOnly != nil && f.executor.visualScopeID == nil)
+                if mode == "open" {
+                    #expect(f.session.activeRequest == "open Notes")
+                    #expect(f.session.lastGoalText == "open Notes")
+                    #expect(action.args.target?.lowercased() == "notes")
+                    #expect(f.executor.standaloneOpenBundle(action, request: f.session.activeRequest) == "com.apple.Notes",
+                            "arguments \(action.args), frame \(String(describing: action.permit?.frameSeq))")
+                }
+                switch mode {
+                case "stop": try f.withdraw(.stop)
+                case "consent": try f.withdraw(.screenPermissionLost)
+                case "expired": try await Task.sleep(for: .milliseconds(1650))
+                case "noGrant": f.session.grant = nil
+                default: break
+                }
+            }
+            try await f.start(inspectionOnly: true, goal: mode == "differentGoal" ? "Show the sidebar" : command)
+            try await f.until("standalone activation or refusal") {
+                try !f.session.isRunning || f.log().contains { $0.type == "action.result" }
+            }
+            try #require(commands.count == 1)
+            #expect(commands[0].kind == (mode == "scroll" ? "scroll" : "open"))
+            #expect(f.pressed.isEmpty)
+            #expect(f.opened == (mode == "open" ? ["com.apple.Notes"] : []), "\(f.session.statusLine)")
+            #expect(try f.pictures().count == 1)
+            if mode == "open" {
+                let entries = try f.log()
+                #expect(entries.filter { $0.type == "action.result" }.map(\.ok) == [true])
+                #expect(entries.last { $0.type == "ax.elements" }?.command == commands[0].id)
+                #expect(f.session.windowStream == nil && f.executor.scopeRevoked)
+            } else if mode == "scroll" || mode == "differentGoal" || mode == "expired" {
+                #expect(f.session.statusLine.contains("already happened before repeating"))
+            }
+        }
+    }
+
     @Test(.enabled(if: python != nil), arguments: ["complete", "truncated", "changedScope", "covered", "denied", "coveredAfterReview"])
     func inspectionRequiresNewCommandAndFreshTarget(_ mode: String) async throws {
         try await withFixture(replies: ["ax_press #1", "ax_press #1"]) { f in
@@ -275,7 +337,8 @@ struct ContinuousVisionSessionTests {
                 #expect(results.map(\.ok) == [false, false])
             } else {
                 #expect(reviewed.isEmpty)
-                #expect(!f.session.isRunning && f.session.statusLine.contains("finish this step yourself"))
+                let message = mode == "covered" ? "finish this step yourself" : "already happened before repeating"
+                #expect(!f.session.isRunning && f.session.statusLine.contains(message))
                 #expect(commands.count == (mode == "covered" ? 2 : 1))
                 #expect(hits == (mode == "covered" ? [1] : []))
                 #expect(f.pressed.isEmpty)
