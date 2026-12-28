@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 
 from canopy_brain.storage.journal import ActionJournal, JournalStatus as Status
-from canopy_brain.task_plan import TaskPlan
+from canopy_brain.task_plan import Obstacle, TaskPlan
 from canopy_brain.task_snapshot import Native, Outcome, PauseOwner, Receipt, Run, Snapshot
 
 
@@ -21,7 +21,7 @@ class SnapshotTests(unittest.TestCase):
             self.write(name)
         self.run = Run("task", "session", plan, self.db, self.db.generation)
         self.owner = PauseOwner(self.run)
-        self.rows = tuple(Receipt(self.run, name, node, 1, "open") for node, name in enumerate("AB", 1))
+        self.rows = tuple(Receipt(self.run, name, node, 1, "open", "fixture") for node, name in enumerate("AB", 1))
 
     def write(self, cmd, status=Status.VERIFIED, kind="open"):
         key = self.db.record_intent(session_id="session", action_id=cmd, permit_id="p" + cmd,
@@ -149,3 +149,69 @@ class SnapshotTests(unittest.TestCase):
     def test_unavailable_history(self):
         self.db.close()
         self.assertEqual(self.decide(), Outcome.UNKNOWN)
+
+    def test_checked_mail_disappearance_survives_repeated_wait(self):
+        key = self.write("late", Status.UNCERTAIN, "mail")
+        self.owner.wait()
+        self.assertTrue(self.db.release_checked(key))
+        self.assertEqual(self.decide(), Outcome.GAP)
+        self.owner = PauseOwner(self.run)
+        self.assertEqual(self.decide(), Outcome.GAP)
+
+    def test_hidden_mail_settled_between_run_start_and_first_wait(self):
+        key = self.write("late", Status.UNCERTAIN, "mail")
+        self.db.clear_history()
+        plan = replace(self.run.plan, results=())
+        self.run = Run("task", "session", plan, self.db, self.db.generation)
+        self.rows = ()
+        self.assertTrue(self.db.reconcile(key, Status.VERIFIED))
+        self.assertEqual(self.db.generation, self.run.generation)
+        self.owner = PauseOwner(self.run)
+        self.assertEqual(self.decide(), Outcome.GAP)
+
+    def test_stop_shared_by_all_owners_of_run(self):
+        old = self.capture()
+        PauseOwner(self.run).stop()
+        self.assertEqual(self.owner.continue_once(old.pause, old), Outcome.STOP)
+        self.assertIsNone(PauseOwner(self.run).wait())
+
+    def test_interrupt_during_inspection(self):
+        from unittest.mock import patch
+        from canopy_brain import task_snapshot
+
+        inspect = task_snapshot._inspect
+        for interrupt, expected in [(self.owner.wait, Outcome.STALE), (self.owner.stop, Outcome.STOP)]:
+            shot = self.capture()
+
+            def interrupted(snapshot):
+                result = inspect(snapshot)
+                interrupt()
+                return result
+
+            with self.subTest(expected=expected), patch.object(task_snapshot, "_inspect", interrupted):
+                self.assertEqual(self.owner.continue_once(shot.pause, shot), expected)
+
+    def test_target_and_missing_proof(self):
+        a, b = self.rows
+        self.assertEqual(self.decide(receipts=(a, replace(b, target_app=None))), Outcome.UNKNOWN)
+        self.assertEqual(self.decide(receipts=(a, replace(b, target_app="other"))), Outcome.GAP)
+        run = replace(self.run, plan=replace(self.run.plan, obstacle=Obstacle.REVIEW))
+        self.owner = PauseOwner(run)
+        self.assertEqual(self.decide(receipts=tuple(replace(r, run=run) for r in self.rows)), Outcome.UNSETTLED)
+
+    def test_newer_pause_already_consumed_still_supersedes_inspection(self):
+        from unittest.mock import patch
+        from canopy_brain import task_snapshot
+
+        shot = self.capture()
+        inspect = task_snapshot._inspect
+
+        def interrupted(snapshot):
+            result = inspect(snapshot)
+            other = PauseOwner(self.run)
+            newer = other.wait()
+            self.assertEqual(other.continue_once(newer, None), Outcome.UNKNOWN)
+            return result
+
+        with patch.object(task_snapshot, "_inspect", interrupted):
+            self.assertEqual(self.owner.continue_once(shot.pause, shot), Outcome.STALE)

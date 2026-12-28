@@ -5,16 +5,31 @@ references dormant (expiry still applies), and purge on Stop or loss of trust.
 Run and Pause are volatile identities, never restored from a checkpoint.
 Evidence must come from the owner, not the planner. Today's receipts lack
 some bindings and Swift supplies no correlated drain proof. Leave them absent.
+Retire the run on replan or correction. Never rebuild receipts from plan results.
+Only the independent receipt sequence establishes order. Journal timestamps
+are neither monotonic nor an execution sequence. The owner must signal
+incomplete history for effects created and deleted between observations.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
 import sqlite3
+from threading import RLock
 
 from .storage.journal import ActionJournal, JournalStatus
 from .task_correction import Correction, Decision, Intent, reconcile
 from .task_plan import Node, Result, TaskPlan
+
+
+@dataclass
+class _RunState:
+    lock: RLock = field(default_factory=RLock)
+    stopped: bool = False
+    pause: Pause | None = None
+    consumed: bool = False
+    observed: set[str] = field(default_factory=set)
+    incomplete: bool = False
 
 
 @dataclass(frozen=True, eq=False)
@@ -24,6 +39,25 @@ class Run:
     plan: TaskPlan = field(repr=False)
     journal: ActionJournal = field(repr=False)
     generation: int
+    _state: _RunState = field(default_factory=_RunState, init=False, repr=False)
+
+    def __post_init__(self):
+        self._remember_unresolved()
+
+    def _remember_unresolved(self):
+        # Only opaque IDs, scoped to this run. A missing row proves neither
+        # zero dispatch nor verification. Never reset this fence on Wait.
+        try:
+            if not isinstance(self.journal, ActionJournal):
+                self._state.incomplete = True
+                return
+            records = self.journal.unresolved()
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            with self._state.lock:
+                self._state.incomplete = True
+            return
+        with self._state.lock:
+            self._state.observed.update(r.action_id for r in records)
 
 
 @dataclass(frozen=True, eq=False)
@@ -39,6 +73,7 @@ class Receipt:
     node: int
     revision: int
     action: str
+    target_app: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -109,19 +144,29 @@ def _journal_gap(run: Run, rows: tuple[Receipt, ...]) -> Outcome | None:
                 return Outcome.UNKNOWN
             expected = set()
             for row in rows:
-                action, session, _, kind, _ = journal._identity(
-                    row.cmd_id, run.session_id, "", row.action, "")
+                if not _name(row.target_app):
+                    return Outcome.UNKNOWN
+                action, session, _, kind, app = journal._identity(
+                    row.cmd_id, run.session_id, "", row.action, row.target_app)
                 if kind == "unknown":
                     return Outcome.UNKNOWN
-                expected.add((action, session, kind))
+                expected.add((action, session, kind, app))
     except (sqlite3.Error, OSError, ValueError, TypeError):
         return Outcome.UNKNOWN
+    with run._state.lock:
+        if run._state.incomplete:
+            return Outcome.UNKNOWN
+        if not run._state.observed.issubset({r.action_id for r in records}):
+            return Outcome.GAP
+        run._state.observed.update(r.action_id for r in records
+                                   if r.status not in (JournalStatus.NOT_SENT, JournalStatus.BLOCKED,
+                                                       JournalStatus.VERIFIED))
     for record in records:
         if record.status in (JournalStatus.NOT_SENT, JournalStatus.BLOCKED):
             continue
         if record.status != JournalStatus.VERIFIED:
             return Outcome.UNSETTLED
-        key = record.action_id, record.session_id, record.command_kind
+        key = record.action_id, record.session_id, record.command_kind, record.target_app
         if key not in expected:
             return Outcome.GAP
         expected.remove(key)
@@ -145,7 +190,7 @@ def _inspect(snapshot: Snapshot) -> Outcome:
             or not _name(run.task_id) or not _name(run.session_id)
             or type(plan.plan_revision) is not int or plan.plan_revision < 1):
         return Outcome.UNKNOWN
-    if snapshot.pending or plan.sent or any(counts):
+    if snapshot.pending or plan.sent or plan.obstacle is not None or any(counts):
         return Outcome.UNSETTLED
     rows = snapshot.receipts
     if not _prefix(run, rows):
@@ -163,27 +208,40 @@ class PauseOwner:
 
     def __init__(self, run: Run):
         self._run = run
-        self._pause: Pause | None = None
-        self._stopped = False
+        self._state = run._state if type(run) is Run else _RunState(incomplete=True)
 
     def wait(self) -> Pause | None:
-        if not self._stopped:
-            self._pause = Pause(self._run)
-        return self._pause
+        state = self._state
+        with state.lock:
+            if state.stopped:
+                return None
+            pause = state.pause = Pause(self._run)
+            state.consumed = False
+        if type(self._run) is Run:
+            self._run._remember_unresolved()
+        with state.lock:
+            return pause if state.pause is pause else None
 
     def stop(self) -> Outcome:
-        self._stopped = True
-        self._pause = None
+        with self._state.lock:
+            self._state.stopped = True
+            self._state.pause = None
         return Outcome.STOP
 
     def continue_once(self, pause: Pause, snapshot: Snapshot | None) -> Outcome:
-        if self._stopped:
-            return Outcome.STOP
-        if self._pause is None or pause is not self._pause:
-            return Outcome.STALE
-        self._pause = None  # consume even a failed attempt, before reading evidence
-        if type(snapshot) is not Snapshot or snapshot.pause is not pause:
-            return Outcome.UNKNOWN
-        if type(self._run) is not Run:
-            return Outcome.UNKNOWN
-        return _inspect(snapshot)
+        state = self._state
+        with state.lock:
+            if state.stopped:
+                return Outcome.STOP
+            if pause is None or pause is not state.pause or state.consumed:
+                return Outcome.STALE
+            state.consumed = True
+        # Never hold the run lock across journal reads. Stop and Wait must
+        # be able to supersede an inspection, even if the next pause is used.
+        result = Outcome.UNKNOWN
+        if type(self._run) is Run and type(snapshot) is Snapshot and snapshot.pause is pause:
+            result = _inspect(snapshot)
+        with state.lock:
+            if state.stopped:
+                return Outcome.STOP
+            return result if state.pause is pause else Outcome.STALE
