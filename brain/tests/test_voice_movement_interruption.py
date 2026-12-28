@@ -146,7 +146,10 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
                    "wait, I made a mistake", "wait, don't do that", "एक मिनट, गलत है",
                    "ek minute, galat hai", "wait a bit", "pause for a minute",
                    "wait, this is ordinary speech", "wait, actually move left",
-                   "wait for me, wrong window", "hold on tight, that is wrong")
+                   "wait for me, wrong window", "hold on tight, that is wrong",
+                   "wait until I'm ready", "wait until I check this", "wait until I say so",
+                   "please wait until I finish typing", "wait until I tell you to continue",
+                   "wait until it finishes loading", "wait until tomorrow when I am ready")
         for phrase in phrases:
             for early in (True, False):
                 with self.subTest(phrase=phrase, early=early):
