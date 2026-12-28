@@ -376,3 +376,28 @@ class SnapshotTests(unittest.TestCase):
         fresh = replace(self.run)
         self.assertFalse(fresh._state.incomplete)
         self.assertEqual(self.decide(), Outcome.UNKNOWN)
+
+    def test_journal_writes_survive_interrupted_monitor_reinstall(self):
+        db = self.db._conn
+        db.execute("DROP TABLE temp.pause_deletions")
+        reader = db.execute("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3")
+        try:
+            reader.fetchone()
+            interrupted = replace(self.run)
+            self.assertTrue(interrupted._state.incomplete)
+            settled = self.write("settled", Status.UNCERTAIN, "mail")
+            self.assertTrue(self.db.reconcile(settled, Status.NOT_SENT))
+            released = self.write("released", Status.UNCERTAIN, "mail")
+            self.assertTrue(self.db.release_checked(released))
+            self.assertEqual(self.db.unresolved_count(), 0)
+        finally:
+            reader.close()
+
+        fresh = replace(self.run)
+        for run, expected in [(self.run, Outcome.UNKNOWN), (interrupted, Outcome.UNKNOWN),
+                              (fresh, Outcome.RECHECK)]:
+            self.owner = PauseOwner(run)
+            rows = tuple(replace(row, run=run) for row in self.rows)
+            self.assertEqual(self.decide(receipts=rows), expected)
+        self.assertTrue(self.db.release_checked(self.write("later", Status.UNCERTAIN, "mail")))
+        self.assertEqual(self.decide(receipts=rows), Outcome.GAP)
