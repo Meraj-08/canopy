@@ -1682,9 +1682,24 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         if not editor or not (editor[1] or editor[2]):
             return ""
         field = session.elements[editor[0]]
-        if not usable_editor(field):
+        if (not usable_editor(field) or sum(e.role == field.role and e.label == field.label
+                                            for e in session.elements.values()) != 1):
             return ""
         return fingerprint((editor[1:], field.label, field.frame, field.value_preview))
+
+    def continued_editor(before: AXElement, written: str) -> AXElement | None:
+        # Only the height can grow as TextEdit wraps the new text. A visible
+        # preview must still prove the entire previous value survived.
+        editor = _document_editor(session)
+        if not editor:
+            return None
+        after = session.elements[editor[0]]
+        if (current_editor(after) is not after or after.label != before.label
+                or after.frame[:3] != before.frame[:3] or after.frame[3] < before.frame[3]):
+            return None
+        if before.value_preview is None and after.value_preview is None:
+            return after
+        return after if _append_matched(replace(before, frame=after.frame), session.elements, written) else None
 
     def other_editors(target: AXElement | None) -> set[str]:
         current = current_editor(target)
@@ -2588,6 +2603,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     continue
                 saving = app == "com.apple.TextEdit" and cmd.kind == K.PRESS and cmd.args.get("keys") == "cmd+s"
                 save_target = save_document() if saving else ""
+                typing_target = save_document() if cmd.kind == K.TYPE and watched_steps else ""
                 if saving and any(isinstance(watch, _WriteWatch) and watch.bundle == app
                                   and (not save_target or watch.document != save_target)
                                   for watch in watched_steps.values()):
@@ -2986,10 +3002,21 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             # A completed archive cannot become a resumable write.
                             archived = cmd.kind == K.MAIL and cmd.args["operation"] == "archive"
                             task.resumable = previously_safe and not document_action and not archived
+                    continued_typing = False
                     if (verified and text_step and edit_target and cursor == prior_cursor + 1
                             and prior_cursor in watched_steps):
                         field = current_editor(edit_target)
                         written = cmd.args["text" if cmd.kind == K.TYPE else "value"]
+                        # Only advance earlier watches for this exact pre-edit document.
+                        if (typing_target and safe == "AX selection replacement matched"
+                                and (after_document := save_document())
+                                and (after := continued_editor(edit_target, written))):
+                            field = after
+                            for index, watch in watched_steps.items():
+                                if (index < prior_cursor and isinstance(watch, _WriteWatch)
+                                        and watch.bundle == app and watch.document == typing_target):
+                                    watched_steps[index] = replace(watch, document=after_document)
+                                    continued_typing = True
                         if field and written and (field.value_preview is None or field.value_preview.endswith(written)):
                             watched_steps[prior_cursor] = _WriteWatch(
                                 app, editor_snapshot(field), save_document() if field.focused else "")
@@ -3001,7 +3028,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if (verified and not exact_save and cmd.kind not in disruptive_actions
                             and (cursor != prior_cursor + 1 or cmd.kind == K.AX_SET
                                  or (cmd.kind == K.TYPE and edit_target and edit_target.value_preview
-                                     and not rec.appended))):
+                                     and not rec.appended and not continued_typing))):
                         preserved = None
                         if untouched and cursor == prior_cursor + 1:
                             preserved = untouched & other_editors(edit_target)

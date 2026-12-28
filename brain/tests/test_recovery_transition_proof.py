@@ -295,6 +295,51 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
                 self.assertEqual(task["status"], status, task)
                 self.assertEqual(task["steps"][0]["state"], "verified" if status == "completed" else "skipped")
 
+    async def test_save_after_second_typing_tracks_textedit_growth(self):
+        body = editor(1, "Body")
+        grown = replace(body, ref=2, frame=(10, 40, 300, 250))
+        for first, second, expected in (
+            (body, grown, "completed"),
+            (replace(body, value_preview="Ready"), replace(body, value_preview="ReadySet"), "completed"),
+            (replace(body, value_preview="Ready"), replace(grown, value_preview="ReadySet"), "completed"),
+            (replace(body, value_preview="Ready"), replace(grown, value_preview="Set"), "stale"),
+            (replace(body, value_preview="Ready"), grown, "stale"),
+            (body, replace(grown, label="Title"), "stale"),
+            (body, replace(grown, frame=(10, 60, 300, 250)), "stale"),
+            (body, replace(grown, ambiguous=True), "stale"),
+        ):
+            with self.subTest(first=first, second=second):
+                self.setUp()
+                self.s.active_app = TEXTEDIT
+                self.s.update_elements([body], window_id=41)
+                typed = verified("AX selection replacement matched")
+                task = await self.run_goal(
+                    ['type "Ready"', 'type "Set"', "press cmd+s", 'done "Finished"', "complete"],
+                    [(typed, [first], TEXTEDIT, 41), (typed, [second], TEXTEDIT, 41),
+                     (verified("Saved document matched exact text"), [second], TEXTEDIT, 41)],
+                    'First type "Ready", then type "Set", then save.')
+                self.assertEqual(task["status"], expected, task)
+                self.assertEqual([c["kind"] for c in self.commands],
+                                 ["type", "type", "press"] if expected == "completed" else ["type", "type"])
+                if expected == "completed":
+                    self.assertEqual([s["state"] for s in task["steps"][:2]], ["verified", "verified"])
+                    self.assertEqual(self.commands[-1]["args"]["keys"], "cmd+s")
+                elif first.value_preview:
+                    self.assertEqual(task["steps"][0]["state"], "skipped")
+
+    async def test_second_focused_editor_is_not_textedit_growth(self):
+        body = editor(1, "Body")
+        taller = replace(body, ref=2, frame=(10, 40, 300, 250))
+        self.s.active_app = TEXTEDIT
+        self.s.update_elements([body], window_id=41)
+        typed = verified("AX selection replacement matched")
+        task = await self.run_goal(
+            ['type "Ready"', 'type "Set"', "press cmd+s"],
+            [(typed, [body], TEXTEDIT, 41), (typed, [replace(body, focused=False), taller], TEXTEDIT, 41)],
+            'First type "Ready", then type "Set", then save.')
+        self.assertEqual(task["status"], "stale", task)
+        self.assertEqual([c["kind"] for c in self.commands], ["type", "type"])
+
     async def test_save_requires_original_document_after_app_switch(self):
         for window in (41, 42):
             with self.subTest(window=window):
