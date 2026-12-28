@@ -23,6 +23,8 @@ final class SyntheticMail {
     var complete = true, judged = true, ready = true
     var command: Int? = 40
     var onReview: (ActionConfirmation) -> Bool = { _ in true }
+    var updateAnswer: MailUpdateAnswer?
+    var updateDeadline: ContinuousClock.Instant?
     var onWrite: () -> Void = {}
     let watch = PinnedWindowWatch(pinnedPID: 42, overlayPIDs: [], ownAction: { false })
     var covered = false
@@ -55,6 +57,12 @@ final class SyntheticMail {
             guard valid() else { return false }
             questions.append(question)
             return onReview(question)
+        }
+        executor.reviewMailUpdate = { [unowned self] question, deadline, valid in
+            #expect(question.mailUpdate && !question.mailPlan && valid())
+            updateDeadline = deadline
+            questions.append(question)
+            return updateAnswer ?? (onReview(question) ? .acknowledged : .declined)
         }
         _ = watch.install { {} }
         watch.endSettlingForTesting()
@@ -466,6 +474,33 @@ struct MailWorkflowTests {
             #expect(fresh.verified && fresh.approved && app.questions.count == 5)
             #expect(app.archived == [2, 3, 1, 4] && app.writes.count == 3)
         }
+    }
+
+    @Test(arguments: [MailUpdateAnswer.expired, .withdrawn, .declined])
+    func updatedPlanDismissal(_ answer: MailUpdateAnswer) async throws {
+        let app = try SyntheticMail()
+        try #require(await app.execute("prepare", keep: 5).verified)
+        app.onHold = { [unowned app] in app.headers[9] = "Failed PR #9" }
+        app.updateAnswer = answer
+        let result = try await app.execute("archive", keep: 5)
+        let deadline = try #require(app.updateDeadline)
+        #expect(deadline <= ContinuousClock.now + .seconds(8))
+        let reason = answer == .expired ? "expired" : answer == .withdrawn ? "stopped" : "declined"
+        #expect(result.message.contains(reason) && !result.approved && !result.retryable)
+        #expect(result.dispatchCertainty == .notSent && app.questions.count == 3 && app.writes.count == 1)
+    }
+
+    @Test func stopDuringUpdatedPlanIsNotADecline() async throws {
+        let app = try SyntheticMail()
+        try #require(await app.execute("prepare", keep: 5).verified)
+        app.onHold = { [unowned app] in app.headers[9] = "Failed PR #9" }
+        app.onReview = { [unowned app] question in
+            if question.mailUpdate { app.authority.revoke(); return false }
+            return true
+        }
+        let result = try await app.execute("archive", keep: 5)
+        #expect(result.message.contains("stopped") && !result.message.contains("declined"))
+        #expect(!result.approved && result.dispatchCertainty == .notSent && app.writes.count == 1)
     }
 
     @Test func unavailableFinalEvidenceCannotAuthorizeOrPreview() async throws {

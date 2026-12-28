@@ -12,6 +12,10 @@ package struct MailArchiveCounts: Equatable, Sendable {
     }
 }
 
+package enum MailUpdateAnswer: Sendable {
+    case acknowledged, declined, expired, withdrawn
+}
+
 /// Reconstructed from the signed fields for every command. Archive also needs
 /// the current task's one-use local review and its own approval.
 struct MailRequest {
@@ -233,6 +237,7 @@ struct MailWorkflow<Handle: Hashable> {
     func run(_ action: DesktopAction, grant: UUID, authority: LiveExecutionAuthority, repeated: Bool,
              pace: CursorSpeedPreset, sleep: (Duration) async throws -> Void,
              review: (String, String) -> ((String) async -> Bool)?,
+             update: (ActionConfirmation, ContinuousClock.Instant) async -> MailUpdateAnswer = { _, _ in .withdrawn },
              risk: () -> ActionRisk, timing: GeneralAction.Timing = .init()) async -> DesktopResult {
         let reviewed = reviewState.take()
         let reviewGeneration = reviewState.generation
@@ -511,12 +516,27 @@ struct MailWorkflow<Handle: Hashable> {
                 }
                 let updated = changed.messages.filter { $0.header.range(of: query, options: .caseInsensitive) != nil }
                 guard let (_, summary) = try? archivePlan(changed.messages, matches: updated),
-                      currentSnapshot() == changed, reviewCurrent(),
-                      let ask = review("Mail changed. Review the updated plan?",
-                        "Previous approval canceled. This review sends no input. Start a new selection and approve Archive separately.\n" + summary)
-                else { return reviewAgain(result.message) }
-                guard await ask("Review the current matches before starting again.") else {
-                    return reviewAgain("Updated Mail plan declined. Nothing was sent.")
+                      currentSnapshot() == changed, reviewCurrent(), let permit = action.permit else {
+                    return reviewAgain(result.message)
+                }
+                let now = ContinuousClock.now
+                let permitEnd = now + .seconds(permit.expiresAt - Date().timeIntervalSince1970)
+                let deadline = min(permitEnd, now + .seconds(30),
+                                   request.operation == .archive ? reviewed?.deadline ?? permitEnd : permitEnd)
+                let notice = ActionConfirmation(app: "Mail", title: "Mail changed. Previous approval canceled.",
+                    detail: summary, reason: "Start a new request to review the updated selection.", mailUpdate: true)
+                let answer = await update(notice, deadline)
+                guard !Task.isCancelled, authority.activeRevision == revision else {
+                    return reviewAgain("Mail review stopped. Nothing was sent.")
+                }
+                if .now >= deadline || permit.expiresAt <= Date().timeIntervalSince1970 {
+                    return reviewAgain("Mail review expired. Nothing was sent.")
+                }
+                switch answer {
+                case .withdrawn: return reviewAgain("Mail review stopped. Nothing was sent.")
+                case .declined: return reviewAgain("Updated Mail plan declined. Nothing was sent.")
+                case .expired: return reviewAgain("Mail review expired. Nothing was sent.")
+                case .acknowledged: break
                 }
                 guard reviewCurrent(), currentSnapshot() == changed, reviewCurrent() else {
                     return reviewAgain("Mail changed again. Nothing was sent.")

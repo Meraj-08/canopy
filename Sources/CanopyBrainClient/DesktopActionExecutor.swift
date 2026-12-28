@@ -2092,6 +2092,7 @@ public final class DesktopActionExecutor {
         return ActionRisk.press(button).asks
     }()
     /// Asks the user about one risky input. Absent means approvals are off.
+    package var reviewMailUpdate: (@MainActor (ActionConfirmation, ContinuousClock.Instant, @escaping @MainActor () -> Bool) async -> MailUpdateAnswer)?
     package var confirmAction: (@MainActor (ActionConfirmation, @escaping @MainActor () -> Bool) async -> Bool)?
     /// Every node up to here is read as before, within the time allowed.
     private static let generalScanBase = 400
@@ -4625,6 +4626,14 @@ public final class DesktopActionExecutor {
             review: { title, plan in
                 self.manipulationApproval(action, app: "Mail", title: title, detail: plan, picture: nil,
                                           authority: authority, identity: identity)
+            }, update: { request, deadline in
+                self.approvedActionID = nil
+                guard let show = self.reviewMailUpdate else { return .withdrawn }
+                let revision = authority.activeRevision
+                return await show(request, deadline) {
+                    revision != nil && authority.activeRevision == revision &&
+                        self.manipulationCurrent(action, authority: authority, identity: identity)
+                }
             }, risk: {
                 guard self.manipulationCurrent(action, authority: authority, identity: identity) else {
                     return .refuse("Mail review expired.")
