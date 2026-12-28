@@ -511,6 +511,7 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
                      (result, [after], TEXTEDIT, 41)], 'First type "Ready", then save.')
                 self.assertNotEqual(task["status"], "completed", task)
                 self.assertEqual(task["steps"][0]["state"], "skipped")
+                self.assertEqual([c["kind"] for c in self.commands], ["type", "press"])
 
     async def test_verified_next_clause_replaces_prior_append(self):
         for command, evidence, value, preserved in (
