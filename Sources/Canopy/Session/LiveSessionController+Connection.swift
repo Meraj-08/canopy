@@ -129,16 +129,47 @@ extension LiveSessionController {
         connectionState = .disconnected
         // A stopped queue can still settle its one notice on the originating socket.
         // No executor or writer survives, and a new request must connect afresh.
-        if !preservingHistoryCheck { closeSessionSocket() }
+        if preservingHistoryCheck { retainHistorySocket(dismiss: false) }
+        else { closeSessionSocket() }
     }
 
-    private func closeSessionSocket() {
+    func retainHistorySocket(dismiss: Bool) {
+        guard let conn = connection else { return }
+        conn.restrictToHistory()
+        historyExpiry?.cancel()
+        historyExpiry = Task { [weak self, weak conn] in
+            do { try await Task.sleep(for: .seconds(120)) } catch { return }
+            guard let conn else { return }
+            guard let self else { return await conn.stopAndDisconnect() }
+            self.expireHistoryCheck(on: conn)
+        }
+        if dismiss {
+            Task { [weak self] in
+                do { try await conn.dismissForHistory() }
+                catch { self?.expireHistoryCheck(on: conn) }
+            }
+        }
+    }
+
+    func expireHistoryCheck(on conn: BrainConnection) {
+        guard connection === conn, conn.isHistoryOnly else { return }
+        if stoppedWrite != nil {
+            statusLine = "Changes are still blocked. Type a request in Act to review the interrupted step."
+        }
+        closeSessionSocket()
+    }
+
+    func closeSessionSocket(preservingTask: Bool = false) {
+        historyExpiry?.cancel()
+        historyExpiry = nil
+        checkingHistory = nil
+        stoppedWrite = nil
         historyCheck = nil
         eventLoopTask?.cancel()
         eventLoopTask = nil
         let old = connection
         connection = nil
-        Task { await old?.stopAndDisconnect() }
+        Task.detached { await old?.stopAndDisconnect(preservingTask: preservingTask) }
     }
 
     private var grantsStillCurrent: Bool {
@@ -167,7 +198,7 @@ extension LiveSessionController {
     }
 
     func ensureConnected(mode: BrainExecutionMode) async throws {
-        if historyCheck != nil && authority == nil { closeSessionSocket() }
+        if connection?.isHistoryOnly == true { closeSessionSocket() }
         if let refusal = localPlannerRefusal(for: mode) {
             if connection != nil || connectionAttempt != nil { plannerPrivacyChanged() }
             throw BrainProtocolError.invalidEnvelope(refusal)
@@ -492,14 +523,14 @@ extension LiveSessionController {
         let stream = await conn.eventStream(onHistory: { [weak self, weak conn] notice in
             guard let self, let conn, self.connection === conn else { return }
             self.receiveHistoryCheck(notice)
-        }, onPause: { [weak self, weak conn] in
-            guard let conn else { return }
-            await self?.beginLiveCorrection(on: conn)
-        }, immediate: { [weak self, weak conn] event in
-            guard let conn else { return }
+        }, onPause: { @MainActor [weak self, weak conn] in
+            guard let conn, !conn.isHistoryOnly else { return }
+            self?.beginLiveCorrection(on: conn)
+        }, immediate: { @MainActor [weak self, weak conn] event in
+            guard let conn, !conn.isHistoryOnly else { return }
             await self?.receiveDuringAction(event, on: conn)
         }, onStroke: { [weak self, weak conn] command, sequence, final, packets in
-            guard let self, let conn, self.connection === conn else { return }
+            guard let self, let conn, self.connection === conn, !conn.isHistoryOnly else { return }
             self.receiveStrokeTranscript(command: command, sequence: sequence, final: final, packets: packets)
         })
         guard connection === conn, !Task.isCancelled else { return }
@@ -507,8 +538,8 @@ extension LiveSessionController {
         eventLoopTask = Task { @MainActor [weak self] in
             for await event in stream {
                 guard let self, self.connection === conn, !Task.isCancelled else { break }
-                if self.historyCheck != nil && self.authority == nil {
-                    if case .disconnected = event { self.closeSessionSocket() }
+                if conn.isHistoryOnly {
+                    if case .disconnected = event { self.expireHistoryCheck(on: conn) }
                     continue
                 }
                 await self.handleServerEvent(event)

@@ -881,7 +881,7 @@ extension InterruptRedirectTests {
 }
 
 extension InterruptRedirectTests {
-    @Test(arguments: ["Use this document", "इस दस्तावेज़ में डालो", "is document mein daalo", "unlisted", "single", "typed", "off", "escape"])
+    @Test(arguments: ["Use this document", "इस दस्तावेज़ में डालो", "is document mein daalo", "unlisted", "single", "typed", "off", "escape", "stop"])
     func chooseParkedDocument(_ choice: String) async throws {
         let old = document(120002, "Old")
         let other = document(120003, "Other", pid: old.identity.pid)
@@ -913,6 +913,17 @@ extension InterruptRedirectTests {
             #expect(!gate.isActive && !gate.commitWrite() && session.grant == nil)
             #expect(session.statusLine.contains("Canopy, use this document"))
             try #require(session.takeoverDetector === detector)
+            if choice == "stop" {
+                let held = try #require(session.heldParagraph)
+                try #require(held.choices != nil && !detector.isArmed)
+                session.emergencyStop()
+                #expect(session.heldParagraph == nil && session.paragraph == nil && !held.transfer.ready)
+                #expect(session.connection == nil && session.historyCheck == nil && session.takeoverDetector == nil)
+                #expect(!session.micEnabled && !session.isLiveStreaming && session.correctionPhase == .idle)
+                await session.handleServerEvent(.liveCorrection("Canopy, use this document", packets: 5...7))
+                #expect(session.grant == nil && !session.isRunning && !gate.commitWrite())
+                return
+            }
             if choice == "escape" {
                 #expect(detector.observeKeyDown(keyCode: 53, nowMs: 1000) == nil)
                 #expect(detector.observeKeyDown(keyCode: 53, nowMs: 1100)?.kind == .doubleEscape)

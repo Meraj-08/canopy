@@ -17,7 +17,7 @@ extension ClaudeHandoffPackage {
 extension LiveSessionController {
     func ensureGoalPort() throws -> LocalGoalPort {
         if let goalPort { return goalPort }
-        guard let owner = ExecutionBroker.shared else { throw ExecutionBroker.Failure.unavailable }
+        guard let owner = localWriter else { throw ExecutionBroker.Failure.unavailable }
         let port = LocalGoalPort(
             owner: owner,
             pairs: staticMCPPairs,

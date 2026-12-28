@@ -213,6 +213,100 @@ struct ExecutionBrokerTests {
         #expect(owner.status(caller: "local", id: grant.id)?.state == .stopped)
     }
 
+    @Test func stoppedWriteMatchesOnlyTheUnsettledCommand() throws {
+        let path = directory
+        defer { try? FileManager.default.removeItem(at: path) }
+        let broker = try ExecutionBroker(directory: path)
+        guard case .accepted(let grant) = try broker.admit(caller: "local", request: "first", body: "draw") else {
+            throw ExecutionBroker.Failure.unavailable
+        }
+        try broker.consume(grant, command: "earlier", body: Data([0]))
+        broker.returned(grant, verified: true)
+        try broker.consume(grant, command: "line", body: Data([1]))
+        let snapshot = try #require(broker.stoppedWrite(grant))
+        broker.finish(grant, stopped: true)
+        #expect(!broker.matches(snapshot, command: "line"))
+        broker.returned(grant, verified: false)
+        #expect(broker.matches(snapshot, command: "line"))
+        #expect(!broker.matches(snapshot, command: "earlier"))
+        #expect(throws: ExecutionBroker.Failure.revoked) {
+            try broker.acknowledgeStoppedWrite(snapshot, command: "earlier")
+        }
+        try #require(broker.reconcileInterruptedEdit(grant))
+        #expect(throws: ExecutionBroker.Failure.revoked) {
+            try broker.acknowledgeStoppedWrite(snapshot, command: "line")
+        }
+    }
+
+    @Test func oneAcknowledgmentLeavesUnrelatedReceiptsBlocking() throws {
+        let path = directory
+        defer { try? FileManager.default.removeItem(at: path) }
+        let journal = path.appending(path: "receipts.json")
+        let snapshot: ExecutionBroker.StoppedWrite
+        let other = UUID()
+        do {
+            let broker = try ExecutionBroker(directory: path)
+            guard case .accepted(let grant) = try broker.admit(caller: "local", request: "one", body: "goal") else {
+                throw ExecutionBroker.Failure.unavailable
+            }
+            try broker.consume(grant, command: "one", body: Data([1]))
+            snapshot = try #require(broker.stoppedWrite(grant))
+            broker.finish(grant, stopped: true)
+            broker.returned(grant, verified: false)
+        }
+        // Normal admission prevents two simultaneous writers. Seed a second
+        // unresolved receipt on disk to exercise the single-receipt boundary.
+        var rows = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: journal)) as? [Any])
+        var extra = try #require(rows[1] as? [String: Any])
+        extra["id"] = other.uuidString
+        extra["commands"] = []
+        rows.append(contentsOf: [other.uuidString, extra])
+        try JSONSerialization.data(withJSONObject: rows).write(to: journal)
+        let broker = try ExecutionBroker(directory: path)
+        try broker.acknowledgeStoppedWrite(snapshot, command: "one")
+        #expect(throws: ExecutionBroker.Failure.revoked) {
+            try broker.acknowledgeStoppedWrite(snapshot, command: "one")
+        }
+        #expect(throws: ExecutionBroker.Failure.unavailable) {
+            try broker.admit(caller: "local", request: "new", body: "new")
+        }
+        let review = try #require(broker.beginUnresolvedIntentReview())
+        #expect(review.items.map(\.id) == [other])
+        try broker.acknowledgeUnresolvedIntent(review, manuallyInspected: true)
+        _ = try broker.admit(caller: "local", request: "new", body: "new")
+    }
+
+    @Test(arguments: [false, true])
+    func stoppedWriteRecoveryAfterBrainRelease(failSave: Bool) throws {
+        let path = directory
+        defer { try? FileManager.default.removeItem(at: path) }
+        do {
+            let broker = try ExecutionBroker(directory: path)
+            guard case .accepted(let grant) = try broker.admit(caller: "local", request: "first", body: "draw") else {
+                throw ExecutionBroker.Failure.unavailable
+            }
+            try broker.consume(grant, command: "line", body: Data([1]))
+            let snapshot = try #require(broker.stoppedWrite(grant))
+            broker.finish(grant, stopped: true)
+            broker.returned(grant, verified: false)
+            if failSave {
+                let backup = path.appendingPathExtension("backup")
+                try FileManager.default.moveItem(at: path, to: backup)
+                defer { try? FileManager.default.moveItem(at: backup, to: path) }
+                #expect(throws: ExecutionBroker.Failure.unavailable) {
+                    try broker.acknowledgeStoppedWrite(snapshot, command: "line")
+                }
+            }
+            #expect(throws: ExecutionBroker.Failure.unavailable) {
+                try broker.admit(caller: "local", request: "next", body: "corrected")
+            }
+        }
+        let restarted = try ExecutionBroker(directory: path)
+        let review = try #require(restarted.beginUnresolvedIntentReview())
+        try restarted.acknowledgeUnresolvedIntent(review, manuallyInspected: true)
+        _ = try restarted.admit(caller: "local", request: "next", body: "corrected")
+    }
+
     @Test func pairedCallerCannotAcknowledgeUnresolvedIntent() throws {
         let owner = try ExecutionBroker(directory: directory)
         let grant = try unresolvedGrant(owner)
