@@ -267,6 +267,40 @@ class RedirectTests(GeneralActFixture):
             self.assertEqual(cmd["args"], dict(operation=cmd["args"]["operation"], count=5, text="PR",
                                                target="Work", value="Inbox", expect="mail_live", review="required"))
 
+    async def test_nahi_newest_count_corrects_only_a_parked_scoped_archive(self):
+        goal = 'Mail mein "Work" account ke "Inbox" mein "failed PR" waale messages archive karo, newest five rakho.'
+        for original in (goal, goal.replace('"', "")):
+            with self.subTest(original=original):
+                self.setUp()
+                saved = self.saved(original)
+                self.outcomes = [(verified("Inspected"), [], MAIL, 41),
+                                 (verified("Mail selection verified 1, kept 7") | {"approved": True}, [], MAIL, 41),
+                                 (verified("Mail archive verified 1, kept 7") | {"approved": True}, [], MAIL, 41)]
+                plans = (
+                    ['mail prepare Work Inbox "failed PR" 7', 'mail archive Work Inbox "failed PR" 7',
+                     "done finished", "complete"] if '"' in original else ["complete"]
+                )
+                self.s.router.stream_plan = AsyncMock(side_effect=[("local:fixture", [plan], 1) for plan in plans])
+                result = await self.s.resume_task(saved, "nahi, newest seven rakho")
+                self.assertEqual(result["task"]["status"], "completed", result["task"]["summary"])
+                self.assertEqual([c["args"].get("operation") for c in self.commands], [None, "prepare", "archive"])
+                for cmd in self.commands[1:]:
+                    args = cmd["args"]
+                    self.assertEqual((args["target"], args["value"], args["text"], args["count"], args["review"]),
+                                     ("Work", "Inbox", "failed PR", 7, "required"))
+        for original, correction in [
+            ("Press Tab", "nahi, newest seven rakho"),
+            (goal, "nahi newest seven rakho"),
+            (goal, "nahi, newest seven or eight rakho"),
+            (goal, "nahi, newest seven rakho, newest eight rakho"),
+            (goal, "nahi, newest seven mat rakho"),
+        ]:
+            with self.subTest(original=original, correction=correction):
+                self.setUp()
+                result = await self.s.resume_task(self.saved(original), correction)
+                self.assertEqual(result["task"]["status"], "blocked")
+                self.assertFalse(self.commands)
+
     async def test_nested_cue_cannot_drop_scope(self):
         await self.assert_scoped_correction("Instead, actually keep the latest five")
 

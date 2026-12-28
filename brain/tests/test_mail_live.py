@@ -30,8 +30,35 @@ CASES = [
      "latest paanch rakho aur PR se matching baaki messages archive karo"),
 ]
 
+NATURAL_ARCHIVES = (
+    'Mail में "Work" खाते के "Inbox" में "failed PR" वाले संदेश आर्काइव करो, सबसे नए पाँच रखो।',
+    'Mail mein "Work" account ke "Inbox" mein "failed PR" waale messages archive karo, newest five rakho.',
+)
+
 
 class LiveMailGrammar(unittest.TestCase):
+    def test_full_hinglish_matching_phrase_binds_scope(self):
+        scope = "Work account ke Inbox mein PR se match karne wale messages"
+        for verb, operation in (("archive karo", "archive"), ("archive ke liye select karo", "prepare")):
+            with self.subTest(operation=operation):
+                request = mail.live_request(f"{scope} {verb}, newest five rakho")
+                self.assertEqual((request.operation, request.account, request.mailbox, request.query, request.keep),
+                                 (operation, "Work", "Inbox", "PR", 5))
+
+    def test_matching_spellings(self):
+        for marker in ("waale", "wale", "vaale"):
+            for prefix in ("", "Mail mein "):
+                scope = f"{prefix}Work account ke Inbox mein failed PR {marker} messages"
+                for goal, operation, count in [
+                    (scope + " dhundo", "search", 0),
+                    (scope + " archive karo, newest five rakho", "archive", 5),
+                    (scope + " archive ke liye select karo aur newest seven rakho", "prepare", 7),
+                ]:
+                    with self.subTest(goal=goal):
+                        request = mail.live_request(goal)
+                        self.assertEqual((request.operation, request.account, request.mailbox,
+                                          request.query, request.keep), (operation, "Work", "Inbox", "failed PR", count))
+
     def test_explicit_cutoff_or_all(self):
         for base, suffixes, _ in CASES:
             self.assertIsNone(mail.live_request(base))
@@ -122,6 +149,105 @@ class LiveMailGrammar(unittest.TestCase):
 
 
 class LiveMailDispatch(GeneralActFixture):
+    async def test_relative_days_are_not_unquoted_mail_filters(self):
+        for day, search, archive in [
+            ("aaj", "wale messages dhundo", "wale messages archive karo, newest five rakho"),
+            ("kal", "wale messages dhundo", "wale messages archive karo, newest five rakho"),
+            ("आज", "वाले संदेश खोजो", "वाले संदेश आर्काइव करो, सबसे नए पाँच रखो"),
+            ("कल", "वाले संदेश खोजो", "वाले संदेश आर्काइव करो, सबसे नए पाँच रखो"),
+        ]:
+            for verb in (search, archive):
+                with self.subTest(day=day, verb=verb):
+                    self.setUp()
+                    self.s.active_app = mail.APP
+                    task = await self.run_goal([], [], f"{day} {verb}")
+                    self.assertEqual(task["status"], "blocked", task)
+                    self.assertFalse(self.prompts or self.commands)
+
+    async def test_quoted_relative_days_are_literal_mail_searches(self):
+        for day, template in [
+            ("aaj", '"Work" account ke "Inbox" mein "{}" wale messages dhundo'),
+            ("kal", '"Work" account ke "Inbox" mein "{}" wale messages dhundo'),
+            ("आज", '"Work" खाते के "Inbox" में "{}" वाले संदेश खोजो'),
+            ("कल", '"Work" खाते के "Inbox" में "{}" वाले संदेश खोजो'),
+        ]:
+            with self.subTest(day=day):
+                self.setUp()
+                self.s.active_app = mail.APP
+                task = await self.run_goal([f'mail search Work Inbox "{day}"', "done finished", "complete"],
+                                           [approved("search matched 1", True)], template.format(day))
+                self.assertEqual(task["status"], "completed", task)
+                self.assertEqual([cmd["args"]["text"] for cmd in self.commands], [day])
+
+    async def test_natural_scoped_archive_search_and_prepare(self):
+        for archive, verb, search, prepare in [
+            (NATURAL_ARCHIVES[0], "आर्काइव करो", "खोजो", "आर्काइव के लिए चुनो"),
+            (NATURAL_ARCHIVES[1], "archive karo", "search karo", "archive ke liye select karo"),
+        ]:
+            for goal, operations in [
+                (archive, ("prepare", "archive")),
+                (archive.split(",")[0].replace(verb, search), ("search",)),
+                (archive.replace(verb, prepare), ("prepare",)),
+            ]:
+                for request in (goal, goal.replace('"', "")):
+                    with self.subTest(request=request):
+                        self.setUp()
+                        self.s.active_app = mail.APP
+                        scope = 'Work Inbox "failed PR"'
+                        plans = [f"mail {op} {scope}" + ("" if op == "search" else " 5") for op in operations]
+                        proofs = dict(search=approved("search matched 8", True),
+                                      prepare=approved("selection verified 3, kept 5"),
+                                      archive=approved("archive verified 3, kept 5"))
+                        task = await self.run_goal(
+                            plans + ["done finished", "complete"] if '"' in request else ["complete"],
+                            [proofs[op] for op in operations], request)
+                        self.assertEqual(task["status"], "completed", task["summary"])
+                        self.assertEqual([cmd["args"]["operation"] for cmd in self.commands], list(operations))
+                        for op, cmd in zip(operations, self.commands, strict=True):
+                            args = cmd["args"]
+                            self.assertEqual((args["target"], args["value"], args["text"], args["review"]),
+                                             ("Work", "Inbox", "failed PR", "required"))
+                            self.assertEqual(args.get("count"), None if op == "search" else 5)
+
+    async def test_natural_quoted_archive_cannot_substitute_scope(self):
+        for scope in ('Personal Inbox "failed PR"', 'Work Sent "failed PR"', 'Work Inbox "CI"'):
+            with self.subTest(scope=scope):
+                self.setUp()
+                self.s.active_app = mail.APP
+                task = await self.run_goal([f"mail prepare {scope} 5"], [], NATURAL_ARCHIVES[1])
+                self.assertEqual(task["status"], "blocked", task)
+                self.assertFalse(self.commands)
+
+    async def test_natural_archive_refuses_ambiguous_or_excluded_scope(self):
+        archive = NATURAL_ARCHIVES[1]
+        base = archive.split(",")[0]
+        for goal in [
+            base, base + ", newest few rakho", base + ", newest five or seven rakho",
+            base + ", newest five rakho, newest five rakho", base + ", newest five rakho, newest seven rakho",
+            archive.replace('"failed PR" ', ""), archive.replace('"failed PR"', '"failed PR" aur "CI"'),
+            archive.replace('"failed PR"', '"failed PR" chhodkar'),
+            archive.replace('"failed PR"', '"failed PR" ke alawa'),
+            archive.replace("archive karo", "archive mat karo"),
+            NATURAL_ARCHIVES[0].replace("आर्काइव करो", "आर्काइव मत करो"),
+        ]:
+            for request in (goal, goal.replace('"', "")):
+                with self.subTest(request=request):
+                    self.setUp()
+                    self.s.active_app = mail.APP
+                    task = await self.run_goal(['mail prepare Work Inbox "failed PR" 5'], [], request)
+                    self.assertEqual(task["status"], "blocked", task)
+                    self.assertFalse(self.commands)
+
+    async def test_natural_archive_still_requires_approved_preview(self):
+        goal = NATURAL_ARCHIVES[1]
+        for request in (goal, goal.replace('"', "")):
+            with self.subTest(request=request):
+                self.setUp()
+                self.s.active_app = mail.APP
+                plan = ['mail prepare Work Inbox "failed PR" 5'] if '"' in request else []
+                await self.run_goal(plan, [(refused(), None)], request)
+                self.assertEqual([cmd["args"]["operation"] for cmd in self.commands], ["prepare"])
+
     async def test_spoken_goal_keeps_app_names_in_filter_and_out_of_receipts(self):
         self.s.active_app = mail.APP
         self.outcomes = [approved("search matched 8", True)]
