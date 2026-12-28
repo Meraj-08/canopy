@@ -124,11 +124,23 @@ struct CanvasVerification: Sendable {
             // Once drawing starts every sample must have been background.
             // Recolouring an old edge cannot establish the first new pixel.
             var joined = false
-            for sample in samples {
+            for (position, sample) in samples.enumerated() {
                 // A corner may obscure one side. If both sides are occupied,
                 // only a continuous crossing of the original ink explains it.
                 let background = !contrast(before, sample.left, before, l) ||
                     !contrast(before, sample.right, before, l)
+                // Truncating a half-pixel probe can hit the empty corner between
+                // diagonally touching pixels of a rounded, one-pixel raster.
+                // Require the next probe to be new ink and check it normally.
+                if background, !differs(sample.i, sample.i),
+                   !contrast(before, sample.i, before, l), !contrast(before, sample.i, before, r),
+                   position + 1 < samples.count {
+                    let previous = position == 0 ? tip : samples[position - 1].i
+                    let next = samples[position + 1].i
+                    let incoming = abs(sample.i - previous) / 4, outgoing = abs(next - sample.i) / 4
+                    if min(incoming, outgoing) == 1, max(incoming, outgoing) == w,
+                       newInk(next, l, r) { continue }
+                }
                 if newInk(sample.i, l, r) {
                     guard background else { return false }
                     if !joined && sample.distance > flank { return false }

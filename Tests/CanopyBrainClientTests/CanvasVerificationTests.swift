@@ -16,6 +16,91 @@ struct CanvasVerificationTests {
     let a = CGPoint(x: -410, y: 100)
     let b = CGPoint(x: -310, y: 160)
 
+    @Test(arguments: [1, 2], [false, true])
+    func hardEdgedJoins(scale: Int, round: Bool) throws {
+        // Coordinates are capture pixels, including the stopped stroke and its continuation.
+        let bounds = CGRect(x: -450, y: 50, width: 600 / scale, height: 500 / scale)
+        let tip = CGPoint(x: 100, y: 125), end = CGPoint(x: 258, y: 240)
+        func point(_ pixel: CGPoint) -> CGPoint {
+            CGPoint(x: bounds.minX + pixel.x / CGFloat(scale), y: bounds.minY + pixel.y / CGFloat(scale))
+        }
+        func draw(_ a: CGPoint, _ b: CGPoint, on image: CanvasPixels) -> CanvasPixels {
+            var bytes = image.bytes
+            let dx = b.x - a.x, dy = b.y - a.y
+            let steps = Int(ceil(hypot(dx, dy) * (round ? 2 : 1)))
+            for step in 0...steps {
+                let t = CGFloat(step) / CGFloat(steps)
+                let x = a.x + dx * t, y = a.y + dy * t
+                let col = Int(x.rounded()), row = Int(y.rounded())
+                if round {
+                    for j in (row - 1)...(row + 1) {
+                        for i in (col - 1)...(col + 1) where hypot(CGFloat(i) - x, CGFloat(j) - y) <= 1.5 {
+                            bytes[(j * 600 + i) * 4] = 0
+                        }
+                    }
+                } else {
+                    bytes[(row * 600 + col) * 4] = 0
+                }
+            }
+            return CanvasPixels(width: 600, height: 500, bytes: bytes)
+        }
+        let blank = Self.frame()
+        for origin in [CGPoint(x: 80, y: 100), CGPoint(x: 65, y: 110),
+                       CGPoint(x: 70, y: 165), CGPoint(x: 140, y: 95)] {
+            let before = draw(origin, tip, on: blank)
+            let after = draw(tip, end, on: before)
+            for path in [[point(tip), point(end)], [point(end), point(tip)]] {
+                let check = CanvasVerification(window: bounds, canvas: bounds,
+                    operation: .dragDraw(points: path), paths: [path])
+                #expect(check.compare(before, after)?.verified == true, "origin \(origin), path \(path)")
+                let misplaced = draw(CGPoint(x: 100, y: 135), CGPoint(x: 258, y: 250), on: before)
+                #expect(check.compare(before, misplaced)?.verified == false)
+                func reject(_ x: Int, _ y: Int, _ value: UInt8) throws {
+                    var bytes = after.bytes
+                    bytes[(y * 600 + x) * 4] = value
+                    let result = try #require(check.compare(before, CanvasPixels(width: 600, height: 500, bytes: bytes)))
+                    #expect(result.percent >= 85)
+                    #expect(!result.verified)
+                }
+                try reject(round ? 102 : 101, 126, 255)
+                // Right flank at the first half-pixel probe.
+                try reject(scale == 1 ? 102 : 105, scale == 1 ? 122 : 118, 128)
+                if !round {
+                    // An old edge in the empty corner cannot count as new ink.
+                    let border = draw(CGPoint(x: 104, y: 120), CGPoint(x: 104, y: 127), on: before)
+                    var bytes = after.bytes
+                    for y in 120...126 { bytes[(y * 600 + 104) * 4] = 0 }
+                    for shade: UInt8 in [0, 128, 255] {
+                        bytes[(127 * 600 + 104) * 4] = shade
+                        let painted = CanvasPixels(width: 600, height: 500, bytes: bytes)
+                        #expect(check.compare(border, painted)?.verified == false)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test func minimumInkCoverageAndCaret() throws {
+        let blank = Self.frame()
+        let caret = [a, CGPoint(x: a.x, y: a.y + 24)]
+        let vertical = CanvasVerification(window: window, canvas: window, operation: .dragDraw(points: caret), paths: [caret])
+        let blink = Self.frame { x, y in x == 80 && (100...148).contains(y) }
+        let result = try #require(vertical.compare(blank, blink))
+        #expect(result.percent == 100)
+        #expect(!result.verified)
+
+        for (length, missing) in [(15, 0), (100, 18)] {
+            let path = [a, CGPoint(x: a.x + CGFloat(length) / 2, y: a.y)]
+            let check = CanvasVerification(window: window, canvas: window, operation: .dragDraw(points: path), paths: [path])
+            let after = Self.frame { x, y in
+                y == 100 && (80...80 + length).contains(x) && !(110..<110 + missing).contains(x)
+            }
+            let result = try #require(check.compare(blank, after))
+            #expect(result.percent == (missing == 0 ? 100 : 84))
+            #expect(!result.verified)
+        }
+    }
+
     @Test(arguments: [1, 2]) func joinedEndpoints(scale: Int) {
         let bounds = CGRect(x: 0, y: 0, width: 300, height: 270)
         let start = CGPoint(x: 100, y: 125), end = CGPoint(x: 258, y: 240)
