@@ -215,3 +215,26 @@ class SnapshotTests(unittest.TestCase):
 
         with patch.object(task_snapshot, "_inspect", interrupted):
             self.assertEqual(self.owner.continue_once(shot.pause, shot), Outcome.STALE)
+
+    def test_release_before_first_wait_without_intermediate_observation(self):
+        key = self.write("late", Status.UNCERTAIN, "mail")
+        self.assertTrue(self.db.release_checked(key))
+        self.assertEqual(self.decide(), Outcome.GAP)
+
+    def test_release_before_first_wait_of_already_unresolved_action(self):
+        key = self.write("late", Status.UNCERTAIN, "mail")
+        run = replace(self.run)
+        self.owner = PauseOwner(run)
+        self.assertTrue(self.db.release_checked(key))
+        self.assertEqual(self.decide(receipts=tuple(replace(r, run=run) for r in self.rows)), Outcome.GAP)
+
+    def test_contradictory_journal_time_cannot_support_receipt_order(self):
+        self.db._conn.execute("UPDATE action_journal SET created_at=CASE rowid WHEN 1 THEN 200 ELSE 100 END")
+        self.assertEqual(self.decide(), Outcome.GAP)
+
+    def test_pre_wait_release_among_settled_zero_dispatch_rows(self):
+        key = self.write("late", Status.UNCERTAIN, "mail")
+        self.assertTrue(self.db.release_checked(key))
+        for i in range(5):
+            self.write(str(i), Status.NOT_SENT)
+        self.assertEqual(self.decide(), Outcome.GAP)

@@ -7,8 +7,9 @@ Evidence must come from the owner, not the planner. Today's receipts lack
 some bindings and Swift supplies no correlated drain proof. Leave them absent.
 Retire the run on replan or correction. Never rebuild receipts from plan results.
 Only the independent receipt sequence establishes order. Journal timestamps
-are neither monotonic nor an execution sequence. The owner must signal
-incomplete history for effects created and deleted between observations.
+cannot prove order, but a clock reversal requires inspection. Change counts
+are only a veto for unexplained churn in the dedicated synthetic store.
+The owner still has to attest completeness independently.
 """
 from __future__ import annotations
 
@@ -22,6 +23,24 @@ from .task_correction import Correction, Decision, Intent, reconcile
 from .task_plan import Node, Result, TaskPlan
 
 
+def _writes(records) -> int:
+    """Expected SQLite changes under the isolated process_command protocol.
+
+    Intent is inserted once. Blocked ends before dispatch. Otherwise dispatch
+    precedes the outcome, and explicit reconciliation adds one more update.
+    Reject other write patterns rather than infer missing commands.
+    """
+    total = 0
+    for record in records:
+        if record.status == JournalStatus.INTENT:
+            total += 1
+        elif record.status in (JournalStatus.DISPATCHED, JournalStatus.BLOCKED):
+            total += 2
+        else:
+            total += 3 + (record.reason == "reconciled")
+    return total
+
+
 @dataclass
 class _RunState:
     lock: RLock = field(default_factory=RLock)
@@ -30,6 +49,9 @@ class _RunState:
     consumed: bool = False
     observed: set[str] = field(default_factory=set)
     incomplete: bool = False
+    initial_changes: int = 0
+    initial_weight: int = 0
+    data_version: int = 0
 
 
 @dataclass(frozen=True, eq=False)
@@ -42,16 +64,22 @@ class Run:
     _state: _RunState = field(default_factory=_RunState, init=False, repr=False)
 
     def __post_init__(self):
-        self._remember_unresolved()
+        self._remember_unresolved(initial=True)
 
-    def _remember_unresolved(self):
+    def _remember_unresolved(self, *, initial=False):
         # Only opaque IDs, scoped to this run. A missing row proves neither
         # zero dispatch nor verification. Never reset this fence on Wait.
         try:
             if not isinstance(self.journal, ActionJournal):
                 self._state.incomplete = True
                 return
-            records = self.journal.unresolved()
+            with self.journal._lock:
+                if initial:
+                    db = self.journal._conn
+                    self._state.data_version = db.execute("PRAGMA data_version").fetchone()[0]
+                    self._state.initial_changes = db.total_changes
+                    self._state.initial_weight = _writes(self.journal._records("1", ()))
+                records = self.journal.unresolved()
         except (sqlite3.Error, OSError, ValueError, TypeError):
             with self._state.lock:
                 self._state.incomplete = True
@@ -140,9 +168,12 @@ def _journal_gap(run: Run, rows: tuple[Receipt, ...]) -> Outcome | None:
             if type(run.generation) is not int or journal.generation != run.generation:
                 return Outcome.UNKNOWN
             records = journal._records("1", ())
-            if journal.generation != run.generation:
+            state = run._state
+            changes = journal._conn.total_changes - state.initial_changes
+            version = journal._conn.execute("PRAGMA data_version").fetchone()[0]
+            if version != state.data_version or journal.generation != run.generation:
                 return Outcome.UNKNOWN
-            expected = set()
+            expected = {}
             for row in rows:
                 if not _name(row.target_app):
                     return Outcome.UNKNOWN
@@ -150,7 +181,7 @@ def _journal_gap(run: Run, rows: tuple[Receipt, ...]) -> Outcome | None:
                     row.cmd_id, run.session_id, "", row.action, row.target_app)
                 if kind == "unknown":
                     return Outcome.UNKNOWN
-                expected.add((action, session, kind, app))
+                expected[action, session, kind, app] = None
     except (sqlite3.Error, OSError, ValueError, TypeError):
         return Outcome.UNKNOWN
     with run._state.lock:
@@ -169,9 +200,22 @@ def _journal_gap(run: Run, rows: tuple[Receipt, ...]) -> Outcome | None:
         key = record.action_id, record.session_id, record.command_kind, record.target_app
         if key not in expected:
             return Outcome.GAP
-        expected.remove(key)
-    # Even unjournaled reads are unsupported until independently proven.
-    return Outcome.GAP if expected else None
+        expected[key] = record.created_at
+    # Dict insertion order comes from the owner receipts, never SQLite.
+    times = list(expected.values())
+    if any(type(t) not in (float, int) or not 0 < t < float("inf") for t in times):
+        return Outcome.GAP
+    if any(a > b for a, b in zip(times, times[1:])):
+        return Outcome.GAP
+
+    # A row created AND released before the first Wait leaves no ID to
+    # compare. Check aggregate changes against the surviving transitions.
+    # One same-state update cannot create and delete a row, and disappearance
+    # of any previously unresolved ID is independently fenced above.
+    delta = _writes(records) - state.initial_weight
+    if changes < 0 or (changes != delta and (changes, delta) != (1, 0)):
+        return Outcome.GAP
+    return None
 
 
 def _inspect(snapshot: Snapshot) -> Outcome:
