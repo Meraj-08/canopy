@@ -702,6 +702,7 @@ class BrainSession:
     def stop_all(self) -> None:
         """Immediate Esc x2 kill-switch: revokes all outstanding permits and halts live session."""
         self.stopped = True
+        self.mail_selection = None
         if self.live_bridge:
             self.live_bridge.revoke("session_stopped")
         for producer in self.planner_producers:
@@ -3120,6 +3121,17 @@ class CanopyBrainServer:
                         task = TaskRecord(task_id=f"task_{uuid.uuid4().hex[:8]}", text=text, mode=session.mode.value)
                         outcome = await run_pointing(session, task, pointing)
                     elif resuming:
+                        # A new socket has no pending_effect. Both histories
+                        # still fence the desktop even across changes of app,
+                        # session or goal. Never settle effects on Continue.
+                        try:
+                            if (session.journal is not self.journal
+                                    or session.other_history is not self.private_journal
+                                    or self.journal.unresolved_count()
+                                    or self.private_journal.unresolved_count()):
+                                saved = None
+                        except (OSError, sqlite3.Error):
+                            saved = None
                         outcome = await session.resume_task(saved, text)
                     else:
                         with task_app_notes(app_notes):
@@ -3400,6 +3412,10 @@ class CanopyBrainServer:
             if correction_paused or session.stopped:
                 return pause_job
             correction_paused = True
+            # Resume always uses a new connection. Retire this connection's
+            # permits immediately, even when draining an already posted result.
+            session.permits.revoke_session(session.session_id)
+            session.mail_selection = None
             early_step = None
             accept_screen = False
             screen_binding = None
@@ -3428,6 +3444,8 @@ class CanopyBrainServer:
                     await asyncio.shield(asyncio.gather(pending, return_exceptions=True))
                 if session.stopped:
                     return
+                # A drained prepare result cannot restore a reviewed selection.
+                session.mail_selection = None
                 # The ordered native reader can prove a queued command never
                 # crossed the write boundary. Never infer this from cancellation,
                 # a late action.result, or a timeout on an older client.
