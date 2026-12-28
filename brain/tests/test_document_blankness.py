@@ -4,7 +4,8 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from canopy_brain.document_blankness import BlanknessCheck
-from canopy_brain.protocol import Envelope
+from canopy_brain.commands import CommandKind
+from canopy_brain.protocol import Envelope, MediaKind, encode_media_frame
 
 if __package__:
     from . import test_document_protocol as protocol
@@ -180,7 +181,8 @@ class BlanknessTests(protocol.ReviewFixture):
             self.assertFalse(effect.blankness.current(self.session, effect))
         for change in (dict(document_task="other"), dict(command_id="other"), dict(document_edit=False),
                        dict(interrupted=True), dict(timed_out=True), dict(editor=None), dict(revision=0),
-                       dict(scope=str(uuid4())), dict(window=44), dict(editor=replace(effect.editor, ref=99))):
+                       dict(scope=str(uuid4())), dict(window=44), dict(editor=replace(effect.editor, ref=99)),
+                       dict(kind=CommandKind.NEW_DOCUMENT)):
             self.assertFalse(effect.blankness.current(self.session, replace(effect, **change)))
 
     async def test_duplicate_field_ref_cannot_be_hidden_by_installing_snapshot(self):
@@ -303,3 +305,44 @@ class BlanknessTests(protocol.ReviewFixture):
 
     async def test_unprefixed_decision_cannot_bind(self):
         await self.check_review_binding("identifier")
+
+    async def test_scan_requires_original_session_pending_effect_and_revision(self):
+        effect = await self.reviewed()
+        check = effect.blankness
+        with patch.object(self.session, "session_id", "other"):
+            self.assertFalse(check.current(self.session, effect))
+        for name, value in (("pending_effect", replace(effect)), ("observation_id", effect.revision + 1)):
+            with self.subTest(name=name), patch.object(self.session, name, value):
+                self.assertFalse(check.receive(self.session, effect, self.event(self.scan)))
+        proof = dict(self.scan["document_blankness"], observation_binding=effect.scope)
+        self.assertFalse(check.receive(self.session, effect, self.event(dict(self.scan, document_blankness=proof))))
+        self.assertTrue(check.receive(self.session, effect, self.event(self.scan)))
+
+    async def check_interleaving(self, message, *, before_scan=False, error=None):
+        await self.reviewed()
+        with patch.object(BlanknessCheck, "consume") as consume:
+            if before_scan:
+                self.incoming.put_nowait(message)
+            self.post("ax.elements", **self.scan)
+            if not before_scan:
+                self.incoming.put_nowait(message)
+            self.post("action.result", **self.refusal)
+            if error:
+                self.assertEqual((await self.read("error")).data["code"], error)
+            await self.status("blocked")
+            consume.assert_not_called()
+
+    async def test_binary_before_scan_invalidates_proof(self):
+        await self.check_interleaving(encode_media_frame(MediaKind.SCREEN_FRAME, b"synthetic", 1), before_scan=True)
+
+    async def test_binary_after_scan_invalidates_proof(self):
+        await self.check_interleaving(encode_media_frame(MediaKind.AUDIO_IN, b"synthetic", 1))
+
+    async def test_invalid_frame_after_scan_invalidates_proof(self):
+        await self.check_interleaving(b"bad", error="bad_frame")
+
+    async def test_invalid_json_before_scan_invalidates_proof(self):
+        await self.check_interleaving("{", before_scan=True, error="bad_envelope")
+
+    async def test_invalid_json_after_scan_invalidates_proof(self):
+        await self.check_interleaving("{", error="bad_envelope")

@@ -3892,6 +3892,16 @@ class CanopyBrainServer:
 
         try:
             async for message in websocket:
+                try:
+                    env = None if isinstance(message, bytes) else Envelope.from_json(message)
+                except ValueError:
+                    env = None
+                if session and (pending := session.pending_effect) and pending.blankness:
+                    # Any intervening message, including media or malformed input, breaks the pair.
+                    if (env is None or not self.owner_token or self.host not in LOOPBACK_HOSTS
+                            or (env.type == "ax.elements" and not self._valid_voice_controls(env.data.get("elements")))
+                            or not pending.blankness.receive(session, pending, env)):
+                        session.pending_effect = replace(pending, blankness=None)
                 if isinstance(message, bytes):
                     if text_only_hints or (session and session.scoped_background):
                         return
@@ -3940,17 +3950,9 @@ class CanopyBrainServer:
                             if ingested.get("kind") == "screen_frame":
                                 await push_hint_frame(frame.payload)
                     continue
-                try:
-                    env = Envelope.from_json(message)
-                except ValueError:
+                if env is None:
                     await emit("error", {"code": "bad_envelope", "message": "Invalid envelope"})
                     continue
-                if session and (pending := session.pending_effect) and pending.blankness:
-                    # A second, stale or malformed envelope consumes the opportunity.
-                    if (not self.owner_token or self.host not in LOOPBACK_HOSTS
-                            or (env.type == "ax.elements" and not self._valid_voice_controls(env.data.get("elements")))
-                            or not pending.blankness.receive(session, pending, env)):
-                        session.pending_effect = replace(pending, blankness=None)
                 if env.type == "session.create" and session is None:
                     try:
                         session, reply = self._create(env.data, websocket)
