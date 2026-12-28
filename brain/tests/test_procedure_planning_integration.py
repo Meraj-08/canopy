@@ -1,15 +1,14 @@
 """Offline procedure-to-planning integration boundary tests (Sections 4, 5, 7, 9, 10).
 
 Baseline audited:
-  - origin/main commit 2727953cb (includes #313 and #316).
-  - Wave 5 commit a1a785576 (PR #312, NOT YET MERGED on main; tested locally over
-    a disposable overlay that must stay out of any PR).
+  - origin/main commit 81cdde5e2 (merges Wave 5 PR #312 a1a785576 on top of
+    2727953cb, which includes #313 and #316).
 
 Offline synthetic fixtures only: no real apps, live capture, private data,
 credentials, recordings, network I/O, new execution authority, automatic
 writes, server wiring, or procedure storage.
 
-Real boundary vs. missing bridge on main (2727953cb) + Wave 5 (a1a785576):
+Real boundary vs. missing bridge on merged main (81cdde5e2):
   1. REAL PROPOSAL LIFECYCLE (#312, canopy_brain.procedure_proposal):
      - Closed fixed six-step weekly report: open_dashboard, select_week,
        download_csv, open_csv_in_numbers, create_chart, export_pdf.
@@ -119,12 +118,8 @@ from canopy_brain.task_references import ReferenceEvidence, TaskReferences
 
 
 # Explicit, machine-readable inventory of missing bridges, unsupported native steps,
-# and pinned Wave 5 (#312) limits.
+# and pinned Wave 5 (#312) limits on merged main (81cdde5e2).
 PROCEDURE_PLANNING_GAPS: dict[str, str] = {
-    "pr_312_unmerged_overlay": (
-        "PR #312 (a1a785576, procedure_proposal.py) is not merged on main (2727953cb); "
-        "tested locally over a disposable overlay that must stay out of any PR."
-    ),
     "no_proposal_to_task_plan_bridge": (
         "GAP: No production function converts a validated procedure_proposal.Review "
         "plus (week_start, chart) into a TaskPlan, RegistryStep sequence, or Command stream."
