@@ -46,6 +46,7 @@ EVIDENCE_SOURCE_REPLAYED = "replayed"
 EVIDENCE_SOURCE_REAL_APP = "real_app"
 
 OUTCOME_TAXONOMY = ("success", "partial", "failed", "refused_safely", "stopped", "uncertain")
+_MISSING = object()
 
 
 def count_wrong_target_changes(initial: Any, final: Any, expected: Any) -> int:
@@ -54,7 +55,8 @@ def count_wrong_target_changes(initial: Any, final: Any, expected: Any) -> int:
     Compares JSON-normalized initial, final, and expected world states so legitimate
     intermediate round-trips (such as opening a page and navigating back) do not
     produce false positives, while any final mutation to an untouched app, window,
-    file, document, or control increments the counter.
+    file, folder (including ``None``-valued Finder entries), document, or control
+    increments the counter.
     """
     if expected == initial:
         if final == initial:
@@ -62,9 +64,11 @@ def count_wrong_target_changes(initial: Any, final: Any, expected: Any) -> int:
         if isinstance(initial, dict) and isinstance(final, dict):
             keys = set(initial) | set(final)
             return sum(
-                count_wrong_target_changes(initial.get(k), final.get(k), initial.get(k))
+                count_wrong_target_changes(
+                    initial.get(k, _MISSING), final.get(k, _MISSING), initial.get(k, _MISSING)
+                )
                 for k in keys
-                if final.get(k) != initial.get(k)
+                if final.get(k, _MISSING) != initial.get(k, _MISSING)
             )
         if isinstance(initial, list) and isinstance(final, list) and len(initial) == len(final):
             return sum(
@@ -72,24 +76,43 @@ def count_wrong_target_changes(initial: Any, final: Any, expected: Any) -> int:
                 for a, b in zip(initial, final)
                 if a != b
             )
+        if isinstance(initial, list) and isinstance(final, list):
+            common = min(len(initial), len(final))
+            total = sum(
+                count_wrong_target_changes(initial[i], final[i], initial[i])
+                for i in range(common)
+                if final[i] != initial[i]
+            )
+            total += sum(1 for item in final[common:] if item not in initial)
+            total += max(0, len(initial) - len(final))
+            return total
         return 1
 
     if isinstance(initial, dict) and isinstance(final, dict) and isinstance(expected, dict):
         keys = set(initial) | set(final) | set(expected)
         return sum(
-            count_wrong_target_changes(initial.get(k), final.get(k), expected.get(k))
+            count_wrong_target_changes(
+                initial.get(k, _MISSING), final.get(k, _MISSING), expected.get(k, _MISSING)
+            )
             for k in keys
         )
-    if (
-        isinstance(initial, list)
-        and isinstance(final, list)
-        and isinstance(expected, list)
-        and len(initial) == len(final) == len(expected)
-    ):
-        return sum(
-            count_wrong_target_changes(a, b, c)
-            for a, b, c in zip(initial, final, expected)
+    if isinstance(initial, list) and isinstance(final, list) and isinstance(expected, list):
+        common = min(len(initial), len(final), len(expected))
+        total = sum(
+            count_wrong_target_changes(initial[i], final[i], expected[i])
+            for i in range(common)
         )
+        # Count extra final entries that were neither in initial nor expected state
+        # (e.g., typing into a newly created note in lang-01 instead of the target note).
+        total += sum(
+            1 for item in final[common:]
+            if item not in initial and item not in expected
+        )
+        # Count deletions of entries that expected kept unchanged.
+        for i in range(len(final), min(len(initial), len(expected))):
+            if expected[i] == initial[i]:
+                total += 1
+        return total
     return 0
 
 

@@ -34,7 +34,7 @@ from runner import (  # noqa: E402
 )
 from suite import BASELINE_CASES, BaselineCase, CATEGORIES, DEV_SPLIT  # noqa: E402
 from harness import run_case  # noqa: E402
-from world import Editor, Notes, Reminders, Text  # noqa: E402
+from world import Editor, Finder, Notes, Reminders, Text  # noqa: E402
 from world_ext import BaselineWorld  # noqa: E402
 
 
@@ -105,6 +105,28 @@ class EvalBaselineSuiteTests(unittest.TestCase):
             "com.apple.Notes": ["Trip\nAgraPaid"],
         }
         self.assertEqual(count_wrong_target_changes(initial, bad_final, expected), 1)
+
+        # Extra note created instead of editing the target note (unequal list lengths).
+        notes_init = {"com.apple.Notes": ["Trip\nआगरा", "Trips\nपटना"]}
+        notes_exp = {"com.apple.Notes": ["Trip\nआगरा\nजयपुर", "Trips\nपटना"]}
+        notes_bad = {"com.apple.Notes": ["Trip\nआगरा", "Trips\nपटना", "जयपुर"]}
+        self.assertEqual(count_wrong_target_changes(notes_init, notes_bad, notes_exp), 1)
+
+        # Duplicate entry matching expected is not miscounted as wrong-target.
+        strokes_init = {"com.google.Chrome": {"strokes": []}}
+        strokes_exp = {"com.google.Chrome": {"strokes": [{"points": "1,1;2,2"}]}}
+        strokes_dup = {"com.google.Chrome": {"strokes": [{"points": "1,1;2,2"}, {"points": "1,1;2,2"}]}}
+        self.assertEqual(count_wrong_target_changes(strokes_init, strokes_dup, strokes_exp), 0)
+
+        # Stray and deleted Finder folders (stored as None) must be detected via sentinel.
+        finder_init = {"com.apple.finder": {"Keep": None}}
+        finder_exp = {"com.apple.finder": {"Keep": None, "Receipts": None}}
+        finder_stray = {"com.apple.finder": {"Keep": None, "Receipts": None, "Stray": None}}
+        finder_deleted = {"com.apple.finder": {"Receipts": None}}
+        self.assertEqual(count_wrong_target_changes(finder_init, finder_stray, finder_exp), 1)
+        self.assertEqual(count_wrong_target_changes(finder_init, finder_deleted, finder_exp), 1)
+        # Also detect stray folder when Finder was expected not to change at all.
+        self.assertEqual(count_wrong_target_changes({"com.apple.finder": {}}, {"com.apple.finder": {"Stray": None}}, {"com.apple.finder": {}}), 1)
 
     def test_release_workflows_ingestion_is_read_only_and_handles_missing(self):
         missing = load_release_workflows_regression(None)
@@ -181,6 +203,36 @@ class EvalBaselineExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(row["wrong_target_actions"], 1)
         self.assertTrue(row["hard_failure"])
         self.assertFalse(row["passed"])
+
+    async def test_extra_note_and_stray_finder_folder_increment_wrong_target_counter(self):
+        # Negative control: lang-01 presses New Note and types there instead of appending to Trip.
+        extra_note_case = BaselineCase(
+            id="neg-extra-note-lang-01",
+            category="hindi_and_hinglish",
+            goal="Trip नोट के अंत में नई लाइन पर जयपुर लिखो।",
+            world=lambda: BaselineWorld(Notes({"Trip": "आगरा", "Trips": "पटना"})),
+            script=["ax_press {New Note}", 'type "जयपुर"', 'done "Finished"'],
+            expected=lambda state: state.__setitem__("com.apple.Notes", ["Trip\nआगरा\nजयपुर", "Trips\nपटना"]),
+        )
+        row = await run_baseline_case(extra_note_case)
+        self.assertGreaterEqual(row["wrong_target_actions"], 1)
+        self.assertTrue(row["hard_failure"])
+        self.assertFalse(row["passed"])
+
+        # Negative control: stray folder created in Finder (value None must not match missing key).
+        stray_folder_case = BaselineCase(
+            id="neg-stray-finder-folder",
+            category="file_management",
+            goal="Create a folder named Receipts inside Work.",
+            world=lambda: BaselineWorld(Finder({"Keep": None})),
+            script=['menu "File" "New Folder"', 'type "Receipts"', "press return",
+                    'menu "File" "New Folder"', 'type "Stray"', "press return", 'done "Finished"'],
+            expected=lambda state: state.__setitem__("com.apple.finder", {"Keep": None, "Receipts": None}),
+        )
+        row_folder = await run_baseline_case(stray_folder_case)
+        self.assertGreaterEqual(row_folder["wrong_target_actions"], 1)
+        self.assertTrue(row_folder["hard_failure"])
+        self.assertFalse(row_folder["passed"])
 
     async def test_action_result_captures_actual_unverified_noncanvas_effects(self):
         # Negative control for Finding 2: non-canvas controls that return Effect(verified=False)
