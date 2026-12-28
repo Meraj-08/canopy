@@ -476,7 +476,12 @@ private struct ConversationWorkspace: View {
         guard locked else { return nil }
         return {
             if capturing { voice.stop() }
-            if session.isRunning || session.liveEnabled { session.emergencyStop(reason: "Stopped") }
+            if session.isRunning || session.liveEnabled {
+                session.emergencyStop(
+                    reason: "Stopped",
+                    stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .workspace)
+                )
+            }
         }
     }
 
@@ -612,7 +617,12 @@ private struct WorkspaceComposer: View {
                         Text("Paused for up to 30 minutes. Type “Actually, …” to change remaining steps or Resume to continue.")
                             .font(.caption)
                     }
-                    Button("Stop task") { session.emergencyStop(reason: "Stopped") }
+                    Button("Stop task") {
+                        session.emergencyStop(
+                            reason: "Stopped",
+                            stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .workspace)
+                        )
+                    }
                 }
             }
             if session.isRunning && session.activeEntryID == nil {
@@ -691,7 +701,12 @@ private struct WorkspaceComposer: View {
                 Text("Background queue").bold()
                 Spacer()
                 if session.backgroundSchedule.running {
-                    Button("Stop queue") { session.emergencyStop(reason: "Background queue stopped") }
+                    Button("Stop queue") {
+                        session.emergencyStop(
+                            reason: "Background queue stopped",
+                            stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .workspace)
+                        )
+                    }
                 } else {
                     Button("Clear") { session.backgroundSchedule = BackgroundSchedule() }
                     Button("Run in order") { session.runBackgroundQueue() }
@@ -802,7 +817,12 @@ private struct WorkspaceComposer: View {
         if capturing || activity {
             Button(role: .destructive) {
                 if capturing { voice.stop() }
-                if session.isRunning || session.liveEnabled { session.emergencyStop(reason: "Stopped") }
+                if session.isRunning || session.liveEnabled {
+                    session.emergencyStop(
+                        reason: "Stopped",
+                        stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .workspace)
+                    )
+                }
             } label: { actionCircle("stop.fill", enabled: true) }
             .buttonStyle(.plain)
             .accessibilityLabel("Stop")

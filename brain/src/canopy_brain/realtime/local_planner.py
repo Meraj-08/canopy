@@ -109,7 +109,8 @@ class LocalPlanner:
             check()
 
         source = await turn.prepare_plan_lines(
-            system=system, prompt=prompt, frame_jpeg=frame_jpeg, on_submit=submit, timeout_s=timeout_s,
+            system=system, prompt=prompt, frame_jpeg=frame_jpeg, on_submit=submit,
+            check_current=check, timeout_s=timeout_s,
         )
         check()
 

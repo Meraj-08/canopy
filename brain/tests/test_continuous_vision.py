@@ -680,6 +680,42 @@ class DuringAction(VisionFixture):
         self.command = (await self.read("action.execute")).data["cmd_id"]
         self.arrived.clear()
 
+    async def _connect_failure_during_action(self, *, replace):
+        await self.dispatch()
+        watch = self.session.action_vision
+        attempts = []
+        connecting = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def handle(request):
+            attempts.append(pictures(json.loads(request.content))[-1][1])
+            if len(attempts) == 1:
+                connecting.set()
+                await resume.wait()
+                raise httpx.ConnectError("offline", request=request)
+            return await self.model(request)
+
+        self.session.router.adapters[0].transport = httpx.MockTransport(handle)
+        with patch.object(self.session, "_subscription_audit", wraps=self.session._subscription_audit) as audit:
+            self.assertIsNone(await self.later(2, "warning", 1, cmd_id=self.command))
+            await asyncio.wait_for(connecting.wait(), 2)
+            if replace:
+                self.assertIsNone(await self.later(3, "newer", 1, cmd_id=self.command))
+                self.assertEqual(self.session._subscription_snapshot(), watch.snapshot)
+            resume.set()
+            await self.settle(watch.worker.done)
+            self.assertEqual(attempts, [jpeg("warning"), jpeg("newer" if replace else "warning")])
+            self.assertEqual(audit.call_count, 2 if replace else 1)
+            self.assertEqual((await self.read("action.pause")).data["seq"], 3 if replace else 2)
+            if replace:
+                self.assertEqual(self.session.budget.reservations[1].status, "released")
+
+    async def test_superseded_picture_is_not_retried(self):
+        await self._connect_failure_during_action(replace=True)
+
+    async def test_current_picture_retries_with_one_audit(self):
+        await self._connect_failure_during_action(replace=False)
+
     async def test_changed_picture_pauses_before_receipt(self):
         await self.dispatch()
         self.assertEqual(await self.later(2, "warning", 1, cmd_id="wrong"), "action_pending")

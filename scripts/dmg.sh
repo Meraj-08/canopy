@@ -56,9 +56,10 @@ Safety guarantees:
   - Never installs, launches Finder, modifies trust/Keychain, signs, or hits the network.
 
 Environment overrides (offline test hooks only; must be direct executable paths):
-  CANOPY_DMG_BUNDLE_SCRIPT  Replacement for scripts/bundle.sh.
-  CANOPY_DMG_HDIUTIL        Replacement for /usr/bin/hdiutil.
-  CANOPY_BUNDLE_ID_PREFIX   Bundle identifier prefix passed to bundle.sh (default: dev.canopy).
+  CANOPY_DMG_BUNDLE_SCRIPT        Replacement for scripts/bundle.sh.
+  CANOPY_DMG_HDIUTIL              Replacement for /usr/bin/hdiutil.
+  CANOPY_DMG_HDIUTIL_RETRY_SLEEP  Non-negative integer seconds between transient verify retries.
+  CANOPY_BUNDLE_ID_PREFIX         Bundle identifier prefix passed to bundle.sh (default: dev.canopy).
 USAGE
 }
 
@@ -128,8 +129,16 @@ validate_tool_path() {
 validate_tool_path "CANOPY_DMG_BUNDLE_SCRIPT" "$BUNDLE_SCRIPT"
 validate_tool_path "CANOPY_DMG_HDIUTIL" "$HDIUTIL_BIN"
 
-REPORT_FILE="$(mktemp "${TMPDIR:-/tmp}/canopy-dmg-report.XXXXXX")"
-TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/canopy-dmg-work.XXXXXX")"
+if [[ -n "${CANOPY_DMG_HDIUTIL_RETRY_SLEEP:-}" && ! "${CANOPY_DMG_HDIUTIL_RETRY_SLEEP}" =~ ^[0-9]+$ ]]; then
+    echo "Invalid CANOPY_DMG_HDIUTIL_RETRY_SLEEP (expected non-negative integer): $CANOPY_DMG_HDIUTIL_RETRY_SLEEP" >&2
+    exit 2
+fi
+
+TMP_BASE="${TMPDIR:-/tmp}"
+TMP_BASE="${TMP_BASE%/}"
+[[ -n "$TMP_BASE" ]] || TMP_BASE="/tmp"
+REPORT_FILE="$(mktemp "$TMP_BASE/canopy-dmg-report.XXXXXX")"
+TMP_WORK="$(mktemp -d "$TMP_BASE/canopy-dmg-work.XXXXXX")"
 ATTACHED_MNT=""
 PASS_COUNT=0
 WARN_COUNT=0
@@ -155,6 +164,107 @@ cleanup() {
     rm -rf "$TMP_WORK"
 }
 trap cleanup EXIT
+
+summarize_hdiutil_output() {
+    local raw="$1"
+    printf '%s' "$raw" | /usr/bin/python3 -c '
+import re, sys
+
+MAX_LEN = 300
+raw = sys.stdin.buffer.read().decode("utf-8", errors="replace").replace("\x00", "").replace("\r", "\n")
+all_lines = []
+lines = []
+for line in raw.split("\n"):
+    line = line.replace("\t", " ").strip()
+    if not line:
+        continue
+    all_lines.append(line)
+    if re.fullmatch(r"\.+", line) or line.startswith("Checksumming ") or re.match(r"^hdiutil:\s*WARNING:", line, re.IGNORECASE):
+        continue
+    lines.append(line)
+
+if not lines:
+    out = all_lines[-1] if all_lines else ""
+    if len(out) > MAX_LEN:
+        out = out[: MAX_LEN - 3] + "..."
+else:
+    candidates = lines[-3:]
+    joined = "; ".join(candidates)
+    if len(joined) <= MAX_LEN:
+        out = joined
+    else:
+        fail_indices = [
+            i for i, line in enumerate(lines)
+            if re.match(r"^hdiutil:\s*\S+\s+failed\b", line, re.IGNORECASE)
+        ]
+        idx = fail_indices[-1] if fail_indices else len(lines) - 1
+        primary = lines[idx]
+        if len(primary) > MAX_LEN:
+            out = primary[: MAX_LEN - 3] + "..."
+        else:
+            kept = [primary]
+            total = len(primary)
+            for after in lines[idx + 1 : idx + 3]:
+                if total + 2 + len(after) <= MAX_LEN:
+                    kept.append(after)
+                    total += 2 + len(after)
+                else:
+                    break
+            preceding = lines[max(0, idx - 2) : idx]
+            for prev in reversed(preceding):
+                if total + 2 + len(prev) <= MAX_LEN:
+                    kept.insert(0, prev)
+                    total += 2 + len(prev)
+                else:
+                    break
+            out = "; ".join(kept)
+
+sys.stdout.buffer.write(out.encode("utf-8"))
+'
+}
+
+is_transient_hdiutil_verify_error() {
+    local raw="$1"
+    [[ -n "$raw" ]] || return 1
+    printf '%s' "$raw" | /usr/bin/python3 -c '
+import re, sys
+
+raw = sys.stdin.buffer.read().decode("utf-8", errors="replace").replace("\x00", "").replace("\r", "\n")
+diag_lines = []
+for line in raw.split("\n"):
+    line = line.replace("\t", " ").strip()
+    if not line:
+        continue
+    if re.fullmatch(r"\.+", line) or line.startswith("Checksumming ") or re.match(r"^(?:hdiutil:\s*)?WARNING:", line, re.IGNORECASE):
+        continue
+    diag_lines.append(line)
+
+if not diag_lines:
+    sys.exit(1)
+
+failure_lines = [
+    line for line in diag_lines
+    if re.match(r"^hdiutil:\s*verify(?:\s+failed\b|:.*\bfailed\b)", line, re.IGNORECASE)
+]
+target = failure_lines[-1] if failure_lines else diag_lines[-1]
+
+transient_re = re.compile(
+    r"(?:"
+    r"resource\s+busy"
+    r"|resource\s+temporarily\s+unavailable"
+    r"|temporarily\s+unavailable"
+    r"|timed\s+out"
+    r"|connection(?:\s+to\s+service[^\n;,]*?)?\s+(?:was\s+)?(?:invalidated|interrupted|reset|lost)"
+    r"|(?:could\s+not|failed\s+to|unable\s+to)\s+(?:connect|communicate)[^\n;,]*?diskimagesiod"
+    r"|diskimagesiod[^\n;,]*?(?:busy|unavailable|timed\s+out|invalidated|interrupted|terminated|exited|crashed)"
+    r"|try\s+again"
+    r"|\b(?:ebusy|eagain)\b"
+    r")",
+    re.IGNORECASE,
+)
+sys.exit(0 if transient_re.search(target) else 1)
+'
+}
 
 record_check() {
     local cid="$1" status="$2" msg="$3" rem="${4:-}"
@@ -468,17 +578,66 @@ verify_dmg_contents() {
         return 1
     fi
 
-    if "$HDIUTIL_BIN" verify "$dmg_path" -quiet >/dev/null 2>&1; then
-        record_check "dmg_hdiutil_verify" "pass" "hdiutil verify passed."
+    local verify_attempt=0
+    local verify_max_attempts=3
+    local verify_rc=0
+    local verify_out=""
+    local last_transient_rc=0
+    local last_transient_detail=""
+    while [[ "$verify_attempt" -lt "$verify_max_attempts" ]]; do
+        verify_attempt=$((verify_attempt + 1))
+        verify_rc=0
+        verify_out="$("$HDIUTIL_BIN" verify "$dmg_path" -nocache 2>&1)" || verify_rc=$?
+        if [[ "$verify_rc" -eq 0 ]]; then
+            break
+        fi
+        if [[ "$verify_attempt" -lt "$verify_max_attempts" ]] && is_transient_hdiutil_verify_error "$verify_out"; then
+            last_transient_rc="$verify_rc"
+            last_transient_detail="$(summarize_hdiutil_output "$verify_out")"
+            local sleep_s="${CANOPY_DMG_HDIUTIL_RETRY_SLEEP:-$verify_attempt}"
+            if [[ "$sleep_s" -gt 0 ]]; then
+                sleep "$sleep_s"
+            fi
+            continue
+        fi
+        break
+    done
+
+    if [[ "$verify_rc" -eq 0 ]]; then
+        if [[ "$verify_attempt" -gt 1 ]]; then
+            record_check "dmg_hdiutil_verify" "pass" \
+                "hdiutil verify passed on attempt ${verify_attempt} after transient failure (exit=${last_transient_rc}: ${last_transient_detail})."
+        else
+            record_check "dmg_hdiutil_verify" "pass" "hdiutil verify passed."
+        fi
     else
-        record_check "dmg_hdiutil_verify" "fail" "hdiutil verify failed for $dmg_path."
+        local verify_detail
+        verify_detail="$(summarize_hdiutil_output "$verify_out")"
+        if [[ -n "$verify_detail" ]]; then
+            record_check "dmg_hdiutil_verify" "fail" \
+                "hdiutil verify failed for $dmg_path (exit=${verify_rc}, attempts=${verify_attempt}): ${verify_detail}"
+        else
+            record_check "dmg_hdiutil_verify" "fail" \
+                "hdiutil verify failed for $dmg_path (exit=${verify_rc}, attempts=${verify_attempt}, no output)."
+        fi
         return 1
     fi
 
     local mnt="$TMP_WORK/mnt"
     mkdir -p "$mnt"
-    if ! "$HDIUTIL_BIN" attach "$dmg_path" -mountpoint "$mnt" -nobrowse -readonly -noverify -quiet >/dev/null 2>&1; then
-        record_check "dmg_attach" "fail" "Failed to attach DMG read-only at $mnt."
+    local attach_rc=0
+    local attach_out=""
+    attach_out="$("$HDIUTIL_BIN" attach "$dmg_path" -mountpoint "$mnt" -nobrowse -readonly -noverify 2>&1)" || attach_rc=$?
+    if [[ "$attach_rc" -ne 0 ]]; then
+        local attach_detail
+        attach_detail="$(summarize_hdiutil_output "$attach_out")"
+        if [[ -n "$attach_detail" ]]; then
+            record_check "dmg_attach" "fail" \
+                "Failed to attach DMG read-only at $mnt (exit=${attach_rc}): ${attach_detail}"
+        else
+            record_check "dmg_attach" "fail" \
+                "Failed to attach DMG read-only at $mnt (exit=${attach_rc}, no output)."
+        fi
         return 1
     fi
     ATTACHED_MNT="$mnt"
@@ -653,8 +812,17 @@ fi
 
 mkdir -p "$(dirname "$OUTPUT_DMG")"
 TMP_DMG="$TMP_WORK/build.dmg"
-if ! "$HDIUTIL_BIN" create -volname "$VOLUME_NAME" -srcfolder "$STAGE_ROOT" -ov -format UDZO "$TMP_DMG" -quiet >/dev/null 2>&1; then
-    record_check "dmg_create" "fail" "hdiutil create failed for $OUTPUT_DMG."
+create_rc=0
+create_out="$("$HDIUTIL_BIN" create -volname "$VOLUME_NAME" -srcfolder "$STAGE_ROOT" -ov -format UDZO "$TMP_DMG" 2>&1)" || create_rc=$?
+if [[ "$create_rc" -ne 0 ]]; then
+    create_detail="$(summarize_hdiutil_output "$create_out")"
+    if [[ -n "$create_detail" ]]; then
+        record_check "dmg_create" "fail" \
+            "hdiutil create failed for $OUTPUT_DMG (exit=${create_rc}): ${create_detail}"
+    else
+        record_check "dmg_create" "fail" \
+            "hdiutil create failed for $OUTPUT_DMG (exit=${create_rc}, no output)."
+    fi
     emit_report
     exit 1
 fi

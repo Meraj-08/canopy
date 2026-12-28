@@ -132,8 +132,18 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.actions)
 
     async def test_no_guessed_hidden_disabled_or_truncated_controls(self):
+        # Verify disabled controls are refused even when offered in an untruncated window.
+        self.session.update_elements([control(1, secure=True), control(2, enabled=False), control(3)])
+        small = await self.exercise("focus #1", "focus #2", "focus #2")
+        self.assertEqual(small["task"]["status"], "stale")
+        self.assertIn(2, {c["ref"] for c in self.prompts[0]["controls"]})
+        self.assertFalse(self.actions)
+
+        # With >160 enabled controls, #163 is truncated and #1/#2 remain refused.
         self.session.update_elements([control(1, secure=True), control(2, enabled=False)]
-                                     + [control(i) for i in range(3, 163)])
-        result = await self.exercise("focus #1", "focus #2", "focus #162")
+                                     + [control(i) for i in range(3, 164)])
+        self.prompts.clear()
+        result = await self.exercise("focus #1", "focus #2", "focus #163")
         self.assertEqual(result["task"]["status"], "stale")
+        self.assertNotIn(163, {c["ref"] for c in self.prompts[0]["controls"]})
         self.assertFalse(self.actions)

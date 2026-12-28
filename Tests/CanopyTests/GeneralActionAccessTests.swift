@@ -173,10 +173,12 @@ struct GeneralActionAccessTests {
     func mediaFirstNegotiationAllowsGeneralDriveWhenATypedTurnJoins(turnBeforeAttempt: Bool) async throws {
         let domain = "MediaStartup." + UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent(domain)
+        // ConversationStore leases the parent folder, so parallel cases need separate directories.
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(domain)
+        let file = directory.appendingPathComponent("history.json")
         defer {
             defaults.removePersistentDomain(forName: domain)
-            try? FileManager.default.removeItem(at: file)
+            try? FileManager.default.removeItem(at: directory)
         }
         let target = try #require(DesktopTarget(pid: 100_001, bundle: "test.fixture",
                                                window: AXUIElementCreateApplication(100_001)))

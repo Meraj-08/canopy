@@ -127,12 +127,13 @@ class AppNotesRouter(ModelRouter):
         return "\n".join(notes.texts) if vendor in LOCAL_VENDORS or vendor == notes.company else None
 
     async def prepare_plan_lines(self, *, prompt, system, frame_jpeg, role="planner",
-                                 timeout_s=45.0, on_submit=None):
+                                 timeout_s=45.0, on_submit=None, check_current=None):
         check_app_notes_current()
         if role == "planner" and current_app_notes.get() is not None:
             system += _INSTRUCTIONS
         return await super().prepare_plan_lines(prompt=prompt, system=system, frame_jpeg=frame_jpeg,
-                                                role=role, timeout_s=timeout_s, on_submit=on_submit)
+                                                role=role, timeout_s=timeout_s, on_submit=on_submit,
+                                                check_current=check_current)
 
     def _validate_adapter(self, adapter) -> None:
         super()._validate_adapter(adapter)

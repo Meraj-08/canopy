@@ -414,18 +414,21 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         userDataTag: Int64 = 0,
         nowMs: UInt64 = HumanTakeoverDetector.monotonicMs()
     ) -> TakeoverEvent? {
-        observePointerAction(at: point, reviewTarget: nil, userDataTag: userDataTag, nowMs: nowMs)
+        observePointerAction(at: point, reviewTarget: nil, userDataTag: userDataTag,
+                             eventMs: nowMs, deliveredMs: nowMs)
     }
 
     private func observePointerAction(at point: CGPoint, reviewTarget: Int64?,
-                                      pressed: Bool = false, userDataTag: Int64, nowMs: UInt64) -> TakeoverEvent? {
+                                      pressed: Bool = false, userDataTag: Int64,
+                                      eventMs: UInt64, deliveredMs: UInt64) -> TakeoverEvent? {
         let spared = harmless(tag: userDataTag) { probe.pointer(at: point, reachesAny: $0) }
         let triggered: TakeoverEvent? = lock.withLock { state in
             if userDataTag == state.config.injectedEventMagicTag {
                 state.lastCursorPoint = point
                 return nil
             }
-            state.lastInputMs = max(state.lastInputMs ?? 0, nowMs)
+            // Keep delivery time for all quiet-window / decision state; carry event time only in TakeoverEvent.
+            state.lastInputMs = max(state.lastInputMs ?? 0, deliveredMs)
             guard state.observesInput else { return nil }
             if let reviewTarget, state.reviewWindow == reviewTarget {
                 state.lastCursorPoint = point
@@ -438,7 +441,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             }
             var event = TakeoverEvent(
                 kind: .mouseClick,
-                timestampMs: nowMs,
+                timestampMs: eventMs,
                 displacementPx: 0,
                 detail: String(format: "Physical mouse click at (%.0f, %.0f)", point.x, point.y)
             )
@@ -466,20 +469,33 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         userDataTag: Int64 = 0,
         nowMs: UInt64 = HumanTakeoverDetector.monotonicMs()
     ) -> TakeoverEvent? {
+        observeKeyDown(keyCode: keyCode, flags: flags, userDataTag: userDataTag,
+                       eventMs: nowMs, deliveredMs: nowMs)
+    }
+
+    @discardableResult
+    private func observeKeyDown(
+        keyCode: UInt16,
+        flags: CGEventFlags,
+        userDataTag: Int64,
+        eventMs: UInt64,
+        deliveredMs: UInt64
+    ) -> TakeoverEvent? {
         let spared = harmless(tag: userDataTag) { probe.key(keyCode, flags: flags, reachesAny: $0) }
         let triggered: TakeoverEvent? = lock.withLock { state in
             if userDataTag == state.config.injectedEventMagicTag {
                 return nil
             }
-            state.lastInputMs = max(state.lastInputMs ?? 0, nowMs)
+            // Keep delivery time for all quiet-window and Esc×2 decisions; carry event time only in TakeoverEvent.
+            state.lastInputMs = max(state.lastInputMs ?? 0, deliveredMs)
             // Virtual keyCode 53 = Escape on macOS
             if keyCode == 53 {
-                let delta = nowMs >= state.lastEscapeAtMs ? (nowMs - state.lastEscapeAtMs) : UInt64.max
-                state.lastEscapeAtMs = nowMs
+                let delta = deliveredMs >= state.lastEscapeAtMs ? (deliveredMs - state.lastEscapeAtMs) : UInt64.max
+                state.lastEscapeAtMs = deliveredMs
                 if delta <= state.config.doubleEscapeWindowMs && delta > 0 {
                     let event = TakeoverEvent(
                         kind: .doubleEscape,
-                        timestampMs: nowMs,
+                        timestampMs: eventMs,
                         detail: "Global Esc×2 kill switch pressed"
                     )
                     state.armed = false
@@ -495,7 +511,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             if let spared, state.scope == spared { return nil }
             var event = TakeoverEvent(
                 kind: .keyPress,
-                timestampMs: nowMs,
+                timestampMs: eventMs,
                 detail: "Physical keyboard input (keyCode=\(keyCode)) while Pip was working"
             )
             event.inTargetApp = state.scope != .everything
@@ -563,6 +579,11 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         return Self.frontWindow(at: point, rows: rows, overlays: lock.withLock { $0.overlayIDs })
     }
 
+    static func eventUptimeMs(_ event: CGEvent, deliveredMs: UInt64) -> UInt64 {
+        let stamp = event.timestamp / 1_000_000
+        return (stamp > 0 && stamp <= deliveredMs) ? stamp : deliveredMs
+    }
+
     func receive(_ type: CGEventType, _ event: CGEvent,
                  deliveredMs: UInt64 = HumanTakeoverDetector.monotonicMs(), hitTest: ((CGPoint) -> Int64?)? = nil) {
         let tag = event.getIntegerValueField(.eventSourceUserData)
@@ -572,9 +593,8 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         case .mouseMoved:
             // Measure gaps in the input stream, not scheduler gaps. During
             // approval, count rest only from delivery of the latest motion.
-            let stamp = event.timestamp / 1_000_000
             observeMotion(to: event.location, userDataTag: tag,
-                          eventMs: stamp == 0 ? deliveredMs : min(stamp, deliveredMs),
+                          eventMs: Self.eventUptimeMs(event, deliveredMs: deliveredMs),
                           deliveredMs: deliveredMs)
         case .leftMouseUp, .rightMouseUp, .otherMouseUp:
             // Releasing a drag over the target can drop something into it.
@@ -584,7 +604,9 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
                 return state.pressElsewhere
             }
             if dropped {
-                _ = observePointerAction(at: event.location, reviewTarget: nil, userDataTag: tag, nowMs: Self.monotonicMs())
+                _ = observePointerAction(at: event.location, reviewTarget: nil, userDataTag: tag,
+                                         eventMs: Self.eventUptimeMs(event, deliveredMs: deliveredMs),
+                                         deliveredMs: deliveredMs)
             }
         case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel,
              .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
@@ -595,7 +617,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
                 guard tag != state.config.injectedEventMagicTag, state.scope != .everything, !pressed,
                       coasting || (type != .scrollWheel && state.pressElsewhere) else { return false }
                 // Still going to the window where it started.
-                state.lastInputMs = max(state.lastInputMs ?? 0, Self.monotonicMs())
+                state.lastInputMs = max(state.lastInputMs ?? 0, deliveredMs)
                 state.lastCursorPoint = location
                 return true
             }
@@ -606,10 +628,14 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
                 let window = event.getIntegerValueField(.mouseEventWindowUnderMousePointer)
                 target = window > 0 ? window : (hitTest ?? windowAt)(event.location)
             }
-            _ = observePointerAction(at: event.location, reviewTarget: target, pressed: pressed, userDataTag: tag, nowMs: Self.monotonicMs())
+            _ = observePointerAction(at: event.location, reviewTarget: target, pressed: pressed, userDataTag: tag,
+                                     eventMs: Self.eventUptimeMs(event, deliveredMs: deliveredMs),
+                                     deliveredMs: deliveredMs)
         case .keyDown:
             observeKeyDown(keyCode: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)),
-                           flags: event.flags, userDataTag: tag)
+                           flags: event.flags, userDataTag: tag,
+                           eventMs: Self.eventUptimeMs(event, deliveredMs: deliveredMs),
+                           deliveredMs: deliveredMs)
         default:
             break
         }

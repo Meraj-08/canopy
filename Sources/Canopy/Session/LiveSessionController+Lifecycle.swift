@@ -12,9 +12,11 @@ import SwiftUI
 extension LiveSessionController {
     func requestUndo() {
         guard canRequestUndo, let target = boundTarget, canStart(activeMode, target: target), targetIsCurrent,
-              let conn = connection, let turn = authority?.activeRevision,
+              let conn = connection, let gate = authority, let turn = gate.activeRevision,
+              let executor, let broker = localWriter,
               reserve("undo", mode: activeMode) else { return }
-        guard beginTurn(goal: "Undo window placement", target: target, mode: activeMode) else {
+        guard let grant, executor.bindUndo(grant, broker: broker, target: target, authority: gate),
+              beginTurn(goal: "Undo window placement", target: target, mode: activeMode) else {
             release(stopped: true)
             return
         }
@@ -23,7 +25,14 @@ extension LiveSessionController {
         statusLine = "Undo requested"
         companion.transition(to: .thinking, text: statusLine)
         Task { @MainActor in
-            guard connection === conn, authority?.activeRevision == turn else { return }
+            let session = await conn.sessionID
+            guard connection === conn, self.grant == grant else { return }
+            guard let session, !Task.isCancelled, authority === gate, gate.activeRevision == turn,
+                  self.executor === executor, boundTarget == target, targetIsCurrent,
+                  executor.readyUndo(grant, broker: broker, session: session, target: target) else {
+                emergencyStop(reason: "The window changed before Undo.")
+                return
+            }
             do { try await conn.sendUndoRequest() }
             catch {
                 if connection === conn { emergencyStop(reason: "Could not request undo") }
@@ -31,10 +40,16 @@ extension LiveSessionController {
         }
     }
 
+    func expireWindowRestore(_ expected: ExecutionBroker.Grant) {
+        guard grant == expected, executor?.awaitingWindowRestore == true else { return }
+        emergencyStop(reason: "Undo confirmation timed out. Check the window.", unresolvedEffect: true)
+    }
+
     func emergencyStop(reason: String = "Stopped (Esc×2)", interrupted: Bool = false, takeover: Bool = false,
                        preservingCorrection: Bool = false, unresolvedEffect: Bool = false,
-                       transportLost: Bool = false) {
+                       transportLost: Bool = false, stopTiming: ResponseTiming.StopTimingContext? = nil) {
         clearParagraphAndPoints()
+        executor?.finishWindowRestore(grant: grant, status: nil)
         executor?.clearReferences()
         restartRecoveryOffer = nil
         answerProvenance = AnswerProvenance()
@@ -160,6 +175,13 @@ extension LiveSessionController {
             closeSessionSocket(preservingTask: pausedTask != nil)
         }
         connectionState = .stopped
+        if let stopTiming {
+            responseTiming.recordStop(
+                inputMs: stopTiming.inputMs,
+                inputClockOrigin: stopTiming.inputClockOrigin,
+                surface: stopTiming.surface
+            )
+        }
     }
 
     func shutdownOnQuit() {

@@ -1,4 +1,5 @@
-import CanopyBrainClient
+@testable import CanopyBrainClient
+import CoreGraphics
 import Foundation
 import Testing
 
@@ -141,5 +142,157 @@ import Testing
             missingCount: 1
         )
         #expect(provider.displayLatency == "No measurements")
+    }
+
+    @Test func productionTimingLedgerEnforcesSingleClockBoundsAndStrictTargets() throws {
+        let stopAck = BoundedTimingMetricSpec(
+            key: "stop_ack",
+            label: "Stop (input → acknowledged)",
+            stage: .inputToAcknowledgement,
+            budgetMs: 150,
+            strictBudget: true
+        )
+        let firstFeedback = BoundedTimingMetricSpec(
+            key: "first_feedback",
+            label: "First visible feedback (input → presented)",
+            stage: .inputToPresentation,
+            budgetMs: 300,
+            strictBudget: true
+        )
+        var ledger = ProductionTimingLedger(capacity: 3, metrics: [stopAck, firstFeedback])
+
+        // Empty state reports explicit zero-measurement provenance without inventing numbers.
+        let empty = try #require(ledger.sample(for: stopAck.key, includeEmpty: true))
+        #expect(!empty.hasMeasurements)
+        #expect(empty.p50Ms == nil && empty.p95Ms == nil && empty.withinBudget == nil)
+        #expect(empty.diagnosticSummary == "No measurements · n=0")
+
+        // Deterministic samples + strict <150ms boundary check (149.9 met, 150.0 missed).
+        #expect(ledger.recordSpan(metric: stopAck.key, startMs: 1000, endMs: 1050) == 50.0)
+        #expect(ledger.recordSpan(metric: stopAck.key, startMs: 2000, endMs: 2149.9) == 149.9)
+        let met = try #require(ledger.sample(for: stopAck.key))
+        #expect(met.p50Ms == 50.0)
+        #expect(met.p95Ms == 149.9)
+        #expect(met.withinBudget == true)
+        #expect(met.sampleCount == 2 && met.missingCount == 0)
+        #expect(met.diagnosticSummary.contains("p95 149.9 ms"))
+        #expect(met.diagnosticSummary.contains("target <150 ms (met)"))
+        #expect(met.diagnosticSummary.contains("n=2"))
+
+        // Adding exact 150.0 ms misses strict <150 ms target.
+        #expect(ledger.recordSpan(metric: stopAck.key, startMs: 3000, endMs: 3150.0) == 150.0)
+        let missed = try #require(ledger.sample(for: stopAck.key))
+        #expect(missed.p95Ms == 150.0)
+        #expect(missed.withinBudget == false)
+        #expect(missed.diagnosticSummary.contains("target <150 ms (missed)"))
+
+        // Bounded ring eviction drops oldest entry when capacity (3) is exceeded.
+        #expect(ledger.recordSpan(metric: stopAck.key, startMs: 4000, endMs: 4040.0) == 40.0)
+        let bounded = try #require(ledger.sample(for: stopAck.key))
+        #expect(bounded.sampleCount == 3)
+        #expect(bounded.p50Ms == 149.9)
+        #expect(bounded.p95Ms == 150.0)
+
+        // Mixed clock origin, inverted timestamps, and non-finite inputs stay missing, never 0.
+        #expect(ledger.recordSpan(metric: firstFeedback.key, startMs: 100, endMs: 200, startClockOrigin: "wall.clock") == nil)
+        #expect(ledger.recordSpan(metric: firstFeedback.key, startMs: 500, endMs: 400) == nil)
+        #expect(ledger.recordSpan(metric: firstFeedback.key, startMs: .nan, endMs: 500) == nil)
+        #expect(ledger.clockMismatchCount == 1)
+        #expect(ledger.outOfOrderCount == 1)
+
+        let missingOnly = try #require(ledger.sample(for: firstFeedback.key))
+        #expect(!missingOnly.hasMeasurements)
+        #expect(missingOnly.p50Ms == nil && missingOnly.p95Ms == nil && missingOnly.withinBudget == nil)
+        #expect(missingOnly.sampleCount == 0 && missingOnly.missingCount == 3)
+        #expect(missingOnly.diagnosticSummary == "No measurements · n=0 · missing=3")
+
+        // Adding deterministic valid samples alongside missing data preserves both counts.
+        #expect(ledger.recordSpan(metric: firstFeedback.key, startMs: 1000, endMs: 1299.5) == 299.5)
+        let mixed = try #require(ledger.sample(for: firstFeedback.key))
+        #expect(mixed.sampleCount == 1 && mixed.missingCount == 2) // bounded to 3
+        #expect(mixed.p95Ms == 299.5 && mixed.withinBudget == true)
+        #expect(mixed.diagnosticSummary.contains("target <300 ms (met)"))
+        #expect(mixed.diagnosticSummary.contains("n=1 · missing=2"))
+    }
+
+    @Test func doubleEscapeEventTimestampValidationNeverMixesWallClock() {
+        let nowMs = 50_000.0
+        #expect(LiveCGEventDriver.validatedEventInputMs(eventTimestampSeconds: 49.95, nowMs: nowMs) == 49_950.0)
+        // Future or wall-clock-scale timestamps (> nowMs) and non-positive values return nil instead of inventing handler time.
+        #expect(LiveCGEventDriver.validatedEventInputMs(eventTimestampSeconds: 1_766_200_000, nowMs: nowMs) == nil)
+        #expect(LiveCGEventDriver.validatedEventInputMs(eventTimestampSeconds: 0, nowMs: nowMs) == nil)
+        #expect(LiveCGEventDriver.validatedEventInputMs(eventTimestampSeconds: .nan, nowMs: nowMs) == nil)
+    }
+
+    @Test func lateDeliveredPointerOrKeyDoesNotShortenClaimInputQuietWait() throws {
+        let detector = HumanTakeoverDetector(
+            probe: TouchProbe(
+                frontmostPID: { 99 },
+                windows: {
+                    [[
+                        kCGWindowOwnerPID as String: NSNumber(value: 99),
+                        kCGWindowLayer as String: NSNumber(value: 0),
+                        kCGWindowBounds as String: [
+                            "X": 0.0, "Y": 0.0, "Width": 500.0, "Height": 500.0
+                        ]
+                    ]]
+                }
+            ),
+            onTakeover: { _ in }
+        )
+        detector.arm()
+        detector.watch(.app(42))
+
+        // Event timestamp is 500 ms earlier than delivery; quiet wait must run from delivery time (5000), not event time (4500).
+        let click = try #require(CGEvent(
+            mouseEventSource: nil,
+            mouseType: .leftMouseDown,
+            mouseCursorPosition: CGPoint(x: 20, y: 20),
+            mouseButton: .left
+        ))
+        click.timestamp = 4_500 * 1_000_000
+        detector.receive(.leftMouseDown, click, deliveredMs: 5_000)
+
+        // Release mouse outside target so pressElsewhere clears, then verify quiet window uses deliveredMs.
+        let up = try #require(CGEvent(
+            mouseEventSource: nil,
+            mouseType: .leftMouseUp,
+            mouseCursorPosition: CGPoint(x: 20, y: 20),
+            mouseButton: .left
+        ))
+        up.timestamp = 4_510 * 1_000_000
+        detector.receive(.leftMouseUp, up, deliveredMs: 5_005)
+
+        // At 5100 ms: 600 ms since event time, but only 95 ms since delivery -> must NOT claim input yet.
+        #expect(!detector.claimInput(quietMs: 300, nowMs: 5_100))
+        // At 5305 ms: 300 ms since delivery -> may now claim input.
+        #expect(detector.claimInput(quietMs: 300, nowMs: 5_305))
+
+        // Same guarantee for late-delivered key presses in another app.
+        detector.watch(.app(42))
+        let key = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true))
+        key.timestamp = 5_500 * 1_000_000
+        detector.receive(.keyDown, key, deliveredMs: 6_000)
+        #expect(!detector.claimInput(quietMs: 300, nowMs: 6_100))
+        #expect(detector.claimInput(quietMs: 300, nowMs: 6_300))
+    }
+
+    @Test func escapeTwiceUsesDeliveredMsEvenWhenSecondEventTimestampPrecedesFirstDelivery() throws {
+        let detector = HumanTakeoverDetector { _ in }
+        // First Escape has timestamp == 0 (falls back to deliveredMs = 1000).
+        let first = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: true))
+        first.timestamp = 0
+        detector.receive(.keyDown, first, deliveredMs: 1_000)
+        #expect(detector.recentTakeoverEvents.isEmpty)
+
+        // Second Escape arrives at deliveredMs = 1050, with hardware timestamp 990 ms (< 1000 ms).
+        // Esc×2 decision must use deliveredMs (1050 - 1000 = 50 ms <= 600 ms), while carrying event time (990 ms).
+        let second = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: true))
+        second.timestamp = 990 * 1_000_000
+        detector.receive(.keyDown, second, deliveredMs: 1_050)
+
+        let event = try #require(detector.recentTakeoverEvents.last)
+        #expect(event.kind == .doubleEscape)
+        #expect(event.timestampMs == 990)
     }
 }
