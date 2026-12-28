@@ -146,13 +146,19 @@ struct ContinuousVisionSessionTests {
         }
 
         /// A changed window reaches the production output, encoder and cache.
-        func show(_ level: UInt8, streamCallback: Bool = true) async throws {
+        func show(_ level: UInt8, streamCallback: Bool = true, quarterOnly: Bool = false) async throws {
             var made: CVPixelBuffer?
             CVPixelBufferCreate(nil, 64, 48, kCVPixelFormatType_32BGRA, nil, &made)
             let buffer = try #require(made)
             CVPixelBufferLockBaseAddress(buffer, [])
             var opaque = UInt32(0xff00_0000) | UInt32(level) * 0x01_0101
             memset_pattern4(try #require(CVPixelBufferGetBaseAddress(buffer)), &opaque, CVPixelBufferGetDataSize(buffer))
+            if quarterOnly {
+                var baseline: UInt32 = 0xff14_1414
+                let changedBytes = CVPixelBufferGetBytesPerRow(buffer) * 12
+                let start = try #require(CVPixelBufferGetBaseAddress(buffer)).advanced(by: changedBytes)
+                memset_pattern4(start, &baseline, CVPixelBufferGetDataSize(buffer) - changedBytes)
+            }
             CVPixelBufferUnlockBaseAddress(buffer, [])
             surface = CIContext().createCGImage(CIImage(cvPixelBuffer: buffer), from: CGRect(x: 0, y: 0, width: 64, height: 48))
             guard streamCallback else { return }
@@ -246,6 +252,31 @@ struct ContinuousVisionSessionTests {
             #expect(f.session.frameProbe?.sequence == fresh.seq)
             #expect(f.stream.hasFreshLocalPair)
             #expect(f.pressed.isEmpty)
+        }
+    }
+
+    @Test(.enabled(if: python != nil), arguments: [false, true])
+    func postActionChangeDeliversVerificationWithoutReusingStaleInput(quarterOnly: Bool) async throws {
+        try await withFixture(replies: ["ax_press #1"]) { f in
+            f.duringPress = { [unowned f] in
+                do { try await f.show(200, streamCallback: false, quarterOnly: quarterOnly) }
+                catch { Issue.record(error) }
+            }
+            try await f.start()
+            try await f.until("the changed window and action result arrive") {
+                try f.log().contains { $0.type == "action.result" } || !f.session.isRunning
+            }
+            let command = try #require(f.pressed.first?.id)
+            let wire = try f.log()
+            #expect(wire.filter { $0.type == "ax.elements" }.last?.command == command)
+            #expect(wire.first { $0.type == "action.result" && $0.command == command }?.ok == true)
+            #expect(try f.pictures().count == 2)
+            #expect(f.session.isRunning && f.stream.isStreaming && f.session.authority?.isActive == true)
+            #expect(f.pressed.count == 1)
+            #expect(f.session.lastLocalObservationRejection == .staleGeneration)
+            #expect(f.session.selectedLocalFrameCount == 1 && f.session.latestSelectedLocalFrame == nil)
+            #expect(f.session.frameProbe == nil && f.executor.visualScopeID == nil)
+            #expect(f.executor.captureScope() == nil)
         }
     }
 

@@ -780,6 +780,32 @@ struct LocalWindowObservationTests {
         #expect(stream.localObservationFreshness.invalidationReason == .scopeRevoked)
     }
 
+    @Test func advisoryNoticeCannotCoverLaterOrExternalChanges() throws {
+        let window = SuppliedWindow()
+        let stream = window.stream()
+        defer { stream.close() }
+        _ = try start(window, stream)
+        let own = PinnedWindowWatch(pinnedPID: 42, overlayPIDs: [], ownAction: { true })
+        stream.localPinnedWatch = own
+        own.note(.layout, sourcePID: 42)
+        own.rearm()
+        let read = stream.beginLocalAXRead()
+        #expect(stream.hasPriorActionNotice(for: read))
+        own.note(.layout, sourcePID: 42)
+        own.rearm()
+        #expect(!stream.hasPriorActionNotice(for: read))
+        let external = PinnedWindowWatch(pinnedPID: 42, overlayPIDs: [], ownAction: { false })
+        stream.localPinnedWatch = external
+        external.note(.document, sourcePID: 42)
+        external.rearm()
+        stream.localPinnedWatch = own
+        own.note(.layout, sourcePID: 42)
+        own.rearm()
+        let mixed = stream.beginLocalAXRead()
+        #expect(stream.hasPendingLocalNotice)
+        #expect(!stream.hasPriorActionNotice(for: mixed))
+    }
+
     @Test func postActionOwnNoticePreservesFrameCapturedAfterNotice() async throws {
         let window = SuppliedWindow()
         let stream = window.stream()

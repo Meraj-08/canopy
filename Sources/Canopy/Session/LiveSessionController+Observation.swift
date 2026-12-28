@@ -277,6 +277,7 @@ extension LiveSessionController {
 
         let scope = executor.captureScope()
         var advisory: ObservationFreshnessState?
+        var priorActionNotice = false
         if let frame = selected, let stream, stream.target == observed, let scope,
            !WindowCaptureScope.containsSecureControl(in: rawObservation.elements),
            scope.invalidationReason(comparedTo: frame.scope) == nil, stream.isCurrent(frame) {
@@ -285,9 +286,10 @@ extension LiveSessionController {
                 if !stream.hasFreshLocalPair {
                     guard captureIsCurrent() else { throw CancellationError() }
                     let freshness = stream.localObservationFreshness
+                    priorActionNotice = actionID != nil && stream.hasPriorActionNotice(for: localRead)
                     let hardStop =
                         !stream.consentIsCurrent ||
-                        stream.hasPendingLocalNotice ||
+                        (stream.hasPendingLocalNotice && !priorActionNotice) ||
                         executor.hasSensitiveContent ||
                         freshness.invalidationReason == .scopeRevoked ||
                         freshness.invalidationReason == .secureControlDetected ||
@@ -296,24 +298,18 @@ extension LiveSessionController {
                         try await refuseSharedWindow()
                         return
                     }
-                    // Keep unknown local evidence advisory on partial/ambiguous scans or
-                    // frames within WindowFrameCache.maxAge that exceed tracker's 0.75s skew:
-                    // skip selectLocalFrame and continue with existing stream.isCurrent & scope checks.
-                    let advisoryUnknown =
-                        rawObservation.scanStatus != "complete" ||
-                        freshness.status == .crossModalSkewExceeded
-                    if advisoryUnknown {
-                        advisory = freshness
-                        lastLocalObservationRejection = freshness.invalidationReason ?? .staleGeneration
-                    } else {
-                        // Ordinary pending/settled visual change or settling-window notice:
-                        // reject this observation without pausing the stream or stopping the task,
-                        // so a genuinely post-cutoff N+1 + AX pair can recover cleanly.
-                        lastLocalObservationRejection = freshness.invalidationReason ?? .staleGeneration
+                    // The first picture of an action's effect can arrive before the
+                    // visual change settles. Deliver verification without granting input.
+                    lastLocalObservationRejection = freshness.invalidationReason ?? .staleGeneration
+                    guard rawObservation.scanStatus != "complete" ||
+                            freshness.status == .crossModalSkewExceeded ||
+                            priorActionNotice ||
+                            (actionID != nil && freshness.invalidationReason == .staleGeneration) else {
                         retireTurnObservation()
                         frameProbe = nil
                         throw CancellationError()
                     }
+                    advisory = freshness
                 } else if let selectedID = stream.selectLocalFrame(frame, backpressured: false, privacyAllowed: true) {
                     handleSelectedLocalFrame(selectedID)
                 }
@@ -356,7 +352,9 @@ extension LiveSessionController {
                   advisory == nil ? executor.captureScope() == scope
                       : executor.advisoryScopeIsCurrent(scope, stream: stream),
                   executor.currentCaptureBinding == binding, stream.isCurrent(frame),
-                  !stream.hasPendingLocalNotice, stream.currentLayoutRevision == layout,
+                  priorActionNotice ? localRead.map({ stream.hasPriorActionNotice(for: $0) }) == true
+                      : !stream.hasPendingLocalNotice,
+                  stream.currentLayoutRevision == layout,
                   !executor.hasSensitiveContent,
                   advisory.map({ prior in
                       let current = stream.localObservationFreshness

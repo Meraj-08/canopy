@@ -550,33 +550,42 @@ package final class WindowFrameStream {
     private var sequence: UInt32 = 0
     private var closed = false
     private let localObservation = LocalWindowObservation()
-    private var discardedNoticeAt: OSAllocatedUnfairLock<Double>?
+    private var discardedNotices: OSAllocatedUnfairLock<(latest: Double, external: Double)>?
     private var settledNoticeAt: OSAllocatedUnfairLock<Double>?
     private var lastAppliedDiscardedNoticeAt = -Double.infinity
     private var pendingNoticeRetiredPair = false
+    private var externalNoticePending = false
+    private var lastSettlingNoticeAt = -Double.infinity
+    private var settlingNoticePending = false
+    private var latestRead: (id: UUID, started: Double)?
     weak var localPinnedWatch: PinnedWindowWatch? {
         willSet {
             if localPinnedWatch !== newValue, localPinnedWatch?.hasUndeliveredNotice == true {
                 pendingNoticeRetiredPair = true
+                externalNoticePending = true
                 localObservation.missedEvents(at: LocalWindowObservation.now)
             }
             applyDiscardedNotice()
         }
         didSet {
-            discardedNoticeAt = localPinnedWatch?.discardedNoticeAt
+            discardedNotices = localPinnedWatch?.discardedNotices
             settledNoticeAt = localPinnedWatch?.settledNoticeAt
         }
     }
 
     private func applyDiscardedNotice() {
-        let discarded = discardedNoticeAt?.withLock({ $0 }) ?? -Double.infinity
+        let notices = discardedNotices?.withLock { $0 }
+        let discarded = notices?.latest ?? -Double.infinity
         let settled = settledNoticeAt?.withLock({ $0 }) ?? -Double.infinity
         if discarded.isFinite, discarded > lastAppliedDiscardedNoticeAt {
+            if let notices, notices.external > lastAppliedDiscardedNoticeAt { externalNoticePending = true }
             lastAppliedDiscardedNoticeAt = discarded
             pendingNoticeRetiredPair = true
             localObservation.discardEvidence(through: discarded)
         }
-        if settled.isFinite {
+        if settled.isFinite, settled > lastSettlingNoticeAt {
+            lastSettlingNoticeAt = settled
+            settlingNoticePending = true
             localObservation.discardEvidence(through: settled)
         }
     }
@@ -593,6 +602,7 @@ package final class WindowFrameStream {
     }
 
     func noteLocalWindowChange(at timestamp: Double) {
+        latestRead = nil
         localObservation.missedEvents(at: timestamp)
     }
 
@@ -602,10 +612,14 @@ package final class WindowFrameStream {
             localObservation.reset(.consentRevoked)
             return UUID()
         }
-        return localObservation.beginRead(consent: consentRevision, consentIsCurrent: true, privacyAllowed: true)
+        let started = LocalWindowObservation.now
+        let id = localObservation.beginRead(consent: consentRevision, consentIsCurrent: true, privacyAllowed: true)
+        latestRead = (id, started)
+        return id
     }
 
     package func discardLocalAXRead(_ read: UUID) {
+        if latestRead?.id == read { latestRead = nil }
         localObservation.discardRead(read)
     }
 
@@ -637,6 +651,8 @@ package final class WindowFrameStream {
                                     consent: consentRevision, consentIsCurrent: true, privacyAllowed: true)
         if localObservation.isFresh(sequence: frame.seq) {
             pendingNoticeRetiredPair = false
+            externalNoticePending = false
+            settlingNoticePending = false
         }
     }
 
@@ -649,6 +665,17 @@ package final class WindowFrameStream {
         guard let frame = latest(), output?.cache.supersedes(frame) == false else { return false }
         guard localPinnedWatch?.hasUndeliveredNotice != true else { return false }
         return localObservation.isFresh(sequence: frame.seq)
+    }
+
+    /// Only a notice already present before this post-action read can be advisory.
+    /// This never clears the notice or makes a pre-notice frame eligible for input.
+    package func hasPriorActionNotice(for read: UUID) -> Bool {
+        applyDiscardedNotice()
+        guard let latestRead, latestRead.id == read, !externalNoticePending,
+              localPinnedWatch?.hasUndeliveredNotice != true else { return false }
+        let cutoff = max(pendingNoticeRetiredPair ? lastAppliedDiscardedNoticeAt : -.infinity,
+                         settlingNoticePending ? lastSettlingNoticeAt : -.infinity)
+        return cutoff.isFinite && cutoff < latestRead.started
     }
 
     package var hasPendingLocalNotice: Bool {

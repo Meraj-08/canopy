@@ -32,9 +32,10 @@ final class PinnedWindowWatch: @unchecked Sendable {
     private let pinnedWindow: AXUIElement?
     private var tearDown: (() -> Void)?
     private var staleSince: Double?
-    /// A stream may outlive the AX observer. Keep only the host time at which
-    /// an unread notice was discarded, independently of the observer lifetime.
-    let discardedNoticeAt = OSAllocatedUnfairLock(initialState: -Double.infinity)
+    private var includesExternalNotice = false
+    /// A stream may outlive the AX observer. A mixed batch containing any
+    /// external notice must never be treated as the effect of our own write.
+    let discardedNotices = OSAllocatedUnfairLock(initialState: (latest: -Double.infinity, external: -Double.infinity))
     /// Notices suppressed by the 100 ms install-burst settling window still
     /// fence local observation freshness without forcing executor refreshes.
     let settledNoticeAt = OSAllocatedUnfairLock(initialState: -Double.infinity)
@@ -43,7 +44,11 @@ final class PinnedWindowWatch: @unchecked Sendable {
     /// captured after the notice remains eligible when the watch is rearmed.
     private func discardPendingNotice() {
         guard let stamp = staleSince else { return }
-        discardedNoticeAt.withLock { $0 = max($0, stamp) }
+        discardedNotices.withLock {
+            $0.latest = max($0.latest, stamp)
+            if includesExternalNotice { $0.external = max($0.external, stamp) }
+        }
+        includesExternalNotice = false
         staleSince = nil
     }
 
@@ -125,6 +130,7 @@ final class PinnedWindowWatch: @unchecked Sendable {
             settledNoticeAt.withLock { $0 = max($0, stamp) }
             return
         }
+        includesExternalNotice = true
         staleSince = max(staleSince ?? -Double.infinity, LocalWindowObservation.now)
     }
 
@@ -137,7 +143,10 @@ final class PinnedWindowWatch: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if stopped || settling || ownAction { return nil }
-        defer { staleSince = nil }
+        defer {
+            staleSince = nil
+            includesExternalNotice = false
+        }
         return staleSince
     }
 

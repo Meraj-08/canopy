@@ -1153,8 +1153,8 @@ struct LiveSessionRuntimeTests {
         pump.stop()
     }
 
-    @Test(arguments: ["truncated", "ambiguous", "skew"])
-    func observeTargetKeepsOrdinaryPartialOrAgedFramesAdvisory(mode: String) async throws {
+    @Test(arguments: ["truncated", "ambiguous", "skew", "settling", "ownNotice", "externalNotice", "newScope"])
+    func observeTargetKeepsOrdinaryChangesAdvisory(mode: String) async throws {
         let defaults = settings
         defer { defaults.removePersistentDomain(forName: domain) }
         let pid = pid_t.max
@@ -1170,7 +1170,7 @@ struct LiveSessionRuntimeTests {
         try #require(admitted)
         let connection = BrainConnection(authority: authority)
         let executor = DesktopActionExecutor(ownerToken: "fixture", authority: authority)
-        let status = mode == "skew" ? AXScanStatus.complete.rawValue : mode
+        let status = ["truncated", "ambiguous"].contains(mode) ? mode : AXScanStatus.complete.rawValue
         executor.syntheticWindow = .init(
             target: target, scope: scope,
             observation: DesktopObservation(bundleID: target.bundle, elements: [],
@@ -1214,13 +1214,54 @@ struct LiveSessionRuntimeTests {
         }
 
         session.isRunning = true
-        await #expect(throws: BrainProtocolError.invalidEnvelope("Not connected")) {
-            try await session.observeTarget(on: connection, target: target)
+        let afterAction = ["settling", "ownNotice", "externalNotice", "newScope"].contains(mode)
+        let watch = PinnedWindowWatch(pinnedPID: pid, overlayPIDs: [], ownAction: { mode == "ownNotice" })
+        defer { watch.stop() }
+        var since = 0.0
+        if afterAction {
+            await #expect(throws: BrainProtocolError.invalidEnvelope("Not connected")) {
+                try await session.observeTarget(on: connection, target: target)
+            }
+            try #require(executor.visualScopeID != nil)
+            try #require(session.selectedLocalFrameCount == 1)
+            if mode != "settling" {
+                try await Task.sleep(for: .milliseconds(400))
+                CVPixelBufferLockBaseAddress(buffer, [])
+                memset(CVPixelBufferGetBaseAddress(buffer), 200, CVPixelBufferGetDataSize(buffer))
+                CVPixelBufferUnlockBaseAddress(buffer, [])
+                since = Date().timeIntervalSince1970
+                output.receive(status: .complete, pixels: buffer, age: 0, now: since)
+                _ = try #require(await output.cache.awaitFreshFrame(since: since, now: since, timeout: .seconds(2)))
+            }
+            if mode == "newScope" {
+                executor.syntheticWindow?.observation = DesktopObservation(
+                    bundleID: target.bundle, elements: [], scopeID: UUID(), scanStatus: status)
+            } else {
+                stream.localPinnedWatch = watch
+                if mode == "settling" { watch.rearm() }
+                watch.note(.layout, sourcePID: pid)
+                if mode != "settling" { watch.rearm() }
+            }
         }
-        // Session stays alive and does not fabricate a policy selection for unknown local evidence.
-        #expect(session.isRunning)
-        #expect(stream.isStreaming)
-        #expect(session.selectedLocalFrameCount == 0)
+        if mode == "externalNotice" {
+            await #expect(throws: CancellationError.self) {
+                try await session.observeTarget(on: connection, target: target, after: "a1", frameSince: since)
+            }
+            #expect(!session.isRunning && !stream.isStreaming)
+            #expect(executor.visualScopeID == nil)
+            return
+        }
+        await #expect(throws: BrainProtocolError.invalidEnvelope("Not connected")) {
+            try await session.observeTarget(on: connection, target: target, after: afterAction ? "a1" : nil,
+                                            frameSince: since)
+        }
+        #expect(session.isRunning && stream.isStreaming)
+        if mode == "newScope" {
+            #expect(executor.visualScopeID != nil && stream.hasFreshLocalPair)
+            return
+        }
+        #expect(session.selectedLocalFrameCount == (afterAction ? 1 : 0))
+        #expect(session.latestSelectedLocalFrame == nil)
         #expect(executor.visualScopeID == nil)
         #expect(session.frameProbe == nil)
     }
