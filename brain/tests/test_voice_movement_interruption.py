@@ -1,13 +1,15 @@
 """Voice races at the dispatch boundary. No native events or UI timing are inferred."""
 
 import asyncio
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
+from uuid import uuid4
 
 from canopy_brain.commands import parse_command
+from canopy_brain.protocol import Envelope, make_owner_proof
 from canopy_brain.storage.journal import ActionJournal, JournalStatus
 
 from test_voice_route import request
-from test_voice_session import CLIP, SPEECH, VoiceSessionFixture
+from test_voice_session import CLIP, SPEECH, Socket, VoiceSessionFixture
 
 
 SILENCE = CLIP[len(SPEECH):]
@@ -126,13 +128,83 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
         self.assertEqual((await self.read("action.execute")).data["cmd_id"], "next")
         self.assertTrue(self.socket.sent.empty())
 
-    async def test_ordinary_wait_tails_do_not_reach_native_pause_fallback(self):
-        await self.start_motion()
-        await self.check_non_controls(("Canopy, please wait until tomorrow", "Canopy, wait here",
-                                       "Canopy, wait a little longer", "Canopy, wait for the next bus",
-                                       "Canopy, pause music", "Canopy, hold on tight!",
-                                       "Canopy, wait a minute for me", "Canopy, pause that song",
-                                       "Canopy, wait, this is ordinary speech"))
+    async def reconnect(self):
+        await self.disconnect()
+        self.stt.transcribe.reset_mock()
+        self.socket = Socket()
+        self.handler = asyncio.create_task(self.server.handle_connection(self.socket))
+        nonce = str(uuid4())
+        self.socket.inbox.put_nowait(Envelope("session.create", {
+            **self.options, "owner_nonce": nonce, "owner_proof": make_owner_proof("test-owner", nonce),
+        }).to_json())
+        self.sid = (await self.read("session.created")).session
+        self.session = self.server.sessions[self.sid]
+
+    async def test_pause_with_reason_blocks_followup_in_both_receipt_orders(self):
+        phrases = ("wait, that's wrong", "wait, wrong window", "wait, not that one",
+                   "wait, the other one", "hold on, something is wrong", "pause, I need to check",
+                   "wait, I made a mistake", "wait, don't do that", "एक मिनट, गलत है",
+                   "ek minute, galat hai", "wait a bit", "pause for a minute",
+                   "wait, this is ordinary speech", "wait, actually move left",
+                   "wait for me, wrong window", "hold on tight, that is wrong")
+        for phrase in phrases:
+            for early in (True, False):
+                with self.subTest(phrase=phrase, early=early):
+                    await self.reconnect()
+                    text = "Canopy, " + phrase
+                    if early:
+                        await self.check_native_pause(text)
+                    else:
+                        await self.start_motion()
+                        self.feed(1, SPEECH)
+                        await self.read("live.stroke")
+                        self.assertEqual(await self.finish_first(), [])
+                        self.stt.canned_text = text
+                        self.feed(2, SILENCE)
+                        await self.read("task.pausing")
+                        await self.read("task.paused")
+                    self.submit("live.stop")
+                    self.assertEqual((await self.read("live.state")).data["state"], "stopped")
+                    self.assertTrue(self.socket.sent.empty())
+
+    async def test_wait_resume_on_fresh_connection_inspects_before_replanning(self):
+        await self.check_resumable_wait("Canopy, wait")
+        token = self.progress_id
+        await self.reconnect()
+        planner = self.session.router.stream_plan = AsyncMock(return_value=("local:fixture", ['say "Check"'], 1))
+        target = dict(active_app=self.options["target_app"], window_id=41, scope_id=str(uuid4()),
+                      scan_status="complete", elements=[])
+        self.submit("ax.elements", **target)
+        self.submit("task.resume", resume_id=token, text="resume")
+        await self.read("task.started")
+        inspect = (await self.read("action.execute")).data
+        self.assertEqual(inspect["kind"], "inspect")
+        self.assertNotIn(token, self.server.paused)
+        planner.assert_not_awaited()
+        self.submit("ax.elements", cmd_id=inspect["cmd_id"], **target)
+        self.submit("action.result", cmd_id=inspect["cmd_id"], ok=True, verified=True,
+                    dispatch_certainty="observed_effect", evidence="Inspected")
+        await self.read("task.progress")
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "handoff")
+        planner.assert_awaited_once()
+        await self.read("budget.update")
+        self.submit("task.resume", resume_id=token, text="resume")
+        await self.read("task.started")
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "blocked")
+        planner.assert_awaited_once()
+
+    async def test_oversized_pause_reason_parks_without_forwarding(self):
+        await self.check_pause_request_before_receipt("Canopy, wait, " + "wrong window " * 16)
+
+    async def test_ordinary_wait_tails_release_once_in_both_receipt_orders(self):
+        for phrase in ("please wait until tomorrow", "wait here", "wait a little longer",
+                       "wait for the next bus", "pause music", "hold on tight!",
+                       "wait a minute for me", "pause that song", "wait, stop by tomorrow",
+                       "wait, hold on tight", "wait, say stop", 'wait, "stop"'):
+            for check in (self.check_early_release, self.check_late_release):
+                with self.subTest(phrase=phrase, check=check.__name__):
+                    await self.reconnect()
+                    await check("Canopy, " + phrase)
 
     async def check_pause_request_before_receipt(self, text):
         await self.start_motion()
@@ -226,11 +298,6 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
 
     async def test_wait_tail_continue_cannot_release_followup(self):
         await self.check_resumable_wait("Canopy, wait, continue")
-
-    async def test_wait_tail_ordinary_and_quoted_speech_cannot_stop(self):
-        await self.start_motion()
-        await self.check_non_controls(('Canopy, wait, "stop"', "Canopy, wait, stop by tomorrow",
-                                       "Canopy, wait, hold on tight", "Canopy, wait, say stop"))
 
     async def test_recognized_wait_blocks_dispatch_before_mac_pause(self):
         await self.check_native_pause("Canopy, wait")

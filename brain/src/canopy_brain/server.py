@@ -396,46 +396,34 @@ _STROKE_LOCAL_PAUSE = re.compile(
     r"(?:ek (?:minute|second)|एक (?:मिनट|सेकंड)) (?:ruko|rukiye|रुको|रुकिए))(?:[, ]+please)?", re.I,
 )
 # Match CommandIntentParser.parseWaitOrRuko: Stop may follow whitespace alone.
-# A second pause or resume phrase requires an explicit separator.
 _STROKE_CONTROL_TAIL = re.compile(
     r"^(?:please[, ]+)?(?:wait|pause|hold on|ruko|roko|ruk jao|ek minute|thoda ruko|"
-    r"रुको|रोको|रुक जाओ|एक मिनट|थोड़ा रुको)(?P<gap>[ ,.:!—–।-]+)(?P<tail>.+)", re.I,
+    r"रुको|रोको|रुक जाओ|एक मिनट|थोड़ा रुको)[ ,.:!—–।-]+(?P<tail>.+)", re.I,
 )
-_STROKE_RESUME = re.compile(
-    r"resume(?: the task| karo| kar do)?|continue|keep going|aage badho|jaari rakho|jari rakho|"
-    r"chalu rakho|रिज़्यूम|रिज़्यूम करो|रिज्यूम करो|आगे बढ़ो|जारी रखो|चालू रखो", re.I,
-)
-# Only positive correction cues can extend a pause lead. A prefix alone
-# must never send ordinary speech to the Mac's fallback pause handler.
-_STROKE_CORRECTION = re.compile(
-    r"(?:(?:actually|instead|darasal|nahi|nahin|balki|दरअसल|नहीं|बल्कि)[, ]+)?"
-    r"(?:use|keep|make|draw|change|move|open|select|replace|skip|try|switch|pick|choose|write|put|"
-    r"send|save|close|delete|check|find|show|bold|italic|undo|redo|copy|paste|type|click|scroll|"
-    r"go|do|take|set|add|remove|rename|format|align) .+|"
-    r"(?:a bit |a little |slightly )?(?:smaller|bigger|larger|tinier|left|right|up|down|higher|lower)|"
-    r".+ (?:instead|kar do|kardo|karo|rakho|kholo|banao|badlo|chuno|कर दो|करो|रखो|खोलो|बनाओ|बदलो|चुनो)", re.I,
+# Release only complete ordinary phrases. A pause with an explanation or
+# correction must still hold the next command if the drawing just finished.
+_STROKE_ORDINARY = re.compile(
+    r"(?:please[, ]+)?(?:wait (?:for (?:me|the (?:next )?bus)|until [^,.:!?…।—–-]+|here|"
+    r"a little longer|a minute for me)|hold on tight|pause (?:that song|music)|"
+    r"wait[,.:!—–।-]+ *(?:stop by tomorrow|hold on tight|say stop))", re.I,
 )
 
 
-def _stroke_pause_intent(phrase: str) -> Literal["stop", "pause", "local_pause", "correction", "ordinary"] | None:
+def _stroke_pause_intent(phrase: str) -> Literal["stop", "pause", "local_pause", "ordinary"] | None:
     """Classify pause leads only. Direct drawing edits remain native decisions."""
     clean = phrase.rstrip(",.:!?…।—–- ")
     if _STROKE_PAUSE.fullmatch(clean) or _BARE_STROKE_WAIT.fullmatch(phrase):
         return "pause"
     if _STROKE_LOCAL_PAUSE.fullmatch(clean):
         return "local_pause"
-    if controls := _STROKE_CONTROL_TAIL.fullmatch(clean):
+    controls = _STROKE_CONTROL_TAIL.fullmatch(clean)
+    if controls:
         tail = controls["tail"]
         if not split_wake_prefix(tail)[1] and is_urgent_stop(tail):
             return "stop"
-        # A conflicting resume tail can only pause, never authorize resumption.
-        if controls["gap"].strip() and (_STROKE_PAUSE.fullmatch(tail) or _STROKE_RESUME.fullmatch(tail)):
-            return "pause"
-    lead = _STROKE_PAUSE.match(clean)
-    if not lead:
+    if not controls and not _STROKE_PAUSE.match(clean):
         return None
-    tail = clean[lead.end():].lstrip(",.:!?…।—–- ")
-    return "correction" if _STROKE_CORRECTION.fullmatch(tail) else "ordinary"
+    return "ordinary" if _STROKE_ORDINARY.fullmatch(clean) else "pause"
 
 
 class _SessionDispatch(DesktopDispatch):
@@ -3777,9 +3765,8 @@ class CanopyBrainServer:
                     if intent == "local_pause" or (
                             valid and not addressed and _BARE_STROKE_WAIT.fullmatch(text.strip())):
                         pause_for_correction()
-                    elif stroke_command != drawing_command():
-                        # No native parser remains to distinguish a correction
-                        # prefix from ordinary speech such as "wait for me".
+                    elif stroke_command != drawing_command() or (intent == "pause" and len(text.encode()) > 200):
+                        # A settled stroke or oversized final cannot reach the native parser.
                         if intent == "pause":
                             pause_for_correction()
                         else:
@@ -3789,7 +3776,7 @@ class CanopyBrainServer:
                         release_stroke()
                         await voice_feedback("Start with Canopy and repeat, or type the change.")
                     else:
-                        stroke_pausing |= intent in ("pause", "correction")
+                        stroke_pausing |= intent == "pause"
                         release_stroke()
                         await emit("live.stroke", {"cmd_id": stroke_command, "seq": stroke_sequence,
                                                    "text": text.strip(), **bounds})
