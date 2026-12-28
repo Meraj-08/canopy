@@ -87,7 +87,7 @@ def _word(char: str) -> bool:
     return char.isalnum() or char in "_\u200c\u200d" or unicodedata.category(char).startswith("M")
 
 
-def _unique_span(text: str, phrase: str) -> tuple[int, int] | None:
+def _unique_span(text: str, phrase: str, kind: ConstraintKind) -> tuple[int, int] | None:
     start = text.find(phrase)
     end = start + len(phrase)
     if start < 0 or text.find(phrase, start + 1) >= 0:
@@ -96,12 +96,23 @@ def _unique_span(text: str, phrase: str) -> tuple[int, int] | None:
     if ((start and _word(text[start - 1]) and _word(phrase[0]))
             or (end < len(text) and _word(text[end]) and _word(phrase[-1]))):
         return None
+    if kind == ConstraintKind.QUANTITY:
+        # Decimal and grouping marks join digits, unlike sentence punctuation.
+        separators = ".,'’٫٬，． \u00a0\u2009\u202f"
+        if start and phrase[0].isdecimal():
+            left = text[start - 1]
+            if (left in "+-−" or (left in separators and start >= 2 and text[start - 2].isdecimal())
+                    or (left in ".٫" and (start == 1 or text[start - 2].isspace()))):
+                return None
+        if (phrase[-1].isdecimal() and end + 1 < len(text)
+                and text[end] in separators and text[end + 1].isdecimal()):
+            return None
     return start, end
 
 
 def _owner(plan: TaskPlan, kind: ConstraintKind, phrase: str) -> tuple[int, int, int] | None:
     """Bind one constraint to exactly one unambiguous objective."""
-    span = _unique_span(plan.goal, phrase)
+    span = _unique_span(plan.goal, phrase, kind)
     if span is None:
         return None
     start, end = span
@@ -139,7 +150,7 @@ def _amend(plan: TaskPlan, request: Correction) -> Advice:
                 or edit.new == edit.old or (edit.kind, edit.old) not in plan.constraints):
             return unclear
         span = _owner(plan, edit.kind, edit.old)
-        replacement = _unique_span(request.text, edit.new)
+        replacement = _unique_span(request.text, edit.new, edit.kind)
         if span is None or replacement is None:
             return unclear
         begin, finish = replacement
@@ -173,7 +184,12 @@ def _amend(plan: TaskPlan, request: Correction) -> Advice:
     if any(effect.node in affected for effect in plan.results):
         return Advice(Decision.INSPECT, tuple(affected))
     try:
-        candidate = TaskPlan.parse(goal, json.dumps([bounds, steps], ensure_ascii=False, separators=(",", ":")))
+        payload = json.dumps([bounds, steps], ensure_ascii=False, separators=(",", ":"))
+        # JSON already escapes ASCII line breaks. Keep the other splitlines()
+        # separators escaped too, without expanding ordinary UTF-8 excerpts.
+        for separator in ("\u0085", "\u2028", "\u2029"):
+            payload = payload.replace(separator, f"\\u{ord(separator):04x}")
+        candidate = TaskPlan.parse(goal, payload)
     except ValueError:
         return unclear
     for _, _, edit, owner in spans:

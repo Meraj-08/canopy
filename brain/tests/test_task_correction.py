@@ -256,3 +256,27 @@ class CorrectionTests(unittest.TestCase):
         self.assertEqual(self.advise(request, plan).proposal.goal, f"ऊपर {padding}")
         longer = replace(request, edits=(Edit(Kind.PREFERENCE, "नीचे", "थोड़ा ऊपर"),))
         self.assertEqual(self.advise(longer, plan).decision, Decision.CLARIFY)
+
+    def test_quantity_requires_whole_number_in_goal_and_correction(self):
+        for number, fragment in [("3.5", "3"), ("3,500", "500"), ("३.५", "५"),
+                                 ("3\u202f500", "3"), ("٣٫٥", "٣"), ("-3", "3")]:
+            with self.subTest(number=number):
+                for goal, old, text, new in [(number, fragment, "8", "8"),
+                                             ("8", "8", number, fragment)]:
+                    plan = graph(goal, [["quantity", old]], [["text", goal, []]])
+                    request = Correction("task", 1, text, (Edit(Kind.QUANTITY, old, new),))
+                    self.assertEqual(self.advise(request, plan).decision, Decision.CLARIFY)
+        plan = graph("Keep 3.5 liters", [["quantity", "3.5"]], [["text", "Keep 3.5 liters", []]])
+        change = Correction("task", 1, "Keep 5.", (Edit(Kind.QUANTITY, "3.5", "5"),))
+        self.assertEqual(self.advise(change, plan).proposal.goal, "Keep 5 liters")
+
+    def test_escaped_separators_in_untouched_objective_survive(self):
+        for separator in ("\u0085", "\u2028", "\u2029"):
+            objective = f"First{separator}Second"
+            payload = json.dumps([[["preference", "dark"]],
+                                  [["text", objective, []], ["control", "dark", []]]])
+            plan = TaskPlan.parse(f"{objective} dark", payload)
+            change = replace(self.change, edits=self.change.edits[:1])
+            revised = self.advise(change, plan).proposal
+            self.assertEqual(revised.steps[0], plan.steps[0])
+            self.assertEqual(revised.goal, f"{objective} original")
