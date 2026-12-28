@@ -151,6 +151,82 @@ enum CanopyDiagnosticTarget: Equatable, Sendable {
     }
 }
 
+/// Privacy-safe, value-equatable production timing metric for the Diagnostics surface.
+/// Holds only bounded numeric percentiles, counts, and fixed stage/clock labels — never content.
+struct CanopyDiagnosticTimingMetric: Identifiable, Equatable, Sendable {
+    let id: String
+    let label: String
+    let stage: TelemetryTimingStage
+    let clockOrigin: String
+    let p50Ms: Double?
+    let p95Ms: Double?
+    let budgetMs: Double?
+    let strictBudget: Bool
+    let sampleCount: Int
+    let missingCount: Int
+
+    var hasMeasurements: Bool {
+        sampleCount > 0 && (p50Ms != nil || p95Ms != nil)
+    }
+
+    var withinBudget: Bool? {
+        guard let p95Ms, let budgetMs else { return nil }
+        return strictBudget ? p95Ms < budgetMs : p95Ms <= budgetMs
+    }
+
+    var summary: String {
+        TelemetryClockSample(
+            label: label,
+            route: "this Mac",
+            p50Ms: p50Ms,
+            p95Ms: p95Ms,
+            budgetMs: budgetMs,
+            strictBudget: strictBudget,
+            stage: stage,
+            clockOrigin: clockOrigin,
+            sampleCount: sampleCount,
+            missingCount: missingCount
+        ).diagnosticSummary
+    }
+
+    init(
+        id: String,
+        label: String,
+        stage: TelemetryTimingStage,
+        clockOrigin: String = ProductionTimingLedger.macUptimeClockOrigin,
+        p50Ms: Double?,
+        p95Ms: Double?,
+        budgetMs: Double? = nil,
+        strictBudget: Bool = false,
+        sampleCount: Int,
+        missingCount: Int = 0
+    ) {
+        self.id = id
+        self.label = label
+        self.stage = stage
+        self.clockOrigin = clockOrigin
+        self.p50Ms = p50Ms
+        self.p95Ms = p95Ms
+        self.budgetMs = budgetMs
+        self.strictBudget = strictBudget
+        self.sampleCount = sampleCount
+        self.missingCount = missingCount
+    }
+
+    init(id: String, sample: TelemetryClockSample) {
+        self.id = id
+        self.label = sample.label
+        self.stage = sample.stage ?? .endToEnd
+        self.clockOrigin = sample.clockOrigin ?? ProductionTimingLedger.macUptimeClockOrigin
+        self.p50Ms = sample.p50Ms
+        self.p95Ms = sample.p95Ms
+        self.budgetMs = sample.budgetMs
+        self.strictBudget = sample.strictBudget
+        self.sampleCount = sample.sampleCount
+        self.missingCount = sample.missingCount
+    }
+}
+
 struct CanopyDiagnosticSnapshot: Equatable, Sendable {
     let integrationMode: BrainIntegrationMode
     let activeMode: BrainExecutionMode
@@ -172,6 +248,11 @@ struct CanopyDiagnosticSnapshot: Equatable, Sendable {
     let shortcut: CanopyShortcutReadiness?
     let unresolvedEffectCount: Int
     let issues: [CanopyDiagnosticIssue]
+    let timingMetrics: [CanopyDiagnosticTimingMetric]
+    let timingClockOrigin: String
+    let timingCapacity: Int
+    let timingClockMismatches: Int
+    let timingOutOfOrder: Int
 
     var targetTitle: String {
         switch target {
@@ -273,6 +354,11 @@ struct CanopyDiagnosticInput {
     var unresolvedEffectCount = 0
     var statusText = ""
     var plannerStatusText = ""
+    var timingMetrics: [CanopyDiagnosticTimingMetric] = []
+    var timingClockOrigin: String = ProductionTimingLedger.macUptimeClockOrigin
+    var timingCapacity: Int = ResponseTiming.limit
+    var timingClockMismatches: Int = 0
+    var timingOutOfOrder: Int = 0
 }
 
 enum CanopyDiagnosticsModel {
@@ -327,7 +413,12 @@ enum CanopyDiagnosticsModel {
             unresolvedEffectCount: liveSession.unresolvedActions.count,
             statusText: [liveSession.statusLine, liveSession.plannerCatalogStatus]
                 .compactMap { $0 }.joined(separator: "\n"),
-            plannerStatusText: plannerStatus ?? ""
+            plannerStatusText: plannerStatus ?? "",
+            timingMetrics: liveSession.responseTiming.diagnosticMetrics(),
+            timingClockOrigin: ResponseTiming.clockOrigin,
+            timingCapacity: ResponseTiming.limit,
+            timingClockMismatches: liveSession.responseTiming.clockMismatchCount,
+            timingOutOfOrder: liveSession.responseTiming.outOfOrderCount
         ))
     }
 
@@ -446,7 +537,12 @@ enum CanopyDiagnosticsModel {
             driveConsent: input.driveConsent,
             shortcut: input.shortcut,
             unresolvedEffectCount: max(0, input.unresolvedEffectCount),
-            issues: issues
+            issues: issues,
+            timingMetrics: input.timingMetrics,
+            timingClockOrigin: input.timingClockOrigin,
+            timingCapacity: max(1, input.timingCapacity),
+            timingClockMismatches: max(0, input.timingClockMismatches),
+            timingOutOfOrder: max(0, input.timingOutOfOrder)
         )
     }
 

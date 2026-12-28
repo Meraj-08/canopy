@@ -471,7 +471,12 @@ struct CanopyHUD: View {
 
     private func stop() {
         if capturingVoice { voice.stop() }
-        if liveSession.isRunning || liveSession.liveEnabled { liveSession.emergencyStop(reason: "Stopped") }
+        if liveSession.isRunning || liveSession.liveEnabled {
+            liveSession.emergencyStop(
+                reason: "Stopped",
+                stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .assistantPanel)
+            )
+        }
     }
 
     private func focusComposer() {

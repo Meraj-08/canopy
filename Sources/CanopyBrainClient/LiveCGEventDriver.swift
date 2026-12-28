@@ -15,7 +15,7 @@ public final class LiveCGEventDriver {
     private var canvasOperationInFlight = false
     private var globalKeyMonitor: Any?
     private var localKeyMonitor: Any?
-    private var lastEscTime: TimeInterval = 0
+    private var lastEscTimeMs: Double = 0
     private let transport: any NativeEventTransport
     public let magicTag: Int64
     private let stepSleepMs: UInt64
@@ -1351,18 +1351,46 @@ public final class LiveCGEventDriver {
         return releasedEarly
     }
 
-    /// Installs global + local macOS Esc×2 kill-switch monitors.
+    /// Monotonic uptime milliseconds on the same `CLOCK_UPTIME_RAW` origin as `NSEvent`/`CGEvent`.
+    nonisolated public static func monotonicUptimeMs() -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000.0
+    }
+
+    /// Validates an `NSEvent.timestamp` (uptime seconds) against the current monotonic uptime clock.
+    /// Rejects non-finite, non-positive, or future timestamps by returning `nil` instead of
+    /// mixing clocks or inventing a handler-entry timestamp.
+    nonisolated public static func validatedEventInputMs(eventTimestampSeconds: TimeInterval, nowMs: Double) -> Double? {
+        let candidateMs = eventTimestampSeconds * 1_000.0
+        guard candidateMs.isFinite, candidateMs > 0, nowMs.isFinite, candidateMs <= nowMs else {
+            return nil
+        }
+        return candidateMs
+    }
+
+    /// Installs global + local macOS Esc×2 kill-switch monitors using a monotonic uptime clock.
     public func installDoubleEscapeMonitor(windowSeconds: TimeInterval = 1.0, onTrigger: @escaping @MainActor () -> Void) {
+        installDoubleEscapeMonitor(windowSeconds: windowSeconds) { _ in onTrigger() }
+    }
+
+    /// Installs global + local macOS Esc×2 kill-switch monitors and delivers the validated
+    /// monotonic uptime input timestamp (ms) of the triggering second Escape key press,
+    /// or `nil` when the event did not carry a valid monotonic timestamp.
+    public func installDoubleEscapeMonitor(
+        windowSeconds: TimeInterval = 1.0,
+        onTriggerWithInputMs: @escaping @MainActor (Double?) -> Void
+    ) {
         removeEscapeMonitors()
+        let windowMs = max(0, windowSeconds * 1_000.0)
         let handler: @MainActor (NSEvent) -> Void = { [weak self] event in
             guard let self, event.keyCode == 53 else { return } // 53 = Escape
-            let now = Date().timeIntervalSince1970
-            if now - self.lastEscTime <= windowSeconds {
-                self.lastEscTime = 0
+            let nowMs = Self.monotonicUptimeMs()
+            let inputMs = Self.validatedEventInputMs(eventTimestampSeconds: event.timestamp, nowMs: nowMs)
+            if self.lastEscTimeMs > 0 && nowMs >= self.lastEscTimeMs && (nowMs - self.lastEscTimeMs) <= windowMs {
+                self.lastEscTimeMs = 0
                 self.releaseAllHeldInputs()
-                onTrigger()
+                onTriggerWithInputMs(inputMs)
             } else {
-                self.lastEscTime = now
+                self.lastEscTimeMs = nowMs
             }
         }
         globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { event in

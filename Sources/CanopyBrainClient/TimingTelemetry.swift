@@ -300,6 +300,24 @@ public struct TelemetryAttemptRecord: Sendable, Equatable {
     }
 }
 
+/// Distinguishes the exact boundary pair a sample measures so acknowledgement
+/// is never presented as display-sync presentation.
+public enum TelemetryTimingStage: String, Codable, Sendable, Equatable {
+    case inputToAcknowledgement = "input_to_acknowledgement"
+    case inputToPresentation = "input_to_presentation"
+    case inputToAction = "input_to_action"
+    case endToEnd = "end_to_end"
+
+    public var title: String {
+        switch self {
+        case .inputToAcknowledgement: "Input → Acknowledgement"
+        case .inputToPresentation: "Input → Display Sync"
+        case .inputToAction: "Input → Verified Action"
+        case .endToEnd: "End-to-End"
+        }
+    }
+}
+
 /// Displayed latency statistic with full provenance. Missing statistics stay `nil`.
 public struct TelemetryClockSample: Identifiable, Sendable, Equatable {
     public let id = UUID()
@@ -308,6 +326,9 @@ public struct TelemetryClockSample: Identifiable, Sendable, Equatable {
     public let p50Ms: Double?
     public let p95Ms: Double?
     public let budgetMs: Double?
+    public let strictBudget: Bool
+    public let stage: TelemetryTimingStage?
+    public let clockOrigin: String?
     public let sampleCount: Int
     public let missingCount: Int
     public let coldCount: Int
@@ -321,6 +342,9 @@ public struct TelemetryClockSample: Identifiable, Sendable, Equatable {
         p50Ms: Double?,
         p95Ms: Double?,
         budgetMs: Double? = nil,
+        strictBudget: Bool = false,
+        stage: TelemetryTimingStage? = nil,
+        clockOrigin: String? = nil,
         sampleCount: Int,
         missingCount: Int = 0,
         coldCount: Int = 0,
@@ -333,6 +357,9 @@ public struct TelemetryClockSample: Identifiable, Sendable, Equatable {
         self.p50Ms = p50Ms
         self.p95Ms = p95Ms
         self.budgetMs = budgetMs
+        self.strictBudget = strictBudget
+        self.stage = stage
+        self.clockOrigin = clockOrigin
         self.sampleCount = sampleCount
         self.missingCount = missingCount
         self.coldCount = coldCount
@@ -347,7 +374,7 @@ public struct TelemetryClockSample: Identifiable, Sendable, Equatable {
 
     public var withinBudget: Bool? {
         guard let p95Ms, let budgetMs else { return nil }
-        return p95Ms <= budgetMs
+        return strictBudget ? p95Ms < budgetMs : p95Ms <= budgetMs
     }
 
     public var displaySummary: String {
@@ -357,13 +384,171 @@ public struct TelemetryClockSample: Identifiable, Sendable, Equatable {
         return String(format: "p50 %.1fms · p95 %.1fms", p50Ms, p95Ms)
     }
 
+    public var diagnosticSummary: String {
+        guard hasMeasurements, let p50Ms, let p95Ms else {
+            return missingCount > 0
+                ? "No measurements · n=0 · missing=\(missingCount)"
+                : "No measurements · n=0"
+        }
+        var parts = [
+            String(format: "p95 %.1f ms", p95Ms),
+            String(format: "p50 %.1f ms", p50Ms)
+        ]
+        if let budgetMs, let withinBudget {
+            let op = strictBudget ? "<" : "≤"
+            parts.append(String(format: "target %@%.0f ms (%@)", op, budgetMs, withinBudget ? "met" : "missed"))
+        }
+        parts.append("n=\(sampleCount)")
+        if missingCount > 0 {
+            parts.append("missing=\(missingCount)")
+        }
+        return parts.joined(separator: " · ")
+    }
+
     public var provenanceSummary: String {
         var parts = ["route: \(route)", "n=\(sampleCount)"]
+        if let stage { parts.append(stage.title) }
+        if let clockOrigin { parts.append("clock: \(clockOrigin)") }
         if missingCount > 0 { parts.append("missing=\(missingCount)") }
         if coldCount > 0 || warmCount > 0 {
             parts.append("cold=\(coldCount)/warm=\(warmCount)")
         }
         return parts.joined(separator: " · ")
+    }
+}
+
+/// Definition of a bounded, privacy-safe production timing metric.
+public struct BoundedTimingMetricSpec: Sendable, Equatable, Hashable {
+    public let key: String
+    public let label: String
+    public let stage: TelemetryTimingStage
+    public let budgetMs: Double?
+    public let strictBudget: Bool
+
+    public init(
+        key: String,
+        label: String,
+        stage: TelemetryTimingStage,
+        budgetMs: Double? = nil,
+        strictBudget: Bool = false
+    ) {
+        self.key = key
+        self.label = label
+        self.stage = stage
+        self.budgetMs = budgetMs
+        self.strictBudget = strictBudget
+    }
+}
+
+/// Single-clock, bounded, content-free production timing ledger backed by `TelemetrySpanMath`.
+/// Rejects cross-clock, non-finite, and inverted (`end < start`) intervals as missing (`nil`),
+/// never clamping them to `0` and never mixing clock origins.
+public struct ProductionTimingLedger: Sendable, Equatable {
+    public static let macUptimeClockOrigin = "mac.uptime_monotonic"
+
+    public let clockOrigin: String
+    public let route: String
+    public let capacity: Int
+    public private(set) var clockMismatchCount: Int = 0
+    public private(set) var outOfOrderCount: Int = 0
+    private var specs: [String: BoundedTimingMetricSpec] = [:]
+    private var order: [String] = []
+    private var buckets: [String: [Double?]] = [:]
+
+    public init(
+        clockOrigin: String = ProductionTimingLedger.macUptimeClockOrigin,
+        route: String = "this Mac",
+        capacity: Int = 200,
+        metrics: [BoundedTimingMetricSpec] = []
+    ) {
+        self.clockOrigin = clockOrigin
+        self.route = route
+        self.capacity = max(1, capacity)
+        for spec in metrics {
+            register(spec)
+        }
+    }
+
+    public mutating func register(_ spec: BoundedTimingMetricSpec) {
+        if specs[spec.key] == nil {
+            order.append(spec.key)
+        }
+        specs[spec.key] = spec
+    }
+
+    /// Records a span `[startMs, endMs]` only if both endpoints belong to `clockOrigin`,
+    /// are finite, and satisfy `endMs >= startMs`. Otherwise records `nil` (missing).
+    @discardableResult
+    public mutating func recordSpan(
+        metric key: String,
+        startMs: Double?,
+        endMs: Double?,
+        startClockOrigin: String? = nil,
+        endClockOrigin: String? = nil
+    ) -> Double? {
+        let startOrigin = startClockOrigin ?? clockOrigin
+        let endOrigin = endClockOrigin ?? clockOrigin
+        guard startOrigin == clockOrigin && endOrigin == clockOrigin else {
+            clockMismatchCount += 1
+            append(nil, to: key)
+            return nil
+        }
+        guard let startMs, let endMs, startMs.isFinite, endMs.isFinite else {
+            append(nil, to: key)
+            return nil
+        }
+        guard endMs >= startMs else {
+            outOfOrderCount += 1
+            append(nil, to: key)
+            return nil
+        }
+        let duration = ((endMs - startMs) * 100.0).rounded() / 100.0
+        append(duration, to: key)
+        return duration
+    }
+
+    /// Records an explicit missing observation (`nil`), never `0`.
+    public mutating func recordMissing(metric key: String) {
+        append(nil, to: key)
+    }
+
+    public mutating func clear() {
+        buckets.removeAll()
+        clockMismatchCount = 0
+        outOfOrderCount = 0
+    }
+
+    public func sample(for key: String, includeEmpty: Bool = false) -> TelemetryClockSample? {
+        guard let spec = specs[key] else { return nil }
+        let values = buckets[key] ?? []
+        if values.isEmpty && !includeEmpty { return nil }
+        let measured = values.compactMap { $0 }.count
+        return TelemetryClockSample(
+            label: spec.label,
+            route: route,
+            p50Ms: TelemetrySpanMath.nearestRankPercentile(values, percentile: 50),
+            p95Ms: TelemetrySpanMath.nearestRankPercentile(values, percentile: 95),
+            budgetMs: spec.budgetMs,
+            strictBudget: spec.strictBudget,
+            stage: spec.stage,
+            clockOrigin: clockOrigin,
+            sampleCount: measured,
+            missingCount: values.count - measured
+        )
+    }
+
+    public func samples(includeEmpty: Bool = false) -> [TelemetryClockSample] {
+        order.compactMap { sample(for: $0, includeEmpty: includeEmpty) }
+    }
+
+    private mutating func append(_ value: Double?, to key: String) {
+        guard specs[key] != nil else { return }
+        var list = buckets[key, default: []]
+        list.append(value)
+        if list.count > capacity {
+            list.removeFirst(list.count - capacity)
+        }
+        buckets[key] = list
     }
 }
 

@@ -1,6 +1,7 @@
 import AppKit
 import CanopyBrainClient
 import CanopyEngine
+import Combine
 import SwiftUI
 
 /// The local records shown in Canopy's activity window.
@@ -8,8 +9,10 @@ import SwiftUI
 public final class TelemetryDashboardModel: ObservableObject {
     @Published public private(set) var receipts = [RunReceipt]()
     @Published public private(set) var notice = ""
-    /// Measured on this Mac since Canopy opened. Empty until a task has run.
+    /// Measured on this Mac since Canopy opened. Bounded, content-free, single monotonic clock.
     @Published var responseTimes = [TelemetryClockSample]()
+    @Published var timingClockOrigin: String = ResponseTiming.clockOrigin
+    @Published var timingCapacity: Int = ResponseTiming.limit
     @Published var watchLines = [String]()
     /// True while a task is running. Only then does the window offer Stop.
     @Published public var isTaskActive = false
@@ -17,6 +20,9 @@ public final class TelemetryDashboardModel: ObservableObject {
     @Published public var selectedTab = 0
 
     private let archive: ReceiptArchive
+    private var timingObserver: AnyCancellable?
+    private var runningObserver: AnyCancellable?
+    private weak var boundTiming: ResponseTiming?
 
     public init(archive: ReceiptArchive = ReceiptArchive()) {
         self.archive = archive
@@ -30,6 +36,9 @@ public final class TelemetryDashboardModel: ObservableObject {
             receipts = []
             notice = error.localizedDescription
         }
+        if let boundTiming {
+            responseTimes = boundTiming.samples(includeCoreEmpty: true)
+        }
     }
 
     /// Refreshes when a receipt that had to wait is saved, and shows a plain note if one could not be.
@@ -37,6 +46,31 @@ public final class TelemetryDashboardModel: ObservableObject {
         recorder.onChange = { [weak self, weak recorder] in
             self?.refresh()
             if let problem = recorder?.saveProblem { self?.notice = problem }
+        }
+    }
+
+    /// Live-binds bounded production timing (including empty/missing core Stop and feedback rows).
+    func bind(to timing: ResponseTiming) {
+        boundTiming = timing
+        timingClockOrigin = ResponseTiming.clockOrigin
+        timingCapacity = ResponseTiming.limit
+        responseTimes = timing.samples(includeCoreEmpty: true)
+        timingObserver = timing.$revision.dropFirst().sink { [weak self, weak timing] _ in
+            MainActor.assumeIsolated {
+                guard let self, let timing else { return }
+                self.responseTimes = timing.samples(includeCoreEmpty: true)
+            }
+        }
+    }
+
+    /// Live-binds both timing and active-task Stop availability to the running session.
+    func bind(to session: LiveSessionController) {
+        bind(to: session.responseTiming)
+        isTaskActive = session.isRunning
+        runningObserver = session.$isRunning.sink { [weak self] active in
+            MainActor.assumeIsolated {
+                self?.isTaskActive = active
+            }
         }
     }
 
@@ -124,17 +158,39 @@ public struct TelemetryDashboardView: View {
     }
 
     private var responseTimes: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Response times since Canopy opened")
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Response & Stop timing since Canopy opened")
                 .font(.headline)
                 .foregroundStyle(Look.primary)
+            Text("Bounded to last \(model.timingCapacity) samples per metric (\(model.timingClockOrigin)). Display-sync timings are CA commit + display-link estimates; missing data stays unmeasured, never zero.")
+                .font(.caption)
+                .foregroundStyle(Look.secondary)
             ForEach(model.responseTimes) { sample in
-                Text("\(sample.label): \(sample.plainText)")
-                    .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(Look.secondary)
-                    .textSelection(.enabled)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(sample.label)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Look.primary)
+                        if let stage = sample.stage {
+                            Text(stage.title)
+                                .font(.caption2)
+                                .foregroundStyle(Look.secondary)
+                        }
+                    }
+                    Text(sample.plainText)
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(sampleTint(sample))
+                        .textSelection(.enabled)
+                }
             }
         }
+    }
+
+    private func sampleTint(_ sample: TelemetryClockSample) -> Color {
+        guard sample.hasMeasurements, let withinBudget = sample.withinBudget else {
+            return Look.secondary
+        }
+        return withinBudget ? Look.local : Look.caution
     }
 
     private var watchUse: some View {
