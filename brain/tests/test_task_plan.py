@@ -1,0 +1,373 @@
+"""Synthetic goals, scripted replies and disposable observations only."""
+from dataclasses import replace
+import json
+import unittest
+from unittest.mock import patch
+
+import httpx
+
+from canopy_brain.commands import CommandParseError, parse_command
+from canopy_brain.providers import (InterruptedPlannerReply, ModelRouter, ProviderSpec,
+                                    _MAX_OUTPUT_CHARS, _MAX_OUTPUT_TOKENS)
+from canopy_brain.recovery import _LiveTurn, describe
+from canopy_brain.task_plan import (MAX_CONSTRAINTS, MAX_PLAN_BYTES, MAX_STEPS, Obstacle, Result,
+                                   ResultKind, TaskPlan, proposal)
+
+
+if __package__:
+    from .test_general_act import GeneralActFixture, button, refused, sent, verified
+    from .test_provider_streaming import Body, DONE, delta, event
+else:
+    from test_general_act import GeneralActFixture, button, refused, sent, verified
+    from test_provider_streaming import Body, DONE, delta, event
+
+
+GOAL = 'कल ३ opciones de Kyoto を比較して、最安だけを「旅」に保存。sin enviar'
+BOUNDS = [["date", "कल"], ["quantity", "३"], ["source", "Kyoto"],
+          ["preference", "最安だけ"], ["destination", "旅"], ["restriction", "sin enviar"]]
+STEPS = [["app", "Kyoto", []], ["observation", "比較", [1]],
+         ["document", "旅", []], ["text", "保存", [2, 3]]]
+
+
+def encode(steps=STEPS, constraints=BOUNDS):
+    return json.dumps([constraints, steps], ensure_ascii=False)
+
+
+class TaskPlanTests(unittest.TestCase):
+    def setUp(self):
+        self.plan = TaskPlan.parse(GOAL, encode())
+
+    def test_fork_join_and_typed_receipt_links(self):
+        plan = self.plan
+        receipts = []
+        for node, ready, action in [(3, (1, 3), "new_document"), (1, (1,), "open"),
+                                    (2, (2,), "verify"), (4, (4,), "type")]:
+            self.assertEqual(plan.ready, ready)
+            receipts.append(dict(action=action, evidence="private readback", evidence_source="ax_readback"))
+            plan = plan.observe(node, receipts, plan.steps[node - 1].objective)
+        self.assertEqual(plan.ready, ())
+        self.assertEqual(plan.results[-1], Result(4, ResultKind.TEXT, 4))
+        self.assertNotIn("private", json.dumps(plan.context()))
+        self.assertNotIn("completed", plan.context())
+        self.assertEqual(plan.goal, GOAL)
+        self.assertEqual(json.loads(json.dumps(plan.constraints)), BOUNDS)
+
+    def test_replan_preserves_constraints_and_progress(self):
+        plan = self.plan.observe(1, [dict(action="open", evidence="frontmost", activated="Kyoto")])
+        self.assertEqual(plan.context(Obstacle.LOGIN)["replan"], "login")
+        alternate = [STEPS[0], ["control", "opciones", [1]], *STEPS[2:]]
+        revised = plan.revise(encode(alternate))
+        self.assertEqual(revised.plan_revision, 2)
+        self.assertEqual(revised.results, plan.results)
+        self.assertEqual(revised.ready, (2, 3))
+        for payload in [encode(constraints=BOUNDS[:-1]), encode([STEPS[2]])]:
+            with self.assertRaises(ValueError):
+                plan.revise(payload)
+
+    def test_rejects_bad_graph_and_untrusted_fields(self):
+        for payload in ["{}", "[[],[]]", "[" * 1800, " " * 4097, encode([STEPS[0]] * 17),
+                        encode(constraints=[["date", "tomorrow"]]), encode(constraints=[["approved", "旅"]]),
+                        encode([["control", "screen text", []]]), encode([["completed", "旅", []]]),
+                        encode([["text", "旅", [], True]]), encode([[{}, "旅", []]]),
+                        *(encode([STEPS[0], ["control", "旅", edges]])
+                          for edges in ([2], [3], [-1], [0], [1, 1], [True], [1.0], "1"))]:
+            with self.subTest(payload=payload[:80]), self.assertRaises(ValueError):
+                TaskPlan.parse(GOAL, payload)
+
+    def test_no_claims_wrong_types_unready_nodes_or_reused_proof(self):
+        row = dict(action="open", evidence="frontmost", activated="Kyoto")
+        for changes in [dict(evidence=""), dict(action="click"), dict(evidence_source="model_claim")]:
+            self.assertIs(self.plan.observe(1, [row | changes]), self.plan)
+        with self.assertRaises(ValueError):
+            self.plan.observe(4, [row])
+        with self.assertRaises(ValueError):
+            self.plan.observe(1, [row]).observe(3, [row])
+
+    def test_sent_node_is_frozen_and_does_not_unlock_children(self):
+        plan = self.plan.mark_sent(1).revise(encode())
+        self.assertEqual(plan.sent, (1,))
+        self.assertEqual(plan.ready, (3,))
+        self.assertEqual(proposal("1", None, GOAL, plan, "open"), (plan, None))
+        with self.assertRaises(ValueError):
+            plan.revise(encode([STEPS[2]]))
+
+    def test_wrong_press_or_partial_effect_is_not_an_objective(self):
+        goal = "Press Pine three times then select Elm"
+        for objective, label in [("Pine", "Elm"), ("Press Pine three times", "Pine")]:
+            plan = TaskPlan.parse(goal, encode([["control", objective, []], ["control", "Elm", [1]]], []))
+            row = dict(action="ax_press", evidence="AX tab selected", control_in_goal=label)
+            attempted = plan.observe(1, [row])
+            self.assertEqual(attempted.ready, ())
+            self.assertEqual(attempted.results, ())
+
+    def test_verified_subexcerpt_freezes_attempt_without_unlocking_dependants(self):
+        goal = "Click Save, then open Notes"
+        steps = [["control", "Save", []], ["app", "Notes", [1]]]
+        plan = TaskPlan.parse(goal, encode(steps, []))
+        row = dict(action="click", evidence="AX button pressed", control_in_goal="Save")
+        plan = replace(plan, obstacle=Obstacle.REJECTED)
+        attempted = plan.observe(1, [row], verified_clause="Click Save")
+        self.assertIsNone(attempted.obstacle)
+        self.assertEqual(attempted.sent, (1,))
+        self.assertEqual(attempted.results, ())
+        self.assertEqual(attempted.revise(encode(steps, [])).ready, ())
+        with self.assertRaises(ValueError):
+            attempted.revise(encode([["app", "Notes", []]], []))
+
+
+class PlanLoopTests(GeneralActFixture):
+    goal = 'Visit "Saffron" then leave "Jade" in view sin enviar'
+    steps = [["control", "Saffron", []], ["control", "Jade", [1]]]
+    bounds = [["restriction", "sin enviar"]]
+
+    def maximum_plan(self):
+        steps = [*STEPS, ["control", "旅", [4]], ["observation", "保存", [5]]]
+        self.assertEqual((len(steps), len(BOUNDS)), (MAX_STEPS, MAX_CONSTRAINTS))
+        steps[0] = ["app", "TextEdit", []]
+        padding = "x" * (MAX_PLAN_BYTES - len(encode(steps).encode()))
+        steps[-1][1] += padding
+        goal = "Open TextEdit then " + GOAL.replace("保存", steps[-1][1])
+        payload = encode(steps)
+        self.assertEqual(len(payload.encode()), MAX_PLAN_BYTES)
+        return goal, payload
+
+    def test_maximum_multilingual_plan_leaves_room_for_command(self):
+        goal, payload = self.maximum_plan()
+        command = 'open "TextEdit"'
+        line = f"plan 1 {payload} :: {command}"
+        self.assertLess(len(line), _MAX_OUTPUT_CHARS)
+        self.assertLess(len(line.encode()), _MAX_OUTPUT_TOKENS)
+        turn = _LiveTurn(self.s, 0, goal)
+        self.assertEqual(turn.parse(line), parse_command(command))
+        self.assertEqual(len(turn.plan.steps), MAX_STEPS)
+        for too_large in (payload + " ", encode([STEPS[0]] * (MAX_STEPS + 1), []),
+                          encode([STEPS[0]], BOUNDS + [["condition", "比較"]])):
+            with self.assertRaises(ValueError):
+                TaskPlan.parse(goal, too_large)
+
+    async def stream_plan(self, *packets):
+        goal, payload = self.maximum_plan()
+        prefix = f"plan 1 {payload} :: "
+        replies = iter([Body(delta(prefix[:90]), delta(prefix[90:]), *packets),
+                        Body(delta('say "Check"'), DONE)])
+        requests = []
+
+        def respond(request):
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, stream=next(replies), headers={"Content-Type": "text/event-stream"})
+
+        spec = ProviderSpec("openai", "fixture", "https://api.openai.com/v1")
+        with patch.dict("canopy_brain.providers.MODEL_PRICING_PER_1M", {spec.full_name: (2.5, 10)}):
+            self.s.router = ModelRouter([spec], budget=self.s.budget, transport=httpx.MockTransport(respond))
+            task = (await self.s.run_task(goal))["task"]
+        self.assertEqual(requests[0]["max_tokens"], _MAX_OUTPUT_TOKENS)
+        return task, requests
+
+    async def test_maximum_plan_through_streaming_router(self):
+        self.outcomes = [(verified("Foreground app verified"), [], "com.apple.TextEdit")]
+        task, requests = await self.stream_plan(delta('open "Text'), delta('Edit"'), DONE)
+        self.assertEqual(task["status"], "handoff", task)
+        self.assertEqual([c["kind"] for c in self.commands], ["open"])
+        prompt = json.loads(requests[1]["messages"][-1]["content"])
+        self.assertEqual(len(prompt["task_plan"]["steps"]), MAX_STEPS)
+
+    async def test_token_cutoff_does_not_dispatch_valid_looking_tail(self):
+        task, requests = await self.stream_plan(
+            delta("open TextEdit"), event({"choices": [{"finish_reason": "length"}]}))
+        self.assertEqual(task["status"], "failed", task)
+        self.assertEqual(len(requests), 1)
+        self.assertFalse(self.commands or self.permits)
+
+    async def test_character_overflow_does_not_dispatch_partial_line(self):
+        task, requests = await self.stream_plan(delta("open TextEdit"), delta(" " * _MAX_OUTPUT_CHARS))
+        self.assertEqual(task["status"], "failed", task)
+        self.assertEqual(len(requests), 1)
+        self.assertFalse(self.commands or self.permits)
+
+    async def test_retry_clears_refusal_with_or_without_node(self):
+        for prefix in ("node 2 :: ", ""):
+            for outcome in (sent(), verified()):
+                with self.subTest(prefix=prefix, verified=outcome["verified"]):
+                    self.setUp()
+                    self.s.update_elements([button(1, "Saffron", "AXTab")])
+                    task = await self.run_goal(
+                        [f"plan 1 {encode(self.steps, self.bounds)} :: ax_press #1",
+                         "node 2 :: ax_press #8", prefix + "ax_press #9", 'say "Check"'],
+                        [(verified(), [button(8, "Jade", "AXTab")]),
+                         (refused("Moved", retryable=True), [button(9, "Jade", "AXTab")]),
+                         (outcome, [])], self.goal)
+                    self.assertEqual(self.prompts[2]["task_plan"]["replan"], "not_sent")
+                    self.assertIsNone(self.prompts[3]["task_plan"]["replan"])
+                    self.assertEqual(len(self.commands), 3, task)
+                    if prefix and not outcome["verified"]:
+                        self.assertEqual(self.prompts[3]["task_plan"]["sent"], [2])
+
+    async def test_fresh_refs_after_obstacle_and_independent_review(self):
+        payload = encode(self.steps, self.bounds)
+        self.s.update_elements([button(1, "Saffron", "AXTab")])
+        task = await self.run_goal(
+            [f"plan 1 {payload} :: ax_press #1", "node 2 :: ax_press #8",
+             f"plan 2 {payload} :: ax_press #9", 'done "checked"', "complete"],
+            [(verified(), [button(8, "Jade", "AXTab")]),
+             (refused("Moved", retryable=True), [button(9, "Jade", "AXTab")]),
+             (verified(), [])], self.goal)
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual([c["element"] for c in self.commands], [1, 8, 9])
+        self.assertEqual(self.prompts[1]["task_plan"]["ready"], [2])
+        self.assertIn("task_plan", self.prompts[1]["untrusted_fields"])
+        self.assertEqual(self.prompts[2]["task_plan"]["replan"], "not_sent")
+        self.assertEqual(self.prompts[3]["task_plan"]["plan_revision"], 2)
+        self.assertEqual(self.prompts[3]["task_plan"]["effects"], [[1, "control", 1], [2, "control", 2]])
+        self.assertNotIn("task_plan", self.prompts[-1])
+
+    async def test_invalid_advice_keeps_command_and_existing_checks(self):
+        line = f"plan 2 {encode(self.steps, self.bounds)} :: ax_press #1"
+        self.s.update_elements([button(1, "Saffron", "AXTab")])
+        task = await self.run_goal([line, 'say "check"'], [(verified(), [])], self.goal)
+        self.assertEqual(task["status"], "handoff")
+        self.assertEqual(len(self.commands), 1)
+        self.assertNotIn("task_plan", self.prompts[1])
+
+    def test_unmatched_metadata_and_batch_suffix_do_not_replace_command(self):
+        for command in ['mail read Work Inbox "failed PR"', "canvas draw 80 100 100 125 230 240"]:
+            turn = _LiveTurn(self.s, 0, self.goal)
+            unsupported = encode([[command.split()[0], "Jade", []]], self.bounds)
+            self.assertEqual(turn.parse(f"plan 1 {unsupported} :: {command}"), parse_command(command))
+            self.assertIsNone(turn.plan)
+            head = turn.batch_head([f"plan 1 {encode(self.steps, self.bounds)} :: {command}",
+                                    "node 2 :: ax_press #9"])
+            self.assertEqual(head, parse_command(command))
+            self.assertIsNone(turn.node)
+
+    def test_prefix_boundaries_and_scoped_rejection(self):
+        goal = 'Type "A :: B" then open Notes'
+        payload = encode([["text", "A :: B", []]], [])
+        turn = _LiveTurn(self.s, 0, goal)
+        line = f'plan 1 {payload} :: advance 1 type "A :: B"'
+        self.assertEqual(turn.parse(line), parse_command('type "A :: B"'))
+        self.assertEqual((turn.advance, turn.node), (1, 1))
+        for bad in ['plan 1 [] type "A :: B"', 'node 1 type "A :: B"', 'plan 1 [ :: type "A"']:
+            with self.assertRaises(CommandParseError):
+                turn.parse(bad)
+        turn.scoped = object()
+        for prefixed in [line, 'node 1 :: type "A"']:
+            with self.assertRaises(InterruptedPlannerReply):
+                turn.parse(prefixed)
+
+    async def test_sent_node_cannot_be_rewritten_to_replay_input(self):
+        steps = [["control", "Next", []], ["control", "Archive", [1]]]
+        initial = f"plan 1 {encode(steps, [])} :: ax_press #1"
+        replay = f"plan 1 {encode([['control', 'Archive', []]], [])} :: ax_press #1"
+        task = await self.run_goal([initial, replay, 'done "checked"'], [(sent(), [button()])],
+                                   "Go to Next then inspect Archive")
+        self.assertEqual(task["status"], "dispatched", task)
+        self.assertEqual(len(self.commands), 1)
+        self.assertEqual(self.prompts[-1]["task_plan"]["sent"], [1])
+        self.assertEqual(self.prompts[-1]["task_plan"]["steps"], steps)
+
+    async def test_optional_sign_in_still_allows_explicit_handoff(self):
+        self.s.update_elements([button(1, "Saffron", "AXTab")])
+        task = await self.run_goal(
+            [f"plan 1 {encode(self.steps, self.bounds)} :: ax_press #1", 'say "Please check this page"'],
+            [(verified(), [button(2, "Iniciar sesión")])], self.goal)
+        self.assertIsNone(self.prompts[1]["task_plan"]["replan"])
+        self.assertEqual(task["status"], "handoff", task)
+
+    async def test_secure_field_retains_goal_and_blocks_written_reply(self):
+        self.s.local_only = True
+        self.s.update_elements([button(1, "Saffron", "AXTab")])
+        task = await self.run_goal(
+            [f"plan 1 {encode(self.steps, self.bounds)} :: ax_press #1", 'say "Please sign in yourself"'],
+            [(verified(), [button(2, "", "AXTextField", secure=True)])], self.goal)
+        self.assertEqual(self.prompts[1]["task_plan"]["replan"], "login")
+        self.assertEqual(self.prompts[1]["goal"], self.goal)
+        self.assertEqual(self.prompts[1]["task_plan"]["constraints"], self.bounds)
+        self.assertEqual(len(self.commands), 1)
+        self.assertEqual(task["status"], "blocked", task)
+        self.assertEqual(task["summary"], "Pip withheld private text.")
+
+    async def test_exhausted_graph_does_not_prove_goal(self):
+        self.s.update_elements([button(1, "Saffron", "AXTab")])
+        task = await self.run_goal(
+            [f"plan 1 {encode(self.steps[:1], self.bounds)} :: ax_press #1",
+             'done "finished"', "incomplete 2", 'say "Need a new observation"'],
+            [(verified(), [])], self.goal)
+        self.assertEqual(self.prompts[1]["task_plan"]["ready"], [])
+        self.assertEqual(self.prompts[-1]["task_plan"]["replan"], "missing_proof")
+        self.assertEqual(self.prompts[-1]["goal"], self.goal)
+        self.assertNotEqual(task["status"], "completed")
+
+    async def test_streamed_dispatch_without_proof_does_not_unlock_dependents(self):
+        self.s.update_elements([button(1, "Saffron", "AXTab")])
+        self.outcomes = [(sent(), [button(2, "ログイン")])]
+        replies = iter([f"plan 1 {encode(self.steps, self.bounds)} :: ax_press #1", 'done "checked"'])
+
+        async def stream(**params):
+            self.prompts.append(json.loads(params["prompt"]))
+            yield "local:fixture", next(replies), 1.0
+
+        self.s.router.stream_plan_lines = stream
+        task = (await self.s.run_task(self.goal))["task"]
+        self.assertEqual(task["status"], "dispatched", task)
+        self.assertEqual(self.prompts[1]["task_plan"]["effects"], [])
+        self.assertEqual(self.prompts[1]["task_plan"]["ready"], [])
+        self.assertEqual(self.prompts[1]["task_plan"]["sent"], [1])
+        self.assertIsNone(self.prompts[1]["task_plan"]["replan"])
+        self.assertEqual(len(self.commands), 1)
+
+    def test_optional_sign_in_does_not_trigger_or_override_replanning(self):
+        plan = TaskPlan.parse(self.goal, encode(self.steps, self.bounds))
+        self.s.update_elements([button(1, "Sign in"), button(2, "Search")])
+        for local in (True, False):
+            self.s.local_only = local
+            for obstacle in (None, Obstacle.REVIEW, Obstacle.REJECTED):
+                current = replace(plan, obstacle=obstacle)
+                body = json.loads(describe(self.s, [], self.goal, plan=current))
+                self.assertEqual(body["task_plan"]["replan"], obstacle)
+
+    def test_secure_control_presence_stays_local(self):
+        plan = TaskPlan.parse(self.goal, encode(self.steps, self.bounds))
+        self.s.update_elements([button(2, "", "AXTextField", secure=True)])
+        for local, expected in [(False, None), (True, "login")]:
+            self.s.local_only = local
+            body = json.loads(describe(self.s, [], self.goal, plan=plan))
+            self.assertEqual(body["task_plan"]["replan"], expected)
+
+    async def test_login_alternate_path_keeps_prior_receipt(self):
+        self.s.local_only = True
+        initial = [self.steps[0], ["observation", "Jade", [1]]]
+        self.s.update_elements([button(1, "Saffron", "AXTab")])
+        task = await self.run_goal(
+            [f"plan 1 {encode(initial, self.bounds)} :: ax_press #1",
+             f"plan 2 {encode(self.steps, self.bounds)} :: ax_press #4", 'done "checked"', "complete"],
+            [(verified(), [button(2, "", "AXTextField", secure=True), button(4, "Jade", "AXTab")]), (verified(), [])],
+            self.goal)
+        self.assertEqual(self.prompts[1]["task_plan"]["replan"], "login")
+        self.assertEqual(self.prompts[2]["task_plan"]["effects"], [[1, "control", 1], [2, "control", 2]])
+        self.assertEqual(self.prompts[2]["goal"], self.goal)
+        self.assertEqual([c["element"] for c in self.commands], [1, 4])
+        self.assertEqual(task["status"], "completed", task)
+
+    async def test_stale_and_refused_revisions_never_replace_active_plan(self):
+        initial = encode(self.steps, self.bounds)
+        revised = encode([self.steps[0], ["control", "leave", [1]]], self.bounds)
+        self.s.update_elements([button(1, "Saffron", "AXTab")])
+        self.outcomes = [(verified(), [button(2, "Jade", "AXTab")]),
+                         (refused("Moved", retryable=True), [button(4, "Jade", "AXTab")])]
+        replies = iter([f"plan 1 {initial} :: ax_press #1", f"plan 2 {revised} :: ax_press #2",
+                        f"plan 2 {revised} :: ax_press #3", 'say "Check current tab"'])
+
+        async def plan(**params):
+            self.prompts.append(json.loads(params["prompt"]))
+            if len(self.prompts) == 2:
+                self.s.update_elements([button(3, "Jade", "AXTab")])
+            return "local:fixture", [next(replies)], 1.0
+
+        self.s.router.stream_plan = plan
+        task = (await self.s.run_task(self.goal))["task"]
+        self.assertEqual(task["status"], "handoff", task)
+        self.assertEqual([c["element"] for c in self.commands], [1, 3])
+        for prompt in self.prompts[1:]:
+            self.assertEqual(prompt["task_plan"]["steps"], self.steps)
+            self.assertEqual(prompt["task_plan"]["plan_revision"], 1)
+        self.assertEqual(self.prompts[-1]["task_plan"]["replan"], "not_sent")
