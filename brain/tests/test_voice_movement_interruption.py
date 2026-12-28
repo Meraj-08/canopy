@@ -133,6 +133,53 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
                                        "Canopy, pause music", "Canopy, hold on tight!",
                                        "Canopy, wait, this is ordinary speech"))
 
+    async def test_wait_tail_stop_before_receipt_cancels_and_rejects_late_success(self):
+        await self.start_motion()
+        self.stt.canned_text = "Canopy, wait, stop"
+        self.feed(1)
+        await self.read("live.stroke")
+        await self.stopped("voice_stop")
+        await self.late_receipt()
+
+    async def test_wait_tail_stop_after_receipt_cancels_before_authorization(self):
+        await self.hold_process_command()
+        self.stt.canned_text = "Canopy, wait, stop!"
+        self.feed(2, SILENCE)
+        await self.stopped("voice_stop")
+        self.assertNotIn(self.progress_id, self.server.paused)
+        self.assert_unreserved()
+
+    async def test_wait_tail_pause_before_receipt_holds_until_native_pause(self):
+        await self.check_native_pause("Canopy, wait, hold on")
+
+    async def test_wait_tail_pause_after_receipt_preserves_checkpoint(self):
+        await self.check_resumable_wait("Canopy, wait, hold on")
+
+    async def test_wait_tail_stop_without_punctuation_still_cancels(self):
+        await self.hold_process_command()
+        self.stt.canned_text = "Canopy wait stop"
+        self.feed(2, SILENCE)
+        await self.stopped("voice_stop")
+        self.assert_unreserved()
+
+    async def test_wait_tail_hindi_stop_after_receipt_cancels_before_authorization(self):
+        await self.hold_process_command()
+        self.stt.canned_text = "कैनोपी, एक मिनट, बंद करो।"
+        self.feed(2, SILENCE)
+        await self.stopped("voice_stop")
+        self.assert_unreserved()
+
+    async def test_wait_tail_hinglish_pause_after_receipt_preserves_checkpoint(self):
+        await self.check_resumable_wait("Canopy, wait... thoda ruko")
+
+    async def test_wait_tail_continue_cannot_release_followup(self):
+        await self.check_resumable_wait("Canopy, wait, continue")
+
+    async def test_wait_tail_ordinary_and_quoted_speech_cannot_stop(self):
+        await self.start_motion()
+        await self.check_non_controls(('Canopy, wait, "stop"', "Canopy, wait, stop by tomorrow",
+                                       "Canopy, wait, hold on tight", "Canopy, wait, say stop"))
+
     async def test_recognized_wait_blocks_dispatch_before_mac_pause(self):
         await self.check_native_pause("Canopy, wait")
 
@@ -194,7 +241,8 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
     async def test_bare_wait_in_dictation_is_not_pause(self):
         await self.start_motion(dictation=True)
         await self.check_non_controls(("Wait", "Wait.", "wait!", "Wait, wait", "Wait…", "Wait?",
-                                       "Wait, wait, wait", "Canopy, wait", "Please wait here"))
+                                       "Wait, wait, wait", "Canopy, wait", "Please wait here",
+                                       "Canopy, wait, stop", "Canopy, wait, hold on"))
 
     async def test_addressed_literals_do_not_reach_stroke_pause_fallback(self):
         await self.start_motion()

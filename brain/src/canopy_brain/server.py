@@ -388,6 +388,16 @@ _STROKE_PAUSE = re.compile(
     r"hold on|ek minute|ek second|thoda ruko|[zj]ara ruko|th[ae]hro|"
     r"पॉज़?(?: करो)?|एक मिनट|एक सेकंड|थोड़ा रुको|ज़?रा रुको|जरा रुको|ठहरो)(?=$|[\s,.:!?…।—–-])", re.I,
 )
+# Match CommandIntentParser.parseWaitOrRuko: Stop may follow whitespace alone.
+# A second pause or resume phrase requires an explicit separator.
+_STROKE_CONTROL_TAIL = re.compile(
+    r"^(?:please[, ]+)?(?:wait|pause|hold on|ruko|roko|ruk jao|ek minute|thoda ruko|"
+    r"रुको|रोको|रुक जाओ|एक मिनट|थोड़ा रुको)(?P<gap>[ ,.:!—–।-]+)(?P<tail>.+)", re.I,
+)
+_STROKE_RESUME = re.compile(
+    r"resume(?: the task| karo| kar do)?|continue|keep going|aage badho|jaari rakho|jari rakho|"
+    r"chalu rakho|रिज़्यूम|रिज़्यूम करो|रिज्यूम करो|आगे बढ़ो|जारी रखो|चालू रखो", re.I,
+)
 # Only positive correction cues can extend a pause lead. A prefix alone
 # must never send ordinary speech to the Mac's fallback pause handler.
 _STROKE_CORRECTION = re.compile(
@@ -400,17 +410,23 @@ _STROKE_CORRECTION = re.compile(
 )
 
 
-def _stroke_pause_intent(phrase: str) -> Literal["pause", "correction", "ordinary"] | None:
+def _stroke_pause_intent(phrase: str) -> Literal["stop", "pause", "correction", "ordinary"] | None:
     """Classify pause leads only. Direct drawing edits remain native decisions."""
     clean = phrase.rstrip(",.:!?…।—–- ")
     if _STROKE_PAUSE.fullmatch(clean) or _BARE_STROKE_WAIT.fullmatch(phrase):
         return "pause"
+    if controls := _STROKE_CONTROL_TAIL.fullmatch(clean):
+        tail = controls["tail"]
+        if not split_wake_prefix(tail)[1] and is_urgent_stop(tail):
+            return "stop"
+        # A conflicting resume tail can only pause, never authorize resumption.
+        if controls["gap"].strip() and (_STROKE_PAUSE.fullmatch(tail) or _STROKE_RESUME.fullmatch(tail)):
+            return "pause"
     lead = _STROKE_PAUSE.match(clean)
     if not lead:
         return None
     tail = clean[lead.end():].lstrip(",.:!?…।—–- ")
     return "correction" if _STROKE_CORRECTION.fullmatch(tail) else "ordinary"
-
 
 
 class _SessionDispatch(DesktopDispatch):
@@ -3744,8 +3760,11 @@ class CanopyBrainServer:
                            or classify_utterance(text, context).reason == "no_dictation_target")
                 valid = (command.strip() and not context.dictating and not literal
                          and not context.evidence.rejection_reason() and not session.privacy.scrub_request(text)[1])
+                intent = _stroke_pause_intent(" ".join(command.split())) if valid and addressed else None
+                if intent == "stop":
+                    await spoken_stop("Stopped.")
+                    return True
                 if not correction_paused:
-                    intent = _stroke_pause_intent(" ".join(command.split())) if valid and addressed else None
                     if valid and not addressed and _BARE_STROKE_WAIT.fullmatch(text.strip()):
                         pause_for_correction()
                     elif stroke_command != drawing_command():
