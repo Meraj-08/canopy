@@ -2,7 +2,9 @@
 import json
 import unittest
 
-from canopy_brain.recovery import describe
+from canopy_brain.commands import CommandParseError, parse_command
+from canopy_brain.providers import InterruptedPlannerReply
+from canopy_brain.recovery import _LiveTurn, describe
 from canopy_brain.task_plan import Obstacle, Result, ResultKind, TaskPlan, proposal
 
 
@@ -34,7 +36,7 @@ class TaskPlanTests(unittest.TestCase):
                                     (2, (2,), "verify"), (4, (4,), "type")]:
             self.assertEqual(plan.ready, ready)
             receipts.append(dict(action=action, evidence="private readback", evidence_source="ax_readback"))
-            plan = plan.observe(node, receipts)
+            plan = plan.observe(node, receipts, plan.steps[node - 1].objective)
         self.assertEqual(plan.ready, ())
         self.assertEqual(plan.results[-1], Result(4, ResultKind.TEXT, 4))
         self.assertNotIn("private", json.dumps(plan.context()))
@@ -43,11 +45,11 @@ class TaskPlanTests(unittest.TestCase):
         self.assertEqual(json.loads(json.dumps(plan.constraints)), BOUNDS)
 
     def test_replan_preserves_constraints_and_progress(self):
-        plan = self.plan.observe(1, [dict(action="open", evidence="frontmost")])
+        plan = self.plan.observe(1, [dict(action="open", evidence="frontmost", activated="Kyoto")])
         self.assertEqual(plan.context(Obstacle.LOGIN)["replan"], "login")
         alternate = [STEPS[0], ["control", "opciones", [1]], *STEPS[2:]]
         revised = plan.revise(encode(alternate))
-        self.assertEqual(revised.revision, 2)
+        self.assertEqual(revised.plan_revision, 2)
         self.assertEqual(revised.results, plan.results)
         self.assertEqual(revised.ready, (2, 3))
         for payload in [encode(constraints=BOUNDS[:-1]), encode([STEPS[2]])]:
@@ -65,7 +67,7 @@ class TaskPlanTests(unittest.TestCase):
                 TaskPlan.parse(GOAL, payload)
 
     def test_no_claims_wrong_types_unready_nodes_or_reused_proof(self):
-        row = dict(action="open", evidence="frontmost")
+        row = dict(action="open", evidence="frontmost", activated="Kyoto")
         for changes in [dict(evidence=""), dict(action="click"), dict(evidence_source="model_claim")]:
             self.assertIs(self.plan.observe(1, [row | changes]), self.plan)
         with self.assertRaises(ValueError):
@@ -73,18 +75,20 @@ class TaskPlanTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.plan.observe(1, [row]).observe(3, [row])
 
-    def test_proposals_require_one_ready_matching_effect_in_this_goal(self):
-        first = f'plan 1 {encode()} :: open "Maps"'
-        self.assertEqual(proposal(first, GOAL, None), (self.plan, 1, 'open "Maps"'))
-        self.assertEqual(proposal("node 3 :: new_document", GOAL, self.plan)[1], 3)
-        for line in [first + "\nopen Mail", "node 2 :: verify label", "node 1 :: type x",
-                     "node 0 :: open Maps", "node 3 :: done yes", "node 3 :: "]:
-            with self.assertRaises(ValueError):
-                proposal(line, GOAL, self.plan)
+    def test_sent_node_is_frozen_and_does_not_unlock_children(self):
+        plan = self.plan.mark_sent(1).revise(encode())
+        self.assertEqual(plan.sent, (1,))
+        self.assertEqual(plan.ready, (3,))
+        self.assertEqual(proposal("1", None, GOAL, plan, "open"), (plan, None))
         with self.assertRaises(ValueError):
-            proposal("node 1 :: open Maps", GOAL, None)
-        with self.assertRaises(ValueError):
-            proposal(first, GOAL + "!", self.plan)
+            plan.revise(encode([STEPS[2]]))
+
+    def test_wrong_press_or_partial_effect_is_not_an_objective(self):
+        goal = "Press Pine three times then select Elm"
+        for objective, label in [("Pine", "Elm"), ("Press Pine three times", "Pine")]:
+            plan = TaskPlan.parse(goal, encode([["control", objective, []], ["control", "Elm", [1]]], []))
+            row = dict(action="ax_press", evidence="AX tab selected", control_in_goal=label)
+            self.assertEqual(plan.observe(1, [row]).ready, (1,))
 
 
 class PlanLoopTests(GeneralActFixture):
@@ -106,15 +110,54 @@ class PlanLoopTests(GeneralActFixture):
         self.assertEqual(self.prompts[1]["task_plan"]["ready"], [2])
         self.assertIn("task_plan", self.prompts[1]["untrusted_fields"])
         self.assertEqual(self.prompts[2]["task_plan"]["replan"], "not_sent")
-        self.assertEqual(self.prompts[3]["task_plan"]["revision"], 2)
+        self.assertEqual(self.prompts[3]["task_plan"]["plan_revision"], 2)
         self.assertEqual(self.prompts[3]["task_plan"]["effects"], [[1, "control", 1], [2, "control", 2]])
         self.assertNotIn("task_plan", self.prompts[-1])
 
-    async def test_missing_dependency_never_dispatches(self):
+    async def test_invalid_advice_keeps_command_and_existing_checks(self):
         line = f"plan 2 {encode(self.steps, self.bounds)} :: ax_press #1"
-        task = await self.run_goal([line] * 3, [], self.goal)
-        self.assertEqual(task["status"], "parse_error")
-        self.assertFalse(self.commands)
+        self.s.update_elements([button(1, "Saffron", "AXTab")])
+        task = await self.run_goal([line, 'say "check"'], [(verified(), [])], self.goal)
+        self.assertEqual(task["status"], "handoff")
+        self.assertEqual(len(self.commands), 1)
+        self.assertNotIn("task_plan", self.prompts[1])
+
+    def test_unmatched_metadata_and_batch_suffix_do_not_replace_command(self):
+        for command in ['mail read Work Inbox "failed PR"', "canvas draw 80 100 100 125 230 240"]:
+            turn = _LiveTurn(self.s, 0, self.goal)
+            unsupported = encode([[command.split()[0], "Jade", []]], self.bounds)
+            self.assertEqual(turn.parse(f"plan 1 {unsupported} :: {command}"), parse_command(command))
+            self.assertIsNone(turn.plan)
+            head = turn.batch_head([f"plan 1 {encode(self.steps, self.bounds)} :: {command}",
+                                    "node 2 :: ax_press #9"])
+            self.assertEqual(head, parse_command(command))
+            self.assertIsNone(turn.node)
+
+    def test_prefix_boundaries_and_scoped_rejection(self):
+        goal = 'Type "A :: B" then open Notes'
+        payload = encode([["text", "A :: B", []]], [])
+        turn = _LiveTurn(self.s, 0, goal)
+        line = f'plan 1 {payload} :: advance 1 type "A :: B"'
+        self.assertEqual(turn.parse(line), parse_command('type "A :: B"'))
+        self.assertEqual((turn.advance, turn.node), (1, 1))
+        for bad in ['plan 1 [] type "A :: B"', 'node 1 type "A :: B"', 'plan 1 [ :: type "A"']:
+            with self.assertRaises(CommandParseError):
+                turn.parse(bad)
+        turn.scoped = object()
+        for prefixed in [line, 'node 1 :: type "A"']:
+            with self.assertRaises(InterruptedPlannerReply):
+                turn.parse(prefixed)
+
+    async def test_sent_node_cannot_be_rewritten_to_replay_input(self):
+        steps = [["control", "Next", []], ["control", "Archive", [1]]]
+        initial = f"plan 1 {encode(steps, [])} :: ax_press #1"
+        replay = f"plan 1 {encode([['control', 'Archive', []]], [])} :: ax_press #1"
+        task = await self.run_goal([initial, replay, 'done "checked"'], [(sent(), [button()])],
+                                   "Go to Next then inspect Archive")
+        self.assertEqual(task["status"], "dispatched", task)
+        self.assertEqual(len(self.commands), 1)
+        self.assertEqual(self.prompts[-1]["task_plan"]["sent"], [1])
+        self.assertEqual(self.prompts[-1]["task_plan"]["steps"], steps)
 
     async def test_login_retains_goal_and_prompts_human_handoff(self):
         self.s.update_elements([button(1, "Saffron", "AXTab")])
@@ -151,7 +194,8 @@ class PlanLoopTests(GeneralActFixture):
         task = (await self.s.run_task(self.goal))["task"]
         self.assertEqual(task["status"], "dispatched", task)
         self.assertEqual(self.prompts[1]["task_plan"]["effects"], [])
-        self.assertEqual(self.prompts[1]["task_plan"]["ready"], [1])
+        self.assertEqual(self.prompts[1]["task_plan"]["ready"], [])
+        self.assertEqual(self.prompts[1]["task_plan"]["sent"], [1])
         self.assertEqual(self.prompts[1]["task_plan"]["replan"], "login")
         self.assertEqual(len(self.commands), 1)
 
@@ -176,3 +220,27 @@ class PlanLoopTests(GeneralActFixture):
         self.assertEqual(self.prompts[2]["goal"], self.goal)
         self.assertEqual([c["element"] for c in self.commands], [1, 4])
         self.assertEqual(task["status"], "completed", task)
+
+    async def test_stale_and_refused_revisions_never_replace_active_plan(self):
+        initial = encode(self.steps, self.bounds)
+        revised = encode([self.steps[0], ["control", "leave", [1]]], self.bounds)
+        self.s.update_elements([button(1, "Saffron", "AXTab")])
+        self.outcomes = [(verified(), [button(2, "Jade", "AXTab")]),
+                         (refused("Moved", retryable=True), [button(4, "Jade", "AXTab")])]
+        replies = iter([f"plan 1 {initial} :: ax_press #1", f"plan 2 {revised} :: ax_press #2",
+                        f"plan 2 {revised} :: ax_press #3", 'say "Check current tab"'])
+
+        async def plan(**params):
+            self.prompts.append(json.loads(params["prompt"]))
+            if len(self.prompts) == 2:
+                self.s.update_elements([button(3, "Jade", "AXTab")])
+            return "local:fixture", [next(replies)], 1.0
+
+        self.s.router.stream_plan = plan
+        task = (await self.s.run_task(self.goal))["task"]
+        self.assertEqual(task["status"], "handoff", task)
+        self.assertEqual([c["element"] for c in self.commands], [1, 3])
+        for prompt in self.prompts[1:]:
+            self.assertEqual(prompt["task_plan"]["steps"], self.steps)
+            self.assertEqual(prompt["task_plan"]["plan_revision"], 1)
+        self.assertEqual(self.prompts[-1]["task_plan"]["replan"], "not_sent")

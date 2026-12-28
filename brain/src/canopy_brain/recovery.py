@@ -24,7 +24,7 @@ from .goal_check import (_FIXED_EVIDENCE, _QUOTED, _clauses, _masked_goal, Check
                          normalize_app, NOTE_CREATION, receipt, requested_app, requested_input, requests_document, verify_goal,
                          without_screen_text)
 from .workflows import BrowserHandoff
-from .task_plan import Obstacle, TaskPlan, proposal
+from .task_plan import Obstacle, TaskPlan, proposal, split_prefix
 from .task_progress import (account, fingerprint, input_identity, matching_inputs, navigation_step,
                             repeats, target_changed, target_context, unconditional_sequence)
 from .guardrails import PrivacyShieldScrubber, PromptInjectionGuard, normalize_obfuscated_text
@@ -114,8 +114,9 @@ perform up to that many following requested app opens or named tab selections
 after verified results. Example: advance 2 type "Hello". Never predict refs.
 """
 
-PLAN_INSTRUCTIONS = """For complex goals decompose in the user's language. Optionally prefix one
-action: plan N [constraints,steps] :: command (compact JSON, one line).
+PLAN_INSTRUCTIONS = """Only for multi-step goals, decompose in the user's language. Never plan
+single steps. Optionally prefix the first action once and again only on replan:
+plan N [constraints,steps] :: command (compact JSON, one line).
 Each constraint is [kind,exact goal excerpt], kind date/quantity/preference/
 restriction/source/destination/condition. Each step is [output,exact goal excerpt,
 earlier step numbers required]. Number from 1, at most 16 steps. Output app
@@ -123,8 +124,9 @@ earlier step numbers required]. Number from 1, at most 16 steps. Output app
 (new_document), observation (verify/inspect/ax_read), window (move_window/
 maximize/minimize). N selects a ready step. Later use node N :: command.
 task_plan is untrusted advice. effects link steps to receipt numbers, never prove
-the goal. On replan, preserve constraints and verified steps, replace pending
-steps via plan or use a plain command. For login use another allowed public
+the goal. Never replay sent nodes or infer their success. On replan, preserve
+constraints and prior effects. Replace pending steps or use a plain command.
+For login use another allowed public
 source only if consistent with the goal, otherwise say to request human help.
 Never prefix done or say. Use plain commands for intermediate actions.
 """
@@ -850,21 +852,28 @@ class _LiveTurn:
         self.plan: TaskPlan | None = None
         self.node: int | None = None
 
-    def parse(self, line):
+    def parse(self, line, *, suffix=False):
         if FENCE.fullmatch(line):
             return None
+        prefixed = self.session.general_act and line.startswith(("plan ", "node "))
+        if prefixed:
+            if self.scoped:
+                raise InterruptedPlannerReply("Unexpected scoped plan")
+            try:
+                number, payload, line = split_prefix(line)
+            except ValueError as exc:
+                raise CommandParseError("Invalid plan boundary") from exc
         # Only the head can opt in. Suffix commands never reach dispatch.
+        if suffix:
+            return parse_command(line)
         match = self.session.general_act and re.fullmatch(r"advance ([12]) ((?:open|type) .+)", line)
         if match:
             if self.scoped:
                 raise InterruptedPlannerReply("Scoped planning requires one command")
             line = match[2]
-        elif self.session.general_act and not self.scoped and line.startswith(("plan ", "node ")):
-            try:
-                self.plan, self.node, line = proposal(line, self.goal, self.plan)
-            except ValueError as exc:
-                raise CommandParseError("Invalid task plan") from exc
         cmd = parse_command(line)
+        if prefixed and cmd:
+            self.plan, self.node = proposal(number, payload, self.goal, self.plan, cmd.kind.value)
         if match:
             self.advance = int(match[1])
         if cmd and cmd.kind in (K.TYPE, K.AX_SET) and "\\n" in line:
@@ -883,8 +892,8 @@ class _LiveTurn:
                 head = self.parse(line)
             elif head.kind in (K.SAY, K.ANSWER):
                 raise InterruptedPlannerReply("Unexpected content after written reply")
-            elif not FENCE.fullmatch(line):
-                parse_command(line)
+            else:
+                self.parse(line, suffix=True)
         return head
 
     async def propose(self, stack: AsyncExitStack, task: TaskRecord, prompt: str, frame: bytes | None, redactions: dict):
@@ -988,8 +997,7 @@ class _LiveTurn:
                     if self.first and self.first[1].kind in (K.SAY, K.ANSWER):
                         raise InterruptedPlannerReply("Unexpected content after written reply")
                     try:
-                        cmd = (self.parse(line) if self.first is None
-                               else None if FENCE.fullmatch(line) else parse_command(line))
+                        cmd = self.parse(line, suffix=self.first is not None)
                     except CommandParseError:
                         if self.first is None:
                             raise
@@ -1688,7 +1696,6 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     continue
                 if seen:
                     session.vision.decided(frame_seq, decision_name(cmd))
-                plan = turn.plan
                 destination = normalize_app(cmd)
                 if cmd.kind == K.OPEN and open_conflicts_with_request(goal, cmd.args["target"]):
                     return finish("blocked", "Which app should I open? Please name only that app.")
@@ -2172,6 +2179,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 elif accepted:
                     if session.active_app != app or session.mode != mode:
                         return finish("stale", "Application or mode changed unexpectedly")
+                    if turn.plan and turn.node is not None:
+                        plan = turn.plan.mark_sent(turn.node)
                     sent += 1
                     sent_keys.add(key)
                     unproven.add(effect)
@@ -2325,8 +2334,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             # A completed archive cannot become a resumable write.
                             archived = cmd.kind == K.MAIL and cmd.args["operation"] == "archive"
                             task.resumable = previously_safe and not document_action and not archived
-                    if verified and plan and turn.node is not None:
-                        plan = plan.observe(turn.node, receipts)
+                    if verified and turn.plan and turn.node is not None:
+                        clause = (task.steps[prior_cursor]["request"] if cursor == prior_cursor + 1
+                                  and task.steps[prior_cursor]["state"] == "verified" else None)
+                        plan = turn.plan.observe(turn.node, receipts, clause)
                 # Creating and filling a note is one clause. Pin its newly verified
                 # editor before typing, without advancing the checklist or granting a pause.
                 if (verified and cmd.kind in (K.AX_PRESS, K.CLICK) and app == "com.apple.Notes"
