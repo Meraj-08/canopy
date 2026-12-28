@@ -1443,6 +1443,29 @@ public enum NativeCapabilityValidator {
                 return .invalidParameter(cmdID: cmdID, capability: "visual_act", parameter: "operation",
                                          reason: "Unsupported visual_act operation.")
             }
+            if op == "double" || op == "triple" {
+                let expectedCount = op == "double" ? 2 : 3
+                if (parameters["button"]?.stringValue ?? "left") != "left" {
+                    return .invalidParameter(cmdID: cmdID, capability: "visual_act", parameter: "button",
+                                             reason: "visual_act \(op) requires button 'left'.")
+                }
+                if (parameters["count"]?.intValue ?? expectedCount) != expectedCount {
+                    return .invalidParameter(cmdID: cmdID, capability: "visual_act", parameter: "count",
+                                             reason: "visual_act \(op) requires count \(expectedCount).")
+                }
+            } else if op == "right" || op == "middle" {
+                if (parameters["button"]?.stringValue ?? op) != op {
+                    return .invalidParameter(cmdID: cmdID, capability: "visual_act", parameter: "button",
+                                             reason: "visual_act \(op) requires button '\(op)'.")
+                }
+                if (parameters["count"]?.intValue ?? 1) != 1 {
+                    return .invalidParameter(cmdID: cmdID, capability: "visual_act", parameter: "count",
+                                             reason: "visual_act \(op) requires count 1.")
+                }
+            } else if op == "move", parameters["modifiers"] != nil {
+                return .invalidParameter(cmdID: cmdID, capability: "visual_act", parameter: "modifiers",
+                                         reason: "visual_act move does not accept modifiers.")
+            }
             if op == "drag" || op == "scroll" {
                 guard let dx = parameters["dx"]?.intValue, let dy = parameters["dy"]?.intValue else {
                     return .missingParameter(cmdID: cmdID, capability: "visual_act", parameter: "dx")
@@ -1506,6 +1529,10 @@ public enum NativeCapabilityValidator {
                                              reason: "Canvas draw points must start at (x, y) and end at (dx, dy).")
                 }
             case "handwriting":
+                guard parameters["modifiers"] == nil else {
+                    return .invalidParameter(cmdID: cmdID, capability: "canvas", parameter: "modifiers",
+                                             reason: "Canvas handwriting does not accept modifiers.")
+                }
                 guard let x = parameters["x"]?.intValue, let y = parameters["y"]?.intValue,
                       let dx = parameters["dx"]?.intValue, let dy = parameters["dy"]?.intValue,
                       abs(dx - x) >= 16, abs(dy - y) >= 16 else {

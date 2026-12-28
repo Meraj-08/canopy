@@ -309,19 +309,22 @@ public struct NativeCapabilityDescriptor: Equatable, Sendable, Identifiable {
     }
 
     /// Maps an observed `DispatchCertainty` (with no extra journal) to a safe recovery directive.
-    /// Pass `verified: result.verified` so a completed read-only inspection (`DesktopResult.inspection`:
-    /// `ok: true, verified: true, retryable: false, dispatchCertainty: .notSent`) returns `.none`
-    /// rather than `.replan`.
+    /// Pass `verified: result.verified` and `expectedCertainty: step.expectedVerificationCertainty`
+    /// so completed read-only inspections (`inspect`, `verify`, Mail `read`/`search`, returning
+    /// `DesktopResult.inspection`: `ok: true, verified: true, retryable: false, dispatchCertainty: .notSent`)
+    /// return `.none`, while write steps and refusals never do.
     public func recoveryDirective(
         for certainty: DispatchCertainty,
         retryable: Bool = false,
-        verified: Bool = false
+        verified: Bool = false,
+        expectedCertainty: DispatchCertainty? = nil
     ) -> CapabilityRecoveryDirective {
+        let expected = expectedCertainty ?? verificationCertainty
         switch certainty {
         case .observedEffect:
             return .none
         case .notSent:
-            if verified && verificationCertainty == .notSent {
+            if verified && expected == .notSent {
                 return .none
             }
             return retryable ? .reobserve : .replan

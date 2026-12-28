@@ -234,6 +234,32 @@ struct NativeCapabilityRegistryTests {
         #expect(inspectDesc.recoveryDirective(for: .notSent, retryable: true, verified: false) == .reobserve)
         // A mutation reporting .notSent must never become .none even if verified is erroneously true.
         #expect(typeDesc.recoveryDirective(for: .notSent, retryable: false, verified: true) == .replan)
+
+        // Mail read/search return DesktopResult.inspection (.notSent, verified: true); using
+        // ValidatedCapabilityStep.expectedVerificationCertainty yields .none, while Mail archive
+        // keeps .replan on .notSent.
+        let mailSearchPlan: [CapabilityPlanStep] = [
+            .init(cmdID: "ms1", capability: "mail", parameters: [
+                "operation": .string("search"), "target": .string("Work"), "value": .string("Inbox"),
+                "text": .string("invoice"),
+            ])
+        ]
+        let mailSteps = try NativeCapabilityValidator.validatePlan(
+            mailSearchPlan,
+            context: .init(mode: .drive, generalActions: true, initialFacts: [.observedWindow, .textSharing], initialApp: "mail")
+        ).get()
+        let searchStep = try #require(mailSteps.first)
+        #expect(searchStep.expectedVerificationCertainty == .notSent)
+        #expect(searchStep.descriptor.recoveryDirective(
+            for: inspected.dispatchCertainty,
+            retryable: inspected.retryable,
+            verified: inspected.verified,
+            expectedCertainty: searchStep.expectedVerificationCertainty
+        ) == .none)
+        let mailDesc = searchStep.descriptor
+        #expect(mailDesc.recoveryDirective(
+            for: .notSent, retryable: false, verified: true, expectedCertainty: .observedEffect
+        ) == .replan)
     }
 
     // MARK: - 4. Representative cross-app compositions
@@ -851,6 +877,38 @@ struct NativeCapabilityRegistryTests {
         ) {
         } else {
             Issue.record("Expected valid canvas draw matching start/end points to succeed")
+        }
+
+        // Additional ManipulationDispatch visual_act and canvas handwriting combinations.
+        let invalidVisualCombos: [(String, [String: CapabilityValue], String)] = [
+            ("move with modifiers", ["operation": .string("move"), "x": .int(10), "y": .int(10), "target": .string("Canvas"), "modifiers": .string("cmd")], "modifiers"),
+            ("double with right button", ["operation": .string("double"), "x": .int(10), "y": .int(10), "target": .string("Item"), "button": .string("right")], "button"),
+            ("double with count 3", ["operation": .string("double"), "x": .int(10), "y": .int(10), "target": .string("Item"), "count": .int(3)], "count"),
+            ("triple with right button", ["operation": .string("triple"), "x": .int(10), "y": .int(10), "target": .string("Item"), "button": .string("right")], "button"),
+            ("triple with count 2", ["operation": .string("triple"), "x": .int(10), "y": .int(10), "target": .string("Item"), "count": .int(2)], "count"),
+            ("right with left button", ["operation": .string("right"), "x": .int(10), "y": .int(10), "target": .string("Item"), "button": .string("left")], "button"),
+            ("right with count 2", ["operation": .string("right"), "x": .int(10), "y": .int(10), "target": .string("Item"), "count": .int(2)], "count"),
+            ("middle with right button", ["operation": .string("middle"), "x": .int(10), "y": .int(10), "target": .string("Item"), "button": .string("right")], "button"),
+            ("middle with count 2", ["operation": .string("middle"), "x": .int(10), "y": .int(10), "target": .string("Item"), "count": .int(2)], "count"),
+        ]
+        for (label, params, badParam) in invalidVisualCombos {
+            if case .failure(.invalidParameter(_, capability: "visual_act", parameter: let p, _)) =
+                NativeCapabilityValidator.validateParameters(capability: "visual_act", parameters: params),
+               p == badParam {
+            } else {
+                Issue.record("Expected visual_act '\(label)' to fail on parameter '\(badParam)'")
+            }
+        }
+        if case .failure(.invalidParameter(_, capability: "canvas", parameter: "modifiers", _)) =
+            NativeCapabilityValidator.validateParameters(
+                capability: "canvas",
+                parameters: [
+                    "canvas_op": .string("handwriting"), "x": .int(10), "y": .int(10),
+                    "dx": .int(100), "dy": .int(60), "value": .string("Hello"), "modifiers": .string("shift"),
+                ]
+            ) {
+        } else {
+            Issue.record("Expected canvas handwriting with modifiers to be rejected")
         }
     }
 }
