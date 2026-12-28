@@ -75,7 +75,6 @@ class RecoveryAdapter:
         self._target = target
         self._owner = PauseOwner(run)
         self._lock = Lock()
-        self._wait_lock = Lock()
         self._current: Request | None = None
         self._stopped = False
         self._epoch = 0
@@ -86,6 +85,7 @@ class RecoveryAdapter:
     def restart(self, surviving_run: Run | None) -> Request | None:
         """Restart review after interruption, only with the original volatile owner."""
         if (type(surviving_run) is not Run or surviving_run is not self._run
+                or not isinstance(surviving_run.journal, ActionJournal)
                 or type(self._target) is not Target or not self._target.valid()):
             self.stop()
             return None
@@ -97,9 +97,10 @@ class RecoveryAdapter:
             self._current = None
             self._epoch += 1
             epoch = self._epoch
-        # Only the latest reservation may enter wait(). Serialize installation
-        # without holding the adapter lock through the owner's journal scan.
-        with self._wait_lock:
+        # Inspection callbacks can restart while holding the journal RLock.
+        # Use that same lock to order pause installation, then let wait()
+        # reenter it for the scan with the adapter lock released.
+        with surviving_run.journal._lock:
             with self._lock:
                 if self._stopped or epoch != self._epoch:
                     return None

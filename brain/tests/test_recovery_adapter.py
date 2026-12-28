@@ -251,3 +251,39 @@ class RecoveryTests(unittest.TestCase):
                 self.assertIsNone(self.adapter.restart(self.run))
                 scan.assert_called_once_with()
         self.assertIsNone(self.adapter.pause())
+
+    def test_restart_from_inspection_while_another_restart_needs_journal(self):
+        args = self.attempt()
+        read = self.db._records
+        journal_lock = self.db._lock
+        contended = Event()
+
+        class BoundedJournalLock:
+            def __enter__(self):
+                if not journal_lock.acquire(blocking=False):
+                    contended.set()
+                    if not journal_lock.acquire(timeout=5):
+                        raise AssertionError("restart deadlocked with journal callback")
+
+            def __exit__(self, *exc):
+                journal_lock.release()
+
+        with ThreadPoolExecutor(1) as pool:
+            older = latest = None
+
+            def interrupted(*params):
+                nonlocal older, latest
+                if older is None:
+                    older = pool.submit(self.adapter.restart, self.run)
+                    self.assertTrue(contended.wait(5))
+                    latest = self.adapter.restart(self.run)
+                return read(*params)
+
+            with patch.object(self.db, "_lock", BoundedJournalLock()), patch.object(
+                    self.db, "_records", interrupted):
+                self.assertEqual(self.adapter.recheck(*args), Outcome.STALE)
+                self.assertIsNone(older.result(timeout=5))
+        self.assertIsNotNone(latest)
+        fresh = self.attempt(latest)
+        self.assertEqual(self.adapter.recheck(*fresh), Outcome.RECHECK)
+        self.assertEqual(self.adapter.recheck(*fresh), Outcome.STALE)
