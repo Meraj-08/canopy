@@ -18,6 +18,7 @@ else:
     from checkpoint_scenario import Segment, segment
     from test_general_act import GeneralActFixture, button, verified
 
+from canopy_brain.goal_check import task_steps
 from canopy_brain.protocol import ExecutionMode
 from canopy_brain.providers import BudgetExceededError
 from canopy_brain.server import CanopyBrainServer, TaskRecord
@@ -250,6 +251,34 @@ class RecoveryChanges(GeneralActFixture):
             restarted = CanopyBrainServer(**options)
             self.assertIsNone(restarted._resume_checkpoint(task.resume_id, True))
             self.assertIsNone(restarted.checkpoints.take(task.resume_id, True))
+
+    @durable
+    async def test_reminder_proof_survives_restart_without_replaying_toggle(self):
+        app = "com.apple.reminders"
+        controls = [button(1, "Tickets", "AXCheckBox")]
+        goal = "Tick off Tickets in Reminders, then open Notes."
+        self.s.active_app = app
+        self.s.update_elements(controls, window_id=41)
+        row = dict(action="ax_press", before=app, after=app, control_in_goal="Tickets",
+                   evidence="AX control changed from 0 to 1", unique_control=True)
+        task = TaskRecord("old", goal, mode="drive", steps=task_steps(goal),
+                          checkpoint_target=(app, 41), checkpoint_context=target_context(self.s.elements),
+                          verified_prefix=[row], restored_effects=["prior-effect"])
+        with tempfile.TemporaryDirectory() as directory:
+            options = dict(owner_token=OWNER, checkpoint_db=Path(directory) / "resume.sqlite")
+            self.assertTrue(CanopyBrainServer(**options)._pause(self.s, task))
+            self.setUp()
+            self.s.active_app = app
+            self.s.update_elements(controls, window_id=41)
+            saved = CanopyBrainServer(**options)._resume_checkpoint(task.resume_id, False)
+            self.outcomes = [(verified("Inspected"), controls, app, 41),
+                             (verified("Foreground app verified"), [], "com.apple.Notes", 42)]
+            self.s.router.stream_plan = AsyncMock(side_effect=[
+                ("local:fixture", [line], 1) for line in ("open Notes", 'done "Finished"', "complete")])
+            result = await self.s.resume_task(saved, "resume")
+            self.assertEqual(result["task"]["status"], "completed", result)
+            self.assertEqual([c["kind"] for c in self.commands], ["inspect", "open"])
+            self.assertNotIn("unique_control", self.s.router.stream_plan.await_args.kwargs["prompt"])
 
     @durable
     async def test_drive_resume_after_restart_still_inspects_before_edit(self):

@@ -202,14 +202,14 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
         name = button(1, "Name", role="AXTextField")
         city = replace(button(2, "City", role="AXTextField"), frame=(1, 30, 100, 20))
         refreshed = replace(name, ref=3)
-        for clause, command, after, kept in (
-            ('set "City" to "Paris"', 'ax_set #2 "Paris"', [refreshed, city], True),
-            ('enter "Paris"', 'ax_set #2 "Paris"', [refreshed, city], True),
-            ('enter "Bob"', 'ax_set #1 "Bob"', [refreshed, city], False),
-            ('enter "Paris"', 'ax_set #2 "Paris"', [city], False),
-            ('enter "Paris"', 'ax_set #2 "Paris"', [name, refreshed, city], False),
-            ('enter "Paris"', 'ax_set #2 "Paris"', [replace(refreshed, ambiguous=True), city], False),
-            ('enter "Paris"', 'ax_set #2 "Paris"', [refreshed, replace(city, ambiguous=True)], False),
+        for clause, command, after in (
+            ('set "City" to "Paris"', 'ax_set #2 "Paris"', [refreshed, city]),
+            ('enter "Paris"', 'ax_set #2 "Paris"', [refreshed, city]),
+            ('enter "Bob"', 'ax_set #1 "Bob"', [refreshed, city]),
+            ('enter "Paris"', 'ax_set #2 "Paris"', [city]),
+            ('enter "Paris"', 'ax_set #2 "Paris"', [name, refreshed, city]),
+            ('enter "Paris"', 'ax_set #2 "Paris"', [replace(refreshed, ambiguous=True), city]),
+            ('enter "Paris"', 'ax_set #2 "Paris"', [refreshed, replace(city, ambiguous=True)]),
         ):
             with self.subTest(clause=clause, after=after):
                 self.setUp()
@@ -221,9 +221,9 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
                      (verified("AX field value matched"), after),
                      (verified("Foreground app verified"), [], TEXTEDIT)],
                     f'Enter "Ada", then {clause}, then open TextEdit.')
-                self.assertEqual(task["status"], "completed" if kept else "unverified", task)
+                self.assertEqual(task["status"], "unverified", task)
                 self.assertEqual([s["state"] for s in task["steps"]],
-                                 ["verified" if kept else "skipped", "verified", "verified"])
+                                 ["skipped", "verified", "verified"])
 
     async def test_plain_reminder_label_is_not_a_literal_id(self):
         self.s.active_app = REMINDERS
@@ -275,6 +275,25 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
             [(verified("AX tab selected"), [])], 'Click "Next".')
         self.assertEqual(task["status"], "completed", task)
         self.assertNotIn("unique_control", self.prompts[-1]["receipts"][0])
+
+    async def test_exact_save_preserves_typing(self):
+        for keys, proof, status in (
+            ("cmd+s", "Saved document matched exact text", "completed"),
+            ("cmd+s", "AX document saved state verified", "unverified"),
+            ("cmd+z", "Saved document matched exact text", "handoff"),
+        ):
+            with self.subTest(keys=keys, proof=proof):
+                self.setUp()
+                self.s.active_app = TEXTEDIT
+                field = editor(1, "Body")
+                self.s.update_elements([field], window_id=41)
+                task = await self.run_goal(
+                    ['type "Ready"', "press " + keys, 'done "Finished"', "complete", 'say "Check the document"'],
+                    [(verified("AX selection replacement matched"), [field], TEXTEDIT, 41),
+                     (verified(proof), [field], TEXTEDIT, 41)],
+                    'First type "Ready", then save.')
+                self.assertEqual(task["status"], status, task)
+                self.assertEqual(task["steps"][0]["state"], "verified" if status == "completed" else "skipped")
 
     async def test_verified_next_clause_replaces_prior_append(self):
         for command, evidence, value, preserved in (

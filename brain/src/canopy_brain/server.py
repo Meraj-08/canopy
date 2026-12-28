@@ -2672,6 +2672,10 @@ class CanopyBrainServer:
                               "matched_steps", "position", "matching_literal_ids", "literal_in_goal",
                               "control_literal_ids", "focus_literal_ids", "dictation_clauses", "control_in_goal")
             prefix = [{k: row[k] for k in receipt_fields if k in row} for row in task.verified_prefix]
+            # Local toggle replay needs uniqueness, never the AX ref or peer list.
+            for saved, row in zip(prefix, task.verified_prefix):
+                if row.get("unique_control") is True:
+                    saved["unique_control"] = True
             usage = ("max_usd", "max_tokens", "max_calls", "calls", "spent_usd", "reserved_usd",
                      "price_unknown", "provider_managed_attempts", "input_tokens", "reserved_tokens",
                      "output_tokens", "cache_read_tokens", "cache_creation_tokens", "carried_usd")
