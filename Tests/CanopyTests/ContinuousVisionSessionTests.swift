@@ -569,31 +569,6 @@ struct ContinuousVisionSessionTests {
             try await fixture.until("the question arrives") { try fixture.log().contains { $0.said != nil } }
             let question = try #require(session.taskView.liveAnswer)
             #expect(!question.finished)
-            session.grant = nil
-            if byTurningItOff { session.setLiveView(false) } else { session.emergencyStop() }
-            #expect(!session.isRunning && session.connection == nil && session.taskView.liveAnswer == nil)
-            session.receiveLiveReply(LiveReply(id: question.id, text: "Late", status: .answered))
-            #expect(session.taskView.liveAnswer == nil && fixture.pressed.count == 1)
-            release?.resume()
-            release = nil
-            try await fixture.until("the press unwinds") { fixture.pressReturned }
-        }
-    }
-
-    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
-          .timeLimit(.minutes(2)), arguments: [true, false])
-    func stoppingKeepsOnlyThePressNotice(_ byTurningItOff: Bool) async throws {
-        try await withFixture(replies: ["ax_press #1"], live: true) { fixture in
-            var release: CheckedContinuation<Void, Never>?
-            defer { release?.resume() }
-            fixture.duringPress = { await withCheckedContinuation { release = $0 } }
-            try await fixture.start()
-            let session = fixture.session
-            try await fixture.until("the press is in progress") { release != nil }
-            #expect(session.submitCommand("What happens next?", mode: .drive, notes: nil))
-            try await fixture.until("the question arrives") { try fixture.log().contains { $0.said != nil } }
-            let question = try #require(session.taskView.liveAnswer)
-            #expect(!question.finished)
             let broker = try #require(session.localWriter)
             let grant = try #require(session.grant)
             let connection = try #require(session.connection)

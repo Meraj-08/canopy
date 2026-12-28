@@ -56,6 +56,28 @@ struct StoppedWriteTests {
         session.emergencyStop()
     }
 
+    @Test(arguments: [false, true])
+    func stopWithoutNativeSnapshotClosesImmediately(retiredGrant: Bool) throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writer = try ExecutionBroker(directory: directory)
+        let (session, gate, socket) = try fixture(writer: retiredGrant ? writer : nil)
+        try #require(gate.commitWrite())
+        if retiredGrant {
+            let grant = try #require(session.grant)
+            writer.returned(grant, verified: false)
+            writer.finish(grant, stopped: true)
+            try #require(writer.stoppedWrite(grant) == nil && writer.hasBlockingReceipts)
+        } else {
+            try #require(session.grant == nil)
+        }
+        session.emergencyStop()
+        #expect(session.connection == nil && !socket.isHistoryOnly)
+        #expect(session.historyCheck == nil && session.stoppedWrite == nil)
+        #expect(gate.isRevoked && gate.hasUnresolvedWrite)
+        #expect(writer.hasBlockingReceipts == retiredGrant)
+    }
+
     @Test(arguments: ["approval", "settled", "private", "quit", "idle"])
     func stopWithNoEligibleWriteClosesImmediately(_ state: String) throws {
         let (session, gate, _) = try fixture(isPrivate: state == "private")
