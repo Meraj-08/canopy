@@ -50,9 +50,12 @@ class PullRequestRuleTests(unittest.TestCase):
                      "clients/core/Cargo.toml"):
             self.assertEqual(pr(path), {"rust", "windows"}, path)
 
-    def test_window_undo_peer_runs_unfiltered_swift_tests(self):
-        peer = selected("brain/tests/window_undo_peer.py")
-        self.assertEqual((peer["python"], peer["macos"], peer["macos_filter"]), ("true", "true", ""))
+    def test_window_undo_dependencies_select_the_loopback_suite(self):
+        for path in ("brain/tests/window_undo_peer.py", "brain/tests/test_partial_undo.py",
+                     "brain/tests/test_voice_session.py", "brain/src/canopy_brain/dispatch.py"):
+            jobs = selected(path)
+            self.assertEqual((jobs["python"], jobs["macos"]), ("true", "true"), path)
+            self.assertIn("WindowUndoRequestTests", jobs["macos_filter"].split("|"), path)
 
     def test_isolated_python_tests_skip_macos_but_bridge_support_does_not(self):
         path = "brain/tests/test_cross_feature_heldout.py"
@@ -168,6 +171,9 @@ class PullRequestRuleTests(unittest.TestCase):
         self.assertEqual(on_main(rule_for(DOCS)), set())
 
 
+SWIFT_PYTHON_SCRIPT = re.compile(r'"brain/tests/([A-Za-z_]\w*)\.py"')
+
+
 class RepositoryGuardTests(unittest.TestCase):
     """If one of these fails, update RULES or BRIDGE_TESTS in ci_scope.py."""
 
@@ -182,7 +188,10 @@ class RepositoryGuardTests(unittest.TestCase):
                     where = f"{source.relative_to(ROOT)} names {path}"
                     if (ROOT / path).is_file():
                         checked += 1
-                        self.assertIn(job, rule_for(path), where)
+                        jobs = selected(path)
+                        self.assertEqual(jobs[job], "true", where)
+                        if job == "macos" and jobs["macos_filter"]:
+                            self.assertIn(source.stem, jobs["macos_filter"].split("|"), where)
                     elif (ROOT / path).is_dir() and job == "macos":
                         checked += 1
                         if path == "brain/tests":
@@ -197,7 +206,8 @@ class RepositoryGuardTests(unittest.TestCase):
         found = set()
         for source in ROOT.glob("Tests/**/*.swift"):
             text = source.read_text(encoding="utf-8")
-            if "CANOPY_TEST_BRAIN_PYTHON" in text and ("brain/src" in text or "brainRoot" in text):
+            if "CANOPY_TEST_BRAIN_PYTHON" in text and (
+                    "brain/src" in text or "brainRoot" in text or SWIFT_PYTHON_SCRIPT.search(text)):
                 found.add(source.stem)
                 self.assertRegex(text, rf"\b(struct|class) {source.stem}\b")
         self.assertEqual(found, set(BRIDGE_TESTS))
@@ -209,6 +219,7 @@ class RepositoryGuardTests(unittest.TestCase):
             if source.stem not in BRIDGE_TESTS:
                 continue
             text = source.read_text(encoding="utf-8")
+            roots.update(SWIFT_PYTHON_SCRIPT.findall(text))
             roots.update(name for name in re.findall(r"\b(?:from|import)\s+([A-Za-z_]\w*)", text)
                          if name in modules)
 
