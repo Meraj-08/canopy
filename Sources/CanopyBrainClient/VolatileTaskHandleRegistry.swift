@@ -728,11 +728,13 @@ public final class VolatileTaskHandleRegistry {
                 context: context,
                 captureGeneration: ancestor.captureGeneration,
                 layoutRevision: ancestor.layoutRevision,
+                issuingCommand: cmdID,
                 resolver: resolve
             )
             if let fail = parentCheck.failureReason {
                 return .fail(fail, evidence: parentCheck.evidence)
             }
+            guard entries[cmdID] == nil else { return .fail(.duplicateCommandOrHandle) }
         }
         let handle = UUID()
         let check = await verify(
@@ -743,6 +745,7 @@ public final class VolatileTaskHandleRegistry {
             context: context,
             captureGeneration: captureGeneration,
             layoutRevision: layoutRevision,
+            issuingCommand: cmdID,
             resolver: resolve
         )
         if let fail = check.failureReason {
@@ -884,6 +887,7 @@ public final class VolatileTaskHandleRegistry {
         context: VolatileReferenceContext,
         captureGeneration: UInt64?,
         layoutRevision: UInt64?,
+        issuingCommand: String? = nil,
         resolver: FakeAnchorResolver
     ) async -> VolatileHandleOutcome<UUID> {
         guard source.isComplete else {
@@ -922,17 +926,22 @@ public final class VolatileTaskHandleRegistry {
         guard !Task.isCancelled, isStillCurrent(context) else {
             return .fail(.staleValidationDiscarded)
         }
+        // During a copy's parent check, cmdID identifies the parent. Only the
+        // issuing command tells us whether a competing issuance already won.
+        // Still honor explicit permission and consent denials from a live reply.
+        let superseded = issuingCommand.map { entries[$0] != nil } ?? false
         let observation: VolatileAnchorObservation?
         switch reply {
         case .success(let value):
             observation = value
         case .failure(let error):
-            if !(error is CancellationError) {
+            if !superseded && !(error is CancellationError) {
                 purge(reason: .staleValidationDiscarded)
             }
             return .fail(.staleValidationDiscarded)
         }
         guard let observation else {
+            guard !superseded else { return .fail(.staleValidationDiscarded) }
             let evidence = VolatileReferenceEvidence.denied(
                 .anchorMissingOrMismatched,
                 appPermission: false,

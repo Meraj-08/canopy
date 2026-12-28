@@ -684,6 +684,66 @@ extension VolatileTaskHandleRegistryTests {
         }
     }
 
+    @Test func overlappingIssuancePreservesWinnerUnlessConsentIsDenied() async {
+        struct TransportError: Error {}
+        enum Reply { case transport, empty, cancelled, success, permissionDenied, consentDenied }
+        let a = nativeAnchor(), b = nativeAnchor(id: copyAnchorID)
+        let allowed = fullConsent()
+        for (parent, suspended) in [(nil as String?, "b"), ("a", "a"), ("a", "b")] {
+            for reply: Reply in [.transport, .empty, .cancelled, .success, .permissionDenied, .consentDenied] {
+                let registry = copyRegistry()
+                let consent = fullConsent(text: reply != .consentDenied, appAllowed: reply != .permissionDenied)
+                let read: VolatileTaskHandleRegistry.FakeAnchorResolver = { request in
+                    .init(observedSource: request.source, observedActiveScope: request.context.scope,
+                          observedAnchor: request.cmdID == "a" ? a : b, consent: allowed)
+                }
+                let original = await registry.issue(cmdID: "a", anchor: a, resolve: read)
+                #expect(original.value != nil)
+                let loser = await registry.issue(cmdID: "b", parent: parent, anchor: b) { request in
+                    guard request.cmdID == suspended else { return try await read(request) }
+                    // Commit the other call before this resolver returns.
+                    let winner = await registry.issue(cmdID: "b", parent: parent, anchor: b, resolve: read)
+                    #expect(winner.value != nil)
+                    switch reply {
+                    case .transport: throw TransportError()
+                    case .empty: return nil
+                    case .cancelled: throw CancellationError()
+                    case .success: return try await read(request)
+                    case .permissionDenied, .consentDenied:
+                        return .init(observedSource: request.source, observedActiveScope: request.context.scope,
+                                     observedAnchor: request.cmdID == "a" ? a : b, consent: consent)
+                    }
+                }
+                #expect(loser.value == nil)
+                if reply == .permissionDenied || reply == .consentDenied {
+                    #expect(registry.isPurged)
+                    #expect(loser.failureReason == (reply == .permissionDenied ? .appPermissionDenied : .providerConsentDenied))
+                } else {
+                    #expect(registry.entryCount == 2)
+                    #expect(await registry.resolve(cmdID: "a", resolve: read).value == original.value)
+                    #expect(await registry.resolve(cmdID: "b", resolve: read).value != nil)
+                }
+            }
+        }
+    }
+
+    @Test func currentIssueFailurePurgesAndCancellationAllowsRetry() async {
+        struct TransportError: Error {}
+        let anchor = nativeAnchor()
+        for empty in [true, false] {
+            let registry = copyRegistry()
+            let failed = await registry.issue(cmdID: "a", anchor: anchor) { _ in
+                if empty { return nil }
+                throw TransportError()
+            }
+            #expect(failed.value == nil && registry.isPurged)
+        }
+        let registry = copyRegistry()
+        let cancelled = await registry.issue(cmdID: "a", anchor: anchor) { _ in throw CancellationError() }
+        #expect(cancelled.value == nil && !registry.isPurged)
+        #expect(await registry.issue(cmdID: "a", anchor: anchor, resolve: reading(anchor)).value != nil)
+    }
+
     @Test func motionRequiresCompleteBoundTuple() async {
         let a = nativeAnchor()
         let r = registry()
