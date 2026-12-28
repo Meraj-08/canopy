@@ -518,5 +518,96 @@ assert by_id["dmg_attach"]["status"] == "fail", by_id
 assert "exit=1" in msg and "no mountable file systems" in msg, msg
 ' "$ATTACH_FAIL_JSON"
 
+# 20. Long UTF-8 diagnostic crossing the 297-byte boundary truncates on a character boundary even under LC_ALL=C.
+cat > "$TMP_ROOT/verify-utf8-hdiutil" <<'STUB'
+#!/bin/bash
+if [[ "$1" == verify ]]; then
+    /usr/bin/python3 -c '
+import sys
+# 296 ASCII bytes + 2-byte UTF-8 "é" crosses the 297-byte mark; include an invalid byte too.
+payload = (b"hdiutil: verify failed - " + b"a" * 271 + "é".encode("utf-8") + b"tail" + b"\xff" + b"\n")
+sys.stderr.buffer.write(payload)
+'
+    exit 1
+fi
+exec /usr/bin/hdiutil "$@"
+STUB
+chmod +x "$TMP_ROOT/verify-utf8-hdiutil"
+VERIFY_UTF8_JSON="$(env LC_ALL=C CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" CANOPY_DMG_HDIUTIL="$TMP_ROOT/verify-utf8-hdiutil" \
+    CANOPY_DMG_HDIUTIL_RETRY_SLEEP=0 STUB_SIGN_CLASS=developer-id STUB_NOTARY_PASS=1 \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_REL" --mode release --json || true)"
+assert_ok "LC_ALL=C UTF-8 truncation at 297-char boundary preserves valid JSON report without UnicodeDecodeError" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "fail", d
+by_id = {c["id"]: c for c in d["checks"]}
+msg = by_id["dmg_hdiutil_verify"]["message"]
+assert by_id["dmg_hdiutil_verify"]["status"] == "fail", by_id
+assert "exit=1" in msg and "attempts=1" in msg, msg
+assert "é..." in msg, msg
+detail = msg.split("): ", 1)[1]
+assert len(detail) == 300, (len(detail), detail)
+' "$VERIFY_UTF8_JSON"
+
+# 21. Incidental diskimagesiod mention in warnings/logs before deterministic checksum failure does not trigger retries.
+VERIFY_WARN_LOG="$TMP_ROOT/verify-warn.log"
+cat > "$TMP_ROOT/verify-warn-hdiutil" <<'STUB'
+#!/bin/bash
+if [[ "$1" == verify ]]; then
+    echo attempt >> "$VERIFY_WARN_LOG"
+    echo "hdiutil: WARNING: diskimagesiod fallback after Resource busy" >&2
+    echo "2026-12-28 08:30:00 hdiutil[123:456] diskimagesiod helper active" >&2
+    echo "hdiutil: verify failed - checksum failed" >&2
+    exit 1
+fi
+exec /usr/bin/hdiutil "$@"
+STUB
+chmod +x "$TMP_ROOT/verify-warn-hdiutil"
+VERIFY_WARN_JSON="$(env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" CANOPY_DMG_HDIUTIL="$TMP_ROOT/verify-warn-hdiutil" \
+    CANOPY_DMG_HDIUTIL_RETRY_SLEEP=0 VERIFY_WARN_LOG="$VERIFY_WARN_LOG" \
+    STUB_SIGN_CLASS=developer-id STUB_NOTARY_PASS=1 \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_REL" --mode release --json || true)"
+assert_ok "warning mentioning diskimagesiod before checksum mismatch fails closed on attempt 1" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "fail", d
+by_id = {c["id"]: c for c in d["checks"]}
+msg = by_id["dmg_hdiutil_verify"]["message"]
+assert by_id["dmg_hdiutil_verify"]["status"] == "fail", by_id
+assert "attempts=1" in msg and "checksum failed" in msg, msg
+' "$VERIFY_WARN_JSON"
+assert_ok "diskimagesiod warning + checksum mismatch ran exactly 1 attempt" test "$(wc -l < "$VERIFY_WARN_LOG")" -eq 1
+
+# 22. Transient diskimagesiod XPC invalidation on the actual failure line still retries and recovers.
+VERIFY_XPC_LOG="$TMP_ROOT/verify-xpc.log"
+cat > "$TMP_ROOT/verify-xpc-hdiutil" <<'STUB'
+#!/bin/bash
+if [[ "$1" == verify ]]; then
+    echo attempt >> "$VERIFY_XPC_LOG"
+    if [[ "$(wc -l < "$VERIFY_XPC_LOG")" -eq 1 ]]; then
+        echo "hdiutil: verify failed - Connection to service named com.apple.diskimagesiod was invalidated" >&2
+        exit 1
+    fi
+fi
+exec /usr/bin/hdiutil "$@"
+STUB
+chmod +x "$TMP_ROOT/verify-xpc-hdiutil"
+VERIFY_XPC_JSON="$(env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" CANOPY_DMG_HDIUTIL="$TMP_ROOT/verify-xpc-hdiutil" \
+    CANOPY_DMG_HDIUTIL_RETRY_SLEEP=0 VERIFY_XPC_LOG="$VERIFY_XPC_LOG" \
+    STUB_SIGN_CLASS=developer-id STUB_NOTARY_PASS=1 STUB_WHISPER_MODE=helper-only \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_REL" --mode release --json)"
+assert_ok "transient diskimagesiod XPC invalidation on failure line retries and passes" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "pass", d
+by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["dmg_hdiutil_verify"]["status"] == "pass", by_id
+assert "attempt 2" in by_id["dmg_hdiutil_verify"]["message"], by_id
+' "$VERIFY_XPC_JSON"
+assert_ok "transient diskimagesiod XPC failure ran exactly 2 attempts" test "$(wc -l < "$VERIFY_XPC_LOG")" -eq 2
+
 echo "Offline DMG tests: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]

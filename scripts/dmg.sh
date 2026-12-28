@@ -167,40 +167,76 @@ trap cleanup EXIT
 
 summarize_hdiutil_output() {
     local raw="$1"
-    local filtered=""
-    filtered="$(printf '%s\n' "$raw" | tr '\r' '\n' | awk '
-        {
-            gsub(/\t/, " ")
-            sub(/^[[:space:]]+/, "")
-            sub(/[[:space:]]+$/, "")
-            if ($0 == "") next
-            all[++total] = $0
-            if ($0 ~ /^\.+$/ || $0 ~ /^Checksumming / || $0 ~ /^hdiutil: WARNING:/) next
-            lines[++n] = $0
-        }
-        END {
-            if (n > 0) {
-                start = (n > 3) ? n - 2 : 1
-                out = ""
-                for (i = start; i <= n; i++) {
-                    out = (out == "" ? lines[i] : out "; " lines[i])
-                }
-            } else if (total > 0) {
-                out = all[total]
-            } else {
-                out = ""
-            }
-            if (length(out) > 300) out = substr(out, 1, 297) "..."
-            print out
-        }
-    ')"
-    printf '%s' "$filtered"
+    printf '%s' "$raw" | /usr/bin/python3 -c '
+import re, sys
+
+raw = sys.stdin.buffer.read().decode("utf-8", errors="replace").replace("\x00", "").replace("\r", "\n")
+all_lines = []
+lines = []
+for line in raw.split("\n"):
+    line = line.replace("\t", " ").strip()
+    if not line:
+        continue
+    all_lines.append(line)
+    if re.fullmatch(r"\.+", line) or line.startswith("Checksumming ") or re.match(r"^hdiutil:\s*WARNING:", line, re.IGNORECASE):
+        continue
+    lines.append(line)
+
+if lines:
+    out = "; ".join(lines[-3:])
+elif all_lines:
+    out = all_lines[-1]
+else:
+    out = ""
+
+if len(out) > 300:
+    out = out[:297] + "..."
+
+sys.stdout.buffer.write(out.encode("utf-8"))
+'
 }
 
 is_transient_hdiutil_verify_error() {
     local raw="$1"
     [[ -n "$raw" ]] || return 1
-    grep -qiE 'resource busy|resource temporarily unavailable|temporarily unavailable|timed out|connection (to service )?(was )?invalidated|diskimagesiod|try again|(^|[^a-z])(ebusy|eagain)([^a-z]|$)' <<< "$raw"
+    printf '%s' "$raw" | /usr/bin/python3 -c '
+import re, sys
+
+raw = sys.stdin.buffer.read().decode("utf-8", errors="replace").replace("\x00", "").replace("\r", "\n")
+diag_lines = []
+for line in raw.split("\n"):
+    line = line.replace("\t", " ").strip()
+    if not line:
+        continue
+    if re.fullmatch(r"\.+", line) or line.startswith("Checksumming ") or re.match(r"^(?:hdiutil:\s*)?WARNING:", line, re.IGNORECASE):
+        continue
+    diag_lines.append(line)
+
+if not diag_lines:
+    sys.exit(1)
+
+failure_lines = [
+    line for line in diag_lines
+    if re.match(r"^hdiutil:\s*verify(?:\s+failed\b|:.*\bfailed\b)", line, re.IGNORECASE)
+]
+target = failure_lines[-1] if failure_lines else diag_lines[-1]
+
+transient_re = re.compile(
+    r"(?:"
+    r"resource\s+busy"
+    r"|resource\s+temporarily\s+unavailable"
+    r"|temporarily\s+unavailable"
+    r"|timed\s+out"
+    r"|connection(?:\s+to\s+service[^\n;,]*?)?\s+(?:was\s+)?(?:invalidated|interrupted|reset|lost)"
+    r"|(?:could\s+not|failed\s+to|unable\s+to)\s+(?:connect|communicate)[^\n;,]*?diskimagesiod"
+    r"|diskimagesiod[^\n;,]*?(?:busy|unavailable|timed\s+out|invalidated|interrupted|terminated|exited|crashed)"
+    r"|try\s+again"
+    r"|\b(?:ebusy|eagain)\b"
+    r")",
+    re.IGNORECASE,
+)
+sys.exit(0 if transient_re.search(target) else 1)
+'
 }
 
 record_check() {
