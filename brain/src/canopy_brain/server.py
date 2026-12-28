@@ -463,6 +463,7 @@ class BrainSession:
         self.mail_selection: tuple[int, str] | None = None
         self.journal: ActionJournal | None = None
         self.other_history: ActionJournal | None = None
+        self._resume_histories: tuple[ActionJournal, ActionJournal] | None = None
         self.history_controls = False
         self.history_offer: HistoryOffer | None = None
         self.history_notice_token: str | None = None
@@ -1364,6 +1365,17 @@ class BrainSession:
             task.saw_directives = True
         return flagged
 
+    def _resume_history_clear(self) -> bool:
+        if self._resume_histories is None:
+            # Standalone sessions can run without a server or journal.
+            return self.journal is None and self.other_history is None
+        public, private = self._resume_histories
+        try:
+            return (self.journal is public and self.other_history is private
+                    and not public.unresolved_count() and not private.unresolved_count())
+        except (OSError, sqlite3.Error):
+            return False
+
     async def process_command(self, cmd: Command, *, provider_name: str = "direct", native_paragraph: bool = False,
                               gesture_deadline: float | None = None,
                               gesture_frame: tuple[int, bytes | None] | None = None,
@@ -1701,7 +1713,10 @@ class BrainSession:
             return {"ok": False, "status": "stale", "reason": "The window image changed before dispatch",
                     "superseded": True}
         # Check after all awaited policy work, immediately before signing.
-        if not cmd.is_read_only and self.pending_effect:
+        # Another session can leave an unresolved effect during inspection,
+        # planning or review. Resume must still be safe across both histories.
+        if not cmd.is_read_only and (self.pending_effect or (
+                task and task.resumed and not self._resume_history_clear())):
             record_outcome(cmd_id, False, failed_reason="handoff")
             return {"ok": False, "status": "handoff", "reason": "Check the previous action before continuing."}
         if gesture and (gesture_deadline is None or not isinstance(self.desktop, DesktopDispatch)
@@ -2896,6 +2911,7 @@ class CanopyBrainServer:
         session.history_controls = bool(self.owner_token and data.get("history_controls") is True)
         session.journal = self.private_journal if private else self.journal
         session.other_history = self.journal if private else self.private_journal
+        session._resume_histories = (self.journal, self.private_journal)
         session.mic_authorized = data.get("mic_authorized") is True
         session.screen_authorized = data.get("screen_authorized") is True
         session.live_provider = self.live_provider
@@ -3280,13 +3296,7 @@ class CanopyBrainServer:
                         # A new socket has no pending_effect. Both histories
                         # still fence the desktop even across changes of app,
                         # session or goal. Never settle effects on Continue.
-                        try:
-                            if (session.journal is not self.journal
-                                    or session.other_history is not self.private_journal
-                                    or self.journal.unresolved_count()
-                                    or self.private_journal.unresolved_count()):
-                                saved = None
-                        except (OSError, sqlite3.Error):
+                        if not session._resume_history_clear():
                             saved = None
                         outcome = await session.resume_task(saved, text)
                     else:

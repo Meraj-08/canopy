@@ -192,3 +192,47 @@ class PairedOwnerTests(runtime.RuntimeOwnerTests):
         self.assertEqual((task.commands_dispatched, task.commands_verified), (1, 1))
         self.assertEqual([s["done"] for s in task.steps], [True, False])
         self.assertEqual(self.server.journal.recent(), receipts)
+
+    async def check_late_fence(self, private, *, lose_history=False):
+        token, target = await self.park(editor=True)
+        planner = self.session.router.stream_plan
+        day = "Friday" if private else "Thursday"
+        planner.return_value = ("local:fixture", [f'type "{day}"'], 1)
+        self.post("task.resume", resume_id=token, text="resume", correction="actually, use Friday" if private else "")
+        await self.read("task.started")
+        inspect = (await self.read("action.execute")).data
+        self.assertEqual(inspect["kind"], "inspect")
+        planner.assert_not_awaited()
+
+        journals = self.server.journal, self.server.private_journal
+        journal = self.server.private_journal if private else self.server.journal
+        if lose_history:
+            self.session.other_history = None
+        else:
+            row = journal.record_intent(session_id="other", permit_id="fixture",
+                                        command_kind="draw.box" if private else "mail.send",
+                                        target_app="example.other")
+            self.assertTrue(journal.mark(row, runtime.JournalStatus.UNCERTAIN, reason="timeout"))
+        before = [j.recent() for j in journals]
+        with patch.object(self.session.permits, "issue", wraps=self.session.permits.issue) as issue:
+            self.post("ax.elements", cmd_id=inspect["cmd_id"], **target)
+            self.post("action.result", cmd_id=inspect["cmd_id"], **runtime.verified("Inspected"))
+            await self.read("task.progress")
+            await self.status("handoff")
+            issue.assert_not_called()
+        planner.assert_awaited_once()
+        self.assertEqual([j.recent() for j in journals], before)
+        if not lose_history:
+            self.assertEqual([entry.action_id for entry in journal.unresolved()], [row])
+        self.assertIsNone(self.session.desktop.pending)
+        task, = self.session.tasks.values()
+        self.assertEqual([r["action"] for r in task.verified_prefix], ["open"])
+
+    async def test_mail_arriving_during_continue_inspection_blocks_signing(self):
+        await self.check_late_fence(False)
+
+    async def test_private_drawing_arriving_during_correction_inspection_blocks_signing(self):
+        await self.check_late_fence(True)
+
+    async def test_losing_history_during_inspection_blocks_signing(self):
+        await self.check_late_fence(False, lose_history=True)
