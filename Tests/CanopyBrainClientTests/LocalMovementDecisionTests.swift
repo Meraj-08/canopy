@@ -137,6 +137,7 @@ struct LocalMovementDecisionTests {
         now: Double = 100.1,
         ownerLease: LiveOwnerLease? = nil,
         observedScope: WindowCaptureScope? = nil,
+        observedDisplay: WindowDisplay? = nil,
         targetIsFrontmost: Bool = true,
         isUnobscured: Bool = true,
         axScanStatus: String = "complete",
@@ -166,7 +167,7 @@ struct LocalMovementDecisionTests {
             expectedScopeID: scopeID,
             expectedScope: scope,
             observedScope: observedScope ?? scope,
-            observedDisplay: retinaDisplay,
+            observedDisplay: observedDisplay ?? retinaDisplay,
             targetIsFrontmost: targetIsFrontmost,
             isUnobscured: isUnobscured,
             axScanStatus: axScanStatus,
@@ -194,6 +195,40 @@ struct LocalMovementDecisionTests {
         let encoded = try JSONEncoder().encode(decision)
         let decoded = try JSONDecoder().decode(LocalMovementDecision.self, from: encoded)
         #expect(decoded == decision)
+    }
+
+    @Test func totalTravelCanBeStricterThanTheStepLimit() throws {
+        let policy = BoundedMotionPolicy(maxTotalMotionPt: 10)
+        #expect(policy.maxStepDeltaPt == 48)
+        #expect(policy.maxTotalMotionPt == 10)
+
+        func motion(_ distance: Double, traveled: Double = 0) -> LocalMovementInput {
+            baseInput(proposedStep: ProposedMotionStep(
+                currentPoint: CGPoint(x: 240, y: 220), nextPoint: CGPoint(x: 240 + distance, y: 220),
+                cumulativeTravelPt: traveled, expectedTargetRef: 5,
+                expectedTargetRole: "AXButton", expectedTargetLabel: "Layer Mask"
+            ))
+        }
+
+        #expect(LocalMovementDecisionEngine.evaluate(motion(24), policy: policy).action == .haltAndReleaseInput)
+        let json = #"{"max_step_delta_pt":48,"max_total_motion_pt":10,"max_frame_age_seconds":1.5,"max_ax_age_seconds":1.5,"max_cross_modal_skew_seconds":0.75}"#
+        let decoded = try JSONDecoder().decode(BoundedMotionPolicy.self, from: Data(json.utf8))
+        #expect(decoded == policy)
+        #expect(LocalMovementDecisionEngine.evaluate(motion(6, traveled: 4), policy: decoded).action == .allowBoundedStep)
+        #expect(LocalMovementDecisionEngine.evaluate(motion(6, traveled: 5), policy: decoded).reason == .motionUnboundedOrOutOfBounds)
+    }
+
+    @Test func rejectsOverlappingDisplayWithDifferentIdentityOrScale() {
+        for (id, scale) in [(2, 2.0), (1, 1.0)] {
+            let display = WindowDisplay(
+                cocoaBounds: CGRect(x: 0, y: 0, width: 1512, height: 982),
+                visible: CGRect(x: 0, y: 0, width: 1512, height: 944),
+                primaryTop: 982, id: UInt32(id), scale: scale, isPrimary: true, notchTopInset: 38
+            )
+            let decision = LocalMovementDecisionEngine.evaluate(baseInput(observedDisplay: display))
+            #expect(decision.action == .haltAndReleaseInput)
+            #expect(decision.reason == .displayOrScaleChanged)
+        }
     }
 
     @Test func neverAutoRetargetsFromPixelShiftsOrSceneEvents() {
@@ -367,13 +402,14 @@ struct LocalMovementDecisionTests {
             maxCrossModalSkewSeconds: .infinity
         )
         #expect(badInitPolicy.maxStepDeltaPt == BoundedMotionPolicy.minAllowedStepDeltaPt)
-        #expect(badInitPolicy.maxTotalMotionPt == BoundedMotionPolicy.minAllowedStepDeltaPt)
+        #expect(badInitPolicy.maxTotalMotionPt == BoundedMotionPolicy.minAllowedTotalMotionPt)
         #expect(badInitPolicy.maxFrameAgeSeconds == BoundedMotionPolicy.minAllowedSeconds)
         #expect(badInitPolicy.maxAXAgeSeconds == BoundedMotionPolicy.minAllowedSeconds)
         #expect(badInitPolicy.maxCrossModalSkewSeconds == BoundedMotionPolicy.minAllowedSeconds)
 
         for badJSON in [
             #"{"max_step_delta_pt":99,"max_total_motion_pt":600,"max_frame_age_seconds":1.5,"max_ax_age_seconds":1.5,"max_cross_modal_skew_seconds":0.75}"#,
+            #"{"max_step_delta_pt":48,"max_total_motion_pt":0,"max_frame_age_seconds":1.5,"max_ax_age_seconds":1.5,"max_cross_modal_skew_seconds":0.75}"#,
             #"{"max_step_delta_pt":48,"max_total_motion_pt":999,"max_frame_age_seconds":1.5,"max_ax_age_seconds":1.5,"max_cross_modal_skew_seconds":0.75}"#,
             #"{"max_step_delta_pt":48,"max_total_motion_pt":600,"max_frame_age_seconds":-2,"max_ax_age_seconds":1.5,"max_cross_modal_skew_seconds":0.75}"#,
             #"{"max_step_delta_pt":48,"max_total_motion_pt":600,"max_frame_age_seconds":60,"max_ax_age_seconds":60,"max_cross_modal_skew_seconds":60}"#

@@ -188,6 +188,7 @@ public struct MovementPermissionState: Codable, Sendable, Equatable {
 public struct BoundedMotionPolicy: Codable, Sendable, Equatable {
     public static let minAllowedStepDeltaPt: Double = 1.0
     public static let maxAllowedStepDeltaPt: Double = 48.0
+    public static let minAllowedTotalMotionPt: Double = 1.0
     public static let maxAllowedTotalMotionPt: Double = 600.0
     public static let minAllowedSeconds: Double = 0.05
     public static let maxAllowedFrameAgeSeconds: Double = 1.5
@@ -216,7 +217,7 @@ public struct BoundedMotionPolicy: Codable, Sendable, Equatable {
         maxCrossModalSkewSeconds: Double = maxAllowedCrossModalSkewSeconds
     ) {
         let step = Self.bounded(maxStepDeltaPt, min: Self.minAllowedStepDeltaPt, max: Self.maxAllowedStepDeltaPt)
-        let total = Self.bounded(maxTotalMotionPt, min: step, max: Self.maxAllowedTotalMotionPt)
+        let total = Self.bounded(maxTotalMotionPt, min: Self.minAllowedTotalMotionPt, max: Self.maxAllowedTotalMotionPt)
         self.maxStepDeltaPt = step
         self.maxTotalMotionPt = total
         self.maxFrameAgeSeconds = Self.bounded(maxFrameAgeSeconds, min: Self.minAllowedSeconds, max: Self.maxAllowedFrameAgeSeconds)
@@ -232,7 +233,7 @@ public struct BoundedMotionPolicy: Codable, Sendable, Equatable {
         let axAge = try container.decode(Double.self, forKey: .maxAXAgeSeconds)
         let skew = try container.decode(Double.self, forKey: .maxCrossModalSkewSeconds)
         guard step.isFinite, step >= Self.minAllowedStepDeltaPt, step <= Self.maxAllowedStepDeltaPt,
-              total.isFinite, total >= step, total <= Self.maxAllowedTotalMotionPt,
+              total.isFinite, total >= Self.minAllowedTotalMotionPt, total <= Self.maxAllowedTotalMotionPt,
               frameAge.isFinite, frameAge >= Self.minAllowedSeconds, frameAge <= Self.maxAllowedFrameAgeSeconds,
               axAge.isFinite, axAge >= Self.minAllowedSeconds, axAge <= Self.maxAllowedAXAgeSeconds,
               skew.isFinite, skew >= Self.minAllowedSeconds, skew <= Self.maxAllowedCrossModalSkewSeconds else {
@@ -660,7 +661,7 @@ public enum LocalMovementDecisionEngine {
         )
         let effectiveMaxTotal = BoundedMotionPolicy.bounded(
             policy.maxTotalMotionPt,
-            min: effectiveMaxStep,
+            min: BoundedMotionPolicy.minAllowedTotalMotionPt,
             max: BoundedMotionPolicy.maxAllowedTotalMotionPt
         )
         let step = input.proposedStep
@@ -681,6 +682,9 @@ public enum LocalMovementDecisionEngine {
             return make(.haltAndReleaseInput, .motionUnboundedOrOutOfBounds)
         }
         if let display = input.observedDisplay {
+            guard display.displayGeometry == input.expectedScope.display else {
+                return make(.haltAndReleaseInput, .displayOrScaleChanged)
+            }
             guard display.bounds.contains(input.observedScope.bounds),
                   display.containsPointSafely(step.currentPoint),
                   display.containsPointSafely(step.nextPoint) else {
