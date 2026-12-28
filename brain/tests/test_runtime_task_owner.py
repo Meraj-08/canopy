@@ -25,9 +25,11 @@ class RuntimeOwnerTests(ReviewFixture):
     payload = '[[],[["app","Notes",[]],["text","Thursday",[1]]]]'
     paired = False
 
-    async def park(self, *, probe=None, plain_action=False, binding_error=False):
+    async def park(self, *, probe=None, plain_action=False, binding_error=False, editor=False):
         target = dict(active_app="com.apple.Notes", window_id=42, elements=[], scan_status="complete",
                       scope_id="11111111-1111-1111-1111-111111111111")
+        if editor:
+            target.update(display_id=1, elements=[self.field])
         self.post("ax.elements", **dict(target, active_app="com.apple.TextEdit", window_id=41))
         waiting = asyncio.Event()
         followup = asyncio.Event() if plain_action else None
