@@ -418,6 +418,7 @@ if [[ "$1" == verify ]]; then
         echo "hdiutil: verify failed - Resource busy" >&2
         exit 1
     fi
+    exit 0
 fi
 exec /usr/bin/hdiutil "$@"
 STUB
@@ -622,6 +623,7 @@ if [[ "$1" == verify ]]; then
         echo "hdiutil: verify failed - Connection to service named com.apple.diskimagesiod was invalidated" >&2
         exit 1
     fi
+    exit 0
 fi
 exec /usr/bin/hdiutil "$@"
 STUB
@@ -694,6 +696,40 @@ assert by_id["dmg_hdiutil_verify"]["status"] == "fail", by_id
 assert "exit=1" in msg and "attempts=1" in msg and "diskimagesiod" in msg, msg
 ' "$VERIFY_WARNONLY_JSON"
 assert_ok "warning-only hdiutil verify failure ran exactly 1 attempt" test "$(wc -l < "$VERIFY_WARNONLY_LOG")" -eq 1
+
+# 24. Long non-warning log before terminal hdiutil error preserves the terminal error (plus any fitting context).
+cat > "$TMP_ROOT/verify-longprefix-hdiutil" <<'STUB'
+#!/bin/bash
+if [[ "$1" == verify ]]; then
+    /usr/bin/python3 -c '
+import sys
+sys.stderr.write("2026-12-28 hdiutil[123] verbose context " + "x" * 340 + "\n")
+sys.stderr.write("partition 4 CRC mismatch\n")
+sys.stderr.write("hdiutil: verify failed - checksum failed\n")
+'
+    exit 1
+fi
+exec /usr/bin/hdiutil "$@"
+STUB
+chmod +x "$TMP_ROOT/verify-longprefix-hdiutil"
+VERIFY_LONGPREFIX_JSON="$(env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" CANOPY_DMG_HDIUTIL="$TMP_ROOT/verify-longprefix-hdiutil" \
+    CANOPY_DMG_HDIUTIL_RETRY_SLEEP=0 STUB_SIGN_CLASS=developer-id STUB_NOTARY_PASS=1 \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_REL" --mode release --json || true)"
+assert_ok "long non-warning prefix before terminal hdiutil failure preserves terminal error and fitting context" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "fail", d
+by_id = {c["id"]: c for c in d["checks"]}
+msg = by_id["dmg_hdiutil_verify"]["message"]
+assert by_id["dmg_hdiutil_verify"]["status"] == "fail", by_id
+assert "attempts=1" in msg, msg
+detail = msg.split("): ", 1)[1]
+assert len(detail) <= 300, (len(detail), detail)
+assert "hdiutil: verify failed - checksum failed" in detail, detail
+assert "partition 4 CRC mismatch" in detail, detail
+assert "verbose context" not in detail, detail
+' "$VERIFY_LONGPREFIX_JSON"
 
 echo "Offline DMG tests: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]

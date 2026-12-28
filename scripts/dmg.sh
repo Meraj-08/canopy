@@ -170,6 +170,7 @@ summarize_hdiutil_output() {
     printf '%s' "$raw" | /usr/bin/python3 -c '
 import re, sys
 
+MAX_LEN = 300
 raw = sys.stdin.buffer.read().decode("utf-8", errors="replace").replace("\x00", "").replace("\r", "\n")
 all_lines = []
 lines = []
@@ -182,15 +183,41 @@ for line in raw.split("\n"):
         continue
     lines.append(line)
 
-if lines:
-    out = "; ".join(lines[-3:])
-elif all_lines:
-    out = all_lines[-1]
+if not lines:
+    out = all_lines[-1] if all_lines else ""
+    if len(out) > MAX_LEN:
+        out = out[: MAX_LEN - 3] + "..."
 else:
-    out = ""
-
-if len(out) > 300:
-    out = out[:297] + "..."
+    candidates = lines[-3:]
+    joined = "; ".join(candidates)
+    if len(joined) <= MAX_LEN:
+        out = joined
+    else:
+        fail_indices = [
+            i for i, line in enumerate(lines)
+            if re.match(r"^hdiutil:\s*\S+\s+failed\b", line, re.IGNORECASE)
+        ]
+        idx = fail_indices[-1] if fail_indices else len(lines) - 1
+        primary = lines[idx]
+        if len(primary) > MAX_LEN:
+            out = primary[: MAX_LEN - 3] + "..."
+        else:
+            kept = [primary]
+            total = len(primary)
+            for after in lines[idx + 1 : idx + 3]:
+                if total + 2 + len(after) <= MAX_LEN:
+                    kept.append(after)
+                    total += 2 + len(after)
+                else:
+                    break
+            preceding = lines[max(0, idx - 2) : idx]
+            for prev in reversed(preceding):
+                if total + 2 + len(prev) <= MAX_LEN:
+                    kept.insert(0, prev)
+                    total += 2 + len(prev)
+                else:
+                    break
+            out = "; ".join(kept)
 
 sys.stdout.buffer.write(out.encode("utf-8"))
 '
