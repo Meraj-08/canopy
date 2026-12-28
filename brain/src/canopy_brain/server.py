@@ -9,6 +9,7 @@ Orchestrates the full agent loop:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from copy import deepcopy
 import hmac
 import math
@@ -198,6 +199,9 @@ class PendingEffect:
     confirmed: bool = False
     journal_id: str | None = None
     timed_out: bool = False
+    mail_superseded: bool = False
+    deferred_mail_outcome: JournalStatus | None = None
+    installed_mail_snapshot: tuple[int, int] | None = None
     mail_operation: str | None = None
     mail_keep: int | None = None
     expected_archive_proof: str | None = None
@@ -243,24 +247,37 @@ class PendingEffect:
                     and data.get("dispatch_certainty") == "observed_effect"
                     and data.get("evidence") == evidence)
 
+    def accepts_late_mail(self, session: BrainSession) -> bool:
+        # Future cancellation precedes TimeoutError, and dispatch clears pending
+        # before ActionVision cleanup. Neither event authorizes settlement.
+        if self.kind != CommandKind.MAIL or self.deferred_mail_outcome is not None:
+            return False
+        desktop = session.desktop
+        if self.timed_out:
+            return True
+        if not isinstance(desktop, DesktopDispatch):
+            return False
+        pending = desktop.pending
+        return (desktop.timed_out_command == self.command_id
+                or (pending is not None and pending[0] == self.command_id and pending[1].cancelled()))
+
     def mail_observation_current(self, session: BrainSession) -> bool:
-        # Late Mail AX is corroboration only and never advances observation_id.
-        # Any accepted refresh, even on the same window, supersedes that proof
-        # and may also have cleared an earlier invalidation or capture hold.
-        return (session.observation_id == self.revision
-                and session.capture_generation == self.capture_generation
+        # AX received in flight is installed. AX received after timeout only
+        # corroborates the dispatch. A later refresh supersedes either proof.
+        expected = self.installed_mail_snapshot or (self.revision, self.capture_generation)
+        return (not self.mail_superseded and (session.observation_id, session.capture_generation) == expected
                 and not session.scope_revoked and not session.capture_held
                 and not session.observation_invalidated.is_set())
 
     def matches_mail_snapshot(self, data: dict, *, session: BrainSession) -> bool:
-        # Late Mail AX snapshots may corroborate only a timed-out Mail action on the
+        # Mail AX snapshots may corroborate only a Mail action on the
         # same authenticated, non-invalidated window and scope; never after Stop,
         # never when session scope/capture is held or invalidated, and never with
         # secure controls or human verification challenges.
         # observeTarget(after:) calls observe once and, for a picture, also
         # bindVisualFrame. Both advance the native generation. Only accept that
         # exact transition on the original binding. The connection checks the
-        # session and command ID and never installs this snapshot as authority.
+        # session and command ID before accepting the snapshot.
         generation = data.get("capture_generation")
         media = session.media_requirement
         successor = self.capture_generation + (2 if media == MediaRequirement.IMAGE_REQUIRED else 1)
@@ -273,7 +290,7 @@ class PendingEffect:
                 or type(data.get("display_scale")) not in (float, int)
                 or data["display_scale"] != session.bound_display_scale):
             return False
-        if (not self.timed_out or self.interrupted or self.confirmed or self.snapshot_matched
+        if (self.interrupted or self.confirmed or self.snapshot_matched
                 or session.stopped or not self.mail_observation_current(session)
                 or self.kind != CommandKind.MAIL or not self.mail_operation
                 or not self.scope or data.get("active_app") != self.app
@@ -310,7 +327,7 @@ class PendingEffect:
           scrub/fallback mutation); it may reconcile even when window/scope changed before
           commit, and never restores session authority.
         """
-        if (not self.timed_out or self.interrupted or self.confirmed or session.stopped
+        if (not self.accepts_late_mail(session) or self.interrupted or self.confirmed or session.stopped
                 or self.kind != CommandKind.MAIL or not self.mail_operation
                 or data.get("cmd_id") != self.command_id or data.get("partial_change", False) is not False
                 or raw.get("partial_change", False) is not False
@@ -434,6 +451,9 @@ class BrainSession:
         self.other_history: ActionJournal | None = None
         self.history_controls = False
         self.history_offer: HistoryOffer | None = None
+        self.history_notice_token: str | None = None
+        self.on_mail_settled: Callable[[BrainSession, str], Awaitable[None]] | None = None
+        self.history_withdrawals: set[asyncio.Task[None]] = set()
 
         specs = providers or []
         self.egress = egress if egress is not None else EgressPolicy(local_only_mode=local_only)
@@ -1642,11 +1662,15 @@ class BrainSession:
                 self.pending_effect = None
             raise
         finally:
-            if watch:
-                self.action_vision = None
-                watch.cancel()
-                self.planner_producers.discard(watch.worker)
-                await asyncio.gather(watch.worker, return_exceptions=True)
+            try:
+                if watch:
+                    self.action_vision = None
+                    watch.cancel()
+                    self.planner_producers.discard(watch.worker)
+                    await asyncio.gather(watch.worker, return_exceptions=True)
+            finally:
+                if isinstance(self.desktop, DesktopDispatch) and self.desktop.timed_out_command == cmd_id:
+                    self.desktop.timed_out_command = None
         if watch and watch.paused:
             result = dict(ok=False, status="handoff", reason="Window changed during input. Check the desktop.",
                           dispatch_certainty="possibly_sent")
@@ -1737,7 +1761,9 @@ class BrainSession:
                 self.pending_effect = None
             elif (self.pending_effect and not self.pending_effect.interrupted
                   and delivery_unknown and result.get("status") == "timeout"):
-                self.pending_effect = replace(self.pending_effect, timed_out=True)
+                self.pending_effect = replace(self.pending_effect, timed_out=True, deferred_mail_outcome=None)
+                if effect and effect.deferred_mail_outcome:
+                    await self._settle_mail(effect.deferred_mail_outcome)
             if drawing_write and certainty == "dispatched" and not verified:
                 result = dict(
                     ok=False,
@@ -1775,6 +1801,18 @@ class BrainSession:
         if destination and result["ok"] and result["status"] == "verified":
             self.last_app = APP_NAMES[destination]
         return {**result, "dispatch_certainty": certainty, "cmd_id": cmd_id, "dispatched": True}
+
+    async def _settle_mail(self, outcome: JournalStatus) -> bool:
+        effect = self.pending_effect
+        if (not effect or not effect.timed_out or self.stopped or effect.interrupted
+                or effect.kind != CommandKind.MAIL
+                or (outcome == JournalStatus.VERIFIED and not effect.mail_observation_current(self))
+                or not self._record_effect(outcome, reconcile=True)):
+            return False
+        self.pending_effect = None
+        if self.on_mail_settled and self.journal and effect.journal_id:
+            await self.on_mail_settled(self, effect.journal_id)
+        return True
 
     def _record_effect(self, outcome: JournalStatus, *, reconcile: bool = False, reason: str = "unknown_effect") -> bool:
         effect = self.pending_effect
@@ -2528,6 +2566,38 @@ class CanopyBrainServer:
         self.nonces: set[str] = set()
         self.sessions: dict[str, BrainSession] = {}
 
+    async def _retire_history_offers(self, origin: BrainSession, action_id: str) -> None:
+        # A blocked request on another socket can own a separate notice for
+        # this entry. Retire all matching offers before yielding to any send.
+        origin_token = None
+        for peer in self.sessions.values():
+            offer = peer.history_offer
+            if not offer or offer.journal is not origin.journal or offer.action_id != action_id:
+                continue
+            peer.history_offer = None
+            if peer.history_notice_token != offer.token:
+                continue
+            peer.history_notice_token = None
+            if peer is origin:
+                origin_token = offer.token
+                continue
+            # Another client's network backpressure must not stall Stop on
+            # the receipt socket. Each peer owns its sends until disconnect.
+            task = asyncio.create_task(self._withdraw_notice(peer, offer.token))
+            peer.history_withdrawals.add(task)
+            task.add_done_callback(peer.history_withdrawals.discard)
+        if origin_token:
+            await self._withdraw_notice(origin, origin_token)
+
+    @staticmethod
+    async def _withdraw_notice(peer: BrainSession, token: str) -> None:
+        if peer.desktop:
+            wire = Envelope("history.withdrawn", {"token": token}, session=peer.session_id)
+            try:
+                await peer.desktop.send(wire.to_json())
+            except (websockets.exceptions.ConnectionClosed, OSError):
+                pass  # The offer is retired even if its socket closed.
+
     def _take_checkpoint(self, token: str) -> tuple | None:
         entry = self.paused.pop(token, None)
         if entry is None:
@@ -2863,6 +2933,7 @@ class CanopyBrainServer:
                     notice = dict(token=offer.token, kind=offer.kind, app=offer.app)
                     if session.stopped and effect and effect.journal_id == offer.action_id:
                         notice["cmd_id"] = effect.command_id
+                    session.history_notice_token = offer.token
                     await websocket.send(Envelope("history.check", notice, session=sid).to_json())
             await websocket.send(Envelope(kind, data, session=sid).to_json())
 
@@ -3870,6 +3941,7 @@ class CanopyBrainServer:
                             return
                         revocations_processed = True
                         reply["revocations_processed"] = True
+                    session.on_mail_settled = self._retire_history_offers
                     self.sessions[session.session_id] = session
                     task_events = "task.started" in reply["capabilities"]
                     stream_replies = REPLY_CAPABILITY in reply["capabilities"]
@@ -3910,12 +3982,20 @@ class CanopyBrainServer:
                             pass
                         if released:
                             session.history_offer = None
+                            session.history_notice_token = None
                             # Retire the entire turn, including queued speech and
                             # resume grants. Only a new request can act again.
                             await shutdown("history.checked")
                     result = {"released": released}
-                    if session.stopped and offer:
+                    if released and offer:
                         result["token"] = offer.token
+                    elif isinstance(token := env.data.get("token"), str) and len(token) == 36:
+                        # A click may cross a withdrawal. Its rejection belongs to
+                        # the clicked notice, never a newer offer.
+                        try:
+                            result["token"] = str(uuid.UUID(token))
+                        except ValueError:
+                            pass
                     await emit("history.result", result)
                     continue
                 if session.stopped and session.history_controls:
@@ -4120,13 +4200,10 @@ class CanopyBrainServer:
                                 raw=raw_result,
                             )
                         )
-                        if late_mail and session._record_effect(late_mail, reconcile=True):
-                            session.pending_effect = None
-                            if (session.history_offer is not None
-                                    and session.history_offer.action_id == effect.journal_id
-                                    and session.history_offer.journal is session.journal):
-                                session.history_offer = None
-                        else:
+                        if late_mail and not effect.timed_out:
+                            # Keep only the validated outcome, never raw receipt data.
+                            session.pending_effect = replace(effect, deferred_mail_outcome=late_mail)
+                        elif not late_mail or not await session._settle_mail(late_mail):
                             await emit("error", {"code": "unexpected_result", "message": "No matching action"})
                     elif env.data.get("ok") is True:
                         session.vision.note_action(time.monotonic())
@@ -4145,6 +4222,7 @@ class CanopyBrainServer:
                     accept_screen = False
                     accept_screen_gen = None
                     busy = worker is not None and not worker.done()
+                    mail_snapshot = None
                     cmd_id = env.data.get("cmd_id")
                     observed = env.data.get("active_app")
                     if session.scoped_background:
@@ -4208,13 +4286,18 @@ class CanopyBrainServer:
                     elif bind_observation and (busy or cmd_id is not None):
                         pending = session.desktop.pending if session.desktop else None
                         effect = session.pending_effect
+                        # A busy worker rejects untagged refreshes without installing
+                        # them. They still supersede proof for the interrupted view.
+                        if (cmd_id is None and effect and effect.kind == CommandKind.MAIL
+                                and env.session == session.session_id):
+                            session.pending_effect = replace(effect, mail_superseded=True)
                         if (voice and effect and cmd_id == effect.command_id and cmd_id != last_observed_command
                                 and effect.matches_snapshot(env.data)):
                             session.pending_effect = replace(effect, snapshot_matched=True)
                             if not pending or pending[1].done():
                                 last_observed_command = cmd_id
                                 continue
-                        if (not session.stopped and effect and effect.timed_out and not effect.interrupted
+                        if (not session.stopped and effect and effect.accepts_late_mail(session) and not effect.interrupted
                                 and env.session == session.session_id
                                 and cmd_id == effect.command_id and cmd_id != last_observed_command
                                 and (not pending or pending[1].done())
@@ -4227,6 +4310,9 @@ class CanopyBrainServer:
                             await emit("error", {"code": "unexpected_observation",
                                                  "message": "No matching desktop action"})
                             continue
+                        if (effect and effect.kind == CommandKind.MAIL and cmd_id == effect.command_id
+                                and effect.matches_mail_snapshot(env.data, session=session)):
+                            mail_snapshot = effect
                         last_observed_command = cmd_id
                     session.lesson_document = None
                     session.lesson_status_verified = False
@@ -4303,6 +4389,11 @@ class CanopyBrainServer:
                         clear_hold=not held_flag,
                         clear_revoked=not revoked_flag,
                     )
+                    if mail_snapshot is not None and session.pending_effect is mail_snapshot:
+                        session.pending_effect = replace(
+                            mail_snapshot, snapshot_matched=True,
+                            installed_mail_snapshot=(session.observation_id, session.capture_generation),
+                        )
                     if (self.owner_token and env.session == session.session_id and bind_observation
                             and not speech and cmd_id is None and not held_flag and not revoked_flag):
                         session.app_hints = AppHints.receive(session, env.data.get("app_hints"))
@@ -4455,3 +4546,7 @@ class CanopyBrainServer:
                     await shutdown("disconnect")
                 finally:
                     self.sessions.pop(session.session_id, None)
+                    for withdrawal in session.history_withdrawals:
+                        withdrawal.cancel()
+                    if session.history_withdrawals:
+                        await asyncio.gather(*session.history_withdrawals, return_exceptions=True)

@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import httpx
 
+from canopy_brain.capability_registry import validate_plan
 from canopy_brain.commands import CommandParseError, parse_command
 from canopy_brain.providers import (InterruptedPlannerReply, ModelRouter, ProviderSpec,
                                     _MAX_OUTPUT_CHARS, _MAX_OUTPUT_TOKENS)
@@ -46,7 +47,7 @@ class TaskPlanTests(unittest.TestCase):
             receipts.append(dict(action=action, evidence="private readback", evidence_source="ax_readback"))
             plan = plan.observe(node, receipts, plan.steps[node - 1].objective)
         self.assertEqual(plan.ready, ())
-        self.assertEqual(plan.results[-1], Result(4, ResultKind.TEXT, 4))
+        self.assertEqual(plan.results[-1], Result(4, ResultKind.TEXT, 4, action="type"))
         self.assertNotIn("private", json.dumps(plan.context()))
         self.assertNotIn("completed", plan.context())
         self.assertEqual(plan.goal, GOAL)
@@ -201,6 +202,33 @@ class PlanLoopTests(GeneralActFixture):
                     self.assertEqual(len(self.commands), 3, task)
                     if prefix and not outcome["verified"]:
                         self.assertEqual(self.prompts[3]["task_plan"]["sent"], [2])
+
+    async def test_registry_uses_actual_id_and_drops_projection_after_plain_action(self):
+        goal = "Check TextEdit and look for Jade"
+        payload = encode([["app", "TextEdit", []], ["control", "Jade", [1]]], [])
+        captured = []
+        project = TaskPlan.project
+
+        def record(plan, bindings, **options):
+            projection = project(plan, bindings, **options)
+            captured.append(projection)
+            return projection
+
+        with patch.object(TaskPlan, "project", record):
+            task = await self.run_goal(
+                [f"plan 1 {payload} :: open TextEdit", "ax_press #3", 'say "Check the result"'],
+                [(verified("Foreground app verified"), [button(3, "Jade", "AXTab")], "com.apple.TextEdit"),
+                 (verified(), [])], goal)
+        self.assertEqual(task["status"], "handoff", task)
+        self.assertEqual(len(captured), 1)
+        step, = captured[0]
+        self.assertEqual(step.cmd_id, self.commands[0]["cmd_id"])
+        self.assertEqual((step.plan_revision, step.receipt), (1, 1))
+        prompt = self.prompts[1]["task_plan"]
+        self.assertEqual(prompt["registry_actions"], [[1, "open"]])
+        self.assertNotIn(step.cmd_id, json.dumps(prompt))
+        self.assertNotIn("parameters", prompt)
+        self.assertNotIn("registry_actions", self.prompts[2]["task_plan"])
 
     async def test_fresh_refs_after_obstacle_and_independent_review(self):
         payload = encode(self.steps, self.bounds)
@@ -371,3 +399,108 @@ class PlanLoopTests(GeneralActFixture):
             self.assertEqual(prompt["task_plan"]["steps"], self.steps)
             self.assertEqual(prompt["task_plan"]["plan_revision"], 1)
         self.assertEqual(self.prompts[-1]["task_plan"]["replan"], "not_sent")
+
+
+class RegistryProjectionTests(unittest.TestCase):
+    def setUp(self):
+        self.goal = "Open TextEdit, new document, type Sample, then open Finder, inspect and maximize"
+        self.nodes = [["app", "TextEdit", []], ["document", "new document", [1]],
+                      ["text", "Sample", [2]], ["app", "Finder", [3]],
+                      ["observation", "inspect", [4]], ["window", "maximize", [5]]]
+        self.plan = TaskPlan.parse(self.goal, encode(self.nodes, []))
+        lines = ["open TextEdit", "new_document", 'type "Sample"', "open Finder",
+                 "inspect Finder", "maximize Finder"]
+        self.bindings = [(i, key, parse_command(line)) for i, (key, line)
+                         in enumerate(zip("abcdef", lines), 1)]
+
+    def test_six_step_projection_preserves_actual_receipt_and_revision(self):
+        self.bindings[2][2].args["expect"] = "new_document"
+        plan = self.plan
+        receipts = []
+        prefix = ()
+        for n, key, command in self.bindings:
+            if n == 4:
+                plan = plan.revise(encode(self.nodes, []))
+            tentative = plan.project(self.bindings)
+            self.assertIsNone(tentative[n - 1].receipt)
+            self.assertEqual(len(plan.results), n - 1)
+            receipts.append(dict(action=command.kind.value, evidence=f"private readback {key}",
+                                 evidence_source="ax_readback"))
+            plan = plan.observe(n, receipts, self.nodes[n - 1][1], cmd_id=key)
+            self.assertIsNone(plan.project([], prefix=tentative[:n]))
+            prefix = plan.project([(n, key, command)], prefix=prefix)
+            self.assertEqual(len(prefix), n)
+        projection = plan.project(self.bindings)
+        self.assertEqual(projection, prefix)
+        self.assertEqual([s.cmd_id for s in projection], list("abcdef"))
+        self.assertEqual([s.plan_revision for s in projection], [1, 1, 1, 2, 2, 2])
+        self.assertEqual([s.receipt for s in projection], list(range(1, 7)))
+        self.assertEqual([s.depends_on for s in projection], [(), ("a",), ("b",), ("c",), ("d",), ("e",)])
+        self.assertEqual(len(validate_plan([s.as_step() for s in projection])), 6)
+        self.assertEqual(projection[2].as_step()["parameters"], {"text": "Sample"})
+        self.assertEqual(self.bindings[2][2].args["expect"], "new_document")
+        self.assertNotIn("private readback", json.dumps(plan.context()))
+        self.assertNotIn("Sample", repr(projection))
+        self.assertIsNone(plan.project([*self.bindings[:-1], (6, "different", self.bindings[-1][2])]))
+
+    def test_concrete_edits_preserve_literals_through_registry(self):
+        for text in ("milk\neggs", "a\rb", "a\tb", "क्\u200cष", "क्\u200dष", "👩‍💻"):
+            literal = text.replace("\n", r"\n")
+            for verb, key in (("type", "text"), ("ax_set #42", "value")):
+                with self.subTest(text=text, verb=verb):
+                    command = parse_command(f'{verb} "{literal}"')
+                    trace = self.bindings[:2] + [(3, "c", command)]
+                    projection = self.plan.project(trace)
+                    steps = [step.as_step() for step in projection]
+                    self.assertEqual(steps[-1]["parameters"][key], text)
+                    self.assertEqual(len(validate_plan(steps)), 3)
+                    command.args[key] = "bad\u202e"
+                    self.assertIsNone(self.plan.project(trace))
+                    self.assertEqual(projection[-1].as_step()["parameters"][key], text)
+        self.assertFalse(self.plan.results)
+
+    def test_projection_rejects_missing_or_changed_dependencies(self):
+        nodes = self.nodes[:2] + [["text", "Sample", [1]]]
+        plan = TaskPlan.parse(self.goal, encode(nodes, []))
+        self.assertIsNone(plan.project(self.bindings[:3]))
+        plan = self.plan
+        receipts = []
+        for n, key, command in self.bindings[:3]:
+            receipts.append(dict(action=command.kind.value, evidence="observed", evidence_source="ax_readback"))
+            plan = plan.observe(n, receipts, self.nodes[n - 1][1], cmd_id=key)
+        prefix = plan.project(self.bindings[:3])
+        changed = (*prefix[:2], replace(prefix[2], depends_on=("a", "b")))
+        self.assertIsNone(plan.project([], prefix=changed))
+
+    def test_finder_activation_invalidates_textedit_focus(self):
+        plan = TaskPlan.parse(self.goal, encode(self.nodes[:4] + [["text", "Sample", [2, 4]]], []))
+        self.assertIsNone(plan.project(self.bindings[:4] + [(5, "e", parse_command('type "Sample"'))]))
+        self.assertFalse(plan.results)
+
+    def test_no_guessing_or_replaying_uncertain_work(self):
+        first, second = self.bindings[:2]
+        missing = parse_command("open TextEdit")
+        missing.args.clear()
+        for trace in [[second], [first, first], [first, (2, "a", second[2])], [(1, "", first[2])],
+                      [(1, "a", missing)], [(1, "a", parse_command("open Unknown"))],
+                      [(1, "a", parse_command("focus #2"))]]:
+            self.assertIsNone(self.plan.project(trace))
+        self.assertIsNone(self.plan.mark_sent(1).project(self.bindings))
+        self.assertEqual(self.plan.mark_sent(1).ready, ())
+
+    def test_unregistered_control_and_missing_element_ref_fall_back(self):
+        nodes = [self.nodes[0], ["observation", "inspect", [1]], ["control", "Sample", [2]]]
+        plan = TaskPlan.parse(self.goal, encode(nodes, []))
+        prefix = [self.bindings[0], (2, "b", parse_command("inspect TextEdit"))]
+        focus = parse_command("focus #42")
+        bound = plan.project(prefix + [(3, "c", focus)])
+        self.assertEqual(bound[-1].as_step()["parameters"], {"element_ref": 42})
+        for command in [parse_command("ax_press #42"), replace(focus, element_ref=None)]:
+            self.assertIsNone(plan.project(prefix + [(3, "c", command)]))
+
+    def test_rejection_expires_on_progress_but_review_survives_sent_input(self):
+        rejected = replace(self.plan, obstacle=Obstacle.REJECTED)
+        self.assertIsNone(rejected.mark_sent(1).obstacle)
+        self.assertIsNone(rejected.after_progress().obstacle)
+        review = replace(self.plan, obstacle=Obstacle.REVIEW)
+        self.assertEqual(review.mark_sent(1).obstacle, Obstacle.REVIEW)

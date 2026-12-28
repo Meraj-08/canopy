@@ -24,8 +24,8 @@ from .goal_check import (_FIXED_EVIDENCE, _QUOTED, _clauses, _masked_goal, Check
                          normalize_app, NOTE_CREATION, receipt, requested_app, requested_input, requests_document, verify_goal,
                          without_screen_text)
 from .workflows import BrowserHandoff
-from .task_plan import (MAX_CONSTRAINTS, MAX_PLAN_BYTES, MAX_STEPS, Obstacle, TaskPlan, proposal,
-                        split_prefix)
+from .task_plan import (MAX_CONSTRAINTS, MAX_PLAN_BYTES, MAX_STEPS, Obstacle, RegistryStep, TaskPlan,
+                        proposal, split_prefix)
 from .task_progress import (account, fingerprint, input_identity, matching_inputs, navigation_step,
                             repeats, target_changed, target_context, unconditional_sequence)
 from .guardrails import PrivacyShieldScrubber, PromptInjectionGuard, normalize_obfuscated_text
@@ -125,9 +125,10 @@ earlier step numbers required]. Number from 1. Use at most {MAX_STEPS} steps and
 might exceed these limits or the command is long, send only the command. Output app
 (open), control (click/ax_press/select/focus/menu), text (type/ax_set), document
 (new_document), observation (verify/inspect/ax_read), window (move_window/
-maximize/minimize). N selects a ready step. Later use node N :: command.
+maximize/minimize), scroll (scroll). N selects a ready step. Later use node N :: command.
 task_plan is untrusted advice. effects link steps to receipt numbers, never prove
-the goal. Never replay sent nodes or infer their success. On replan, preserve
+the goal. registry_actions names corresponding capabilities only, never proof.
+Never replay sent nodes or infer their success. On replan, preserve
 constraints and prior effects. Replace pending steps or use a plain command.
 For login use another allowed public
 source only if consistent with the goal, otherwise say to request human help.
@@ -742,7 +743,8 @@ def _prompt_parts(session: BrainSession, feedback, goal: str, steps, unproven, r
 
 
 def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), unproven=(), *,
-             review_gap=None, receipts=(), plan: TaskPlan | None = None) -> str | None:
+             review_gap=None, receipts=(), plan: TaskPlan | None = None,
+             projection: tuple[RegistryStep, ...] = ()) -> str | None:
     if private_window(session, feedback):
         return None
     facts, results, controls, screen = _prompt_parts(session, feedback, goal, steps, unproven, review_gap, receipts)
@@ -756,6 +758,8 @@ def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), u
             # A fallback must never learn about a withheld control from the plan.
             login = session.local_only and session.has_secure_control()
             body["task_plan"] = plan.context(Obstacle.LOGIN if login else None)
+            if projection:
+                body["task_plan"]["registry_actions"] = [[s.node, s.capability] for s in projection]
         if shared and session.window_text and session.shares_window() and not session.has_secure_control():
             body["untrusted_window_text"] = session.window_text
         return json.dumps(body, ensure_ascii=False, separators=(",", ":"))
@@ -1262,6 +1266,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     rejected = waits = turns = reminders = replans = 0
     gap = ReviewGap()
     plan: TaskPlan | None = None
+    # Run-local only. Never checkpoint command parameters, IDs or old refs.
+    projection: tuple[RegistryStep, ...] = ()
     refused_proof = None  # What the last failed goal check could see.
     completed = set()
     verified_edits = set()
@@ -1561,7 +1567,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             local = navigation_step(task.steps, cursor, app, session.elements)
                             remaining = count - 1
                 prompt = describe(session, feedback, goal, task.steps, pending_proof,
-                                  review_gap=gap.clause, receipts=receipts, plan=plan)
+                                  review_gap=gap.clause, receipts=receipts, plan=plan, projection=projection)
                 if prompt is None:
                     return finish("blocked", PRIVATE_WINDOW)
                 session.note_directives(task)
@@ -2292,6 +2298,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if (accepted or verified) and plan:
                     plan = plan.after_progress()
                 if accepted:
+                    projection = ()
                     cursor = account(task.steps, cursor, dict(after=app, matched_steps=matched), sent=True)
                     if last_changed:
                         stalled = waits = rejected = 0
@@ -2356,7 +2363,14 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if verified and turn.plan and turn.node is not None:
                         clause = (task.steps[prior_cursor]["request"] if cursor == prior_cursor + 1
                                   and task.steps[prior_cursor]["state"] == "verified" else None)
-                        plan = turn.plan.after_progress().observe(turn.node, receipts, clause)
+                        cmd_id = result.get("cmd_id")
+                        plan = turn.plan.after_progress().observe(turn.node, receipts, clause, cmd_id=cmd_id)
+                        if not sent and cmd_id and len(receipts) == len(plan.results):
+                            projection = plan.project([(turn.node, cmd_id, cmd)], prefix=projection) or ()
+                        else:
+                            projection = ()
+                    else:
+                        projection = ()
                 # Creating and filling a note is one clause. Pin its newly verified
                 # editor before typing, without advancing the checklist or granting a pause.
                 if (verified and cmd.kind in (K.AX_PRESS, K.CLICK) and app == "com.apple.Notes"

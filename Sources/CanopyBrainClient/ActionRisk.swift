@@ -370,8 +370,40 @@ extension ActionRisk {
 
     // MARK: - Press
 
+    // Generic menu, toolbar and shortcut approvals cannot establish the
+    // reviewed message set. Only MailWorkflow can authorize Archive.
+    private static let mailArchiveRefusal = Self.refuse(
+        "Archive requires a scoped Mail search, verified selection and fresh archive approval.")
+
+    // Exact Mail main menu, context menu and toolbar titles (macOS 27.3).
+    // Do not classify unrelated non-Latin controls as Archive.
+    private static let mailArchiveTitles: Set<String> = [
+        "Archivar", "Archive", "Archiveer", "Archiver", "Archivia", "Archivieren", "Archivovat",
+        "Archivovať", "Archiválás", "Archiwizuj", "Archívum", "Arhivați", "Arhiviraj", "Arkib",
+        "Arkistoi", "Arkiver", "Arkivera", "Arquivar", "Arsip", "Arsipkan", "Arxiva", "Arşivle",
+        "Lưu trữ", "Αρχειοθέτηση", "Архивировать", "Заархівувати", "העברה לארכיון", "أرشفة",
+        "आर्काइव करें", "เก็บถาวร", "アーカイブ", "封存", "归档", "아카이브",
+    ]
+
+    private static func namesArchive(_ control: RiskControl) -> Bool {
+        ([control.label, control.identifier] + control.hints + control.menuParents)
+            .contains { mailArchiveTitles.contains($0) || words($0).contains("archive") }
+    }
+
+    // Only the direct Edit command is evidence of Undo. The top entry might
+    // belong to the user, so even a recognized inverse needs approval.
+    private static func isMailArchiveUndo(_ item: RiskControl) -> Bool {
+        item.bundle == "com.apple.mail" && item.role == "AXMenuItem" && item.surface == .menu &&
+            !item.web && !item.isChoice && item.menuBar == "Edit" && item.menuParents.isEmpty &&
+            MailRequest.archiveUndoCount(item.label) != nil
+    }
+
     static func press(_ control: RiskControl) -> Self {
         let decision = control.frameSite.review(known(control))
+        if control.bundle.lowercased() == "com.apple.mail", namesArchive(control) {
+            guard isMailArchiveUndo(control) else { return mailArchiveRefusal }
+            return decision.raised(to: .ask("This may undo your work."))
+        }
         return control.sensitiveWord ? decision.raised(to: .ask("This mentions a password or private content.")) : decision
     }
 
@@ -735,6 +767,13 @@ extension ActionRisk {
         guard field?.secure != true else { return .refuse("Canopy does not type into secure fields.") }
         guard !systemKeys.contains(keys) else { return .refuse("Canopy does not use system-wide shortcuts.") }
         let id = bundle.lowercased()
+        if id == "com.apple.mail" {
+            if keys == "ctrl+cmd+a" { return mailArchiveRefusal }
+            if let menuItem, namesArchive(menuItem) {
+                guard keys == "cmd+z", isMailArchiveUndo(menuItem) else { return mailArchiveRefusal }
+                return press(menuItem)
+            }
+        }
         let key = keys.split(separator: "+").last
         if id == "com.apple.finder", key == "backspace", keys.contains("cmd+"),
            keys.contains("shift+") || keys.contains("alt+") {

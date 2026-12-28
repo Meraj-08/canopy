@@ -1,12 +1,14 @@
-"""Task-local, advisory decomposition. No commands, screen values or approval state."""
+"""Task-local, advisory decomposition. Concrete command projections stay local."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 import json
 import re
 
+from . import capability_registry as registry
+from .commands import Command
 from .goal_check import has_independent_readback_evidence
 
 
@@ -34,6 +36,7 @@ class ResultKind(StrEnum):
     DOCUMENT = "document"
     OBSERVATION = "observation"
     WINDOW = "window"
+    SCROLL = "scroll"
 
 
 # A result points into the existing receipt list. Its type describes the
@@ -44,6 +47,7 @@ _EFFECTS = {
     ResultKind.TEXT: {"type", "ax_set"},
     ResultKind.DOCUMENT: {"new_document"},
     ResultKind.OBSERVATION: {"verify", "inspect", "ax_read"},
+    ResultKind.SCROLL: {"scroll"},
     ResultKind.WINDOW: {"move_window", "maximize", "minimize"},
 }
 
@@ -66,6 +70,26 @@ class Result:
     node: int
     kind: ResultKind
     receipt: int
+    cmd_id: str | None = None
+    plan_revision: int = 1
+    action: str | None = None
+
+
+@dataclass(frozen=True)
+class RegistryStep:
+    """Ephemeral concrete inputs. Never include parameters in a prompt or checkpoint."""
+    node: int
+    plan_revision: int
+    cmd_id: str
+    capability: str
+    parameters: tuple[tuple[str, str | int], ...] = field(repr=False)
+    depends_on: tuple[str, ...]
+    receipt: int | None
+
+    def as_step(self) -> dict:
+        # The registry accepts exactly these fields. Provenance stays local.
+        return dict(cmd_id=self.cmd_id, capability=self.capability,
+                    parameters=dict(self.parameters), depends_on=list(self.depends_on))
 
 
 def _excerpt(goal: str, value: object) -> str:
@@ -136,6 +160,64 @@ class TaskPlan:
                 raise ValueError("Changed prior work")
         return replace(candidate, results=self.results, sent=self.sent, plan_revision=self.plan_revision + 1)
 
+    def project(self, bindings: list[tuple[int, str, Command]], *,
+                prefix: tuple[RegistryStep, ...] = ()) -> tuple[RegistryStep, ...] | None:
+        """Project concrete (node, cmd_id, command) bindings in proposed order.
+
+        No inference from goal excerpts. A missing prerequisite, unsupported
+        command or stale fact invalidates the whole projection, never the
+        ordinary command path. A projection cannot advance the task.
+        """
+        size = len(prefix) + len(bindings)
+        if (self.sent or not max(1, len(self.results)) <= size <= len(self.steps)
+                or len(prefix) > len(self.results)):
+            return None
+        ids = {}
+        # Only carry a continuous prefix already tied to this run's receipts.
+        # Never carry predictions forward as observed state.
+        for position, prior in enumerate(prefix):
+            effect = self.results[position]
+            if (prior.node != effect.node or prior.cmd_id != effect.cmd_id
+                    or prior.capability != effect.action or prior.plan_revision != effect.plan_revision
+                    or prior.receipt != effect.receipt or effect.receipt != position + 1):
+                return None
+            needs = self.steps[effect.node - 1].needs
+            if prior.depends_on != tuple(ids.get(dep) for dep in needs):
+                return None
+            ids[prior.node] = prior.cmd_id
+        projected = list(prefix)
+        for position, (index, cmd_id, command) in enumerate(bindings, len(prefix)):
+            if (type(index) is not int or not 1 <= index <= len(self.steps) or index in ids
+                    or not isinstance(command, Command) or command.options or command.draw_id is not None):
+                return None
+            node = self.steps[index - 1]
+            action = command.kind.value
+            if action not in _EFFECTS[node.output] or any(dep not in ids for dep in node.needs):
+                return None
+            params = command.args.copy()
+            if "element_ref" in params:
+                return None
+            if command.element_ref is not None:
+                params["element_ref"] = command.element_ref
+            # The live planner adds this edit-lease check after parsing.
+            # Never mutate the command or use this tag as a predicted fact.
+            if action in {"type", "ax_set"} and params.get("expect") == "new_document":
+                del params["expect"]
+            effect = self.results[position] if position < len(self.results) else None
+            if effect and (effect.node != index or effect.cmd_id != cmd_id or effect.action != action
+                           or effect.receipt != position + 1):
+                return None
+            ids[index] = cmd_id
+            projected.append(RegistryStep(
+                index, effect.plan_revision if effect else self.plan_revision, cmd_id, action,
+                tuple(params.items()), tuple(ids[d] for d in node.needs), effect.receipt if effect else None,
+            ))
+        try:
+            registry.validate_plan([step.as_step() for step in projected])
+        except registry.InvalidPlan:
+            return None
+        return tuple(projected)
+
     def mark_sent(self, node: int) -> TaskPlan:
         if type(node) is not int or node not in self.ready:
             raise ValueError("Expected a ready node")
@@ -145,7 +227,8 @@ class TaskPlan:
         """A later accepted action supersedes an earlier pre-dispatch refusal."""
         return replace(self, obstacle=None) if self.obstacle == Obstacle.REJECTED else self
 
-    def observe(self, node: int, receipts: list[dict], verified_clause: str | None = None) -> TaskPlan:
+    def observe(self, node: int, receipts: list[dict], verified_clause: str | None = None,
+                *, cmd_id: str | None = None) -> TaskPlan:
         """Called only for a newly verified action, never dispatched-only input."""
         if (type(node) is not int or node not in self.ready or not receipts
                 or (self.results and self.results[-1].receipt >= len(receipts))):
@@ -165,7 +248,8 @@ class TaskPlan:
         if not matched:
             # The input ran. Do not suggest it again or infer its objective succeeded.
             return self.mark_sent(node)
-        return replace(self, results=(*self.results, Result(node, kind, len(receipts))), obstacle=None)
+        effect = Result(node, kind, len(receipts), cmd_id, self.plan_revision, row["action"])
+        return replace(self, results=(*self.results, effect), obstacle=None)
 
     def context(self, obstacle: Obstacle | None = None) -> dict:
         """Bounded projection for either recipient. No receipt text or old refs."""
