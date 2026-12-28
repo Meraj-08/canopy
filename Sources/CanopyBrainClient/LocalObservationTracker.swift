@@ -343,6 +343,15 @@ public struct LocalFrameSample: Sendable, Equatable {
         )
     }
 
+    fileprivate func follows(_ previous: NativeObservationIdentity) -> Bool {
+        guard timestamp == previous.timestamp else { return timestamp > previous.timestamp }
+        guard let prior = previous.frameSeq else { return false }
+        // WindowFrameStream skips zero on wrap. For a timestamp tie, accept
+        // only a nonzero forward distance within half of that sequence space.
+        let distance = sequence >= prior ? sequence - prior : (UInt32.max - prior) + sequence
+        return distance > 0 && distance <= UInt32.max / 2
+    }
+
     public var isValidGrid: Bool {
         luma.count == gridWidth * gridHeight && timestamp.isFinite && sequence != 0
     }
@@ -1424,7 +1433,7 @@ public struct LocalObservationTracker: Sendable {
             staleFramesDroppedCount += 1
             return decision(.ignoreLocal, notice: nil, now: now, visual: nil, summary: "Dropped pre-resume frame")
         }
-        if let prevFrame = lastFrameIdentity, sample.timestamp < prevFrame.timestamp {
+        if let prevFrame = lastFrameIdentity, !sample.follows(prevFrame) {
             staleFramesDroppedCount += 1
             return decision(.ignoreLocal, notice: nil, now: now, visual: nil, summary: "Dropped out-of-order frame")
         }

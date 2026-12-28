@@ -59,6 +59,62 @@ struct LocalObservationTrackerTests {
         )
     }
 
+    @Test func equalTimeReplayCannotReplaceEvidenceOrDismissPendingChange() {
+        var tracker = LocalObservationTracker()
+        tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10)
+        let base = flatGrid(30)
+        var changed = base
+        paintRect(in: &changed, cols: 2...5, rows: 3...6, luma: 220)
+        func sample(_ sequence: UInt32, _ pixels: [UInt8]) -> LocalFrameSample {
+            makeFrame(seq: sequence, generation: 5, layoutRevision: 2, timestamp: 10.1, luma: pixels)
+        }
+        tracker.ingestFrame(sample(3, base), now: 10.1)
+        tracker.ingestAXSnapshot(.init(scopeID: scopeID, captureGeneration: 5, layoutRevision: 2,
+                                       timestamp: 10.1, scope: editorScope, elements: []), now: 10.1)
+        let before = tracker.freshness(now: 10.12)
+        #expect(before.freshForRereadOnly)
+        for seq: UInt32 in [2, 3] {
+            var copy = tracker
+            let replay = copy.ingestFrame(sample(seq, changed), now: 10.12)
+            #expect(replay.freshness == before)
+            #expect(replay.visualChange == nil)
+            #expect(copy.metrics.staleFramesDropped == 1)
+        }
+        tracker.ingestFrame(sample(5, changed), now: 10.13)
+        #expect(tracker.lastFrameIdentity?.frameSeq == 5)
+        #expect(!tracker.freshness(now: 10.13).freshForRereadOnly)
+        tracker.ingestFrame(sample(4, base), now: 10.14)
+        #expect(tracker.lastFrameIdentity?.frameSeq == 5)
+        #expect(!tracker.freshness(now: 10.14).freshForRereadOnly)
+        #expect(tracker.checkPendingVisualChange(now: 10.6) != nil)
+    }
+
+    @Test func equalTimeSequenceWrapAndNewGeneration() {
+        var tracker = LocalObservationTracker()
+        func bind(_ generation: UInt64) {
+            tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: generation, layoutRevision: 2, now: 10)
+        }
+        func read(_ seq: UInt32, _ generation: UInt64, _ time: Double) {
+            tracker.ingestFrame(makeFrame(seq: seq, generation: generation, layoutRevision: 2,
+                                          timestamp: time, luma: flatGrid(30)), now: 10.2)
+        }
+        bind(5)
+        read(.max, 5, 10.1)
+        read(1, 5, 10.1)
+        #expect(tracker.lastFrameIdentity?.frameSeq == 1)
+        read(.max, 5, 10.1)
+        #expect(tracker.lastFrameIdentity?.frameSeq == 1)
+        read(3, 5, 10.09)
+        #expect(tracker.lastFrameIdentity?.frameSeq == 1)
+        read(40, 5, 10.2)
+        #expect(tracker.lastFrameIdentity?.frameSeq == 40)
+        bind(6)
+        read(1, 6, 10.2)
+        read(41, 5, 10.2)
+        #expect(tracker.lastFrameIdentity?.captureGeneration == 6)
+        #expect(tracker.lastFrameIdentity?.frameSeq == 1)
+    }
+
     @Test func deduplicatesStaticFramesAndIgnoresTransientSpinner() {
         var tracker = LocalObservationTracker()
         let bound = tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 1, layoutRevision: 0, now: 10.0)
