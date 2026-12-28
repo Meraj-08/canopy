@@ -29,7 +29,8 @@ ALL = tuple(JOBS)
 # "bridge" is the macOS job limited to these suites. They start the real brain.
 BRIDGE = "bridge"
 BRIDGE_TESTS = ("AssistantDispatchTests", "SharingSessionTests", "LiveSessionRuntimeTests",
-                "ContinuousVisionTests", "ContinuousVisionSessionTests")
+                "ContinuousVisionTests", "ContinuousVisionSessionTests",
+                "DocumentBlanknessLoopbackTests")
 # Pull requests may omit these expensive stages only when every changed path is
 # classified. Main, daily, manual, unknown and error cases always run both.
 MACOS_PROTOCOL = "macos_protocol"
@@ -64,6 +65,8 @@ RULES = (
     ("brain/tests/fixtures/paragraph-executor.json", ("python", "macos")),
     ("brain/tests/fixtures/target-lookalikes.json", ("python", "macos")),
     ("brain/pyproject.toml", ("python", "macos", *MACOS_STAGES)),
+    # Launched directly by the Swift loopback suite.
+    ("brain/tests/document_blankness_loopback.py", ("python", "macos")),
     *((path, ("python", BRIDGE)) for path in BRIDGE_TEST_SUPPORT),
     # Python unittests are PR-only exemptions. On main BRIDGE widens back to a
     # complete, unfiltered macOS run so skipped work remains due until it passes.
