@@ -569,6 +569,33 @@ struct ContinuousVisionSessionTests {
             try await fixture.until("the question arrives") { try fixture.log().contains { $0.said != nil } }
             let question = try #require(session.taskView.liveAnswer)
             #expect(!question.finished)
+            session.grant = nil
+            if byTurningItOff { session.setLiveView(false) } else { session.emergencyStop() }
+            #expect(!session.isRunning && session.connection == nil && session.taskView.liveAnswer == nil)
+            session.receiveLiveReply(LiveReply(id: question.id, text: "Late", status: .answered))
+            #expect(session.taskView.liveAnswer == nil && fixture.pressed.count == 1)
+            release?.resume()
+            release = nil
+            try await fixture.until("the press unwinds") { fixture.pressReturned }
+        }
+    }
+
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
+          .timeLimit(.minutes(2)), arguments: [true, false])
+    func stoppingKeepsOnlyThePressNotice(_ byTurningItOff: Bool) async throws {
+        try await withFixture(replies: ["ax_press #1"], live: true) { fixture in
+            var release: CheckedContinuation<Void, Never>?
+            defer { release?.resume() }
+            fixture.duringPress = { await withCheckedContinuation { release = $0 } }
+            try await fixture.start()
+            let session = fixture.session
+            try await fixture.until("the press is in progress") { release != nil }
+            #expect(session.submitCommand("What happens next?", mode: .drive, notes: nil))
+            try await fixture.until("the question arrives") { try fixture.log().contains { $0.said != nil } }
+            let question = try #require(session.taskView.liveAnswer)
+            #expect(!question.finished)
+            let broker = try #require(session.localWriter)
+            let grant = try #require(session.grant)
             let connection = try #require(session.connection)
             let gate = try #require(session.authority)
             try #require(gate.hasUnresolvedWrite)
@@ -583,14 +610,32 @@ struct ContinuousVisionSessionTests {
             await #expect(throws: CancellationError.self) {
                 try await connection.sendScreenFrame(jpeg: Data(), seq: 99)
             }
-            session.receiveLiveReply(LiveReply(id: question.id, text: "Late", status: .answered))
+            await #expect(throws: CancellationError.self) {
+                try await connection.sendAudioPCM16(Data([0, 0]), seq: 99)
+            }
+            await #expect(throws: CancellationError.self) {
+                try await connection.sendTextRequest("Continue")
+            }
+            try await fixture.until("the history notice follows the late reply") { session.historyCheck != nil }
+            guard case .check(let token, _, let command) = session.historyCheck else {
+                Issue.record("Missing press notice")
+                return
+            }
+            #expect(command == fixture.pressed.first?.id)
+            #expect(try fixture.log().contains { $0.type == "late.reply" && $0.command == question.id })
+            #expect(!session.canCheckHistory(token, on: connection))
             #expect(session.taskView.liveAnswer == nil && fixture.pressed.count == 1)
             release?.resume()
             release = nil
             try await fixture.until("the press unwinds") { fixture.pressReturned }
             #expect(session.taskView.liveAnswer == nil && !gate.commitWrite())
-            session.emergencyStop()
-            #expect(session.connection == nil && session.historyCheck == nil)
+            try await fixture.until("the matching receipt drains") { session.canCheckHistory(token, on: connection) }
+            #expect(broker.hasBlockingReceipts)
+            session.checkHistory(token, on: connection)
+            try await fixture.until("the checked socket closes") { session.connection == nil }
+            #expect(session.historyCheck == nil && !broker.hasBlockingReceipts)
+            #expect(broker.unresolved.map(\.id) == [grant.id])
+            #expect(fixture.pressed.count == 1 && session.taskView.liveAnswer == nil)
         }
     }
 
@@ -668,6 +713,18 @@ struct ContinuousVisionSessionTests {
                 self.socket = socket
             def __getattr__(self, name):
                 return getattr(self.socket, name)
+            question_id = None
+            async def send(self, message):
+                # Order the late answer before the history notice on the Brain socket.
+                if self.question_id and isinstance(message, str):
+                    event = json.loads(message)
+                    if event["type"] == "history.check":
+                        late = dict(event, type="realtime.reply",
+                                    data=dict(id=self.question_id, text="Late", final=True, status="answered"))
+                        await self.socket.send(json.dumps(late))
+                        record(type="late.reply", command=self.question_id)
+                        self.question_id = None
+                await self.socket.send(message)
             def note(self, message):
                 global pictures
                 if isinstance(message, bytes):
@@ -676,6 +733,8 @@ struct ContinuousVisionSessionTests {
                     pictures += 1
                 else:
                     sent = json.loads(message)
+                    if sent["type"] == "realtime.say":
+                        self.question_id = sent["data"]["id"]
                     record(type=sent["type"], seq=sent["data"].get("seq"), base=sent["data"].get("base_seq"),
                            ok=sent["data"].get("ok"), command=sent["data"].get("cmd_id"))
                 return message

@@ -17,11 +17,11 @@ struct BackgroundScheduleTests {
         }
     }
 
-    private func session(_ apps: [App]) -> LiveSessionController {
+    private func session(_ apps: [App], writer: ExecutionBroker? = nil) -> LiveSessionController {
         let session = LiveSessionController(foreground: {
             Issue.record("A queued request fell back to foreground")
             return nil
-        })
+        }, isolatedWriter: writer)
         session.activeMode = .background
         session.frontmostPID = { 90000 }
         session.backgroundDocument = { _ in Data([1]) }
@@ -58,9 +58,19 @@ struct BackgroundScheduleTests {
         session.finishBackgroundStep(step.id, completed: completed)
     }
 
-    @Test func fencedQueueRetiresWriterButKeepsCheckUntilRelease() throws {
+    @Test(arguments: [false, true])
+    func fencedQueueRetiresWriterButKeepsCheckUntilRelease(blocked: Bool) throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writer = try ExecutionBroker(directory: directory)
+        if blocked {
+            let grant = try writer.local("prior")
+            try writer.consume(grant, command: "prior", body: Data([1]))
+            writer.returned(grant, verified: false)
+            writer.finish(grant, stopped: true)
+        }
         let a = try App(100001), b = try App(100002)
-        let session = session([a, b])
+        let session = session([a, b], writer: writer)
         try queue("Type Blue sky", in: a, on: session)
         try queue("Move left", in: b, on: session)
         session.runBackgroundQueue()
@@ -80,6 +90,9 @@ struct BackgroundScheduleTests {
         #expect(session.connection === socket)
         session.checkHistory(token, on: socket)
         session.receiveHistoryCheck(.result(true))
+        #expect(writer.hasBlockingReceipts == blocked)
+        #expect(session.statusLine.hasPrefix("Checked.") == !blocked)
+        if blocked { #expect(session.statusLine.contains("still blocked")) }
         #expect(session.connection == nil && session.historyCheck == nil)
         #expect(a.goals.count == 1 && b.goals.isEmpty)
     }

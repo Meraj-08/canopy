@@ -39,8 +39,12 @@ extension LiveSessionController {
                 return
             }
             defer { detachSession() }
+            guard let broker = localWriter else {
+                statusLine = "Changes are still blocked. Restart Canopy and review the interrupted step."
+                return
+            }
             if let stoppedWrite {
-                guard token == clicked, let command, let broker = localWriter else {
+                guard token == clicked, let command else {
                     statusLine = "Changes are still blocked. Type a request in Act to review the interrupted step."
                     return
                 }
@@ -49,10 +53,10 @@ extension LiveSessionController {
                     statusLine = "Changes are still blocked. Restart Canopy and type a request in Act to review the interrupted step."
                     return
                 }
-                if broker.hasBlockingReceipts {
-                    statusLine = "Other changes are still blocked. Type a request in Act to review them."
-                    return
-                }
+            }
+            if broker.hasBlockingReceipts {
+                statusLine = "Changes are still blocked. Type a request in Act to review the interrupted steps."
+                return
             }
             statusLine = "Checked. You can make a new request."
         }

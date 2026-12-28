@@ -6,8 +6,8 @@ import Testing
 
 @MainActor
 struct StoppedWriteTests {
-    private func fixture(isPrivate: Bool = false) throws -> (LiveSessionController, LiveExecutionAuthority, BrainConnection) {
-        let session = LiveSessionController(foreground: { nil })
+    private func fixture(isPrivate: Bool = false, writer: ExecutionBroker? = nil) throws -> (LiveSessionController, LiveExecutionAuthority, BrainConnection) {
+        let session = LiveSessionController(foreground: { nil }, isolatedWriter: writer)
         session.conversations.setPrivate(isPrivate)
         session.activeMode = .drive
         let gate = LiveExecutionAuthority(mode: .drive)
@@ -17,6 +17,11 @@ struct StoppedWriteTests {
         gate.received(.execute(action))
         let revision = try #require(gate.activeRevision)
         try #require(gate.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 30))
+        if let writer {
+            let grant = try writer.local("stroke")
+            try writer.consume(grant, command: action.id, body: Data([1]))
+            session.grant = grant
+        }
         session.authority = gate
         let socket = BrainConnection(authority: gate)
         session.connection = socket
@@ -25,7 +30,11 @@ struct StoppedWriteTests {
     }
 
     @Test func stopDuringStrokeAllowsCheckingTheWrite() throws {
-        let (session, gate, socket) = try fixture()
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writer = try ExecutionBroker(directory: directory)
+        let (session, gate, socket) = try fixture(writer: writer)
+        let grant = try #require(session.grant)
         try #require(gate.commitWrite())
         session.micEnabled = true
         session.screenCaptureEnabled = true
@@ -33,11 +42,12 @@ struct StoppedWriteTests {
         session.executor = DesktopActionExecutor(ownerToken: "fixture", authority: gate)
         session.takeoverDetector = HumanTakeoverDetector(revoking: gate) { _ in }
         session.emergencyStop()
+        writer.returned(grant, verified: false)
         #expect(!session.liveEnabled && !session.isLiveStreaming && session.pausedTask == nil)
         #expect(session.executor == nil && session.takeoverDetector == nil && session.authority == nil)
         #expect(!gate.isActive && !gate.commitWrite())
         let token = UUID()
-        let notice = HistoryCheck.check(token, "Check the canvas.")
+        let notice = HistoryCheck.check(token, "Check the canvas.", command: "stroke")
         if session.connection === socket { session.receiveHistoryCheck(notice) }
         #expect(session.historyCheck == notice && session.connection === socket)
         #expect(session.canCheckHistory(token, on: socket))
@@ -65,12 +75,17 @@ struct StoppedWriteTests {
 
     @Test(arguments: ["stop", "quit", "private", "new", "expiry"])
     func retirePendingNotice(_ exit: String) throws {
-        let (session, gate, socket) = try fixture()
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writer = try ExecutionBroker(directory: directory)
+        let (session, gate, socket) = try fixture(writer: writer)
+        let grant = try #require(session.grant)
         try #require(gate.commitWrite())
         session.emergencyStop()
+        writer.returned(grant, verified: false)
         try #require(session.connection === socket)
         let token = UUID()
-        session.receiveHistoryCheck(.check(token, "Check the canvas."))
+        session.receiveHistoryCheck(.check(token, "Check the canvas.", command: "stroke"))
         switch exit {
         case "stop": session.emergencyStop()
         case "quit": session.shutdownOnQuit()
