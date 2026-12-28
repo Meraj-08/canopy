@@ -329,8 +329,14 @@ public enum WindowPlacement {
                             return unverified("Restored window identity could not be verified.", actual: nil)
                         }
                         guard history.displaysUnchanged() else { return displayFailure }
-                        history.restored()
-                        return .success("AX original window position and size restored")
+                        #if !SWIFT_PACKAGE
+                        if action.permit == nil {
+                            history.restored()
+                            return .success("AX original window position and size restored")
+                        }
+                        #endif
+                        return history.verifyRestore(action, sessionID: sessionID, actual: actual,
+                                                     windowID: windowID, authority: authority)
                     }
                     if recordInverse(actual) {
                         return recordedPlacement(.success("AX position and size matched"), history: history)
