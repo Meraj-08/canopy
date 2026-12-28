@@ -1447,15 +1447,17 @@ struct LiveSessionRuntimeTests {
         pump.start(updates.stream)
         try await Task.sleep(for: .milliseconds(850))
 
-        // Attempt 1 sends f2 immediately and receives retryable refusal; +820ms retry crosses 750ms skew.
+        // Attempt 1 sends f2 immediately and receives a retryable refusal.
         let f2 = try await publish(140)
         refusedSeq = f2.seq
         current = f2
         updates.continuation.yield(.freshSnapshot(f2, layoutChanged: false))
         for _ in 0..<200 where sends.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
         #expect(sends == [f2.seq])
-        // After the 820ms retry, skew > 750ms rejects f2 without sending stale bytes or killing the pump.
-        try await Task.sleep(for: .milliseconds(900))
+        // Backoff can reach 900 ms. Wait for the retry to reject f2 before
+        // publishing f3 so the two operations cannot race at that deadline.
+        for _ in 0..<200 where pending.seq != nil { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(pending.seq == nil)
         #expect(sends == [f2.seq])
         #expect(binds == 0)
         #expect(pump.isActive)
