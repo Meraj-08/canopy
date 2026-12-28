@@ -185,13 +185,14 @@ class RealClient:
         self.generation = 1
         self.dispatched: list[dict] = []
 
-    async def connect(self) -> None:
+    async def connect(self, *, private_history: bool = False) -> None:
         self.handler = asyncio.create_task(self.server.handle_connection(self.socket))
         nonce = secrets.token_hex(16)
         self.socket.inbox.put_nowait(Envelope("session.create", {
             "mode": "drive",
             "drive_consent": True,
             "history_controls": True,
+            "private_history": private_history,
             "revoked_tasks": [],
             "capabilities": [
                 "task.started",
@@ -325,10 +326,10 @@ class _OfflineHarness(unittest.IsolatedAsyncioTestCase):
             with contextlib.suppress(Exception):
                 server.journal.close()
 
-    async def open_client(self, *, app: str, with_frame: bool = False) -> RealClient:
+    async def open_client(self, *, app: str, with_frame: bool = False, private_history: bool = False) -> RealClient:
         assert self.server is not None
         client = RealClient(self.server, owner_token=self.owner_token)
-        await client.connect()
+        await client.connect(private_history=private_history)
         self.addAsyncCleanup(client.close)
         client.send_observation(app, with_frame=with_frame)
         # Allow handle_connection to ingest ax.elements (and optional screen frame).
@@ -371,6 +372,16 @@ class TestOverdueMailReceipts(_OfflineHarness):
         self.assertEqual(archive["args"]["operation"], "archive")
         return archive
 
+    async def _blocked_mail_peer(self, *, private_history: bool = False) -> tuple[RealClient, str]:
+        peer = await self.open_client(app=MAIL, private_history=private_history)
+        peer.install_script([f"mail archive {MAIL_SCOPE} 5"])
+        peer.send("input.text.append", {"text": MAIL_GOAL})
+        events = await peer.drain_until("task.updated")
+        self.assertEqual(events[-1].data["task"]["status"], "handoff")
+        self.assertFalse(peer.dispatched)
+        token, = [e.data["token"] for e in events if e.type == "history.check"]
+        return peer, token
+
     async def test_overdue_mail_archive_verified_receipt_after_timeout_reconciles_without_resuming(self):
         """A Mail archive committed before permit expiry whose verified
         receipt arrives after the gesture timeout must reconcile ActionJournal by
@@ -396,12 +407,9 @@ class TestOverdueMailReceipts(_OfflineHarness):
         self.assertIsNotNone(client.session.pending_effect)
 
         # While still unreconciled, a second Mail mutation on a fresh session must be blocked.
-        challenger = await self.open_client(app=MAIL)
-        challenger.install_script([f"mail archive {MAIL_SCOPE} 5"])
-        challenger.send("input.text.append", {"text": MAIL_GOAL})
-        blocked = await challenger.drain_until("task.updated")
-        self.assertEqual(blocked[-1].data["task"]["status"], "handoff")
-        self.assertEqual(challenger.dispatched, [], "Must not dispatch a second Mail mutation while fenced")
+        challenger, peer_token = await self._blocked_mail_peer()
+        origin_token, = [e.data["token"] for e in events if e.type == "history.check"]
+        self.assertNotEqual(origin_token, peer_token)
 
         # After the timeout, Swift delivers the correlated observation and verified Mail receipt.
         await self.clock.advance(1.2)
@@ -438,6 +446,21 @@ class TestOverdueMailReceipts(_OfflineHarness):
         )
         self.assertEqual(self.server.journal.recent(1)[0].status, JournalStatus.VERIFIED)
 
+        self.assertIsNone(challenger.session.history_offer)
+        self.assertEqual([e.data for e in late_replies if e.type == "history.withdrawn"],
+                         [{"token": origin_token}])
+        withdrawal = await challenger.read("history.withdrawn", skip={"budget.update"})
+        self.assertEqual(withdrawal.session, challenger.sid)
+        self.assertEqual(withdrawal.data, {"token": peer_token})
+        challenger.send("history.checked", {"token": peer_token})
+        self.assertEqual((await challenger.read("history.result")).data,
+                         {"released": False, "token": peer_token})
+        challenger.install_script(['done "Checked"'])
+        challenger.send("input.text.append", {"text": "Check status"})
+        follow_up = await challenger.drain_until("task.updated")
+        self.assertFalse(any(e.type in ("history.check", "history.withdrawn", "action.execute")
+                             for e in follow_up))
+
         # A duplicate replay of the already-reconciled late Mail receipt must be rejected.
         client.send("action.result", {
             "cmd_id": cmd_id,
@@ -449,6 +472,67 @@ class TestOverdueMailReceipts(_OfflineHarness):
             "evidence": "Mail archive verified 3, kept 5",
         })
         self.assertEqual((await client.next_event()).type, "error")
+
+    async def test_late_refusal_retires_only_peer_offers_for_the_same_journal_entry(self):
+        origin = await self.open_client(app=MAIL)
+        cmd = (await self._run_mail_until_archive_in_flight(origin))["cmd_id"]
+        await self.clock.advance(origin.session.desktop.gesture_timeout)
+        await origin.drain_until("task.updated")
+        original = origin.session.history_offer
+        peer, token = await self._blocked_mail_peer(private_history=True)
+        self.assertIs(peer.session.journal, self.server.private_journal)
+        self.assertIs(peer.session.history_offer.journal, original.journal)
+        self.assertNotEqual(token, original.token)
+        other = await self.open_client(app=MAIL)
+        unrelated = server_mod.HistoryOffer(self.server.private_journal, original.action_id, "mail", MAIL)
+        other.session.history_offer = unrelated
+        other.session.history_notice_token = unrelated.token
+        refusal = dict(cmd_id=cmd, ok=False, approved=False, verified=False,
+                       dispatch_certainty="not_sent", partial_change=False, message="Nothing sent.")
+        origin.send("action.result", dict(refusal, approved=1))
+        self.assertEqual((await origin.read("error", skip={"budget.update"})).data["code"], "unexpected_result")
+        self.assertEqual(self.server.journal.unresolved_count(), 1)
+        self.assertEqual(peer.session.history_offer.token, token)
+        self.assertIs(origin.session.history_offer, original)
+        origin.send("action.result", refusal)
+        self.assertEqual((await origin.read("history.withdrawn")).data, {"token": original.token})
+        self.assertEqual((await peer.read("history.withdrawn", skip={"budget.update"})).data, {"token": token})
+        self.assertIsNone(peer.session.history_offer)
+        self.assertEqual(self.server.journal.recent(1)[0].status, JournalStatus.NOT_SENT)
+        self.assertIs(other.session.history_offer, unrelated)
+        self.assertTrue(other.socket.sent.empty())
+        origin.send("action.result", refusal)
+        self.assertEqual((await origin.read("error")).data["code"], "unexpected_result")
+        self.assertTrue(peer.socket.sent.empty())
+        self.assertFalse(peer.dispatched)
+
+    async def test_slow_peer_withdrawal_does_not_block_receipt_socket(self):
+        origin = await self.open_client(app=MAIL)
+        cmd = (await self._run_mail_until_archive_in_flight(origin))["cmd_id"]
+        await self.clock.advance(origin.session.desktop.gesture_timeout)
+        await origin.drain_until("task.updated")
+        peer, token = await self._blocked_mail_peer()
+        sending, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def stalled_send(wire):
+            notice = Envelope.from_json(wire)
+            self.assertEqual((notice.type, notice.data), ("history.withdrawn", {"token": token}))
+            sending.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        peer.session.desktop.send = stalled_send
+        refusal = dict(cmd_id=cmd, ok=False, verified=False, dispatch_certainty="not_sent", message="Nothing sent.")
+        origin.send("action.result", refusal)
+        origin.send("action.result", refusal)
+        await asyncio.wait_for(sending.wait(), 1)
+        self.assertIsNone(peer.session.history_offer)
+        await origin.read("history.withdrawn", skip={"budget.update"})
+        self.assertEqual((await origin.read("error")).data["code"], "unexpected_result")
+        await peer.close()
+        self.assertTrue(cancelled.is_set())
 
     async def test_overdue_mail_out_of_order_and_post_timeout_stop_stay_fenced(self):
         """Out-of-order late Mail result without correlated snapshot, and any late Mail
@@ -916,6 +1000,7 @@ class TestOverdueMailReceipts(_OfflineHarness):
                         await self.clock.advance(c.session.desktop.gesture_timeout)
                         await asyncio.wait_for(entered.wait(), 1)
                     self.assertIsNone(c.session.desktop.pending)
+                    peer, peer_token = await self._blocked_mail_peer()
                     c.generation += 2
                     c.send_observation(MAIL, cmd_id=cmd, with_frame=True)
                     c.send("action.result", dict(cmd_id=cmd, ok=True, verified=True, approved=True,
@@ -928,9 +1013,18 @@ class TestOverdueMailReceipts(_OfflineHarness):
                     self.assertTrue(c.session.pending_effect.snapshot_matched)
                     self.assertFalse(c.session.pending_effect.timed_out)
                     self.assertEqual(self.server.journal.unresolved_count(), 1)
+                    self.assertEqual(peer.session.history_offer.token, peer_token)
                 finally:
                     release.set()
                 events = await c.drain_until("task.updated")
+                self.assertFalse(any(e.type == "history.withdrawn" for e in events))
+                if case == "valid":
+                    self.assertIsNone(peer.session.history_offer)
+                    withdrawn = await peer.read("history.withdrawn", skip={"budget.update"})
+                    self.assertEqual(withdrawn.data, {"token": peer_token})
+                else:
+                    self.assertEqual(peer.session.history_offer.token, peer_token)
+                await peer.close()
                 self.assertFalse(any(e.type == "action.execute" for e in events))
                 self.assertEqual([e.data["code"] for e in events if e.type == "error"],
                                  ["unexpected_observation"] if case == "refresh" else [])

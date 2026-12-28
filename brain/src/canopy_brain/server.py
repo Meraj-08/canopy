@@ -9,6 +9,7 @@ Orchestrates the full agent loop:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from copy import deepcopy
 import hmac
 import math
@@ -450,6 +451,9 @@ class BrainSession:
         self.other_history: ActionJournal | None = None
         self.history_controls = False
         self.history_offer: HistoryOffer | None = None
+        self.history_notice_token: str | None = None
+        self.on_mail_settled: Callable[[BrainSession, str], Awaitable[None]] | None = None
+        self.history_withdrawals: set[asyncio.Task[None]] = set()
 
         specs = providers or []
         self.egress = egress if egress is not None else EgressPolicy(local_only_mode=local_only)
@@ -1754,7 +1758,7 @@ class BrainSession:
                   and delivery_unknown and result.get("status") == "timeout"):
                 self.pending_effect = replace(self.pending_effect, timed_out=True, deferred_mail_outcome=None)
                 if effect and effect.deferred_mail_outcome:
-                    self._settle_mail(effect.deferred_mail_outcome)
+                    await self._settle_mail(effect.deferred_mail_outcome)
         record_outcome(cmd_id, result["ok"], failed_reason=(None if result["ok"] else result.get("status")))
         if partial or result["status"] == "verified":
             if undoing:
@@ -1786,7 +1790,7 @@ class BrainSession:
             self.last_app = APP_NAMES[destination]
         return {**result, "dispatch_certainty": certainty, "cmd_id": cmd_id, "dispatched": True}
 
-    def _settle_mail(self, outcome: JournalStatus) -> bool:
+    async def _settle_mail(self, outcome: JournalStatus) -> bool:
         effect = self.pending_effect
         if (not effect or not effect.timed_out or self.stopped or effect.interrupted
                 or effect.kind != CommandKind.MAIL
@@ -1794,9 +1798,8 @@ class BrainSession:
                 or not self._record_effect(outcome, reconcile=True)):
             return False
         self.pending_effect = None
-        if (self.history_offer is not None and self.history_offer.action_id == effect.journal_id
-                and self.history_offer.journal is self.journal):
-            self.history_offer = None
+        if self.on_mail_settled and self.journal and effect.journal_id:
+            await self.on_mail_settled(self, effect.journal_id)
         return True
 
     def _record_effect(self, outcome: JournalStatus, *, reconcile: bool = False, reason: str = "unknown_effect") -> bool:
@@ -2551,6 +2554,38 @@ class CanopyBrainServer:
         self.nonces: set[str] = set()
         self.sessions: dict[str, BrainSession] = {}
 
+    async def _retire_history_offers(self, origin: BrainSession, action_id: str) -> None:
+        # A blocked request on another socket can own a separate notice for
+        # this entry. Retire all matching offers before yielding to any send.
+        origin_token = None
+        for peer in self.sessions.values():
+            offer = peer.history_offer
+            if not offer or offer.journal is not origin.journal or offer.action_id != action_id:
+                continue
+            peer.history_offer = None
+            if peer.history_notice_token != offer.token:
+                continue
+            peer.history_notice_token = None
+            if peer is origin:
+                origin_token = offer.token
+                continue
+            # Another client's network backpressure must not stall Stop on
+            # the receipt socket. Each peer owns its sends until disconnect.
+            task = asyncio.create_task(self._withdraw_notice(peer, offer.token))
+            peer.history_withdrawals.add(task)
+            task.add_done_callback(peer.history_withdrawals.discard)
+        if origin_token:
+            await self._withdraw_notice(origin, origin_token)
+
+    @staticmethod
+    async def _withdraw_notice(peer: BrainSession, token: str) -> None:
+        if peer.desktop:
+            wire = Envelope("history.withdrawn", {"token": token}, session=peer.session_id)
+            try:
+                await peer.desktop.send(wire.to_json())
+            except (websockets.exceptions.ConnectionClosed, OSError):
+                pass  # The offer is retired even if its socket closed.
+
     def _take_checkpoint(self, token: str) -> tuple | None:
         entry = self.paused.pop(token, None)
         if entry is None:
@@ -2886,6 +2921,7 @@ class CanopyBrainServer:
                     notice = dict(token=offer.token, kind=offer.kind, app=offer.app)
                     if session.stopped and effect and effect.journal_id == offer.action_id:
                         notice["cmd_id"] = effect.command_id
+                    session.history_notice_token = offer.token
                     await websocket.send(Envelope("history.check", notice, session=sid).to_json())
             await websocket.send(Envelope(kind, data, session=sid).to_json())
 
@@ -3893,6 +3929,7 @@ class CanopyBrainServer:
                             return
                         revocations_processed = True
                         reply["revocations_processed"] = True
+                    session.on_mail_settled = self._retire_history_offers
                     self.sessions[session.session_id] = session
                     task_events = "task.started" in reply["capabilities"]
                     stream_replies = REPLY_CAPABILITY in reply["capabilities"]
@@ -3933,6 +3970,7 @@ class CanopyBrainServer:
                             pass
                         if released:
                             session.history_offer = None
+                            session.history_notice_token = None
                             # Retire the entire turn, including queued speech and
                             # resume grants. Only a new request can act again.
                             await shutdown("history.checked")
@@ -4150,16 +4188,11 @@ class CanopyBrainServer:
                                 raw=raw_result,
                             )
                         )
-                        offer = session.history_offer
                         if late_mail and not effect.timed_out:
                             # Keep only the validated outcome, never raw receipt data.
                             session.pending_effect = replace(effect, deferred_mail_outcome=late_mail)
-                        elif not late_mail or not session._settle_mail(late_mail):
+                        elif not late_mail or not await session._settle_mail(late_mail):
                             await emit("error", {"code": "unexpected_result", "message": "No matching action"})
-                        elif offer is not None and session.history_offer is None:
-                            # Only the matching journal entry can retire this notice.
-                            # This is not a user acknowledgment of native writes.
-                            await emit("history.withdrawn", {"token": offer.token})
                     elif env.data.get("ok") is True:
                         session.vision.note_action(time.monotonic())
                 elif env.type == "ax.invalidated":
@@ -4501,3 +4534,7 @@ class CanopyBrainServer:
                     await shutdown("disconnect")
                 finally:
                     self.sessions.pop(session.session_id, None)
+                    for withdrawal in session.history_withdrawals:
+                        withdrawal.cancel()
+                    if session.history_withdrawals:
+                        await asyncio.gather(*session.history_withdrawals, return_exceptions=True)
