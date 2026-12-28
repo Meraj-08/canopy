@@ -12,7 +12,7 @@ struct WindowUndoRequestTests {
     enum Outcome: String, CaseIterable {
         case complete, wrongProof, missingWindow, stop
         case firstRejected, uncertain, timeout, disconnect, stopFirst
-        case genericCompletion, missingID, wrongID, missingAck
+        case genericCompletion, missingID, wrongID, wrongGrant, missingAck
     }
 
     @Test(.enabled(if: python != nil, "Requires CANOPY_TEST_BRAIN_PYTHON with Brain dependencies"),
@@ -128,6 +128,7 @@ struct WindowUndoRequestTests {
             try #require(action.args.value == origin)
             try #require(action.permit?.windowID == 10)
             session.taskStarted = true
+            let started = ContinuousClock.now
             await session.executeServerAction(action)
             try #require(writes.last == origin)
             // No second request may be admitted between AX readback and settlement.
@@ -151,7 +152,14 @@ struct WindowUndoRequestTests {
                 await session.handleServerEvent(lost)
             } else if outcome == .missingAck {
                 try #require(reply == .statusUpdate("withheld"))
-                session.expireWindowRestore(grant)
+                // Keep the socket open. Only the production timeout should stop this turn.
+                let deadline = started.advanced(by: .seconds(40))
+                while executor.awaitingWindowRestore && ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                #expect(started.duration(to: .now) >= .seconds(30))
+                #expect(session.statusLine.contains("Undo confirmation timed out"))
+                #expect(!executor.awaitingWindowRestore && !session.isRunning)
             } else {
                 guard case .taskUpdated(let status, _) = reply.lifecycleEvent else {
                     Issue.record("Missing terminal update")
@@ -161,6 +169,17 @@ struct WindowUndoRequestTests {
                     .uncertain: "failed", .genericCompletion: "completed"]
                 let rejected = origin == older && [.wrongProof, .missingWindow].contains(outcome)
                 try #require(status == (expected[outcome] ?? (rejected ? "unverified" : "verified")))
+                if outcome == .wrongGrant {
+                    guard case .windowRestoreVerified(let command, _) = reply else {
+                        Issue.record("Expected a verified restore")
+                        return
+                    }
+                    try #require(command == action.id)
+                    broker.finish(grant)
+                    let replacement = try broker.local("unrelated")
+                    try #require(replacement != grant)
+                    session.grant = replacement
+                }
                 await session.handleServerEvent(reply)
             }
             if origin == newer && ![.complete, .stop, .wrongProof, .missingWindow].contains(outcome) {
@@ -180,6 +199,20 @@ struct WindowUndoRequestTests {
                 #expect(session.grant == nil && writes == [newer])
             }
             #expect(session.canRequestUndo == (origin == newer))
+            if origin == older && outcome == .complete {
+                let goal = "Inspect the window"
+                try #require(session.reserve(goal, mode: .background))
+                try #require(session.beginTurn(goal: goal, target: target, mode: .background))
+                let unrelated = try #require(session.grant)
+                let turn = try #require(session.currentTurn)
+                session.isRunning = true
+                session.taskStarted = true
+                let late = try #require(await events.next())
+                try #require(late == reply)
+                await session.handleServerEvent(late)
+                #expect(session.currentTurn === turn && session.grant == unrelated)
+                #expect(session.taskStarted && session.isRunning && !session.canRequestUndo)
+            }
         }
         #expect(writes == [newer, older])
         #expect(actual == frame && !history.hasRecordedPlacement)

@@ -127,7 +127,7 @@ async def main(outcome):
             elif outcome == "wrongID":
                 task["undo_cmd_id"] = older.cmd_id
             await ws.send(terminal.to_json())
-            if not last and outcome == "complete":
+            if outcome == "complete":
                 await ws.send(terminal.to_json())
             if outcome not in ("complete", "stop", "wrongProof", "missingWindow"):
                 break
@@ -139,5 +139,5 @@ async def main(outcome):
 
 
 if __name__ == "__main__":
-    signal.alarm(30)
+    signal.alarm(55 if sys.argv[1] == "missingAck" else 30)
     asyncio.run(main(sys.argv[1]))
