@@ -671,9 +671,13 @@ def observation_from_wire(
         raise ValueError("observation payload must be a mapping")
     if type(observation_id) is not int or observation_id < 0:
         raise ValueError("observation_id must be a non-negative int")
-    app = data.get("app")
+    has_active_app = "active_app" in data and data.get("active_app") is not None
+    has_app = "app" in data and data.get("app") is not None
+    if has_active_app and has_app and data["active_app"] != data["app"]:
+        raise ValueError("conflicting 'active_app' and 'app' fields")
+    app = data.get("active_app") if has_active_app else data.get("app")
     if not isinstance(app, str):
-        raise ValueError("observation missing string 'app'")
+        raise ValueError("observation missing string 'active_app' or 'app'")
     raw_elements = data.get("elements", [])
     if not isinstance(raw_elements, list) or len(raw_elements) > MAX_ELEMENTS:
         raise ValueError("elements must be a bounded list")
@@ -924,6 +928,13 @@ class BoundedAppExplorer:
         capture_gen: int | None = None,
     ) -> NextObservationAdvice:
         self._stale_rejections += 1
+        if self._steps >= self._budget.max_steps:
+            return self._terminate(
+                ExplorationStatus.STOP_BUDGET,
+                "max_steps_reached",
+                obs_id=obs_id,
+                capture_gen=capture_gen,
+            )
         if self._stale_rejections > self._budget.max_stale_rejections:
             return self._terminate(
                 ExplorationStatus.STOP_BUDGET,
@@ -1025,6 +1036,8 @@ class BoundedAppExplorer:
         return None
 
     def _bind_surface(self, obs: Observation) -> None:
+        if self._expected_target is None and obs.target is not None:
+            self._expected_target = obs.target
         if self._bound_app is None:
             self._bound_app = obs.app.casefold()
             self._bound_scope = obs.scope_id
@@ -1151,8 +1164,6 @@ class BoundedAppExplorer:
                         obs_id=obs_id,
                         capture_gen=cap_gen,
                     )
-                if self._expected_target is None:
-                    self._expected_target = observation.target
 
             if not isinstance(observation.elements, tuple) or len(observation.elements) > self._budget.max_elements:
                 return self._reject("invalid_elements", obs_id=obs_id, capture_gen=cap_gen)
@@ -1403,7 +1414,9 @@ def rank_controls_for_context(elements: Sequence[AXElement]) -> list[int]:
                 tiers.append(0)
             else:
                 tiers.append(3)
-        elif element.ambiguous or (element.same_label is not None and not element.same_label.distinct):
+        elif (element.ambiguous and not (element.same_label is not None and element.same_label.distinct)) or (
+            element.same_label is not None and not element.same_label.distinct
+        ):
             tiers.append(5)
         elif not element.enabled:
             tiers.append(4)

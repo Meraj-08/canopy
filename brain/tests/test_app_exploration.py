@@ -604,6 +604,27 @@ class AppExplorationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             observation_from_wire({"app": "com.example.X", "elements": [{"ref": 1, "frame": [float("inf"), 0, 1, 1]}]}, observation_id=1)
 
+        # Protocol-shaped active_app wire field is accepted; conflicting active_app/app fails closed.
+        wire_active = {**wire, "active_app": wire["app"]}
+        del wire_active["app"]
+        self.assertEqual(observation_from_wire(wire_active, observation_id=2, permissions_current=True).app, "com.example.VectorForge")
+        with self.assertRaises(ValueError):
+            observation_from_wire({**wire, "active_app": "com.example.Other"}, observation_id=3)
+
+        # Unaccepted truncated first observation must NOT bind _expected_target.
+        exp_defer = BoundedAppExplorer(budget=ExplorationBudget(max_steps=4, max_stale_rejections=2))
+        truncated = _obs(1, (_el(1, "AXToolbar", "Main"),), scan_status="truncated", target=target_a)
+        self.assertEqual(exp_defer.step(truncated).status, ExplorationStatus.REJECT_OBSERVATION)
+        complete_no_target = _obs(2, (_el(1, "AXToolbar", "Main"),), capture_generation=2, target=None)
+        self.assertEqual(exp_defer.step(complete_no_target).status, ExplorationStatus.CONTINUE)
+
+        # Final step slot rejecting an observation returns STOP_BUDGET instead of REFRESH_FULL_SNAPSHOT.
+        exp_last = BoundedAppExplorer(budget=ExplorationBudget(max_steps=1, max_stale_rejections=2))
+        last_adv = exp_last.step(_obs(1, (_el(1, "AXToolbar", "Main"),), held=True))
+        self.assertEqual(last_adv.status, ExplorationStatus.STOP_BUDGET)
+        self.assertEqual(last_adv.action, ObservationAction.NONE)
+        self.assertTrue(last_adv.is_terminal)
+
     def test_challenge_regex_parity_with_recovery(self):
         samples = [
             "Please complete the CAPTCHA",
@@ -911,6 +932,12 @@ class ScreenReadingIntegrationTests(unittest.TestCase):
         self.assertEqual(tiers[13], 5)    # non-distinct same_label
         self.assertEqual(tiers[14], 4)    # disabled
         self.assertEqual(tiers[15], 0)    # AXSheet
+
+        # Swift sets ambiguous=True on every grouped element, even when same_label.distinct is True.
+        distinct_twin = _el(17, "AXButton", "Save", ambiguous=True, same_label=SameLabel(1, 2, "Header", True))
+        undistinct_twin = _el(18, "AXButton", "Save", ambiguous=True, same_label=SameLabel(2, 2, "Footer", False))
+        twin_tiers = rank_controls_for_context([distinct_twin, undistinct_twin])
+        self.assertEqual(twin_tiers, [2, 5])
 
     def test_partial_relevance_scores_remain_strictly_ordered(self):
         elements = [
