@@ -962,6 +962,7 @@ class TestWaitContinueAndStopEndToEnd(_OfflineHarness):
         r_client.send("task.resume", {"resume_id": resume_token, "text": "resume"})
         first_resumed = (await r_client.read("action.execute", skip={"task.started", "task.progress"})).data
         self.assertEqual(first_resumed["kind"], "inspect")
+        self.assertNotIn(resume_token, self.server.paused)
         self.assertNotEqual(first_resumed["cmd_id"], a_w["cmd_id"])
         self.assertNotEqual(first_resumed["permit"]["permit_id"], a_w["permit"]["permit_id"])
         r_client.send("task.dismiss")
