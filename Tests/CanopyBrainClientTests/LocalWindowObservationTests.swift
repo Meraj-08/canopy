@@ -883,6 +883,34 @@ struct LocalWindowObservationTests {
         #expect(!stream.hasPriorActionNotice(for: mixed))
     }
 
+    @Test(arguments: ["external", "undelivered"])
+    func pendingComparisonSurvivesUnresolvedNotice(_ mode: String) async throws {
+        let window = SuppliedWindow()
+        let stream = window.stream()
+        defer { stream.close() }
+        let output = try start(window, stream)
+        let scan = DesktopObservation(bundleID: window.target.bundle, elements: [])
+        let base = try await publish(output, pixels(0))
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: base)
+        try #require(stream.hasFreshLocalPair)
+
+        let watch = PinnedWindowWatch(pinnedPID: 42, overlayPIDs: [], ownAction: { mode == "undelivered" })
+        defer { watch.stop() }
+        stream.localPinnedWatch = watch
+        watch.note(.document, sourcePID: 42)
+        let changed = try await publish(output, pixels(255))
+        if mode == "external" { watch.rearm() }
+        let read = stream.beginLocalAXRead()
+        stream.finishLocalAXRead(scan, read: read, frame: changed)
+        try #require(stream.hasPendingLocalNotice)
+        try #require(stream.localObservationFreshness.frameIdentity?.frameSeq == changed.seq)
+        stream.retirePendingComparison(sequence: changed.seq)
+        #expect(stream.localObservationFreshness.frameIdentity?.frameSeq == changed.seq)
+        #expect(stream.hasPendingLocalNotice)
+        #expect(!stream.hasFreshLocalPair)
+        #expect(!stream.isAuthorizedForDelivery(changed))
+    }
+
     @Test func postActionOwnNoticePreservesFrameCapturedAfterNotice() async throws {
         let window = SuppliedWindow()
         let stream = window.stream()
