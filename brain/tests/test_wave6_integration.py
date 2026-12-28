@@ -471,6 +471,7 @@ class TestEndToEndWaveContractsWithOwnerBridge(unittest.TestCase):
         )
         self.assertIsNotNone(speculative_finder)
         self.assertIsNone(speculative_finder[-1].receipt)
+        pre_edit_plan = bridge.plan
         pending_ticket = bridge.begin_lookahead(4)
         self.assertIsNotNone(pending_ticket)
         pre_edit_approval_epoch = bridge.approval_epoch
@@ -495,8 +496,8 @@ class TestEndToEndWaveContractsWithOwnerBridge(unittest.TestCase):
         self.assertEqual(revised.ready, (4,))
 
         # 5. Stale artifacts fail closed after correction:
-        #    (a) old Preparation ticket discarded even against old plan,
-        self.assertEqual(bridge.take_lookahead(pending_ticket, plan=initial_plan), ())
+        #    (a) old Preparation ticket discarded even against the exact plan that created it,
+        self.assertEqual(bridge.take_lookahead(pending_ticket, plan=pre_edit_plan), ())
         self.assertEqual(bridge.take_lookahead(pending_ticket, plan=revised), ())
         #    (b) old speculative Finder projection rejected; ONLY proven 3-step prefix survives,
         self.assertIsNone(revised.project([], prefix=speculative_finder))
@@ -886,8 +887,8 @@ class TestWaitContinueAndStopEndToEnd(_OfflineHarness):
         self.assertEqual(len(wait_advice.outstanding), 1)
         self.assertTrue(bridge.references_suspended)
         self.assertIsNone(bridge.resolve_if_allowed("c1"))
-        self.assertIsNone(bridge.begin_lookahead(2))
         self.assertEqual(bridge.take_lookahead(pre_wait_ticket), ())
+        self.assertIsNone(bridge.begin_lookahead(2))
 
         # Continue while journal fence is STILL unresolved -> RECONCILE (never RECHECK!).
         blocked_continue = bridge.apply_correction(
@@ -1059,6 +1060,7 @@ class TestWaitContinueAndStopEndToEnd(_OfflineHarness):
                     evidence_text="Foreground app verified", activated="TextEdit",
                     handle=H1, handle_scope=TEXTEDIT_SCOPE,
                 )
+                pre_stop_plan = bridge.plan
                 ticket = bridge.begin_lookahead(2)
                 self.assertIsNotNone(ticket)
                 bridge.plan = bridge.plan.mark_sent(2)
@@ -1082,7 +1084,7 @@ class TestWaitContinueAndStopEndToEnd(_OfflineHarness):
 
                 # Preparation permanently closed by Change.STOP even after mistaken resume().
                 bridge.prep.resume()
-                self.assertEqual(bridge.take_lookahead(ticket, plan=plan), ())
+                self.assertEqual(bridge.take_lookahead(ticket, plan=pre_stop_plan), ())
                 self.assertIsNone(bridge.prep.begin(plan, 1, scope=1, provider=1))
 
         # Exact history.checked releases the server Stop fence once; replay returns False.
