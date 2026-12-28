@@ -52,7 +52,9 @@ class PartialUndoTests(VoiceSessionFixture):
         self.assertFalse(self.session.undo_stack)
         self.submit("undo.request")
         await self.read("task.started")
-        self.assertEqual((await self.read("task.updated")).data["task"]["status"], status)
+        task = (await self.read("task.updated")).data["task"]
+        self.assertEqual(task["status"], status)
+        self.assertNotIn("undo_cmd_id", task)
         await self.read("budget.update")
 
     async def two_moves(self):
@@ -67,8 +69,9 @@ class PartialUndoTests(VoiceSessionFixture):
         return await self.begin(None)
 
     async def restore(self, cmd, status="verified", evidence=RESTORED, certainty="observed_effect"):
-        await self.finish(cmd, status, ok=True, verified=True, partial_change=False, retryable=False,
-                          evidence=evidence, **({"dispatch_certainty": certainty} if certainty else {}))
+        outcome = await self.finish(cmd, status, ok=True, verified=True, partial_change=False, retryable=False,
+                                    evidence=evidence, **({"dispatch_certainty": certainty} if certainty else {}))
+        self.assertEqual(outcome["task"].get("undo_cmd_id"), cmd)
 
     def assert_unresolved(self, cmd):
         row, = self.journal.unresolved()
@@ -140,6 +143,7 @@ class PartialUndoTests(VoiceSessionFixture):
     async def test_partial_move_and_partial_restore_need_two_explicit_undos(self):
         move = await self.begin()
         outcome = await self.finish(move)
+        self.assertNotIn("undo_cmd_id", outcome["task"])
         self.assertEqual(outcome["task"]["commands_dispatched"], 1)
         self.assertEqual(outcome["task"]["commands_verified"], 0)
         result, = outcome["results"]
@@ -147,7 +151,8 @@ class PartialUndoTests(VoiceSessionFixture):
         self.assertIs(result["retryable"], False)
         self.assertEqual([entry.cmd_id for entry in self.session.undo_stack], [move])
         first = await self.begin(None)
-        await self.finish(first)
+        partial = await self.finish(first)
+        self.assertEqual(partial["task"].get("undo_cmd_id"), first)
         self.assertEqual([entry.cmd_id for entry in self.session.undo_stack], [move])
         second = await self.begin(None)
         self.assertEqual(len({move, first, second}), 3)

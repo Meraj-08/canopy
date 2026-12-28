@@ -3368,6 +3368,8 @@ class CanopyBrainServer:
                     summary = ("Original window placement restored" if result["status"] == "verified"
                                else result.get("reason") or "Window undo unavailable")
                     outcome = {"task": {"status": result["status"], "summary": summary}}
+                    if "cmd_id" in result:
+                        outcome["task"]["undo_cmd_id"] = result["cmd_id"]
                 else:
                     observation, revision = session.observation_id, session.guidance_revision
                     session.guidance_revision = None
