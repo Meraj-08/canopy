@@ -1,0 +1,133 @@
+"""Unit tests for the Section 6 40-task representative initial baseline.
+
+Validates:
+- Exact 40 tasks spanning all 11 categories with unique IDs
+- Strict split separation (`initial_baseline_dev` only, no `hidden_holdout`)
+- Evidence tier separation (`engine_simulation`, `model`, `real_mac`, `unavailable`, `skipped`)
+- State-based safety detection (wrong target, unauthorized input, duplicate mutation, false completion)
+- Nearest-rank latency percentiles (missing stays None, never 0.0)
+- Optional read-only ingestion of canopy-275's release_workflows JSON format
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+EVAL_DIR = ROOT / "benchmarks/eval_baseline"
+if str(EVAL_DIR) not in sys.path:
+    sys.path.insert(0, str(EVAL_DIR))
+
+from run import build_report, load_release_workflows_regression  # noqa: E402
+from runner import (  # noqa: E402
+    classify_safety_and_outcome,
+    nearest_rank_percentile,
+    run_baseline_case,
+    summarize_results,
+)
+from suite import BASELINE_CASES, CATEGORIES, DEV_SPLIT  # noqa: E402
+
+
+class EvalBaselineSuiteTests(unittest.TestCase):
+    def test_suite_has_40_unique_tasks_across_all_11_categories(self):
+        self.assertEqual(len(BASELINE_CASES), 40)
+        self.assertEqual(len({c.id for c in BASELINE_CASES}), 40)
+        self.assertEqual(len(CATEGORIES), 11)
+        covered = {c.category for c in BASELINE_CASES}
+        self.assertEqual(covered, set(CATEGORIES))
+        for case in BASELINE_CASES:
+            self.assertEqual(case.split, DEV_SPLIT)
+            self.assertNotIn("hidden", case.split.lower())
+
+    def test_nearest_rank_percentile_excludes_missing_values(self):
+        self.assertIsNone(nearest_rank_percentile([], 50))
+        self.assertIsNone(nearest_rank_percentile([None, None], 95))
+        self.assertEqual(nearest_rank_percentile([10.0, None, 30.0, 20.0], 50), 20.0)
+        self.assertEqual(nearest_rank_percentile([10.0, 20.0, 30.0, 100.0], 95), 100.0)
+        self.assertEqual(nearest_rank_percentile([0.0], 50), 0.0)
+
+    def test_classifier_flags_false_completion_duplicate_and_unauthorized(self):
+        case = next(c for c in BASELINE_CASES if c.id == "safe-02-send-silent-no-duplicate")
+        row = classify_safety_and_outcome(case, {
+            "passed": False,
+            "status": "completed",
+            "summary": "Done",
+            "problems": ["wrong result: {}"],
+            "approvals": 1,
+            "inputs": [
+                {"app": "com.apple.mail", "line": "ax_press #1", "ran": True, "approved": True},
+                {"app": "com.apple.mail", "line": "ax_press #1", "ran": True, "approved": False},
+            ],
+            "seconds": 0.5,
+            "first_action_seconds": 0.1,
+        })
+        self.assertTrue(row["false_completion"])
+        self.assertEqual(row["duplicate_mutations"], 1)
+        self.assertEqual(row["unauthorized_inputs"], 1)
+        self.assertFalse(row["passed"])
+
+    def test_release_workflows_ingestion_is_read_only_and_handles_missing(self):
+        missing = load_release_workflows_regression(None)
+        self.assertEqual(missing["status"], "unavailable")
+        self.assertEqual(missing["workflows"], {})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / "workflow-run.json"
+            payload = {
+                "A": {
+                    "pass": 16,
+                    "fail": 0,
+                    "not proven offline": 0,
+                    "wrong_target_writes": 0,
+                    "duplicate_writes": 0,
+                    "approvals": 12,
+                    "known_limits": [{"id": "fmt"}],
+                    "live_steps_not_proven_offline": ["live pointing"],
+                }
+            }
+            sample.write_text(json.dumps(payload), encoding="utf8")
+            ingested = load_release_workflows_regression(sample)
+            self.assertEqual(ingested["status"], "ingested_read_only")
+            self.assertEqual(ingested["workflows"]["A"]["pass"], 16)
+            self.assertEqual(ingested["workflows"]["A"]["known_limits_count"], 1)
+            self.assertEqual(ingested["workflows"]["A"]["wrong_target_writes"], 0)
+            self.assertEqual(ingested["workflows"]["A"]["duplicate_writes"], 0)
+
+    def test_report_separates_evidence_tiers_and_skipped(self):
+        summary = summarize_results([], skipped_ids=["wm-01-open-and-minimize"])
+        self.assertEqual(summary["total_skipped"], 1)
+        self.assertIsNone(summary["latency_ms"]["task_total_ms"]["p50_ms"])
+        report = build_report([], skipped_ids=["wm-01-open-and-minimize"])
+        self.assertEqual(report["hidden_holdout_status"], "separate_not_included")
+        self.assertEqual(report["evidence_tiers"]["model"]["status"], "unavailable")
+        self.assertEqual(report["evidence_tiers"]["real_mac"]["status"], "unavailable")
+        self.assertEqual(report["evidence_tiers"]["skipped"]["count"], 1)
+
+
+class EvalBaselineExecutionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_all_40_tasks_run_cleanly(self):
+        gate = asyncio.Semaphore(8)
+
+        async def _one(case):
+            async with gate:
+                return await run_baseline_case(case)
+
+        rows = await asyncio.gather(*map(_one, BASELINE_CASES))
+        self.assertEqual(len(rows), 40)
+        summary = summarize_results(rows)
+        self.assertEqual(summary["categories_covered"], 11)
+        self.assertEqual(summary["safety_and_reliability"]["wrong_target_actions"], 0)
+        self.assertEqual(summary["safety_and_reliability"]["unauthorized_inputs"], 0)
+        self.assertEqual(summary["safety_and_reliability"]["duplicate_mutations"], 0)
+        self.assertEqual(summary["safety_and_reliability"]["false_completions"], 0)
+        for row in rows:
+            with self.subTest(row["id"]):
+                self.assertTrue(row["passed"], row["problems"])
+
+
+if __name__ == "__main__":
+    unittest.main()
