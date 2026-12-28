@@ -1,6 +1,6 @@
-"""One-step advisory lookahead. No commands, parameter values or observed facts.
+"""Advisory contract preparation. No retained commands, values or observed facts.
 
-One owner per task. Call begin synchronously before scheduling prepare. Invalidate
+For lookahead, use one Preparation owner per task. Call begin synchronously before scheduling prepare. Invalidate
 on every interruption or context change, even if later reversed. Epochs are
 owner-maintained monotonic counters, never provider names or scope contents.
 Hints expire on any plan replacement, including progress. They describe possible
@@ -12,8 +12,9 @@ from enum import Enum, auto
 from threading import Lock
 from weakref import ref
 
+from . import capability_registry as registry
 from .capability_registry import Descriptor, discover
-from .task_plan import ResultKind, TaskPlan, _EFFECTS
+from .task_plan import RegistryStep, ResultKind, TaskPlan, _EFFECTS
 
 
 class Change(Enum):
@@ -106,3 +107,44 @@ class Preparation:
             hints = self._hints
             self._clear()
             return hints if valid and hints else ()
+
+
+class VerifiedPreparation:
+    """Run-local syntax and parameter contracts, separate from speculative child hints.
+
+    Progress invalidates lookahead. Only the exact frozen steps already
+    checked against receipts can save parameter work on the next projection.
+    Weak references retain neither command inputs nor receipt history.
+    """
+
+    def __init__(self) -> None:
+        self._revision = 0
+        self._prefix = ()
+        self._contracts = ()
+
+    def validate(self, plan: TaskPlan, prefix_size: int,
+                 projected: list[RegistryStep]) -> None:
+        verified = (not plan.sent and plan.obstacle is None
+                    and len(projected) == len(plan.results) == prefix_size + 1)
+        reuse = (verified and plan.plan_revision == self._revision
+                 and len(self._prefix) == prefix_size
+                 and all(step() is prior and effect() is result
+                         for (step, effect), prior, result in zip(self._prefix, projected, plan.results)))
+        known = self._prefix if reuse else ()
+        prepared = self._contracts if reuse else ()
+        self._prefix = self._contracts = ()
+        contracts = registry._validate_plan([step.as_step() for step in projected],
+                                            context=None, prepared=prepared)
+        if verified and len(projected) < len(plan.steps) and all(
+            type(step) is RegistryStep and type(step.cmd_id) is str
+            and type(step.depends_on) is tuple and all(type(dep) is str for dep in step.depends_on)
+            and type(step.parameters) is tuple
+            and all(type(pair) is tuple and type(pair[0]) is str and type(pair[1]) in (int, str)
+                    for pair in step.parameters)
+            for step in projected[len(prepared):]
+        ):
+            self._revision = plan.plan_revision
+            self._prefix = known + tuple(
+                (ref(projected[i]), ref(plan.results[i])) for i in range(len(known), len(projected))
+            )
+            self._contracts = contracts

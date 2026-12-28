@@ -6,7 +6,9 @@ from unittest.mock import patch
 
 import httpx
 
+from canopy_brain import capability_registry as registry
 from canopy_brain.capability_registry import validate_plan
+from canopy_brain.task_preparation import VerifiedPreparation
 from canopy_brain.commands import CommandParseError, parse_command
 from canopy_brain.providers import (InterruptedPlannerReply, ModelRouter, ProviderSpec,
                                     _MAX_OUTPUT_CHARS, _MAX_OUTPUT_TOKENS)
@@ -247,6 +249,21 @@ class PlanLoopTests(GeneralActFixture):
         self.assertEqual(len(self.commands), 1)
         self.assertEqual(self.prompts[1]["task_plan"]["effects"], [[1, "control", 1]])
 
+    async def test_verified_projection_prepares_only_prior_parameter_checks(self):
+        payload = encode([["app", "Notes", []], ["app", "TextEdit", [1]]], [])
+        with patch.object(registry, "validate_parameters", wraps=registry.validate_parameters) as check:
+            task = await self.run_goal(
+                [f"plan 1 {payload} :: open Notes", "node 2 :: open TextEdit", 'say "Check"'],
+                [(verified("Foreground app verified"), [], app)
+                 for app in ("com.apple.Notes", "com.apple.TextEdit")],
+                "Check Notes then look at TextEdit")
+        self.assertEqual(task["commands_verified"], 2)
+        self.assertEqual([c["kind"] for c in self.commands], ["open", "open"])
+        self.assertEqual([c.args[1]["target"] for c in check.call_args_list], ["Notes", "TextEdit"])
+        self.assertEqual(len(self.prompts), 3)
+        self.assertEqual(self.prompts[1]["task_plan"]["registry_actions"], [[1, "open"]])
+        self.assertEqual(self.prompts[2]["task_plan"]["registry_actions"], [[1, "open"], [2, "open"]])
+
     async def test_registry_uses_actual_id_and_drops_projection_after_plain_action(self):
         goal = "Check TextEdit and look for Jade"
         payload = encode([["app", "TextEdit", []], ["control", "Jade", [1]]], [])
@@ -470,6 +487,54 @@ class RegistryProjectionTests(unittest.TestCase):
                  "inspect Finder", "maximize Finder"]
         self.bindings = [(i, key, parse_command(line)) for i, (key, line)
                          in enumerate(zip("abcdef", lines), 1)]
+
+    def observed(self, revision=None):
+        plan, rows = self.plan, []
+        for n, key, command in self.bindings:
+            if n == revision:
+                plan = plan.revise(encode(self.nodes, []))
+            rows.append(dict(action=command.kind.value, evidence="synthetic readback",
+                             evidence_source="ax_readback"))
+            plan = plan.observe(n, rows, self.nodes[n - 1][1], cmd_id=key)
+            yield plan, [(n, key, command)]
+
+    def test_prepared_and_cold_traces_match_and_revision_rechecks_prefix(self):
+        for revision, expected in [(None, 6), (4, 9)]:
+            trace = list(self.observed(revision))
+            cold = [plan.project(self.bindings[:n]) for n, (plan, _) in enumerate(trace, 1)]
+            preparation, prefix = VerifiedPreparation(), ()
+            with patch.object(registry, "validate_parameters", wraps=registry.validate_parameters) as check:
+                for (plan, binding), full in zip(trace, cold):
+                    prefix = plan.project(binding, prefix=prefix, preparation=preparation)
+                    self.assertIsNotNone(prefix)
+                    self.assertEqual(prefix, full)
+                self.assertEqual(check.call_count, expected)
+
+    def test_terminal_projection_leaves_no_prepared_contracts(self):
+        prep = VerifiedPreparation()
+        prefix = ()
+        for plan, binding in self.observed():
+            prefix = plan.project(binding, prefix=prefix, preparation=prep)
+        self.assertEqual(len(prefix), 6)
+        self.assertFalse(prep._prefix)
+        self.assertFalse(prep._contracts)
+
+    def test_preparation_cannot_validate_changed_inputs_or_bypass_composition(self):
+        (first, one), (second, two), *_ = self.observed()
+        prep = VerifiedPreparation()
+        prefix = first.project(one, preparation=prep)
+        invalid = replace(prefix[0], parameters=(("target", "unknown app"),))
+        self.assertIsNone(second.project(two, prefix=(invalid,), preparation=prep))
+        prefix = first.project(one, preparation=prep)
+        changed = replace(second, results=(replace(second.results[0]), second.results[1]))
+        with patch.object(registry, "validate_parameters", wraps=registry.validate_parameters) as check:
+            self.assertIsNotNone(changed.project(two, prefix=prefix, preparation=prep))
+            self.assertEqual(check.call_count, 2)
+        prefix = first.project([(1, "a", parse_command("open Finder"))], preparation=prep)
+        # Even an exact prefix hit must check new_document against the active app.
+        self.assertIsNone(second.project(two, prefix=prefix, preparation=prep))
+        self.assertIsNone(second.project(two, prefix=(replace(prefix[0], receipt=2),), preparation=prep))
+        self.assertIsNone(first.mark_sent(2).project(two, prefix=prefix, preparation=prep))
 
     def test_six_step_projection_preserves_actual_receipt_and_revision(self):
         self.bindings[2][2].args["expect"] = "new_document"
