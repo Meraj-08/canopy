@@ -251,16 +251,20 @@ def build_external_agent_env(
 ) -> dict[str, str]:
     """Build a child env preserving native Claude auth while excluding Canopy secrets."""
     source = os.environ if base_env is None else base_env
-    env = {
-        key: source[key]
-        for key in source
-        if not key.startswith(("CANOPY_", "CLAUDE_CODE_OAUTH_TOKEN"))
-        and key not in {
-            "PYTHONPATH", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY",
-            "CLAUDE_CODE_API_KEY_HELPER", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
-            "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_CUSTOM_HEADERS",
-        }
+    # Read only named configuration. Cloud sign-in stays with the CLI and its
+    # native credential chain, even when new credential variables are added.
+    permitted = {
+        "HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL",
+        "TERM", "SHELL", "SYSTEMROOT", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+        "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
+        "NO_BROWSER", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY",
+        "CLAUDE_CONFIG_DIR", "CLAUDE_MODEL_CONFIG", "CLAUDE_CODE_EXECUTABLE",
+        "CLAUDE_CODE_USE_FOUNDRY", "ANTHROPIC_FOUNDRY_RESOURCE", "ANTHROPIC_FOUNDRY_BASE_URL",
+        "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_VERTEX_PROJECT_ID", "CLOUD_ML_REGION",
+        "CLAUDE_CODE_USE_BEDROCK", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE",
+        "ANTHROPIC_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL",
     }
+    env = {key: source[key] for key in source if key in permitted}
     path_parts: list[str] = []
     seen: set[str] = set()
     for part in (

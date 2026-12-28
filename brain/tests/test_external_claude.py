@@ -280,6 +280,8 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
                 return super().__getitem__(name)
 
         env = Environment(PATH="/bin", ANTHROPIC_API_KEY="fixture", ANTHROPIC_AUTH_TOKEN="fixture",
+                          ANTHROPIC_FUTURE_SECRET="fixture", AWS_SECRET_ACCESS_KEY="fixture",
+                          AWS_SESSION_TOKEN="fixture", AZURE_CLIENT_SECRET="fixture",
                           ANTHROPIC_FOUNDRY_API_KEY="fixture", ANTHROPIC_CUSTOM_HEADERS="fixture",
                           CLAUDE_CODE_API_KEY_HELPER="fixture", CLAUDE_CODE_OAUTH_TOKEN="fixture",
                           CANOPY_MCP_TOKEN="fixture")
@@ -290,6 +292,7 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
             {"CLAUDE_CODE_USE_FOUNDRY": "1", "ANTHROPIC_FOUNDRY_RESOURCE": "fixture",
              "ANTHROPIC_FOUNDRY_BASE_URL": "https://foundry.invalid"},
             {"CLAUDE_CODE_USE_VERTEX": "1", "ANTHROPIC_VERTEX_PROJECT_ID": "fixture"},
+            {"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "us-east-1", "AWS_PROFILE": "fixture"},
             {"ANTHROPIC_BASE_URL": "https://gateway.invalid"},
         ):
             with self.subTest(settings=settings):

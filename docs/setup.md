@@ -143,6 +143,8 @@ The launcher stores a reusable token at `~/.config/canopy/claude-mcp.token` with
 
 Install your own [Claude Code CLI](https://code.claude.com/docs/en/cli-reference) and [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) (CLI 2.1.327 or later). Canopy launches the adapter with `CLAUDE_CODE_EXECUTABLE` set to the local CLI. To select specific executables, set `CANOPY_CLAUDE_EXECUTABLE` and `CANOPY_CLAUDE_ACP_COMMAND` to absolute paths in the app's environment.
 
+When launched from a shell, the external-agent helper forwards selected cloud settings such as Foundry endpoints, the Vertex project ID and the AWS region and profile. It does not forward API keys, session tokens or custom authorization headers. Use the provider’s native sign-in before starting a handoff.
+
 For a local readiness check from the project root, run the following with the virtual environment active:
 
 ```sh
