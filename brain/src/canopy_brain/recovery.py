@@ -28,6 +28,7 @@ from .goal_check import (_FIXED_EVIDENCE, _QUOTED, _clauses, _masked_goal, Check
 from .workflows import BrowserHandoff
 from .task_plan import (MAX_CONSTRAINTS, MAX_PLAN_BYTES, MAX_STEPS, Obstacle, RegistryStep, TaskPlan,
                         proposal, split_prefix)
+from .task_preparation import VerifiedPreparation
 from .task_progress import (account, fingerprint, input_identity, matching_inputs, navigation_step,
                             repeats, target_changed, target_context, unconditional_sequence)
 from .guardrails import PrivacyShieldScrubber, PromptInjectionGuard, normalize_obfuscated_text
@@ -1454,6 +1455,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
 
     # Run-local only. Never checkpoint command parameters, IDs or old refs.
     projection: tuple[RegistryStep, ...] = ()
+    preparation = VerifiedPreparation()
     refused_proof = None  # What the last failed goal check could see.
     completed = set()
     verified_edits = set()
@@ -2598,7 +2600,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         plan = turn.plan.after_progress().observe(turn.node, receipts, clause, cmd_id=cmd_id)
                         notify_plan(plan)
                         if not sent and cmd_id and len(receipts) == len(plan.results):
-                            projection = plan.project([(turn.node, cmd_id, cmd)], prefix=projection) or ()
+                            projection = plan.project(
+                                [(turn.node, cmd_id, cmd)], prefix=projection, preparation=preparation
+                            ) or ()
                         else:
                             projection = ()
                     else:
