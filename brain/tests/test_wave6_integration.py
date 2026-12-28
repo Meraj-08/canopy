@@ -122,9 +122,10 @@ WAVE6_MISSING_BOUNDARIES: dict[str, str] = {
         "advisory capability hint preparation or invalidate on Change events."
     ),
     "registry_mail_canvas_creative": (
-        "capability_registry covers 9 core actions (open, inspect, focus, type, ax_set, "
-        "maximize, scroll, new_document, verify); mail, canvas, and Section 8 creative "
-        "adapters remain outside the registry."
+        "capability_registry covers 14 verified native actions (open, inspect, focus, type, "
+        "ax_set, move_window, maximize, minimize, scroll, new_document, verify, everyday, "
+        "cross_drag, display_focus); mail, canvas, and Section 8 creative adapters remain "
+        "outside the registry."
     ),
     "continuous_perception_python_bridge": (
         "Swift LocalObservationTracker (PR #298) is isolated in CanopyBrainClient with no "
@@ -1436,11 +1437,15 @@ class TestSection9And10BoundariesAndGaps(unittest.TestCase):
     """Distinguishes current fail-closed boundaries from unmerged Section 9/10 gaps."""
 
     def test_off_registry_and_unregistered_procedure_capabilities_fail_closed(self):
-        # Current capability_registry exposes strictly the 9 merged offline capabilities.
+        # capability_registry exposes strictly the 14 merged offline native capabilities.
         registered = {d.capability.value for d in discover()}
         self.assertEqual(
             registered,
-            {"open", "inspect", "focus", "type", "ax_set", "maximize", "scroll", "new_document", "verify"},
+            {
+                "open", "inspect", "focus", "type", "ax_set",
+                "move_window", "maximize", "minimize", "scroll",
+                "new_document", "verify", "everyday", "cross_drag", "display_focus",
+            },
         )
         # Unregistered procedure entry points and off-registry actions fail closed.
         for missing_cap in ("procedure.run", "procedure.execute", "mail", "canvas", "document.insert_image"):
