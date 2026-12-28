@@ -372,3 +372,20 @@ class LifecycleTests(unittest.TestCase):
             armed = False
             self.frozen()
             self.assertEqual(self.life.interrupt(CONTINUE)[0].decision, Decision.STALE)
+
+    def test_close_purges_handles_without_waiting_for_another_lookup(self):
+        # A public resolve after close short-circuits before reaching the map.
+        graph = self.life._refs
+        self.assertIn("chart", graph._refs)
+        self.life.close()
+        self.assertFalse(graph._refs)
+
+    def test_close_discards_published_hints_and_permanently_stops_preparation(self):
+        prep = self.life._prep
+        ticket = self.ticket()
+        self.life.prepare(ticket)
+        self.life.close()
+        # Check the worker itself against the exact creating plan and epochs.
+        self.assertEqual(prep.take(ticket, self.plan, scope=1, provider=1), ())
+        prep.resume()
+        self.assertIsNone(prep.begin(self.plan, 2, scope=1, provider=1))
