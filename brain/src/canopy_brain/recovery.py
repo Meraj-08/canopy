@@ -234,10 +234,16 @@ CHALLENGE = re.compile(r"\b((?:re|h)?captcha|(?:verify|confirm) (?:that )?you(?:
 _PERMISSION_DIALOG_ROLES = frozenset({"AXSystemDialog", "AXDialog", "AXSheet", "AXAlert", "AXPopover"})
 _BUTTON_ROLE = "AXButton"
 _CONTENT_ROLES = frozenset({ROW, "AXTextArea", "AXTextField", "AXLink", "AXCheckBox"})
+_SYSTEM_OBJECT = (
+    r"(?:(?:the|your|this) )?"
+    r"(?:microphone|mic|camera|files?|folders?|contacts?|photos?|calendar|reminders?|location|"
+    r"screen|desktop|documents|downloads|clipboard|bluetooth|notifications?|"
+    r"computer|mac|device|other apps|accessibility)"
+)
 _PERMISSION_SENTENCE = re.compile(
     r"(?:"
     r"\b(?:"
-    r"would like to (?:access|control|record|use|send|read|write|find)\b|"
+    rf"would like to (?:control\b|(?:access|record|use|send|read|write|find)\b.{{0,30}}?\b{_SYSTEM_OBJECT}\b)|"
     r"ask app not to track\b|"
     r"installer is trying to install (?:new )?software\b|"
     r"wants? to make changes\b.{0,40}\b(?:password|touch id|allow)\b|"
@@ -258,14 +264,19 @@ _PERMISSION_SENTENCE = re.compile(
     re.I,
 )
 _DENY_BUTTON_LABELS = frozenset({
-    "don't allow", "dont allow", "do not allow", "ask app not to track", "deny", "refuse",
+    "don't allow", "dont allow", "do not allow", "ask app not to track", "deny", "refuse", "never allow",
     "अनुमति न दें", "अनुमति मत दें", "मना करें", "अस्वीकार करें", "ट्रैक न करने के लिए कहें",
     "allow mat karo", "anumati mat do", "mana karo", "asweekar karo",
 })
 _ALLOW_OR_OK_BUTTON_LABELS = frozenset({
-    "allow", "allow once", "allow while using app", "allow access", "always allow", "ok",
+    "allow", "allow once", "allow this time", "allow while using app", "allow while visiting the site",
+    "allow on every visit", "allow access", "always allow", "ok",
     "अनुमति दें", "हमेशा अनुमति दें", "ठीक है", "स्वीकार करें",
     "anumati do", "anumati dein", "allow karo", "theek hai", "thik hai",
+})
+_SETTINGS_BUTTON_LABELS = frozenset({
+    "open system settings", "open system preferences",
+    "सिस्टम सेटिंग्स खोलें", "system settings kholen",
 })
 ALLOWED = {K.OPEN, K.NEW_DOCUMENT, K.MOVE_WINDOW, K.MAXIMIZE, K.MINIMIZE, K.FOCUS, K.AX_SET,
            K.TYPE, K.SCROLL, K.AX_PRESS, K.CLICK, K.VISUAL_CLICK, K.INSPECT, K.VERIFY,
@@ -308,6 +319,7 @@ def permission_prompt_visible(elements: dict[int, AXElement], *, transient_layer
     has_sentence = False
     allow_buttons: list[AXElement] = []
     deny_buttons: list[AXElement] = []
+    settings_buttons: list[AXElement] = []
     buttons: list[AXElement] = []
 
     for e in elements.values():
@@ -325,6 +337,8 @@ def permission_prompt_visible(elements: dict[int, AXElement], *, transient_layer
                 deny_buttons.append(e)
             elif norm_label in _ALLOW_OR_OK_BUTTON_LABELS:
                 allow_buttons.append(e)
+            elif norm_label in _SETTINGS_BUTTON_LABELS:
+                settings_buttons.append(e)
         for raw in (e.label, e.detail or ""):
             if raw and _PERMISSION_SENTENCE.search(normalize_obfuscated_text(raw)):
                 has_sentence = True
@@ -334,6 +348,13 @@ def permission_prompt_visible(elements: dict[int, AXElement], *, transient_layer
         for a in allow_buttons for d in deny_buttons
     )
     if tight_allow_deny:
+        return True
+    # macOS TCC (Screen Recording / Accessibility) interactive-only prompt:
+    # Open System Settings paired with an explicit Deny/Don't Allow button.
+    if any(
+        s.ref != d.ref and _tight_button_pair(s, d)
+        for s in settings_buttons for d in deny_buttons
+    ):
         return True
     if not has_sentence:
         return False

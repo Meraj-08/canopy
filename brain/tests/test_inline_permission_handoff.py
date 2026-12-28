@@ -330,6 +330,61 @@ class InlinePermissionHandoffTests(GeneralActFixture):
         self.assertEqual(task["status"], "handoff")
         self.assertEqual(task["summary"], "done")
 
+    async def test_interactive_only_mac_ax_shapes_no_static_text(self):
+        # Real Mac AXTreeCrawler.interactiveRoles omits AXStaticText.
+        handoff_cases = [
+            (
+                "tcc_open_system_settings_and_deny",
+                [button(1, "Open System Settings", "AXButton"), button(2, "Deny", "AXButton")],
+                "ax_press #1",
+            ),
+            (
+                "chrome_allow_this_time_and_never_allow",
+                [button(1, "Allow this time", "AXButton"), button(2, "Never allow", "AXButton")],
+                "ax_press #1",
+            ),
+            (
+                "would_like_to_send_notifications_with_buttons",
+                [
+                    button(1, "App would like to send you notifications", "AXButton"),
+                    button(2, "Cancel", "AXButton"),
+                ],
+                "ax_press #1",
+            ),
+        ]
+        for name, els, proposed in handoff_cases:
+            with self.subTest(name=name):
+                self.setUp()
+                self._setup_window(els)
+                task = await self.run_goal([proposed, 'say "done"'], [(verified("Pressed"), els, "com.apple.Notes", 51)], "what can i do here")
+                self.assertEqual(task["status"], "handoff")
+                self.assertEqual(len(self.commands), 0, f"{name} dispatched {self.commands}")
+                self.assertIn("permission", task["summary"].lower())
+
+        # Ordinary Reply with "Riya would like to send you the draft" executes without false handoff.
+        self.setUp()
+        riya = [
+            button(1, "Reply", "AXButton"),
+            button(2, "Riya would like to send you the draft", "AXButton"),
+        ]
+        self._setup_window(riya)
+        self.s.active_app = "com.apple.mail"
+        task = await self.run_goal(
+            ["ax_press #1", 'say "done"'],
+            [(verified("Pressed"), riya, "com.apple.mail", 51)],
+            "Press Reply",
+        )
+        self.assertEqual([c["kind"] for c in self.commands], ["ax_press"])
+        self.assertEqual(task["status"], "handoff")
+        self.assertEqual(task["summary"], "done")
+
+        # Open System Settings alone (without Deny/Don't Allow) does not false-trigger.
+        self.setUp()
+        settings_ok = [button(1, "Open System Settings", "AXButton"), button(2, "OK", "AXButton")]
+        self._setup_window(settings_ok)
+        self.assertFalse(permission_prompt_visible(self.s.elements))
+        self.assertIsNone(user_handoff(self.s, "Open System Settings"))
+
 
 if __name__ == "__main__":
     unittest.main()
