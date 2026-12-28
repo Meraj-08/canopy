@@ -1,0 +1,166 @@
+"""Synthetic owner snapshots only. No server, journal database or native calls."""
+from dataclasses import replace
+import json
+import unittest
+from uuid import UUID
+
+from canopy_brain.realtime.live_contract import LiveScope
+from canopy_brain.task_correction import Correction, Decision, Edit, Intent, Outstanding
+from canopy_brain.task_lifecycle import Evidence, OwnerSnapshot, TaskLifecycle
+from canopy_brain.task_plan import ConstraintKind, TaskPlan
+from canopy_brain.task_references import ReferenceEvidence
+
+SCOPE = LiveScope("example.editor", 1, "task", "local", 1, "offline")
+HANDLE = UUID(int=1)
+WAIT = Correction("task", 1, "Wait", intent=Intent.PAUSE)
+CONTINUE = Correction("task", 1, "Continue", intent=Intent.CONTINUE)
+STOP = Correction("task", 1, "Stop", intent=Intent.STOP)
+EDIT = Correction("task", 1, "use blue", (Edit(ConstraintKind.PREFERENCE, "red", "blue"),))
+
+
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        plan = TaskPlan.parse("chart red title", json.dumps([
+            [["preference", "red"]],
+            [["observation", "chart", []], ["control", "red", [1]], ["text", "title", [2]]],
+        ]))
+        row = dict(action="inspect", evidence="observed", evidence_source="ax_readback")
+        self.plan = plan.observe(1, [row], "chart", cmd_id="chart")
+        self.state = OwnerSnapshot(self.plan, SCOPE, 1, (), 1)
+        self.now = 0
+        self.retired = []
+        self.calls = []
+        self.proof = ReferenceEvidence((HANDLE,), True, True)
+        self.life = self.create()
+        self.assertTrue(self.life.remember("chart", HANDLE))
+
+    def create(self):
+        return TaskLifecycle(SCOPE, self.plan, snapshot=lambda: self.state,
+                             retire_approvals=lambda: self.retired.append(True),
+                             revalidate=self.check, clock=lambda: self.now)
+
+    def check(self, *args):
+        self.calls.append(args)
+        return self.proof
+
+    def ticket(self):
+        ticket = self.life.begin(2)
+        self.assertIsNotNone(ticket)
+        return ticket
+
+    def inspect(self):
+        advice, check = self.life.interrupt(CONTINUE)
+        self.assertEqual(advice.decision, Decision.RECHECK)
+        self.assertIs(advice.proposal, self.plan)
+        self.assertIsNotNone(check)
+        return Evidence(check, True, True, True)
+
+    def frozen(self):
+        self.assertIsNone(self.life.begin(2))
+        self.assertIsNone(self.life.resolve("chart"))
+        self.assertFalse(self.life.remember("chart", UUID(int=2)))
+
+    def test_wait_and_one_shot_continue(self):
+        old = self.ticket()
+        self.life.prepare(old)
+        advice, check = self.life.interrupt(WAIT)
+        self.assertEqual(advice.decision, Decision.PAUSE)
+        self.assertIsNone(check)
+        self.frozen()
+        first = self.inspect()
+        current = self.inspect()
+        self.assertFalse(self.life.checked(first))
+        self.assertFalse(self.life.checked(replace(current, inspection=replace(current.inspection))))
+        self.frozen()
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue(self.life.checked(current))
+        self.assertFalse(self.life.checked(current))
+        self.assertEqual(len(self.retired), 3)
+        self.assertEqual(self.life.resolve("chart"), HANDLE)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.life.take(old), ())
+        new = self.ticket()
+        self.life.prepare(new)
+        self.assertEqual([hint.node for hint in self.life.take(new)], [3])
+        self.assertEqual(self.life.take(new), ())
+
+    def test_unbound_journal_and_native_fences_then_late_mail(self):
+        mail = Outstanding("mail.send", None, None)
+        drawing = Outstanding("draw.box", None, None)
+        native = Outstanding("native-stopped-write", None, None)
+        self.life.interrupt(WAIT)
+        for effects in ((mail, drawing, native), (drawing, native), (native,)):
+            self.state = replace(self.state, outstanding=effects)
+            advice, check = self.life.interrupt(CONTINUE)
+            self.assertEqual(advice.decision, Decision.RECONCILE)
+            self.assertEqual(advice.outstanding, effects)
+            self.assertIsNone(check)
+            self.frozen()
+        self.state = replace(self.state, outstanding=(), receipt_count=2)
+        advice, check = self.life.interrupt(CONTINUE)
+        self.assertEqual(advice.decision, Decision.INSPECT)
+        self.assertIsNone(check)
+        self.frozen()
+
+    def test_changed_owner_during_inspection(self):
+        for changes in (dict(outstanding=(Outstanding("mail.send", None, None),)),
+                        dict(receipt_count=2), dict(epoch=3)):
+            current = self.inspect()
+            before = self.state
+            self.state = replace(before, **changes)
+            self.assertFalse(self.life.checked(current))
+            self.state = before
+            self.assertFalse(self.life.checked(current))
+            self.frozen()
+
+    def test_negative_checks_and_expiry(self):
+        for changes in (dict(target_matches=1), dict(app_permission=False)):
+            current = self.inspect()
+            self.assertFalse(self.life.checked(replace(current, **changes)))
+            self.assertFalse(self.life.checked(current))
+            self.frozen()
+        self.now = 120
+        self.assertTrue(self.life.checked(self.inspect()))
+        self.assertIsNone(self.life.resolve("chart"))
+
+    def test_stale_request_does_not_retire_or_invalidate(self):
+        ticket = self.ticket()
+        self.life.prepare(ticket)
+        for request in (replace(STOP, task_id="other"), replace(EDIT, plan_revision=True)):
+            self.assertEqual(self.life.interrupt(request)[0].decision, Decision.STALE)
+        self.assertFalse(self.retired)
+        self.assertTrue(self.life.take(ticket))
+        self.assertEqual(self.life.resolve("chart"), HANDLE)
+
+    def test_edit_only_proposes_and_retires_binding(self):
+        ticket = self.ticket()
+        self.life.prepare(ticket)
+        advice, check = self.life.interrupt(EDIT)
+        self.assertEqual(advice.proposal.goal, "chart blue title")
+        self.assertEqual(advice.proposal.plan_revision, 2)
+        self.assertIsNone(check)
+        self.assertIs(self.state.plan, self.plan)
+        self.assertEqual(self.retired, [True])
+        self.assertEqual(self.life.take(ticket), ())
+        self.assertEqual(self.life.interrupt(CONTINUE)[0].decision, Decision.STALE)
+        self.frozen()
+
+    def test_ambiguous_edit_purges_dormant_graph(self):
+        current = self.inspect()
+        advice, _ = self.life.interrupt(replace(EDIT, edits=()))
+        self.assertEqual(advice.decision, Decision.CLARIFY)
+        self.assertFalse(self.life.checked(current))
+        self.frozen()
+
+    def test_stop_and_revocation_are_terminal(self):
+        for stop in (True, False):
+            self.life = self.create()
+            self.assertTrue(self.life.remember("chart", HANDLE))
+            current = self.inspect()
+            if stop:
+                self.assertEqual(self.life.interrupt(STOP)[0].decision, Decision.STOP)
+            else:
+                self.assertFalse(self.life.checked(replace(current, provider_consent=False)))
+            self.assertFalse(self.life.checked(current))
+            self.assertIsNone(self.life.interrupt(CONTINUE)[1])
+            self.frozen()
