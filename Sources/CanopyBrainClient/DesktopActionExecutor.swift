@@ -604,7 +604,14 @@ public final class DesktopActionExecutor {
     /// A later picture may stand in for the bound one only while the window still has the same
     /// controls and nothing private. Looks at Accessibility again without changing any reference.
     package func canReplaceVisualFrame(with frame: CapturedObservationFrame, stream: WindowFrameStream) -> Bool {
-        canShare(frame, stream: stream, baseline: visualFrame)
+        let localRead = stream.beginLocalAXRead()
+        var finished = false
+        let ok = canShare(frame, stream: stream, baseline: visualFrame) { observation in
+            finished = true
+            stream.finishLocalAXRead(observation, read: localRead, frame: frame)
+        }
+        if !finished { stream.discardLocalAXRead(localRead) }
+        return ok
     }
 
     /// A committed input can consume visualFrame. Keep only a read-only check against
@@ -617,12 +624,15 @@ public final class DesktopActionExecutor {
     }
 
     private func canShare(_ frame: CapturedObservationFrame, stream: WindowFrameStream,
-                          baseline: (VisualFrameBinding, UInt64)?) -> Bool {
+                          baseline: (VisualFrameBinding, UInt64)?,
+                          onControls: ((DesktopObservation) -> Void)? = nil) -> Bool {
         func scopeIsCurrent() -> Bool {
             captureScope()?.invalidationReason(comparedTo: frame.scope) == nil && captureScope() != nil
         }
         guard canAdvance(to: frame, stream: stream, baseline: baseline), scopeIsCurrent(), let before = lastObservation,
-              let fresh = currentControls(), !fresh.sensitive else { return false }
+              let fresh = currentControls() else { return false }
+        onControls?(fresh.observation)
+        guard !fresh.sensitive else { return false }
         return Self.describesSameControls(before, fresh.observation) && scopeIsCurrent()
             && canAdvance(to: frame, stream: stream, baseline: baseline)
     }

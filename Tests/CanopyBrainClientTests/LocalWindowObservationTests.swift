@@ -97,6 +97,7 @@ struct LocalWindowObservationTests {
         let next = try await publish(output, pixels(0))
         stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: next)
         #expect(stream.hasFreshLocalPair)
+        #expect(!stream.hasPendingLocalNotice)
     }
 
     @Test(arguments: [false, true])

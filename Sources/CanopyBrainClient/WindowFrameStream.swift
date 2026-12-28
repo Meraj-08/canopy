@@ -552,9 +552,12 @@ package final class WindowFrameStream {
     private let localObservation = LocalWindowObservation()
     private var discardedNoticeAt: OSAllocatedUnfairLock<Double>?
     private var settledNoticeAt: OSAllocatedUnfairLock<Double>?
+    private var lastAppliedDiscardedNoticeAt = -Double.infinity
+    private var pendingNoticeRetiredPair = false
     weak var localPinnedWatch: PinnedWindowWatch? {
         willSet {
             if localPinnedWatch !== newValue, localPinnedWatch?.hasUndeliveredNotice == true {
+                pendingNoticeRetiredPair = true
                 localObservation.missedEvents(at: LocalWindowObservation.now)
             }
             applyDiscardedNotice()
@@ -568,9 +571,13 @@ package final class WindowFrameStream {
     private func applyDiscardedNotice() {
         let discarded = discardedNoticeAt?.withLock({ $0 }) ?? -Double.infinity
         let settled = settledNoticeAt?.withLock({ $0 }) ?? -Double.infinity
-        let stamp = max(discarded, settled)
-        if stamp.isFinite {
-            localObservation.discardEvidence(through: stamp)
+        if discarded.isFinite, discarded > lastAppliedDiscardedNoticeAt {
+            lastAppliedDiscardedNoticeAt = discarded
+            pendingNoticeRetiredPair = true
+            localObservation.discardEvidence(through: discarded)
+        }
+        if settled.isFinite {
+            localObservation.discardEvidence(through: settled)
         }
     }
 
@@ -628,6 +635,9 @@ package final class WindowFrameStream {
         }
         localObservation.finishRead(observation, read: read, frame: frame, revision: layoutRevision,
                                     consent: consentRevision, consentIsCurrent: true, privacyAllowed: true)
+        if localObservation.isFresh(sequence: frame.seq) {
+            pendingNoticeRetiredPair = false
+        }
     }
 
     package var hasFreshLocalPair: Bool {
@@ -643,7 +653,7 @@ package final class WindowFrameStream {
 
     package var hasPendingLocalNotice: Bool {
         applyDiscardedNotice()
-        return localPinnedWatch?.hasUndeliveredNotice == true
+        return pendingNoticeRetiredPair || localPinnedWatch?.hasUndeliveredNotice == true
     }
 
     /// Delegates local selection decisions to `312`'s `AdaptiveFrameSelectionPolicy`
@@ -668,6 +678,12 @@ package final class WindowFrameStream {
 
     package var localObservationFreshness: ObservationFreshnessState {
         localObservation.currentFreshness()
+    }
+
+    @discardableResult
+    package func trackLocalTarget(id: String, element: AXElementSnapshot,
+                                  timestamp: Double = LocalWindowObservation.now) -> TargetMovementState {
+        localObservation.trackTarget(id: id, element: element, timestamp: timestamp)
     }
 
     private var pinned: WindowCaptureScope?

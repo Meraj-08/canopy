@@ -281,13 +281,30 @@ extension LiveSessionController {
            scope.invalidationReason(comparedTo: frame.scope) == nil, stream.isCurrent(frame) {
             if let localRead {
                 stream.finishLocalAXRead(rawObservation, read: localRead, frame: frame)
-                guard stream.hasFreshLocalPair else {
+                if !stream.hasFreshLocalPair {
                     guard captureIsCurrent() else { throw CancellationError() }
-                    try await refuseSharedWindow()
-                    return
+                    let freshness = stream.localObservationFreshness
+                    let hardStop =
+                        !stream.consentIsCurrent ||
+                        stream.hasPendingLocalNotice ||
+                        executor.hasSensitiveContent ||
+                        freshness.invalidationReason == .scopeRevoked ||
+                        freshness.invalidationReason == .secureControlDetected ||
+                        freshness.invalidationReason == .captureHeld
+                    if hardStop {
+                        try await refuseSharedWindow()
+                        return
+                    }
+                    // Ordinary pending/settled visual change or unpaired/stale evidence:
+                    // reject this observation without pausing the stream or stopping the task,
+                    // so a genuinely post-cutoff N+1 + AX pair can recover cleanly.
+                    lastLocalObservationRejection = freshness.invalidationReason ?? .staleGeneration
+                    retireTurnObservation()
+                    frameProbe = nil
+                    throw CancellationError()
                 }
                 if let selectedID = stream.selectLocalFrame(frame, backpressured: false, privacyAllowed: true) {
-                    onLocalFrameSelected?(selectedID)
+                    handleSelectedLocalFrame(selectedID)
                 }
             }
             executor.bindVisualFrame(frame, stream: stream)
@@ -392,8 +409,20 @@ extension LiveSessionController {
             guard executor.canReplaceVisualFrame(with: frame, stream: stream) else { return .needsObservation }
             // The scan can outlast the picture.
             guard stream.isCurrent(frame) else { return .expired }
+            guard !stream.hasPendingLocalNotice, stream.consentIsCurrent else { return .needsObservation }
+            let freshness = stream.localObservationFreshness
+            if freshness.invalidationReason == .scopeRevoked
+                || freshness.invalidationReason == .secureControlDetected
+                || freshness.invalidationReason == .captureHeld {
+                return .needsObservation
+            }
             if let selectedID = stream.selectLocalFrame(frame, backpressured: false, privacyAllowed: true) {
-                self.onLocalFrameSelected?(selectedID)
+                self.handleSelectedLocalFrame(selectedID)
+            } else if self.latestSelectedLocalFrame?.captureGeneration == frame.captureGeneration,
+                      self.latestSelectedLocalFrame?.layoutRevision == stream.currentLayoutRevision,
+                      self.latestSelectedLocalFrame?.frameSeq == frame.seq {
+                // Already selected and delivered for this exact binding.
+                return .unchanged
             }
             return .frame(frame)
         }, send: { [weak self] frame in
@@ -401,7 +430,8 @@ extension LiveSessionController {
             self.readGate.pictureSent()
             try await conn.sendLaterFrame(frame, replacing: probe.sequence, scopeID: scopeID,
                                           binding: executor.currentCaptureBinding) {
-                !self.stopIfSharingWithdrawn() && isCurrent() && stream.consentIsCurrent && stream.owns(probe)
+                !self.stopIfSharingWithdrawn() && isCurrent() && stream.consentIsCurrent &&
+                    !stream.hasPendingLocalNotice && stream.owns(probe)
             }
         }, bind: { [weak self] frame in
             guard let self, isCurrent(), executor.replaceVisualFrame(with: frame, stream: stream) else { return false }
@@ -419,10 +449,22 @@ extension LiveSessionController {
         pump.start(stream.observationUpdates(checkStillEvery: .seconds(2)))
     }
 
+    /// Production consumer for local frame selection advice. Records only the
+    /// latest authorized native identity with zero egress, capture, or authority.
+    func handleSelectedLocalFrame(_ identity: NativeObservationIdentity) {
+        guard windowStream != nil, screenCaptureEnabled, !Task.isCancelled,
+              authority?.isActive == true, identity.windowID != 0 else { return }
+        latestSelectedLocalFrame = identity
+        selectedLocalFrameCount += 1
+        lastLocalObservationRejection = nil
+        onLocalFrameSelected?(identity)
+    }
+
     /// A preview may already be on the wire when the Mac retires the scan.
     /// Invalidate its source before yielding to the connection.
     func retireTurnObservation() {
         continuity = nil
+        latestSelectedLocalFrame = nil
         currentTurn?.previewObservationRetired = true
         clearStreamingReply()
     }

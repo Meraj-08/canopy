@@ -838,6 +838,9 @@ final class LiveSessionController: ObservableObject {
         }
     }
     var visionPump: VisionFramePump?
+    var latestSelectedLocalFrame: NativeObservationIdentity?
+    var selectedLocalFrameCount = 0
+    var lastLocalObservationRejection: CaptureInvalidationReason?
     var onLocalFrameSelected: (@MainActor (NativeObservationIdentity) -> Void)?
     var continuousVision = false
     /// The next Accessibility refresh replaces a picture, so it needs a new one.

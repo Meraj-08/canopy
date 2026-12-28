@@ -11,6 +11,7 @@ final class LocalWindowObservation {
     private var policy: AdaptiveFrameSelectionPolicy?
     private var policyConsent: UInt64?
     private var lastDecision: LocalObservationDecision?
+    private var lastReportedTargetMovement: TargetMovementState = .untracked
     private var source: (generation: UInt64, revision: UInt64, started: Double)?
     private var published: (sequence: UInt32, time: Double)?
     private var pendingRead: (id: UUID, started: Double, consent: UInt64)?
@@ -36,6 +37,7 @@ final class LocalWindowObservation {
         published = nil
         pendingRead = nil
         lastDecision = nil
+        lastReportedTargetMovement = .untracked
         paired = false
     }
 
@@ -58,7 +60,26 @@ final class LocalWindowObservation {
         published = nil
         pendingRead = nil
         lastDecision = nil
+        lastReportedTargetMovement = .untracked
         paired = false
+    }
+
+    private func consumeTargetChanged() -> Bool {
+        let current = tracker.lastTargetMovement
+        defer { lastReportedTargetMovement = current }
+        guard current != lastReportedTargetMovement else { return false }
+        switch current {
+        case .movedWithinWindow, .resized, .windowShifted, .disappeared, .outsideWindow, .ambiguousOrReplaced, .occludedByDialog:
+            return true
+        case .untracked, .stationary, .unknownReread, .protectedContent:
+            return false
+        }
+    }
+
+    func trackTarget(id: String, element: AXElementSnapshot, timestamp: Double) -> TargetMovementState {
+        let state = tracker.trackTarget(id: id, element: element, timestamp: timestamp)
+        lastReportedTargetMovement = state
+        return state
     }
 
     private func stopPolicy() {
@@ -103,7 +124,7 @@ final class LocalWindowObservation {
             frame: identity,
             freshness: decision.freshness.status,
             change: change,
-            targetChanged: change == .targetVisualShift,
+            targetChanged: consumeTargetChanged(),
             backpressured: true,
             consentRevision: consent,
             consentIsCurrent: consentIsCurrent,
@@ -182,6 +203,7 @@ final class LocalWindowObservation {
         let rebound = tracker.boundScopeID != ax.scopeID
         if rebound {
             stopPolicy()
+            lastReportedTargetMovement = .untracked
             tracker = LocalObservationTracker()
             tracker.bind(scopeID: ax.scopeID, scope: frame.scope, captureGeneration: frame.captureGeneration,
                          layoutRevision: revision, now: source.started)
@@ -254,7 +276,7 @@ final class LocalWindowObservation {
             frame: identity,
             freshness: state.status,
             change: change,
-            targetChanged: change == .targetVisualShift,
+            targetChanged: consumeTargetChanged(),
             backpressured: backpressured,
             consentRevision: consentRevision,
             consentIsCurrent: consentIsCurrent,
