@@ -273,3 +273,50 @@ class SnapshotTests(unittest.TestCase):
         for i in range(3):
             self.assertTrue(self.db.release_checked(self.write(str(i), Status.UNCERTAIN, "mail")))
         self.assertEqual(db.execute("SELECT * FROM temp.pause_deletions").fetchall(), [(3,)])
+
+    def test_rollback_restores_mail_and_deletion_counter(self):
+        key = self.write("late", Status.UNCERTAIN, "mail")
+        db = self.db._conn
+        db.execute("BEGIN")
+        try:
+            db.execute("DELETE FROM action_journal WHERE action_id=?", (key,))
+            self.assertEqual(db.execute("SELECT n FROM temp.pause_deletions").fetchone(), (1,))
+        finally:
+            db.rollback()
+        self.assertEqual(db.execute("SELECT n FROM temp.pause_deletions").fetchone(), (0,))
+        self.assertEqual(self.decide(), Outcome.UNSETTLED)
+        self.assertTrue(self.db.reconcile(key, Status.NOT_SENT))
+        self.assertEqual(self.decide(), Outcome.RECHECK)
+
+    def test_overlapping_runs_preserve_independent_deletion_baselines(self):
+        first = self.capture()
+        self.assertTrue(self.db.release_checked(self.write("early", Status.UNCERTAIN, "mail")))
+        second = Run("second", "session", self.run.plan, self.db, self.db.generation)
+        self.owner = PauseOwner(second)
+        rows = tuple(replace(r, run=second) for r in self.rows)
+        self.assertEqual(self.decide(receipts=rows), Outcome.RECHECK)
+        self.assertEqual(PauseOwner(self.run).continue_once(first.pause, first), Outcome.GAP)
+        self.assertTrue(self.db.release_checked(self.write("later", Status.UNCERTAIN, "mail")))
+        self.assertEqual(self.decide(receipts=rows), Outcome.GAP)
+        self.owner = PauseOwner(self.run)
+        self.assertEqual(self.decide(), Outcome.GAP)
+
+    def test_other_connection_release_stays_blocked(self):
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "synthetic.db"
+            first = ActionJournal(path, comparison_key=b"x" * 32)
+            second = ActionJournal(path, comparison_key=b"x" * 32)
+            try:
+                plan = replace(self.run.plan, results=())
+                self.owner = PauseOwner(Run("task", "session", plan, first, first.generation))
+                self.assertEqual(self.decide(receipts=()), Outcome.RECHECK)
+                key = second.record_intent(session_id="other", permit_id="p", action_id="late",
+                                           command_kind="mail", target_app="fixture")
+                self.assertTrue(second.release_checked(key))
+                self.assertEqual(self.decide(receipts=()), Outcome.UNKNOWN)
+                self.assertEqual(self.decide(receipts=()), Outcome.UNKNOWN)
+            finally:
+                second.close()
+                first.close()
