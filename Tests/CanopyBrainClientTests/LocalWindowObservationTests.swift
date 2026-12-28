@@ -593,6 +593,69 @@ struct LocalWindowObservationTests {
         #expect(stream.selectLocalFrame(recovery) == nil)
     }
 
+    @Test(arguments: [false, true])
+    func latePublicationRecoveryIsFreshAndSingleUse(beforeSettle: Bool) async throws {
+        let window = SuppliedWindow()
+        let stream = window.stream()
+        defer { stream.close() }
+        let output = try start(window, stream)
+        let scan = DesktopObservation(bundleID: window.target.bundle, elements: [])
+        let first = try await publish(output, pixels(40))
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: first)
+        try #require(stream.hasFreshLocalPair)
+        let second = try await publish(output, pixels(140))
+        try await Task.sleep(for: .milliseconds(420))
+        let captured = LocalWindowObservation.now
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: second)
+        let third = try await publish(output, pixels(230), time: beforeSettle ? captured : LocalWindowObservation.now)
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: third)
+        let stale = CapturedObservationFrame(seq: third.seq, jpeg: third.jpeg,
+                                             captureGeneration: third.captureGeneration, scope: third.scope,
+                                             sample: third.sample, timestamp: third.timestamp - 10)
+        #expect(!stream.takePreSettleRecovery(stale))
+        #expect(!stream.isAuthorizedForDelivery(stale))
+        #expect(stream.takePreSettleRecovery(third) == beforeSettle)
+        #expect(!stream.takePreSettleRecovery(third))
+        if beforeSettle {
+            #expect(!stream.isAuthorizedForDelivery(third))
+            #expect(stream.selectLocalFrame(third) == nil)
+            #expect(stream.localObservationFreshness.frameIdentity?.frameSeq == second.seq)
+        } else {
+            #expect(stream.localObservationFreshness.frameIdentity?.frameSeq == third.seq)
+        }
+    }
+
+    @Test(arguments: ["none", "own", "external", "undelivered"])
+    func o1LatePictureNoticeGate(_ mode: String) async throws {
+        let window = SuppliedWindow()
+        let stream = window.stream()
+        defer { stream.close() }
+        let output = try start(window, stream)
+        let scan = DesktopObservation(bundleID: window.target.bundle, elements: [])
+        let base = try await publish(output, pixels(0))
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: base)
+        try #require(stream.hasFreshLocalPair)
+        let watch = PinnedWindowWatch(pinnedPID: 42, overlayPIDs: [], ownAction: { mode != "external" })
+        defer { watch.stop() }
+        stream.localPinnedWatch = watch
+        if mode != "none" { watch.note(.document, sourcePID: 42) }
+        let changed = try await publish(output, pixels(255))
+        if mode == "external" || mode == "own" { watch.rearm() }
+        try await Task.sleep(for: .milliseconds(420))
+        let captured = LocalWindowObservation.now
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: changed)
+        let late = try await publish(output, pixels(120), time: captured)
+        try #require(stream.localObservationFreshness.frameIdentity?.frameSeq == changed.seq)
+        #expect(stream.hasPendingLocalNotice == (mode != "none"))
+        stream.retirePendingComparison(sequence: changed.seq)
+        let retired = stream.localObservationFreshness.frameIdentity == nil
+        print("O1G \(mode) retired=\(retired)")
+        #expect(retired == (mode == "none" || mode == "own"))
+        #expect(stream.hasPendingLocalNotice == (mode != "none"))
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: late)
+        #expect(!stream.hasFreshLocalPair && !stream.isAuthorizedForDelivery(late))
+    }
+
     @Test func policyDeliversFirstFreshPairOnceAndRejectsDuplicates() async throws {
         let window = SuppliedWindow()
         let stream = window.stream()
