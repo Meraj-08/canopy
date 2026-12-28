@@ -4518,9 +4518,8 @@ public final class DesktopActionExecutor {
                         return sheets?.isEmpty == false ? .changed : .none
                     }
                     // Read-back without touching or closing any other open document.
-                    if let docURL, docURL.isFileURL, let textBeforeSave,
-                       let disk = try? String(contentsOf: docURL, encoding: .utf8),
-                       disk.utf8.elementsEqual(textBeforeSave.utf8), matchesEdit() {
+                    if let docURL, let textBeforeSave,
+                       TextEditSaveProof.diskMatches(docURL, text: textBeforeSave), matchesEdit() {
                         return .verified("Saved document matched exact text")
                     }
                     if action.args.save_stamp != nil { return .none }

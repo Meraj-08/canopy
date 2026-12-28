@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Testing
@@ -65,4 +66,35 @@ import Testing
     #expect(original == stamp(identity, "Ready"))
     #expect(original != stamp(UUID(), "Ready"))
     #expect(original != stamp(identity, "Changed"))
+}
+
+@Test func textEditSaveReadsExactTextInDocumentFormat() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let rich = folder.appendingPathComponent("existing.RTF")
+    let plain = folder.appendingPathComponent("existing.txt")
+    let text = "Ready é\nSecond line"
+    let attributed = NSAttributedString(string: text, attributes: [.underlineStyle: NSUnderlineStyle.single.rawValue])
+    let rtf = try attributed.data(from: NSRange(location: 0, length: attributed.length),
+                                  documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
+    try rtf.write(to: rich)
+    #expect(TextEditSaveProof.diskMatches(rich, text: text))
+    #expect(!TextEditSaveProof.diskMatches(rich, text: "Ready"))
+    #expect(!TextEditSaveProof.diskMatches(rich, text: text + "\n"))
+    #expect(!TextEditSaveProof.diskMatches(rich, text: "Ready e\u{301}\nSecond line"))
+    try Data(text.utf8).write(to: plain)
+    #expect(TextEditSaveProof.diskMatches(plain, text: text))
+    #expect(!TextEditSaveProof.diskMatches(plain, text: text + " "))
+    try rtf.write(to: plain)
+    #expect(!TextEditSaveProof.diskMatches(plain, text: text))
+    for malformed in ["Ready", #"{\rtf1 Ready"#, #"{\rtf1 Ready}trailing"#,
+                          #"{\rtf1 Ready}{\rtf1 Other}"#, #"{\rtf1 Ready}}"#] {
+        try Data(malformed.utf8).write(to: rich)
+        #expect(!TextEditSaveProof.diskMatches(rich, text: "Ready"))
+    }
+    try Data(#"{\rtf1 Ready \{ \\}"#.utf8).write(to: rich)
+    #expect(TextEditSaveProof.diskMatches(rich, text: "Ready { \\"))
+    try FileManager.default.removeItem(at: rich)
+    #expect(!TextEditSaveProof.diskMatches(rich, text: text))
 }
