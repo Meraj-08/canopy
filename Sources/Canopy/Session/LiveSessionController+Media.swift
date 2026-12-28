@@ -73,6 +73,8 @@ extension LiveSessionController {
         screenGeneration &+= 1
         observationGeneration &+= 1
         frameProbe = nil
+        latestSelectedLocalFrame = nil
+        lastLocalObservationRejection = nil
     }
 
     /// `windows` is replaced only in tests, which never capture the screen.

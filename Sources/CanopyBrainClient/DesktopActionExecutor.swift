@@ -370,7 +370,9 @@ public final class DesktopActionExecutor {
     package var interruptedEdit: InterruptedEdit?
     private var invalidated = false
     /// Notices for the window pinned to the active task. A notice only marks references stale.
-    private var pinnedWatch: PinnedWindowWatch?
+    private var pinnedWatch: PinnedWindowWatch? {
+        didSet { visualStream?.localPinnedWatch = pinnedWatch }
+    }
     private var visualHold = false
     private var sampleOffset = 0
     private var webFrames = WebFrameReferences()
@@ -396,8 +398,22 @@ public final class DesktopActionExecutor {
         let generation, revision: UInt64
         let expires: ContinuousClock.Instant
     }
-    private var preparedLesson: LessonReview?
-    private var approvedLesson: (LessonReview, DesktopAction)?
+    private var preparedLesson: LessonReview? {
+        didSet {
+            if let review = preparedLesson {
+                visualStream?.trackLocalTarget(id: review.nonce, element: review.control)
+            } else if approvedLesson == nil {
+                visualStream?.clearLocalTarget()
+            }
+        }
+    }
+    private var approvedLesson: (LessonReview, DesktopAction)? {
+        didSet {
+            if approvedLesson == nil, preparedLesson == nil {
+                visualStream?.clearLocalTarget()
+            }
+        }
+    }
     private var usedReviews = Set<String>()
     private var pointing = PointingHistory()
     private var referenceSession: UUID?
@@ -430,6 +446,41 @@ public final class DesktopActionExecutor {
         return VerifiedTarget.lessonIdentity(document: observedDocument, scope: boundScope)
     }
 
+    /// Attach the notice source for a read-only picture without binding an input target.
+    package func bindAdvisoryScope(_ scope: WindowCaptureScope, stream: WindowFrameStream) {
+        visualFrame = nil
+        visualHold = true
+        clearReview()
+        visualStream = stream
+        stream.localPinnedWatch = pinnedWatch
+        bindObservationScope(scope, mediaRequirement: .imageRequired, hasSecureControl: hasSecureControl)
+    }
+
+    package func advisoryScopeIsCurrent(_ scope: WindowCaptureScope, stream: WindowFrameStream) -> Bool {
+        visualHold && visualFrame == nil && visualStream === stream && verifiedWindowScope() == scope
+    }
+
+    /// The local request names the destination. No AX element, picture or planner
+    /// suggestion supplies an app name. The ordinary permit and launch checks still apply.
+    package func standaloneOpenBundle(_ action: DesktopAction, request: String?) -> String? {
+        guard visualHold, visualFrame == nil, !invalidated, !requiresHuman, !hasSensitiveContent,
+              !scopeRevoked, !captureHeld, !worksBehind, requiredPID == nil, requiredDocument == nil,
+              activeLayer == nil, lastObservation?.scanStatus == "truncated",
+              action.kind == "open", action.element == nil, !action.id.hasPrefix("review-"),
+              action.args.review == nil, !action.args.hasRepeat, !action.args.hasExtendedManipulation,
+              action.args.everydayFields.allSatisfy({ $0 == nil }),
+              [action.args.text, action.args.value, action.args.keys, action.args.app, action.args.position,
+               action.args.button, action.args.expect].allSatisfy({ $0 == nil }),
+              [action.args.x, action.args.y, action.args.dx, action.args.dy, action.args.count, action.args.ms]
+                .allSatisfy({ $0 == nil }),
+              let name = action.args.target?.lowercased(), let request,
+              request.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "open " + name,
+              let stream = visualStream, stream.consentIsCurrent, !stream.hasPendingLocalNotice,
+              let frame = stream.latest(), frame.scope == boundScope, stream.isCurrent(frame),
+              action.permit?.frameSeq == Int(frame.seq), authority?.hasUnresolvedWrite == false else { return nil }
+        return DesktopAppLauncher.applications[name]
+    }
+
     package func bindVisualFrame(_ frame: CapturedObservationFrame, stream: WindowFrameStream) {
         referenceSession = UUID()
         pointing.bind(frame, layout: stream.currentLayoutRevision, sameStream: visualStream === stream)
@@ -437,6 +488,7 @@ public final class DesktopActionExecutor {
                                               hasSecureControl: hasSecureControl)
         visualFrame = (VisualFrameBinding(frame, layoutRevision: stream.currentLayoutRevision), generation)
         visualStream = stream
+        stream.localPinnedWatch = pinnedWatch
         gestureAppearance = GestureAppearance(frame, revision: stream.currentLayoutRevision)
     }
 
@@ -642,13 +694,38 @@ public final class DesktopActionExecutor {
         }
     }
 
+    /// Recovery does not carry forward a target from an incomplete scan.
+    /// Check the new plan's button against its own complete scan and native hit test.
+    package func recoveredButtonIsCurrent(_ ref: Int) -> Bool {
+        guard let revision = referenceRevision else { return false }
+        return (try? withReferenceScan(revision) { _, scan, frame in
+            self.buttonHit(ref, in: scan, scope: frame.scope)
+        }) == true
+    }
+
+    private func buttonHit(_ ref: Int, in scan: DesktopObservation, scope: WindowCaptureScope) -> Bool {
+        let matches = scan.elements.filter { $0.ref == ref }
+        guard matches.count == 1, let item = matches.first, item.enabled,
+              item.ambiguous != true, !item.secure, item.frame.count == 4,
+              item.frame.allSatisfy(\.isFinite), item.frame[2] > 0, item.frame[3] > 0 else { return false }
+        let rect = CGRect(x: item.frame[0], y: item.frame[1], width: item.frame[2], height: item.frame[3])
+        return scope.bounds.contains(rect) && referenceHit(ref, at: CGPoint(x: rect.midX, y: rect.midY))
+    }
+
     /// Identifies the observation that a later picture belongs to.
     package var visualScopeID: UUID? { visualFrame?.1 == captureGeneration ? lastObservation?.scopeID : nil }
 
     /// A later picture may stand in for the bound one only while the window still has the same
     /// controls and nothing private. Looks at Accessibility again without changing any reference.
     package func canReplaceVisualFrame(with frame: CapturedObservationFrame, stream: WindowFrameStream) -> Bool {
-        canShare(frame, stream: stream, baseline: visualFrame)
+        let localRead = stream.beginLocalAXRead()
+        var finished = false
+        let ok = canShare(frame, stream: stream, baseline: visualFrame) { observation in
+            finished = true
+            stream.finishLocalAXRead(observation, read: localRead, frame: frame)
+        }
+        if !finished { stream.discardLocalAXRead(localRead) }
+        return ok
     }
 
     /// A committed input can consume visualFrame. Keep only a read-only check against
@@ -661,12 +738,15 @@ public final class DesktopActionExecutor {
     }
 
     private func canShare(_ frame: CapturedObservationFrame, stream: WindowFrameStream,
-                          baseline: (VisualFrameBinding, UInt64)?) -> Bool {
+                          baseline: (VisualFrameBinding, UInt64)?,
+                          onControls: ((DesktopObservation) -> Void)? = nil) -> Bool {
         func scopeIsCurrent() -> Bool {
             captureScope()?.invalidationReason(comparedTo: frame.scope) == nil && captureScope() != nil
         }
         guard canAdvance(to: frame, stream: stream, baseline: baseline), scopeIsCurrent(), let before = lastObservation,
-              let fresh = currentControls(), !fresh.sensitive else { return false }
+              let fresh = currentControls() else { return false }
+        onControls?(fresh.observation)
+        guard !fresh.sensitive else { return false }
         return Self.describesSameControls(before, fresh.observation) && scopeIsCurrent()
             && canAdvance(to: frame, stream: stream, baseline: baseline)
     }
@@ -689,6 +769,8 @@ public final class DesktopActionExecutor {
         var sensitive = false
         var readScope: (@MainActor () -> WindowCaptureScope)?
         var hitTest: (@MainActor (Int, CGPoint) -> Bool)?
+        var openApp: (@MainActor (String) -> DesktopResult)?
+        var reviewPress: (@MainActor (DesktopAction) async -> Bool)?
         /// Takes the place of the final input, once the permit, grant and authority have allowed it.
         var press: (@MainActor (DesktopAction) async -> DesktopResult)?
         var place: (@MainActor (DesktopAction, WindowHistory) -> DesktopResult)?
@@ -925,7 +1007,8 @@ public final class DesktopActionExecutor {
             releasePinnedWatch()
             return false
         }
-        guard pinnedWatch?.takeStale(ownAction: authority?.hasUnresolvedWrite == true) == true else { return false }
+        guard let stamp = pinnedWatch?.takeStaleTimestamp(ownAction: authority?.hasUnresolvedWrite == true) else { return false }
+        visualStream?.noteLocalWindowChange(at: stamp)
         invalidated = true
         clearReview()
         clearNewDocumentBinding()
@@ -1020,10 +1103,14 @@ public final class DesktopActionExecutor {
     }
 
     public func captureScope() -> WindowCaptureScope? {
+        visualHold ? nil : verifiedWindowScope()
+    }
+
+    private func verifiedWindowScope() -> WindowCaptureScope? {
         #if DEBUG
         if let syntheticWindow { return captureHeld || scopeRevoked || invalidated ? nil : syntheticWindow.scope }
         #endif
-        guard !requiresHuman, !captureHeld, !scopeRevoked, !hasSensitiveContent, !invalidated, !visualHold, let app, let window, let bundle = app.bundleIdentifier, !app.isTerminated,
+        guard !requiresHuman, !captureHeld, !scopeRevoked, !hasSensitiveContent, !invalidated, let app, let window, let bundle = app.bundleIdentifier, !app.isTerminated,
               documentMatches(window), bindingMatches(root: AXUIElementCreateApplication(app.processIdentifier), window: window)
         else { return nil }
         return WindowCaptureScope.focused(pid: app.processIdentifier, bundle: bundle, observedWindow: window)
@@ -2615,7 +2702,14 @@ public final class DesktopActionExecutor {
         guard let bundle = isolated ? (isolatedMailBundle ?? isolatedManipulation?.source?.identity.bundleID ?? "com.example.fixture") : targeted else {
             return .refused("Application no longer targeted")
         }
-        guard !visualHold || action.kind == "inspect" else {
+        let independentApp = mode == .drive && lease == nil && !repeated && !askAboutTwin
+            ? standaloneOpenBundle(action, request: localRequest) : nil
+        func launchStillAllowed() -> Bool {
+            guard let independentApp else { return !visualHold }
+            return self.standaloneOpenBundle(action, request: localRequest) == independentApp &&
+                (!generalActions || generalConsent?() == true)
+        }
+        guard !visualHold || action.kind == "inspect" || independentApp != nil else {
             return .refused("Visual change has no independently bound AX target")
         }
         let enforcedBinding: CaptureGrantBinding? = (boundScope != nil || action.permit?.captureGeneration != nil)
@@ -2664,7 +2758,37 @@ public final class DesktopActionExecutor {
                isolatedBroker != nil, let place = synthetic.place, authority.commitWrite() {
                 return place(action, windowHistory)
             }
-            guard route == .button, let press = synthetic.press, authority.commitWrite() else {
+            if route == .activate, let independentApp, let open = synthetic.openApp,
+               launchStillAllowed(), authority.commitWrite() {
+                return open(independentApp)
+            }
+            guard route == .button, let press = synthetic.press else { return .refused("No synthetic input") }
+            if let review = synthetic.reviewPress {
+                guard let ref = action.element, let (frame, generation) = visualFrame,
+                      let stream = visualStream, let scan = lastObservation else {
+                    return .refused("Missing synthetic button")
+                }
+                let identity = binding
+                var effect = GeneralAction.Effect.none
+                return await GeneralAction.perform(action, authority: authority, risk: .ask("Review button"),
+                    confirm: { _ in await review(action) },
+                    current: {
+                        self.observationCurrent(identity) && generation == self.captureGeneration &&
+                            stream.matches(frame, exactRevision: true)
+                    }, recheck: { .ask("Review button") },
+                    ready: {
+                        guard let controls = self.currentControls(), !controls.sensitive,
+                              Self.describesSameControls(scan, controls.observation) else { return false }
+                        return self.buttonHit(ref, in: scan, scope: frame.scope)
+                    },
+                    write: {
+                        self.visualFrame = nil
+                        let result = await press(action)
+                        if result.verified { effect = .verified(result.message) }
+                        return .delivered
+                    }, effect: { effect }, evidence: "Synthetic button")
+            }
+            guard authority.commitWrite() else {
                 return .refused("No synthetic input")
             }
             visualFrame = nil
@@ -2718,7 +2842,7 @@ public final class DesktopActionExecutor {
         }
         if route == .activate, activeLayer == nil, mode == .drive, requiredDocument == nil, requiredPID == nil {
             createdDocument = nil
-            return await DesktopAppLauncher.open(action, authority: authority)
+            return await DesktopAppLauncher.open(action, authority: authority, stillAllowed: launchStillAllowed)
         }
         if route == .newDocument {
             // A recognized standalone Open panel can supply its own New

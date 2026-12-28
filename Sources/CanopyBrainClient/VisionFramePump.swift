@@ -21,15 +21,18 @@ package final class VisionFramePump {
         let candidate: @MainActor () async -> Candidate
         let send: @MainActor (CapturedObservationFrame) async throws -> Void
         let bind: @MainActor (CapturedObservationFrame) -> Bool
+        let retryRefused: @MainActor () -> Void
         let observeAgain: @MainActor () async -> Void
 
         package init(candidate: @escaping @MainActor () async -> Candidate,
                      send: @escaping @MainActor (CapturedObservationFrame) async throws -> Void,
                      bind: @escaping @MainActor (CapturedObservationFrame) -> Bool,
+                     retryRefused: @escaping @MainActor () -> Void = {},
                      observeAgain: @escaping @MainActor () async -> Void) {
             self.candidate = candidate
             self.send = send
             self.bind = bind
+            self.retryRefused = retryRefused
             self.observeAgain = observeAgain
         }
     }
@@ -197,7 +200,10 @@ package final class VisionFramePump {
         } else {
             droppedCount += 1
             let isRetry = reason.map(Self.retryable.contains) == true
-            if isRetry { backpressureCount += 1 }
+            if isRetry {
+                backpressureCount += 1
+                source.retryRefused()
+            }
             settle(isRetry ? .retry : .failed)
         }
     }

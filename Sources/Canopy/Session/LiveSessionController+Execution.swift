@@ -151,11 +151,32 @@ extension LiveSessionController {
         pendingApproval = nil
         conversation?.pending(id: action.id, review: false, kind: action.kind)
         let localGoal = !external && !lastGoalText.isEmpty
-        let superseded = visualPlanSuperseded(action)
+        let request = localGoal && activeEntryID == conversation?.entryID ? activeRequest : nil
+        let recovery = inspectionOnly
+        if let recovery {
+            guard let stream = windowStream, recovery.matches(stream),
+                  recovery.binding == executor.currentCaptureBinding,
+                  action.permit?.frameSeq == Int(recovery.sequence), executor.observedTarget == stream.target,
+                  screenCaptureEnabled, picturesAllowed, !executor.hasSensitiveContent,
+                  !executor.captureHeld, !executor.scopeRevoked, lesson == nil, !action.id.hasPrefix("review-") else {
+                return handOffUnverifiedWindow()
+            }
+        }
+        // Only a standalone, locally requested activation is independent of the
+        // incomplete window. A window operation needs a new command on a fresh pair.
+        let independentApp = recovery != nil && activeMode == .drive && !micEnabled && !isLiveStreaming &&
+            !backgroundSchedule.running && paragraph == nil && paragraphEdit == nil
+            ? executor.standaloneOpenBundle(action, request: request) : nil
+        let superseded = (recovery != nil && independentApp == nil) || visualPlanSuperseded(action)
         guard superseded || validateVisualPlan() else { return }
         if let frameProbe, action.permit?.frameSeq != Int(frameProbe.sequence) {
             emergencyStop(reason: "Action does not match the shared frame", interrupted: true)
             return
+        }
+        if recoveredObservation, !superseded, ["ax_press", "click"].contains(action.kind) {
+            guard let ref = action.element, executor.recoveredButtonIsCurrent(ref) else {
+                return handOffUnverifiedWindow()
+            }
         }
         if action.kind == "lesson_press" || lesson != nil {
             guard activeMode == .drive, driveLessonEnabled, grant != nil,
@@ -313,6 +334,14 @@ extension LiveSessionController {
         pipWatch.beforeCommand(action.kind, destination: executor.observedTarget)
         let result: DesktopResult
         if superseded {
+            // No input ran. The replacement observation below must start after
+            // this rejected plan, with both a new picture and a new AX read.
+            if let actionProbe {
+                windowStream?.retireSupersededPlan(actionProbe)
+            } else if let recovery, let stream = windowStream, recovery.matches(stream) {
+                stream.retirePendingComparison(sequence: recovery.sequence)
+            }
+            latestSelectedLocalFrame = nil
             result = .pictureChanged
         } else {
             if !manipulationPointer {
@@ -321,7 +350,6 @@ extension LiveSessionController {
             let watch = observeAction(action, on: conn, executor: executor, probe: actionProbe,
                                       previousWrite: previousWrite)
             defer { watch?.stop() }
-            let request = localGoal && activeEntryID == conversation?.entryID ? activeRequest : nil
             result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant,
                                             localRequest: request)
         }
@@ -401,6 +429,22 @@ extension LiveSessionController {
             return emergencyStop(reason: result.message, interrupted: true)
         }
         do {
+            if let independentApp {
+                // An app transition does not transfer the source window's sharing grant.
+                endSharing()
+                executor.revokeCaptureScope()
+                boundTarget = nil
+                if result.verified, foreground()?.bundle == independentApp {
+                    try await conn.sendAXElements([], activeApp: independentApp, after: action.id,
+                                                  screenAuthorized: false, windowShared: false)
+                } else if result.dispatchCertainty != .notSent {
+                    return handOffUnverifiedWindow(after: action.id)
+                }
+                guard connection === conn, generation == actionGeneration, currentTurn === conversation,
+                      authority === gate, gate?.activeRevision == revision, !Task.isCancelled else { return }
+                try await conn.sendActionResult(id: action.id, result: result)
+                return
+            }
             let openHandoff = result.ok && ["open_url", "open_folder"].contains(action.kind)
             let target = executor.targetAfter(action, result: result)
             let crossDragHandoff = result.verified && action.kind == "cross_drag" && foreground() != target
@@ -413,7 +457,7 @@ extension LiveSessionController {
             let lookAgain = refreshPicture || (hadPicture && result.canLookAgain && !executor.captureHeld)
             try await observeTarget(on: conn, target: target,
                                     allowWindowChange: result.verified && (action.kind == "minimize" || displayFocus),
-                                    after: action.id, actionSession: sid, capture: canCapture || lookAgain, frameSince: cutoff)
+                                    after: action.id, actionSession: sid, capture: canCapture || lookAgain, frameSince: cutoff, recovering: recovery)
             guard connection === conn, generation == actionGeneration, currentTurn === conversation,
                   authority === gate, gate?.activeRevision == revision,
                   !Task.isCancelled else { return await reconcile() }

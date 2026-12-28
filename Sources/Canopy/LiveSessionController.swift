@@ -834,11 +834,19 @@ final class LiveSessionController: ObservableObject {
     var frameProbe: WindowPlanProbe? {
         didSet {
             guard frameProbe == nil else { return }
+            inspectionOnly = nil
+            recoveredObservation = false
             visionPump?.stop()
             visionPump = nil
         }
     }
+    var inspectionOnly: InspectionIdentity?
+    var recoveredObservation = false
     var visionPump: VisionFramePump?
+    var latestSelectedLocalFrame: NativeObservationIdentity?
+    var selectedLocalFrameCount = 0
+    var lastLocalObservationRejection: CaptureInvalidationReason?
+    var onLocalFrameSelected: (@MainActor (NativeObservationIdentity) -> Void)?
     var continuousVision = false
     /// The next Accessibility refresh replaces a picture, so it needs a new one.
     var refreshNeedsPicture = false

@@ -30,6 +30,11 @@ struct ContinuousVisionSessionTests {
         let domain = "ContinuousVisionSession." + UUID().uuidString
         let defaults: UserDefaults
         let target: DesktopTarget
+        private final class Foreground {
+            var target: DesktopTarget?
+        }
+        private let front = Foreground()
+        private(set) var opened = [String]()
         let session: LiveSessionController
         let executor: DesktopActionExecutor
         let stream: WindowFrameStream
@@ -57,7 +62,9 @@ struct ContinuousVisionSessionTests {
                                                     window: AXUIElementCreateApplication(pid)))
             self.target = target
             let broker = try ExecutionBroker(directory: folder.appending(path: "broker"))
-            session = LiveSessionController(defaults: defaults, foreground: { target }, isolatedWriter: broker)
+            front.target = target
+            session = LiveSessionController(defaults: defaults, foreground: { [front] in front.target },
+                                            conversations: ConversationStore(inMemory: true), isolatedWriter: broker)
             let scope = WindowCaptureScope(pid: pid, bundle: target.bundle, windowID: 15, bounds: bounds, display: display)
 
             let gate = LiveExecutionAuthority(mode: .drive)
@@ -110,6 +117,11 @@ struct ContinuousVisionSessionTests {
             stream.deliver(from: output, scope: pinned)
             permission = { [unowned self] in permitted }
             stream.syntheticStill = { [unowned self] in surface }
+            executor.syntheticWindow?.openApp = { [unowned self] bundle in
+                opened.append(bundle)
+                front.target = DesktopTarget(pid: pid - 1, bundle: bundle, window: AXUIElementCreateApplication(pid - 1))
+                return .success("Verified synthetic application")
+            }
             executor.syntheticWindow?.press = { [unowned self] in
                 pressed.append($0)
                 await duringPress()
@@ -119,13 +131,17 @@ struct ContinuousVisionSessionTests {
         }
 
         /// Start the task the way the app does: observe, ask, then follow the Brain's events.
-        func start() async throws {
+        func start(inspectionOnly: Bool = false, goal: String? = nil) async throws {
             let connection = try #require(session.connection)
+            if let goal {
+                try #require(session.beginTurn(goal: goal, target: target, mode: .drive))
+                session.beginHandoffProgress(goal: goal, mode: .drive)
+            }
             try await show(20)
             session.isRunning = true
             try await session.observeTarget(on: connection, target: target)
             #expect(session.visionPump == nil)
-            try await connection.sendTextRequest("Press Show Sidebar when the export has finished")
+            try await connection.sendTextRequest(goal ?? "Press Show Sidebar when the export has finished")
             let events = await connection.eventStream(onHistory: { [weak session] notice in
                 if session?.connection === connection { session?.receiveHistoryCheck(notice) }
             }, immediate: { [weak session] event in
@@ -140,19 +156,26 @@ struct ContinuousVisionSessionTests {
                     await session.handleServerEvent(event)
                 }
             }
+            if inspectionOnly { return }
             try await until("the task starts") { self.session.taskStarted }
             // A press takes over the picture, and a scripted one can begin before this look.
             #expect(session.visionPump?.isActive == true || session.nativeActionPending)
         }
 
         /// A changed window reaches the production output, encoder and cache.
-        func show(_ level: UInt8, streamCallback: Bool = true) async throws {
+        func show(_ level: UInt8, streamCallback: Bool = true, quarterOnly: Bool = false) async throws {
             var made: CVPixelBuffer?
             CVPixelBufferCreate(nil, 64, 48, kCVPixelFormatType_32BGRA, nil, &made)
             let buffer = try #require(made)
             CVPixelBufferLockBaseAddress(buffer, [])
             var opaque = UInt32(0xff00_0000) | UInt32(level) * 0x01_0101
             memset_pattern4(try #require(CVPixelBufferGetBaseAddress(buffer)), &opaque, CVPixelBufferGetDataSize(buffer))
+            if quarterOnly {
+                var baseline: UInt32 = 0xff14_1414
+                let changedBytes = CVPixelBufferGetBytesPerRow(buffer) * 12
+                let start = try #require(CVPixelBufferGetBaseAddress(buffer)).advanced(by: changedBytes)
+                memset_pattern4(start, &baseline, CVPixelBufferGetDataSize(buffer) - changedBytes)
+            }
             CVPixelBufferUnlockBaseAddress(buffer, [])
             surface = CIContext().createCGImage(CIImage(cvPixelBuffer: buffer), from: CGRect(x: 0, y: 0, width: 64, height: 48))
             guard streamCallback else { return }
@@ -214,6 +237,334 @@ struct ContinuousVisionSessionTests {
 
         private static func digest(_ data: Data) -> String {
             SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+    }
+
+    @Test(.enabled(if: python != nil), arguments: ["open", "differentGoal", "scroll", "stop", "consent", "expired", "noGrant"])
+    func truncatedWindowOnlyAllowsExplicitStandaloneOpen(_ mode: String) async throws {
+        let command = mode == "scroll" ? "scroll down" : "open Notes"
+        try await withFixture(replies: [command]) { f in
+            let complete = try #require(f.executor.syntheticWindow?.observation)
+            f.executor.syntheticWindow?.observation = DesktopObservation(
+                bundleID: complete.bundleID, elements: complete.elements, scopeID: complete.scopeID, scanStatus: "truncated")
+            var commands = [DesktopAction]()
+            f.beforeAction = { [unowned f] action in
+                commands.append(action)
+                #expect(f.session.inspectionOnly != nil && f.executor.visualScopeID == nil)
+                if mode == "open" {
+                    #expect(f.session.activeRequest == "open Notes")
+                    #expect(f.session.lastGoalText == "open Notes")
+                    #expect(action.args.target?.lowercased() == "notes")
+                    #expect(f.executor.standaloneOpenBundle(action, request: f.session.activeRequest) == "com.apple.Notes",
+                            "arguments \(action.args), frame \(String(describing: action.permit?.frameSeq))")
+                }
+                switch mode {
+                case "stop": try f.withdraw(.stop)
+                case "consent": try f.withdraw(.screenPermissionLost)
+                case "expired": try await Task.sleep(for: .milliseconds(1650))
+                case "noGrant": f.session.grant = nil
+                default: break
+                }
+            }
+            try await f.start(inspectionOnly: true, goal: mode == "differentGoal" ? "Show the sidebar" : command)
+            try await f.until("standalone activation or refusal") {
+                try !f.session.isRunning || f.log().contains { $0.type == "action.result" }
+            }
+            try #require(commands.count == 1)
+            #expect(commands[0].kind == (mode == "scroll" ? "scroll" : "open"))
+            #expect(f.pressed.isEmpty)
+            #expect(f.opened == (mode == "open" ? ["com.apple.Notes"] : []), "\(f.session.statusLine)")
+            #expect(try f.pictures().count == 1)
+            if mode == "open" {
+                let entries = try f.log()
+                #expect(entries.filter { $0.type == "action.result" }.map(\.ok) == [true])
+                #expect(entries.last { $0.type == "ax.elements" }?.command == commands[0].id)
+                #expect(f.session.windowStream == nil && f.executor.scopeRevoked)
+            } else if mode == "scroll" || mode == "differentGoal" || mode == "expired" {
+                #expect(f.session.statusLine.contains("already happened before repeating"))
+            }
+        }
+    }
+
+    @Test(.enabled(if: python != nil), arguments: ["complete", "truncated", "changedScope", "covered", "denied", "coveredAfterReview"])
+    func inspectionRequiresNewCommandAndFreshTarget(_ mode: String) async throws {
+        try await withFixture(replies: ["ax_press #1", "ax_press #1"]) { f in
+            let complete = try #require(f.executor.syntheticWindow?.observation)
+            f.executor.syntheticWindow?.observation = DesktopObservation(
+                bundleID: complete.bundleID, elements: complete.elements, scopeID: complete.scopeID, scanStatus: "truncated")
+            var commands = [DesktopAction]()
+            var hits = [Int]()
+            var reviewed = [String]()
+            f.executor.syntheticWindow?.reviewPress = { action in
+                reviewed.append(action.id)
+                return mode != "denied"
+            }
+            f.executor.syntheticWindow?.hitTest = { ref, _ in
+                hits.append(ref)
+                return mode != "covered" && (mode != "coveredAfterReview" || reviewed.isEmpty)
+            }
+            f.beforeAction = { [unowned f] action in
+                commands.append(action)
+                if commands.count == 1 {
+                    #expect(f.executor.visualScopeID == nil && f.session.frameProbe == nil)
+                    #expect(f.pressed.isEmpty)
+                    if mode == "changedScope" {
+                        f.executor.syntheticWindow?.observation = DesktopObservation(
+                            bundleID: complete.bundleID, elements: complete.elements, scopeID: UUID())
+                    } else if mode != "truncated" {
+                        f.executor.syntheticWindow?.observation = complete
+                    }
+                }
+            }
+            try await f.start(inspectionOnly: true)
+            try await f.until("one verified replacement or an explicit handoff") {
+                try !f.session.isRunning || f.log().filter { $0.type == "action.result" }.count == 2
+            }
+            let results = try f.log().filter { $0.type == "action.result" }
+            if mode == "complete" {
+                try #require(commands.count == 2)
+                #expect(commands[0].id != commands[1].id)
+                #expect(try #require(commands[1].permit?.frameSeq) > #require(commands[0].permit?.frameSeq))
+                #expect(results.map(\.ok) == [false, true])
+                #expect(f.pressed.map(\.id) == [commands[1].id])
+                #expect(reviewed == [commands[1].id])
+                #expect(hits == [1, 1])
+                #expect(f.session.isRunning)
+            } else if mode == "denied" || mode == "coveredAfterReview" {
+                try #require(commands.count == 2)
+                #expect(reviewed == [commands[1].id])
+                #expect(f.pressed.isEmpty)
+                #expect(results.map(\.ok) == [false, false])
+            } else {
+                #expect(reviewed.isEmpty)
+                let message = mode == "covered" ? "finish this step yourself" : "already happened before repeating"
+                #expect(!f.session.isRunning && f.session.statusLine.contains(message))
+                #expect(commands.count == (mode == "covered" ? 2 : 1))
+                #expect(hits == (mode == "covered" ? [1] : []))
+                #expect(f.pressed.isEmpty)
+                #expect(f.session.frameProbe == nil && f.executor.visualScopeID == nil)
+            }
+        }
+    }
+
+    @Test(.enabled(if: python != nil))
+    func repeatedSkewHandsOffWithoutActing() async throws {
+        try await withFixture { f in
+            let connection = try #require(f.session.connection)
+            try await f.show(20)
+            f.session.isRunning = true
+            try await Task.sleep(for: .milliseconds(950))
+            try await f.session.observeTarget(on: connection, target: f.target)
+            let recovery = try #require(f.session.inspectionOnly)
+            let newer = try #require(try await f.stream.frame(since: Date().timeIntervalSince1970))
+            #expect(newer.seq > recovery.sequence)
+            try await Task.sleep(for: .milliseconds(950))
+            await #expect(throws: CancellationError.self) {
+                try await f.session.observeTarget(on: connection, target: f.target, recovering: recovery)
+            }
+            #expect(f.session.statusLine.contains("finish this step yourself"))
+            #expect(try f.pictures().count == 1)
+            #expect(f.session.frameProbe == nil && f.executor.visualScopeID == nil && f.pressed.isEmpty)
+        }
+    }
+
+    @Test(.enabled(if: python != nil), arguments: [false, true])
+    func expiredPictureUsesOnlyFreshFallbackOrHandsOff(replacement: Bool) async throws {
+        try await withFixture { f in
+            let connection = try #require(f.session.connection)
+            try await f.show(20)
+            let initial = try #require(f.stream.latest())
+            if !replacement { f.stream.syntheticStill = { nil } }
+            try await Task.sleep(for: .milliseconds(1650))
+            f.session.isRunning = true
+            if replacement {
+                try await f.session.observeTarget(on: connection, target: f.target)
+                try await f.until("the replacement reaches the receiver") { try f.pictures().count == 1 }
+                let seq = try #require(f.session.frameProbe?.sequence)
+                #expect(seq > initial.seq)
+                #expect(try f.log().filter { $0.picture != nil }.compactMap(\.seq) == [seq])
+                #expect(f.stream.hasFreshLocalPair)
+            } else {
+                await #expect(throws: CancellationError.self) {
+                    try await f.session.observeTarget(on: connection, target: f.target)
+                }
+                #expect(f.session.statusLine.contains("finish this step yourself"))
+                #expect(f.session.frameProbe == nil && f.executor.visualScopeID == nil)
+                #expect(try f.pictures().isEmpty)
+            }
+            #expect(f.pressed.isEmpty)
+        }
+    }
+
+    @Test(.enabled(if: python != nil), arguments: ["truncated", "ambiguous", "skew"])
+    func advisoryPictureSurvivesConnectedSendAndRequiresFreshRead(_ mode: String) async throws {
+        try await withFixture { f in
+            let connection = try #require(f.session.connection)
+            let complete = try #require(f.executor.syntheticWindow?.observation)
+            try await f.show(20)
+            if mode == "skew" {
+                try await Task.sleep(for: .milliseconds(1050))
+            } else {
+                f.executor.syntheticWindow?.observation = DesktopObservation(
+                    bundleID: complete.bundleID, elements: complete.elements, scopeID: complete.scopeID, scanStatus: mode)
+            }
+            f.session.isRunning = true
+            try await f.session.observeTarget(on: connection, target: f.target)
+            try await f.until("the advisory picture arrives") { try f.pictures().count == 1 }
+            #expect(f.session.isRunning && f.stream.isStreaming)
+            #expect(f.session.windowStream === f.stream)
+            #expect(f.session.authority?.isActive == true)
+            #expect(f.session.frameProbe == nil)
+            #expect(f.executor.visualScopeID == nil)
+            #expect(f.executor.captureScope() == nil)
+            #expect(f.session.selectedLocalFrameCount == 0)
+            f.executor.syntheticWindow?.observation = complete
+            let fresh = try #require(try await f.stream.frame(since: Date().timeIntervalSince1970))
+            try await f.session.observeTarget(on: connection, target: f.target)
+            #expect(f.executor.visualScopeID == complete.scopeID)
+            #expect(f.session.frameProbe?.sequence == fresh.seq)
+            #expect(f.stream.hasFreshLocalPair)
+            #expect(f.pressed.isEmpty)
+        }
+    }
+
+    @Test(.enabled(if: python != nil), arguments: ["stable", "full", "quarter", "confirmed", "intervening", "ownNotice"])
+    func postActionChangeDeliversVerificationWithoutReusingStaleInput(_ mode: String) async throws {
+        let followUp = ["full", "confirmed", "intervening", "ownNotice"].contains(mode)
+        let replies = followUp ? ["ax_press #1", "ax_press #2", "ax_press #2"] : ["ax_press #1"]
+        try await withFixture(replies: replies) { f in
+            let watch = PinnedWindowWatch(pinnedPID: f.target.pid, overlayPIDs: [], ownAction: { true })
+            defer { watch.stop() }
+            var interveningSequence: Int?
+            var commands = [DesktopAction]()
+            if followUp {
+                let scan = try #require(f.executor.syntheticWindow?.observation)
+                f.executor.syntheticWindow?.observation = DesktopObservation(bundleID: scan.bundleID,
+                    elements: scan.elements + [AXElementSnapshot(ref: 2, role: "AXButton", label: "Continue",
+                        frame: [51, 2, 30, 40])], scopeID: scan.scopeID)
+                f.beforeAction = { [unowned f] action in
+                    commands.append(action)
+                    if commands.count == 2 {
+                        #expect(f.session.inspectionOnly != nil && f.session.frameProbe == nil)
+                        if mode == "ownNotice" { #expect(f.stream.hasPendingLocalNotice) }
+                        if mode == "intervening" {
+                            try await f.show(100)
+                            let sequence = try #require(f.stream.latest()?.seq)
+                            interveningSequence = Int(sequence)
+                            let advisory = try #require(action.permit?.frameSeq)
+                            #expect(Int(sequence) > advisory)
+                        }
+                        #expect(f.executor.visualScopeID == nil && f.pressed.count == 1)
+                    }
+                    if commands.count == 3 {
+                        if let interveningSequence {
+                            #expect(try #require(action.permit?.frameSeq) > interveningSequence)
+                        }
+                        #expect(f.stream.hasFreshLocalPair && f.pressed.count == 1)
+                        #expect(f.session.frameProbe.map { Int($0.sequence) } == action.permit?.frameSeq)
+                    }
+                }
+            }
+            f.duringPress = { [unowned f] in
+                guard f.pressed.count == 1 else { return }
+                do {
+                    if mode == "ownNotice" {
+                        f.stream.localPinnedWatch = watch
+                        watch.endSettlingForTesting()
+                        watch.note(.layout, sourcePID: f.target.pid)
+                    }
+                    try await f.show(mode == "stable" ? 20 : 200, streamCallback: false, quarterOnly: mode == "quarter")
+                    if mode == "ownNotice" {
+                        _ = try #require(try await f.stream.frame(since: Date().timeIntervalSince1970))
+                        watch.rearm()
+                    }
+                    if mode == "confirmed" {
+                        for _ in 0..<2 {
+                            _ = try #require(try await f.stream.frame(since: Date().timeIntervalSince1970))
+                        }
+                    }
+                } catch { Issue.record(error) }
+            }
+            try await f.start()
+            try await f.until("the changed window and action result arrive") {
+                try f.log().filter { $0.type == "action.result" }.count == (followUp ? 3 : 1) || !f.session.isRunning
+            }
+            if followUp {
+                let results = try f.log().filter { $0.type == "action.result" }
+                #expect(f.session.isRunning && f.stream.isStreaming, "\(f.session.statusLine)")
+                #expect(results.map(\.ok) == [true, false, true])
+                try #require(commands.count == 3)
+                #expect(f.pressed.map(\.id) == [commands[0].id, commands[2].id])
+                #expect(commands[1].id != commands[2].id)
+                #expect(try #require(commands[2].permit?.frameSeq) > #require(commands[1].permit?.frameSeq))
+                #expect(try f.pictures().count == 4)
+                return
+            }
+            let command = try #require(f.pressed.first?.id)
+            let wire = try f.log()
+            #expect(wire.filter { $0.type == "ax.elements" }.last?.command == command)
+            #expect(wire.first { $0.type == "action.result" && $0.command == command }?.ok == true)
+            #expect(try f.pictures().count == 2)
+            #expect(f.session.isRunning && f.stream.isStreaming && f.session.authority?.isActive == true)
+            #expect(f.pressed.count == 1)
+            if mode == "stable" {
+                #expect(f.session.frameProbe != nil && f.executor.visualScopeID != nil)
+                #expect(f.stream.hasFreshLocalPair)
+                return
+            }
+            #expect(f.session.lastLocalObservationRejection == .staleGeneration)
+            #expect(f.session.selectedLocalFrameCount == 1 && f.session.latestSelectedLocalFrame == nil)
+            #expect(f.session.frameProbe == nil && f.executor.visualScopeID == nil)
+            #expect(f.executor.captureScope() == nil)
+        }
+    }
+
+    @Test(.enabled(if: python != nil), arguments: ["rate_limited", "action_pending"], [false, true])
+    func freshSuccessorAfterSkewedRetry(_ reason: String, changed: Bool) async throws {
+        try await withFixture(refuseOnce: reason) { f in
+            let connection = try #require(f.session.connection)
+            let events = await connection.eventStream()
+            let receiver = Task { @MainActor in
+                for await event in events {
+                    if case .visionFrame = event { await f.session.handleServerEvent(event) }
+                }
+            }
+            defer { receiver.cancel() }
+            try await f.show(20)
+            f.session.isRunning = true
+            try await f.session.observeTarget(on: connection, target: f.target)
+            let base = try #require(f.session.frameProbe?.sequence)
+            f.session.taskStarted = true
+            f.session.startContinuousVision(on: connection)
+            let pump = try #require(f.session.visionPump)
+            defer { pump.stop() }
+
+            // Confirm the change, then pair a fresh still just before the first offer.
+            try await f.show(140)
+            let changedFrame = try #require(f.stream.latest())
+            try await Task.sleep(for: .milliseconds(475))
+            try #require(f.executor.canReplaceVisualFrame(with: changedFrame, stream: f.stream))
+            try await Task.sleep(for: .milliseconds(385))
+            let refused = try #require(try await f.stream.frame(since: changedFrame.timestamp.nextUp))
+            pump.noteActionCompleted()
+            try await f.until("the retry exceeds AX skew") {
+                pump.backpressureCount == 1 && pump.unchangedCount > 0
+                    && f.stream.localObservationFreshness.status == .crossModalSkewExceeded
+            }
+            #expect(pump.isActive && pump.sentCount == 1 && pump.acceptedCount == 0)
+            #expect(f.session.frameProbe?.sequence == base)
+            if changed { try await f.show(230, streamCallback: false) }
+            let fresh = try #require(try await f.stream.frame(since: Date().timeIntervalSince1970))
+            #expect((fresh.sample != refused.sample) == changed)
+            try await f.until("the successor binds") { pump.acceptedCount == 1 }
+            #expect(f.session.frameProbe?.sequence == fresh.seq)
+            if !changed { #expect(f.session.latestSelectedLocalFrame?.frameSeq == fresh.seq) }
+            try await Task.sleep(for: .milliseconds(850))
+            let wire = try f.log()
+            #expect(wire.filter { $0.picture != nil }.compactMap(\.seq) == [base, refused.seq, fresh.seq])
+            #expect(wire.filter { $0.type == "media.frame.meta" }.compactMap(\.seq) == [refused.seq, fresh.seq])
+            #expect(pump.isActive && pump.sentCount == 2 && pump.acceptedCount == 1)
+            #expect(f.pressed.isEmpty)
         }
     }
 
@@ -615,6 +966,7 @@ struct ContinuousVisionSessionTests {
     }
 
     private func withFixture(replies: [String] = [], reservations: Bool = false, live: Bool = false,
+                             refuseOnce: String? = nil,
                              _ body: (Fixture) async throws -> Void) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -631,6 +983,7 @@ struct ContinuousVisionSessionTests {
                               "REPLIES": replies.joined(separator: "|"),
                               "PYTHONPATH": [root.appending(path: "brain/src"), root.appending(path: "brain/tests")]
                                   .map(\.path).joined(separator: ":")]
+        if let refuseOnce { server.environment?["REFUSE_ONCE"] = refuseOnce }
         if live { server.environment?.merge(["LIVE": "1", "OPENAI_API_KEY": "fixture"]) { $1 } }
         server.arguments = ["-B", "-s", "-c", """
         import asyncio, base64, hashlib, json, os, signal, httpx, websockets
@@ -638,6 +991,14 @@ struct ContinuousVisionSessionTests {
         from canopy_brain.protocol import decode_media_frame
         from canopy_brain.providers import parse_provider_spec
         from canopy_brain.server import CanopyBrainServer
+
+        if "REFUSE_ONCE" in os.environ:
+            from canopy_brain.server import BrainSession
+            ingest = BrainSession.ingest_later_frame
+            def refuse_once(session, frame, meta):
+                BrainSession.ingest_later_frame = ingest
+                return session.vision.drop(os.environ["REFUSE_ONCE"])
+            BrainSession.ingest_later_frame = refuse_once
 
         pictures = 0
         replies = [r for r in os.environ["REPLIES"].split("|") if r]
