@@ -9,7 +9,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from canopy_brain.capability_registry import (
-    Fact, InvalidPlan, Risk, describe, discover, validate_parameters, validate_plan,
+    CompositionContext, ExecutionMode, Fact, InvalidPlan, Risk,
+    describe, discover, validate_parameters, validate_plan,
 )
 from canopy_brain.commands import parse_command
 from canopy_brain.goal_check import APP_NAMES
@@ -30,8 +31,11 @@ class CapabilityTests(unittest.TestCase):
     def test_catalog_covers_existing_command_shapes(self):
         examples = [
             "open TextEdit", "inspect TextEdit", "focus #1", 'type "Sample"',
-            'ax_set #1 "Sample"', "maximize TextEdit", "scroll 10 50 0 -4000",
-            "new_document", 'verify "Document"',
+            'ax_set #1 "Sample"', 'move_window TextEdit "left half"',
+            "maximize TextEdit", "minimize TextEdit", "scroll 10 50 0 -4000",
+            "new_document", 'verify "Document"', "everyday new_note",
+            'cross_drag 120 200 920 260 "Finder" "Preview" expect="chart.png"',
+            'display_focus "secondary" "TextEdit"',
         ]
         kinds = []
         for line in examples:
@@ -49,11 +53,13 @@ class CapabilityTests(unittest.TestCase):
             self.assertTrue(wire["verification"] and wire["recovery"] and wire["produces"])
             self.assertIs(type(wire["undo_supported"]), bool)
             for alternative in wire["alternatives"]:
-                self.assertEqual(describe(alternative).produces, descriptor.produces)
+                alt_desc = describe(alternative)
+                self.assertNotEqual(alt_desc.capability, descriptor.capability)
         self.assertCountEqual(kinds, [d.capability for d in discover()])
 
     def test_typed_discovery_and_independent_alternatives(self):
-        self.assertEqual(discover(available=set()), (describe("open"),))
+        self.assertEqual(discover(available=set()), (describe("open"), describe("display_focus")))
+        self.assertEqual(discover(available=set(), general_actions=False), (describe("open"),))
         self.assertEqual(discover(available={Fact.WINDOW}, risk=Risk.READ),
                          (describe("verify"),))
         self.assertEqual(discover(produces=Fact.EDITED, available={Fact.FOCUSED}),
@@ -65,13 +71,18 @@ class CapabilityTests(unittest.TestCase):
             validate_parameters("ax_set", {"text": "Sample"})
         with self.assertRaises(TypeError):
             describe("type").parameters["approval"] = True
+        with self.assertRaises(TypeError):
+            describe("move_window").optional_parameters["approval"] = True
         describe("type").to_dict()["parameters"].clear()
         self.assertEqual(list(describe("type").parameters), ["text"])
 
     def test_recovery_contracts_are_conditional(self):
-        self.assertEqual([d.capability for d in discover() if d.undo_supported], ["maximize"])
+        self.assertEqual([d.capability for d in discover() if d.undo_supported],
+                         ["move_window", "maximize"])
+        self.assertEqual(describe("move_window").recovery, "undo_if_recorded")
         self.assertEqual(describe("maximize").recovery, "undo_if_recorded")
-        for edit in discover(risk=Risk.EDIT):
+        self.assertFalse(describe("minimize").undo_supported)
+        for edit in (*discover(risk=Risk.EDIT), *discover(risk=Risk.APPROVAL)):
             self.assertFalse(edit.undo_supported)
             self.assertEqual(edit.recovery, "stop_and_review")
 
