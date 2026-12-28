@@ -5,6 +5,12 @@ state changes. Neither hook should block or dispatch. Supply a new coordinator
 after plan replacement (including progress), scope/provider change or review
 of a correction. Close this one first. No journal writes, settlement or resume
 authority. Worker discovery and fresh target inspection can run independently.
+
+Each graph starts its own 120 s clock. The owner must enforce original handle
+expiry across progress and replacements. During Wait, expired handles can stay
+in memory until the next check or close. Inspections have no time limit here:
+advance the owner epoch or discard delayed checks. Call begin before dispatch:
+an outstanding command pauses lookahead and retires approvals.
 """
 from __future__ import annotations
 
@@ -127,7 +133,9 @@ class TaskLifecycle:
         """
         with self._lock:
             if request.intent == Intent.STOP:
-                # A local Stop targets this owner regardless of stale metadata.
+                if request.task_id != self._scope.task_id:
+                    return Advice(Decision.STALE), None
+                # A Stop for this task wins regardless of stale revision.
                 # Teardown must precede even a failing snapshot or stale advice.
                 plan = self._plan
                 self.close()

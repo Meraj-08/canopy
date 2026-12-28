@@ -131,7 +131,7 @@ class LifecycleTests(unittest.TestCase):
     def test_stale_request_does_not_retire_or_invalidate(self):
         ticket = self.ticket()
         self.life.prepare(ticket)
-        for request in (replace(WAIT, task_id="other"), replace(CONTINUE, plan_revision=0),
+        for request in (replace(STOP, task_id="other"), replace(WAIT, task_id="other"), replace(CONTINUE, plan_revision=0),
                         replace(EDIT, plan_revision=True)):
             self.assertEqual(self.life.interrupt(request)[0].decision, Decision.STALE)
         self.assertFalse(self.retired)
@@ -272,7 +272,8 @@ class LifecycleTests(unittest.TestCase):
         self.frozen()
 
     def test_stale_stop_is_terminal_before_snapshot_and_preserves_fences(self):
-        for request in (replace(STOP, task_id="other"), replace(STOP, plan_revision=0)):
+        for revision in (0, 2, True):
+            request = replace(STOP, plan_revision=revision)
             self.retired.clear()
             self.life = self.create()
             self.assertTrue(self.life.remember("chart", HANDLE))
@@ -338,3 +339,36 @@ class LifecycleTests(unittest.TestCase):
         self.assertTrue(life.remember("chart", HANDLE))
         armed = True
         self.assertIsNone(life.resolve("chart"))
+
+    def test_new_outstanding_without_epoch_change_pauses_until_rechecked(self):
+        before = self.state
+        ticket = self.ticket()
+        self.life.prepare(ticket)
+        self.state = replace(before, outstanding=(Outstanding("handwriting", None, None),))
+        self.assertIsNone(self.life.resolve("chart"))
+        self.assertEqual(self.retired, [True])
+        self.state = before
+        self.frozen()
+        self.assertTrue(self.life.checked(self.inspect()))
+        self.assertEqual(self.life.take(ticket), ())
+        self.assertEqual(self.life.resolve("chart"), HANDLE)
+
+    def test_owner_hook_failures_close_permanently(self):
+        for hook in ("snapshot", "retire"):
+            def fail():
+                raise RuntimeError("unavailable")
+
+            def snapshot():
+                return fail() if armed and hook == "snapshot" else self.state
+
+            armed = False
+            self.life = TaskLifecycle(SCOPE, self.plan, snapshot=snapshot,
+                                      retire_approvals=fail if hook == "retire" else lambda: None,
+                                      revalidate=self.check)
+            self.assertTrue(self.life.remember("chart", HANDLE))
+            armed = True
+            with self.assertRaises(RuntimeError):
+                self.life.interrupt(WAIT)
+            armed = False
+            self.frozen()
+            self.assertEqual(self.life.interrupt(CONTINUE)[0].decision, Decision.STALE)
