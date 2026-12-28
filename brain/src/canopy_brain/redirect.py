@@ -5,7 +5,8 @@ import re
 from dataclasses import dataclass
 
 from .commands import Command, CommandKind
-from .goal_check import TASK_PREFIX
+from .goal_check import TASK_PREFIX, _NAMED, _clauses, _masked_goal, _QUOTED, requested_app
+from . import mail_workflow as mail
 
 MAIL = "com.apple.mail"
 _NUMBERS = "one two three four five six seven eight nine ten eleven twelve".split()
@@ -18,6 +19,39 @@ _ARCHIVE = re.compile(
     r'archive (?:all )?(?:messages|emails) matching "(?P<query>[^"]+)" '
     r'in "(?P<mailbox>[^"]+)" of account "(?P<account>[^"]+)"'
     r'(?: (?:then |while )?(?P<keep>keep(?:ing)? .+))?', re.I)
+_NEGATIVE = re.compile(
+    r"(?:^|(?<=[\s,;.!?।]))(?:no|nahi|nahin|नहीं|मत|mat|do not|not|never|don't|dont)(?=$|[\s,;.!?।]),?", re.I)
+
+
+_INLINE_APP = re.compile(
+    rf"^in (?:apple )?({_NAMED.pattern})(?: |$)| in (?:apple )?({_NAMED.pattern})$"
+    rf"|^({_NAMED.pattern}|मेल) (?:में|mein|me)(?: |$)", re.I)
+
+
+def mail_negation_refusal(goal: str, correction: str = "", *, active_app: str | None,
+                          parked_archive: bool = False) -> str | None:
+    """Check the complete request before a verified step can split off the cue."""
+    masked = _masked_goal(goal)
+    leading = _NEGATIVE.match(_masked_goal(correction)) or _NEGATIVE.match(masked)
+    if not leading and not _NEGATIVE.search(masked):
+        return None
+    destination = mail.Destination.MAIL if active_app == MAIL else mail.Destination.UNKNOWN
+    pending_cue = False
+    for clause in _clauses(masked):
+        # A comma can separate a standalone “no” from the clause it modifies.
+        negative = leading or pending_cue or _NEGATIVE.search(clause)
+        pending_cue = bool(_NEGATIVE.fullmatch(clause))
+        part = _CORRECTION_PREFIX.sub("", " ".join(_NEGATIVE.sub(" ", clause).split()))
+        if app := requested_app(part):
+            destination = mail.Destination.MAIL if app.casefold() == "mail" else mail.Destination.OTHER
+            continue
+        # Only a destination at the edge of the clause can change the app.
+        if target := _INLINE_APP.search(part):
+            app = target[1] or target[2] or target[3]
+            destination = mail.Destination.MAIL if app.casefold() in {"mail", "मेल"} else mail.Destination.OTHER
+        if negative and mail.is_mail_clause(part, destination=destination, parked_archive=parked_archive):
+            return mail.scope_refusal(masked)
+    return None
 
 
 def _count(text: str) -> int | None:
@@ -37,14 +71,16 @@ def revise_remaining(app: str, remaining: str, change: str) -> str | None:
     # Match task_steps prefixes and nested correction cues before deciding
     # whether this is a new goal. Preserve the original text for other edits.
     exclusion = _CORRECTION_PREFIX.sub("", change.strip())
-    if not re.match(r"keep\s+(?:the\s+)?(?:latest|newest|most\s+recent)\b", exclusion, re.I):
-        return change
-    count = _count(exclusion)
-    match = _ARCHIVE.fullmatch(remaining)
-    if app != MAIL or not count or not match or (match["keep"] and _count(match["keep"]) is None):
+    count = mail.localized_correction(exclusion)
+    if count is None:
+        if not re.match(r"keep\s+(?:the\s+)?(?:latest|newest|most\s+recent)\b", exclusion, re.I):
+            return change
+        count = _count(exclusion)
+    scope = ArchiveRevision.from_remaining(remaining)
+    if app != MAIL or not count or count < 1 or not scope:
         return None
-    return (f'archive messages matching "{match["query"]}" in "{match["mailbox"]}" '
-            f'of account "{match["account"]}" while keeping the newest {count}')
+    return (f'archive messages matching "{scope.query}" in "{scope.mailbox}" '
+            f'of account "{scope.account}" while keeping the newest {count}')
 
 
 @dataclass
@@ -59,6 +95,12 @@ class ArchiveRevision:
 
     @classmethod
     def from_remaining(cls, remaining: str) -> ArchiveRevision | None:
+        if "\ufffc" not in remaining and (parsed := mail.localized_request(_masked_goal(remaining))):
+            operation, match, keep = parsed
+            literals = [m[0][1:-1] for m in _QUOTED.finditer(remaining)]
+            if operation != "archive" or any('"' in value or not value for value in literals):
+                return None
+            return cls(*(literals[int(match[key])] for key in ("account", "mailbox", "query")), keep)
         match = _ARCHIVE.fullmatch(remaining)
         if not match:
             return None

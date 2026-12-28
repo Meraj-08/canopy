@@ -11,7 +11,7 @@ else:
 from canopy_brain.commands import CommandKind, parse_command
 from canopy_brain.protocol import make_owner_proof
 from canopy_brain.goal_check import task_steps
-from canopy_brain.redirect import ArchiveRevision, MAIL, revise_remaining
+from canopy_brain.redirect import ArchiveRevision, MAIL, mail_negation_refusal, revise_remaining
 from canopy_brain.server import TaskRecord
 from canopy_brain.task_progress import target_context
 
@@ -50,6 +50,189 @@ class RedirectTests(GeneralActFixture):
         self.assertEqual(saved[0].text, GOAL.split(", ")[1] + " while keeping the newest 5")
         self.assertIn("revised Mail scope", result["task"]["summary"])
         self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect"])
+
+    async def test_localized_corrections_preserve_scope_and_reject_negation(self):
+        for base, cue, negative, keep in [
+            ('"Work" खाते के "Inbox" में "failed PR" से मेल खाते संदेश आर्काइव करो',
+             "दरअसल", "नहीं", "सबसे नए पाँच रखो"),
+            ('"Work" account ke "Inbox" mein "failed PR" se matching messages archive karo',
+             "darasal", "nahi", "latest paanch rakho"),
+        ]:
+            for prefix in (cue, negative):
+                with self.subTest(prefix=prefix):
+                    self.setUp()
+                    saved = self.saved(base)
+                    self.outcomes = [(verified("Inspected"), [], MAIL, 41)]
+                    self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["press cmd+a"], 1))
+                    await self.s.resume_task(saved, f"{prefix}, {keep}")
+                    if prefix == negative:
+                        self.assertFalse(self.commands)
+                        self.assertEqual(saved[0].text, base)
+                    else:
+                        self.assertEqual(saved[0].text, GOAL.split(", ")[1] + " while keeping the newest 5")
+                        self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect"])
+
+    def verified_open(self, app):
+        self.outcomes = [(verified("Inspected"), [], app, 41),
+                         (verified("Foreground app verified"), [], MAIL, 42),
+                         (refused(), None)]
+        self.s.router.stream_plan = AsyncMock(side_effect=[
+            ("local:fixture", ["open Mail"], 1),
+            ("local:fixture", ['mail prepare Work Inbox "failed PR" 5'], 1)])
+
+    def test_negation_by_destination_and_grammar(self):
+        # Expected refusal by state: Mail, explicit non-Mail, unknown.
+        destinations = [(MAIL, ""), ("com.apple.finder", "open Notes then "), ("com.apple.finder", "")]
+        for cue, verb, query, complete, archive, count in [
+            ("no", "search", "search for {}", 'search for "PR" in "Inbox" of account "Work"',
+             "archive old messages", "keep the newest five"),
+            ("नहीं", "खोजो", "{} खोजो", '"Work" खाते के "Inbox" में "PR" खोजो',
+             "पुराने संदेश आर्काइव करो", "सबसे नए पाँच रखो"),
+            ("nahi", "search karo", "{} search karo", '"Work" account ke "Inbox" mein "PR" search karo',
+             "old emails archive karo", "latest paanch rakho"),
+        ]:
+            cases = [(verb, False, (True, False, False)),
+                     (complete, False, (True, True, True)),
+                     ("Open the Archive Smart Mailbox", False, (True, True, True)),
+                     (archive, False, (True, False, True)),
+                     (count, False, (True, False, False)),
+                     (count, True, (True, False, True))]
+            for term in ("account details", "inbox", "messages", "category", "favourites", "archive messages",
+                         "keep the newest five messages", "खाता", "संदेश", "इनबॉक्स", "श्रेणी", "पसंदीदा"):
+                cases.append((query.format(term), True, (True, False, False)))
+            for part, parked, expected in cases:
+                for (app, prefix), refused in zip(destinations, expected):
+                    goal = f"{cue}, {prefix}{part}"
+                    with self.subTest(goal=goal, app=app, parked=parked):
+                        reason = mail_negation_refusal(goal, active_app=app, parked_archive=parked)
+                        self.assertEqual(bool(reason), refused)
+
+    def test_named_app_carries_until_another_destination(self):
+        for goal in ("nahi, open Notes then search for account details",
+                     "no, find files in Finder then archive old messages",
+                     "no, open Notes then search for in Mail folders then read the list",
+                     "नहीं, नोट्स में खाता खोजो फिर संदेश पढ़ो",
+                     "nahi, Notes mein PR search karo phir messages padho",
+                     "no, open Notes then search for archive messages"):
+            self.assertIsNone(mail_negation_refusal(goal, active_app=MAIL), goal)
+        for goal in ("no, switch to Notes then open Mail then search for inbox",
+                     "no, find files in Mail then read the list"):
+            self.assertIsNotNone(mail_negation_refusal(goal, active_app="com.apple.finder"), goal)
+
+    def test_generic_negative_verbs_do_not_imply_mail(self):
+        for goal in ("no, read the document in Preview", "archive files with no extension",
+                     "no, add Finder to favorites", "open the latest file with no extension",
+                     'no, open Notes then search for "Mail"'):
+            with self.subTest(goal=goal):
+                self.assertIsNone(mail_negation_refusal(goal, active_app="com.apple.finder"))
+
+    def test_mail_negation_is_local_unless_it_leads_the_goal(self):
+        for goal in ("Find files with no extension in Finder then open Mail then search for PR",
+                     "open Mail then search for PR then find files with no extension in Finder",
+                     "no, switch to Notes then read the last note", "no, archive old files in Finder"):
+            self.assertIsNone(mail_negation_refusal(goal, active_app=MAIL), goal)
+        for goal in ("Find messages with no attachments", "नहीं, PR खोजो", "nahi, PR search karo",
+                     "no, open Finder then open Mail then read PR"):
+            self.assertIsNotNone(mail_negation_refusal(goal, active_app=MAIL), goal)
+        for goal in ("no, archive messages",
+                     "no, open the Archive Smart Mailbox", "no, show the Primary category"):
+            self.assertIsNotNone(mail_negation_refusal(goal, active_app="com.apple.finder"), goal)
+
+    async def test_generic_negative_search_routes_outside_mail(self):
+        self.s.active_app = "com.apple.finder"
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["press tab"], 1))
+        self.outcomes = [(refused(), None)]
+        await self.s.run_task("Find files with no extension in Finder")
+        self.s.router.stream_plan.assert_awaited()
+
+        for app in (MAIL, "com.apple.TextEdit"):
+            with self.subTest(app=app):
+                self.setUp()
+                saved = self.saved(GOAL, app)
+                self.outcomes = [(verified("Inspected"), [], app, 41), (refused(), None)]
+                self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["open Notes"], 1))
+                await self.s.resume_task(saved, "nahi, open Notes then search for account details")
+                self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect", "open"])
+                self.assertEqual(self.commands[-1]["args"]["target"], "Notes")
+
+    async def test_negative_mail_search_uses_scope_or_destination(self):
+        for app, change in [
+            (MAIL, "search for groceries"),
+            ("com.apple.finder", "open Notes then open Mail then search for groceries"),
+            ("com.apple.finder", 'find "PR" in "Inbox" of account "Work"'),
+            ("com.apple.Notes", 'read selected headers matching "PR" in "Inbox" of account "Work"'),
+            ("com.apple.Notes", "search for groceries in Mail"),
+        ]:
+            with self.subTest(app=app, change=change):
+                self.setUp()
+                saved = self.saved("Press Tab", app)
+                self.verified_open(app)
+                await self.s.resume_task(saved, "nahi, " + change)
+                self.assertFalse(self.commands)
+                self.s.router.stream_plan.assert_not_awaited()
+
+    async def test_negative_replacements_stop_before_inspection_or_app_switch(self):
+        for cue, operation, count in [
+            ("no", GOAL, "keep the newest five"),
+            ("नहीं", '"Work" खाते के "Inbox" में "failed PR" से मेल खाते संदेश आर्काइव करो', "सबसे नए पाँच रखो"),
+            ("nahi", '"Work" account ke "Inbox" mein "failed PR" se matching messages archive karo', "latest paanch rakho"),
+        ]:
+            for app in (MAIL, "com.apple.TextEdit", "com.apple.Notes", "com.apple.finder"):
+                for change in (operation, "open Mail then " + operation, "press Tab then " + operation,
+                               "open Notes then open Mail then " + operation, count, "open Mail then " + count):
+                    with self.subTest(cue=cue, app=app, change=change):
+                        self.setUp()
+                        saved = self.saved(GOAL, app)
+                        self.verified_open(app)
+                        outcome = await self.s.resume_task(saved, f"{cue}, {change}")
+                        self.assertEqual(outcome["task"]["status"], "blocked")
+                        self.assertFalse(self.commands)
+                        self.s.router.stream_plan.assert_not_awaited()
+                        self.assertEqual(saved[0].text, GOAL)
+
+    async def test_negative_cue_survives_saved_goal_and_fresh_submission(self):
+        app = "com.apple.TextEdit"
+        for goal in ("nahi, open Mail then " + GOAL, "open Mail then no, keep the latest five",
+                     'नहीं, open Mail then "Work" खाते के "Inbox" में "PR" खोजो',
+                     "no, open Mail then open Builds smart mailbox"):
+            for resume in (True, False):
+                with self.subTest(goal=goal, resume=resume):
+                    self.setUp()
+                    saved = self.saved(goal, app)
+                    self.verified_open(app)
+                    outcome = await (self.s.resume_task(saved, "Resume") if resume else self.s.run_task(goal))
+                    self.assertEqual(outcome["task"]["status"], "blocked")
+                    self.assertFalse(self.commands)
+                    self.s.router.stream_plan.assert_not_awaited()
+
+    async def test_unrelated_negative_replacements_keep_review(self):
+        for app, goal in [(MAIL, "Press Tab"), (MAIL, GOAL), ("com.apple.TextEdit", GOAL),
+                          ("com.apple.Notes", GOAL), ("com.apple.finder", GOAL)]:
+            for prefix, replacement in [("नहीं", "नोट्स में लिखो"), ("nahi", "open Notes"),
+                                        ("nahin", 'type "archive" in Notes'), ("no", "open Mail"), ("nahi", "open Mail")]:
+                with self.subTest(app=app, goal=goal, replacement=replacement):
+                    self.setUp()
+                    saved = self.saved(goal, app)
+                    self.outcomes = [(verified("Inspected"), [], app, 41), (refused(), None)]
+                    command = replacement if replacement.startswith("open ") else "press tab"
+                    self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", [command], 1))
+                    await self.s.resume_task(saved, f"{prefix}, {replacement}")
+                    self.assertEqual(saved[0].text, replacement)
+                    self.assertTrue(saved[0].redirected)
+                    self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect", command.split()[0]])
+                    if command == "press tab":
+                        self.assertEqual(self.commands[-1]["args"]["review"], "required")
+
+    async def test_negative_cue_never_grants_a_mail_operation_or_count_edit(self):
+        for change in (GOAL, "keep the latest five",
+                       '"Work" खाते के "Inbox" में "failed PR" से मेल खाते संदेश आर्काइव करो'):
+            with self.subTest(change=change):
+                self.setUp()
+                saved = self.saved()
+                self.s.router.stream_plan = AsyncMock()
+                await self.s.resume_task(saved, "नहीं, " + change)
+                self.s.router.stream_plan.assert_not_awaited()
+                self.assertFalse(self.commands)
 
     async def test_nested_cue_cannot_drop_scope(self):
         await self.assert_scoped_correction("Instead, actually keep the latest five")
@@ -92,12 +275,7 @@ class RedirectTests(GeneralActFixture):
     async def test_verified_open_allows_matching_prepare_for_review(self):
         app = "com.apple.TextEdit"
         saved = self.saved("Open Mail then " + GOAL + " while keeping the newest 5", app)
-        self.outcomes = [(verified("Inspected"), [], app, 41),
-                         (verified("Foreground app verified"), [], MAIL, 42),
-                         (refused(), None)]
-        self.s.router.stream_plan = AsyncMock(side_effect=[
-            ("local:fixture", ["open Mail"], 1),
-            ("local:fixture", ['mail prepare Work Inbox "failed PR" 5'], 1)])
+        self.verified_open(app)
         await self.s.resume_task(saved, "Resume")
         self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect", "open", "mail"])
         self.assertEqual(self.commands[-1]["args"]["review"], "required")

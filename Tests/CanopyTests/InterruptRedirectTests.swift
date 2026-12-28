@@ -319,6 +319,31 @@ struct InterruptRedirectTests {
         }
     }
 
+    @Test(arguments: ["No", "nahi", "नहीं"])
+    func parkedSpeechKeepsNegation(cue: String) async throws {
+        try await running { session, gate, id in
+            session.isLiveStreaming = true
+            await session.handleServerEvent(.taskPausing)
+            await session.handleServerEvent(.taskPaused(resumeID: id, uncertain: false))
+            let request = cue + ", open Mail then keep the latest five"
+            await session.handleServerEvent(.liveCorrection("Canopy, " + request))
+            #expect(session.pendingCorrection == request)
+            #expect(session.pendingCorrectionDraft?.voiceDerived == true)
+            #expect(session.pausedTask == id && !gate.commitWrite())
+        }
+    }
+
+    @Test(arguments: ["No", "nahi", "नहीं"])
+    func fallbackDraftKeepsNegation(cue: String) async throws {
+        try await running { session, _, id in
+            let request = cue + ", open Mail then keep the latest five"
+            #expect(session.sendCommand(request, mode: .drive))
+            #expect(session.pendingCorrection == request)
+            session.completeLiveCorrectionPause(resumeID: id, uncertain: true)
+            #expect(session.draft.text == request)
+        }
+    }
+
     @Test func interruptBeforeConnectionReturnsDraftForReview() async throws {
         try await running { session, gate, _ in
             session.connection = nil
@@ -385,7 +410,7 @@ struct InterruptRedirectTests {
             .init(text: "Actually, type \"Friday\" instead", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Actually, type \"Friday\" instead")),
             .init(text: "Actually, type \"A  B\"", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Actually, type \"A  B\"")),
             .init(text: "Actually, type \"It’s ५\"", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Actually, type \"It’s ५\"")),
-            .init(text: "No, type \"Friday\"", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, type \"Friday\"")),
+            .init(text: "No, type \"Friday\"", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("No, type \"Friday\"")),
             .init(text: "Redirect: type \"Friday\"", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, type \"Friday\"")),
             .init(text: "Wait, type \"stop\"", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, type \"stop\"")),
             .init(text: "Wait, \"Friday\" type karo", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, \"Friday\" type karo")),
@@ -468,7 +493,7 @@ struct InterruptRedirectTests {
             .init(lead: "redirect", separator: ": ", keepsLeadInStaged: false),
             .init(lead: "redirect", separator: ", ", keepsLeadInStaged: false),
             // no, (main: "no,")
-            .init(lead: "no", separator: ", ", keepsLeadInStaged: false),
+            .init(lead: "no", separator: ", ", keepsLeadInStaged: true),
             // explicit mid-task correction leads (main: comma and space)
             .init(lead: "actually", separator: ", ", keepsLeadInStaged: true),
             .init(lead: "actually", separator: " ", keepsLeadInStaged: true),

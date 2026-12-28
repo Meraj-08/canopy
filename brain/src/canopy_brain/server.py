@@ -24,7 +24,7 @@ from typing import Any
 import websockets
 
 from . import adaptive, lesson, manual_lessons, screen_reading
-from .redirect import revise_remaining
+from .redirect import ArchiveRevision, mail_negation_refusal, revise_remaining
 from .app_hints import AppHints
 from .app_notes import (AppNotes, AppNotesRouter, AppNotesWindowChanged, WINDOW_CHANGED,
                         current_app_notes, read_app_notes, task_app_notes, without_app_notes)
@@ -1827,10 +1827,12 @@ class BrainSession:
         if not self.router.specs:
             return self._no_model(task)
         goal = task.text
+        parked_archive = False
         if request.strip().casefold() != "resume":
             raw_correction = request.strip()
             done = [s["request"] for s in task.steps if s["done"]]
             remaining = " then ".join(s["request"] for s in task.steps if not s["done"])
+            parked_archive = ArchiveRevision.from_remaining(remaining) is not None
             if ambiguous_relative_date(raw_correction):
                 return blocked()
             resolved_day = correction_date(raw_correction)
@@ -1841,13 +1843,13 @@ class BrainSession:
                     return blocked()
             else:
                 correction = re.fullmatch(
-                    r"(?:actually|instead|darasal|nahi|nahin|दरअसल|नहीं)(?:, *| +)(.+)",
+                    r"(?P<cue>actually|instead|darasal|no|nahi|nahin|दरअसल|नहीं)(?: *, *| +)(?P<goal>.+)",
                     raw_correction,
                     re.I,
                 )
                 if not correction:
                     return blocked()
-                change = revise_remaining(app, remaining, correction[1])
+                change = revise_remaining(app, remaining, correction["goal"])
                 if not change:
                     return blocked()
                 if match := re.fullmatch(rf"use ({day})", change, re.I):
@@ -1855,6 +1857,8 @@ class BrainSession:
                     if n != 1:
                         return blocked()
             goal = " then ".join([*done, change])
+        if mail_negation_refusal(goal, request, active_app=app, parked_archive=parked_archive):
+            return blocked()
         screened, redactions = self.privacy.scrub_request(goal)
         if redactions:
             return self.private_request_stop()
@@ -1947,6 +1951,8 @@ class BrainSession:
 
         if any(e.role == "CanopyPrivateWindow" for e in self.elements.values()):
             return dict(task=dict(status="blocked", resumable=False, summary=PRIVATE_WINDOW), results=[])
+        if refusal := mail_negation_refusal(scrubbed_text, active_app=self.active_app):
+            return dict(task=dict(status="blocked", resumable=False, summary=refusal), results=[])
 
         notes = current_app_notes.get()
         instant = routine = None

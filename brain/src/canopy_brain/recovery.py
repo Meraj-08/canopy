@@ -1778,14 +1778,13 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if operation in {"read", "search", "prepare", "archive"}:
                         clauses = [part for part in mail_clauses if not requested_app(part)]
                         if "\ufffc" in goal or not mail.matches_scope(clauses, literals, cmd.args):
-                            return finish("blocked", "Specify a positive Mail filter, mailbox and account together. "
-                                          "Archive only supports exceptions for the newest matches.")
+                            return finish("blocked", mail.scope_refusal(mail_goal))
                     elif "\ufffc" in goal or not mail.matches_organization(mail_clauses, literals, cmd.args):
                         return finish("blocked", "Name one Mail category or Smart Mailbox for this change.")
                 if cmd.kind == K.MAIL and cmd.args["operation"] in {"prepare", "archive"}:
-                    keep = mail.requested_keep(mail_goal)
+                    keep = mail.requested_keep(clauses[0])
                     if keep is not None and keep != cmd.args["count"]:
-                        return finish("blocked", "The Mail plan does not preserve the requested newest messages.")
+                        return finish("blocked", mail.scope_refusal(mail_goal, wrong_count=True))
                     if (cmd.args["operation"] == "archive" and prepared_mail is not None
                             and prepared_mail != mail.archive_scope(cmd.args)):
                         return finish("blocked", "The reviewed Mail scope changed. Start a fresh selection.")
