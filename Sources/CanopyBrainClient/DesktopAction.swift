@@ -8,6 +8,7 @@ public struct DesktopAction: Decodable, Sendable, Equatable {
         public let x, y, dx, dy, count, ms: Int?
         public let modifiers, dest_app, display, dest_display, canvas_op, points, operation: String?
         let item, new_name, destination, payload: String?
+        let save_stamp: String?
         var everydayFields: [String?] { [item, new_name, destination, payload] }
 
         /// The Brain can only raise the risk. "required" is the one known value.
@@ -73,6 +74,7 @@ public struct DesktopAction: Decodable, Sendable, Equatable {
             ])
         }
         if kind == "everyday" { values.append(contentsOf: args.everydayFields) }
+        if let stamp = args.save_stamp { values += ["textedit-save", stamp] }
         for value in values {
             if let value {
                 data.append(contentsOf: "\(value.utf8.count):".utf8)
@@ -111,6 +113,7 @@ public struct DesktopResult: Sendable, Equatable {
     public let changeObserved: Bool
     /// Local history may use these after a verified native archive. Never included in wire(id:).
     package internal(set) var mailArchiveCounts: MailArchiveCounts?
+    var editStamp, appendedTo: String?
     var approved = false
     /// A stroke or drag stopped partway. Nothing read it back and nothing can undo it.
     private(set) var interruptedInput = false
@@ -184,6 +187,10 @@ public struct DesktopResult: Sendable, Equatable {
             "retryable": retryable, "partial_change": partialChange, "dispatch_certainty": dispatchCertainty.rawValue
         ]
         if dispatchCertainty == .dispatched { data["change_observed"] = changeObserved }
+        if verified, dispatchCertainty == .observedEffect, let editStamp {
+            data["edit_stamp"] = editStamp
+            if let appendedTo { data["appended_to"] = appendedTo }
+        }
         if approved { data["approved"] = true }
         if let appResponseMs { data["app_response_ms"] = (appResponseMs * 10).rounded() / 10 }
         return data

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Awaitable, Callable
 from enum import StrEnum
 from typing import Any
@@ -12,6 +13,14 @@ from .commands import GENERAL_STEPS, REVIEWED_GESTURES, drags_file
 from . import mail_workflow as mail
 from .protocol import Envelope
 from .safety import PrivacyShield
+
+
+# The Command modifier spellings accepted by MacKeyMapper.parseChord.
+SAVE_KEYS = ("cmd+s", "command+s", "meta+s", "super+s")
+
+
+def valid_stamp(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch("(?:untitled:)?[0-9a-f]{64}", value) is not None
 
 
 def _gesture_evidence(command: dict[str, Any], app: str) -> str:
@@ -141,6 +150,30 @@ class DesktopDispatch:
         timing = {"app_response_ms": float(seen)} if type(seen) in (int, float) and 0 <= seen <= 60_000 else {}
         approval = {"approved": True} if general and (
             data.get("approved") is True or command.get("args", {}).get("review") == "required") else {}
+        private = {}
+        stamp = data.get("edit_stamp")
+        # AX-only sessions may have no window number in the permit. The native
+        # stamp always binds a unique resolved window, even in that case.
+        args = command.get("args", {})
+        textedit = permit.get("target_app") == "com.apple.TextEdit"
+        bound = textedit and certainty == DispatchCertainty.OBSERVED_EFFECT and valid_stamp(stamp)
+        if "save_stamp" in args:
+            expected = args["save_stamp"]
+            save = textedit and command["kind"] == "press" and args.get("keys") in SAVE_KEYS
+            if save and valid_stamp(expected) and expected.startswith("untitled:"):
+                if not (args.get("review") == "required" and data.get("approved") is True
+                        and certainty == DispatchCertainty.DISPATCHED):
+                    return {"ok": False, "status": "unverified", "reason": "Check the TextEdit Save panel.",
+                            "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
+            elif save and bound and stamp == expected and evidence == "Saved document matched exact text":
+                private["edit_stamp"] = stamp
+            else:
+                return {"ok": False, "status": "unverified", "reason": "Check the edited document on disk.",
+                        "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
+        elif bound and command["kind"] in ("type", "ax_set"):
+            private["edit_stamp"] = stamp
+            if command["kind"] == "type" and valid_stamp(data.get("appended_to")):
+                private["appended_to"] = data["appended_to"]
         if command["kind"] == "everyday":
             proof = {"com.apple.finder": "Finder result verified.", "com.apple.Notes": "Notes result verified.",
                      "com.apple.TextEdit": "TextEdit result verified."}
@@ -187,7 +220,7 @@ class DesktopDispatch:
             return {"ok": False, "status": "unverified", "reason": "Missing desktop evidence",
                     "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
         return self._screen_feedback({
-            **approval, **timing, "ok": True, "status": "verified", "evidence": evidence,
+            **private, **approval, **timing, "ok": True, "status": "verified", "evidence": evidence,
             "dispatch_certainty": (DispatchCertainty.NOT_SENT if certainty == DispatchCertainty.NOT_SENT
                                    else DispatchCertainty.OBSERVED_EFFECT),
         })

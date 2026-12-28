@@ -298,6 +298,11 @@ class SimulatedMac:
                               message="Sent, but nothing visibly changed. Check the app before continuing.")
             elif effect.verified:
                 result = dict(ok=True, verified=True, evidence=effect.evidence, dispatch_certainty="observed_effect")
+                if kind in ("type", "ax_set") or data["args"].get("save_stamp"):
+                    # Browser-only paired worlds cannot attest to a TextEdit file.
+                    editor_stamp = getattr(self.world, "editor_stamp", None)
+                    if editor_stamp is not None and (stamp := editor_stamp()) is not None:
+                        result["edit_stamp"] = stamp
             else:
                 result = dict(ok=True, verified=False, evidence=effect.evidence, change_observed=effect.changed,
                               dispatch_certainty="dispatched")

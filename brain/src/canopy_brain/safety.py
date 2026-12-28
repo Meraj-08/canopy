@@ -762,6 +762,8 @@ class PermitIssuer:
             values.extend(args.get(f) for f in manip_fields)
         if command["kind"] == "everyday":
             values.extend(args.get(field) for field in ("item", "new_name", "destination", "payload"))
+        if "save_stamp" in args:
+            values.extend(("textedit-save", args["save_stamp"]))
         payload = bytearray(b"canopy action\n")
         for value in values:
             if value is None:
