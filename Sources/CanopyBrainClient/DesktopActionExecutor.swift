@@ -351,8 +351,22 @@ public final class DesktopActionExecutor {
         let generation, revision: UInt64
         let expires: ContinuousClock.Instant
     }
-    private var preparedLesson: LessonReview?
-    private var approvedLesson: (LessonReview, DesktopAction)?
+    private var preparedLesson: LessonReview? {
+        didSet {
+            if let review = preparedLesson {
+                visualStream?.trackLocalTarget(id: review.nonce, element: review.control)
+            } else if approvedLesson == nil {
+                visualStream?.clearLocalTarget()
+            }
+        }
+    }
+    private var approvedLesson: (LessonReview, DesktopAction)? {
+        didSet {
+            if approvedLesson == nil, preparedLesson == nil {
+                visualStream?.clearLocalTarget()
+            }
+        }
+    }
     private var usedReviews = Set<String>()
     private var pointing = PointingHistory()
     private var referenceSession: UUID?

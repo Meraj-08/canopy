@@ -741,6 +741,10 @@ package final class WindowFrameStream {
         localObservation.trackTarget(id: id, element: element, timestamp: timestamp)
     }
 
+    package func clearLocalTarget() {
+        localObservation.clearTarget()
+    }
+
     private var pinned: WindowCaptureScope?
     private var windowID: UInt32?
     private var recoveryBudget = LayoutRecoveryBudget()

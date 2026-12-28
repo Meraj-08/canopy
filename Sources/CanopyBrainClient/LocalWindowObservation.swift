@@ -103,6 +103,11 @@ final class LocalWindowObservation {
         return state
     }
 
+    func clearTarget() {
+        tracker.clearTrackedTarget()
+        lastReportedTargetMovement = .untracked
+    }
+
     private func stopPolicy() {
         policy?.stop()
         policy = nil

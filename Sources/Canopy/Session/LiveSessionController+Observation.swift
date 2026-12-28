@@ -398,58 +398,90 @@ extension LiveSessionController {
                 turn != nil && conn.authority?.activeRevision == turn && !executor.captureHeld && stream.owns(probe)
         }
         @MainActor final class PendingLocalDelivery {
-            var frame: CapturedObservationFrame?
+            var identity: (generation: UInt64, revision: UInt64, seq: UInt32, scope: WindowCaptureScope)?
             var selection: NativeObservationIdentity?
             var unsettled = false
+
+            func clear() {
+                identity = nil
+                selection = nil
+                unsettled = false
+            }
         }
         let pendingLocal = PendingLocalDelivery()
         let pump = VisionFramePump(source: .init(candidate: { [weak self] in
             guard let self, !self.stopIfSharingWithdrawn(), isCurrent(), let probe = self.frameProbe,
-                  stream.consentIsCurrent, !stream.hasPendingLocalNotice else { return .unchanged }
+                  stream.consentIsCurrent, !stream.hasPendingLocalNotice else {
+                pendingLocal.clear()
+                return .unchanged
+            }
             var frame = stream.latest()
             if frame != nil && !stream.hasPixelConflict(with: probe) { return .unchanged }
             // A window that changed once and went still has no fresh frame left to send.
             if frame == nil { frame = try? await stream.frame(since: 0) }
-            guard !Task.isCancelled, isCurrent(), stream.consentIsCurrent else { return .unchanged }
-            guard let frame else { return .needsObservation }
+            guard !Task.isCancelled, isCurrent(), stream.consentIsCurrent else {
+                pendingLocal.clear()
+                return .unchanged
+            }
+            guard let frame else {
+                pendingLocal.clear()
+                return .needsObservation
+            }
             guard probe.isReplaced(by: frame) else { return .unchanged }
-            guard executor.canReplaceVisualFrame(with: frame, stream: stream) else { return .needsObservation }
+            guard executor.canReplaceVisualFrame(with: frame, stream: stream) else {
+                pendingLocal.clear()
+                return .needsObservation
+            }
             // The scan can outlast the picture.
-            guard stream.isCurrent(frame) else { return .expired }
-            guard !stream.hasPendingLocalNotice, stream.consentIsCurrent else { return .needsObservation }
+            guard stream.isCurrent(frame) else {
+                pendingLocal.clear()
+                return .expired
+            }
+            guard !stream.hasPendingLocalNotice, stream.consentIsCurrent else {
+                pendingLocal.clear()
+                return .needsObservation
+            }
             let freshness = stream.localObservationFreshness
             if freshness.invalidationReason == .scopeRevoked
                 || freshness.invalidationReason == .secureControlDetected
                 || freshness.invalidationReason == .captureHeld {
+                pendingLocal.clear()
                 return .needsObservation
             }
             // Retry of an unACKed frame (e.g., rate_limited/action_pending at 750ms within 1.5s cache age):
-            // keep transport retry independent of policy consumption, while still revalidating everything above.
-            if let pending = pendingLocal.frame,
-               pending.captureGeneration == frame.captureGeneration,
+            // keep transport retry independent of policy consumption, storing identity only (no JPEG/sample).
+            let currentRevision = stream.currentLayoutRevision
+            if let pending = pendingLocal.identity,
+               pending.generation == frame.captureGeneration,
+               pending.revision == currentRevision,
                pending.seq == frame.seq,
                pending.scope == frame.scope,
                probe.sequence < frame.seq {
                 if !pendingLocal.unsettled || stream.allowsFreshUnsettledSingleFrame(frame, privacyAllowed: true) {
                     return .frame(frame)
                 }
+                pendingLocal.clear()
                 return .unchanged
             }
             if let selectedID = stream.selectLocalFrame(frame, backpressured: false, privacyAllowed: true) {
-                pendingLocal.frame = frame
+                pendingLocal.identity = (frame.captureGeneration, currentRevision, frame.seq, frame.scope)
                 pendingLocal.selection = selectedID
                 pendingLocal.unsettled = false
                 return .frame(frame)
             }
             if stream.allowsFreshUnsettledSingleFrame(frame, privacyAllowed: true) {
-                pendingLocal.frame = frame
+                pendingLocal.identity = (frame.captureGeneration, currentRevision, frame.seq, frame.scope)
                 pendingLocal.selection = nil
                 pendingLocal.unsettled = true
                 return .frame(frame)
             }
+            pendingLocal.clear()
             return .unchanged
         }, send: { [weak self] frame in
-            guard let self, let probe = self.frameProbe else { throw CancellationError() }
+            guard let self, let probe = self.frameProbe else {
+                pendingLocal.clear()
+                throw CancellationError()
+            }
             self.readGate.pictureSent()
             try await conn.sendLaterFrame(frame, replacing: probe.sequence, scopeID: scopeID,
                                           binding: executor.currentCaptureBinding) {
@@ -457,9 +489,13 @@ extension LiveSessionController {
                     !stream.hasPendingLocalNotice && stream.isAuthorizedForDelivery(frame) && stream.owns(probe)
             }
         }, bind: { [weak self] frame in
-            guard let self, isCurrent(), executor.replaceVisualFrame(with: frame, stream: stream) else { return false }
-            if let pending = pendingLocal.frame,
-               pending.captureGeneration == frame.captureGeneration,
+            guard let self, isCurrent(), executor.replaceVisualFrame(with: frame, stream: stream) else {
+                pendingLocal.clear()
+                return false
+            }
+            if let pending = pendingLocal.identity,
+               pending.generation == frame.captureGeneration,
+               pending.revision == stream.currentLayoutRevision,
                pending.seq == frame.seq {
                 if let selection = pendingLocal.selection {
                     self.handleSelectedLocalFrame(selection)
@@ -467,15 +503,14 @@ extension LiveSessionController {
                     stream.markFreshUnsettledDelivered(frame)
                 }
             }
-            pendingLocal.frame = nil
-            pendingLocal.selection = nil
-            pendingLocal.unsettled = false
+            pendingLocal.clear()
             self.frameProbe = WindowPlanProbe(frame, layoutRevision: stream.currentLayoutRevision)
             // Marks placed on the old picture may no longer point at anything.
             self.annotationStore.clearAll()
             self.overlayController.update(annotations: [], companion: self.companion)
             return true
         }, observeAgain: { [weak self] in
+            pendingLocal.clear()
             guard let self, isCurrent() else { return }
             self.refreshNeedsPicture = true
             _ = await self.retireObservation(on: conn)

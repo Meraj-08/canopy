@@ -706,6 +706,8 @@ struct LocalWindowObservationTests {
         #expect(state.frameIdentity?.frameSeq == f2.seq)
         #expect(stream.selectLocalFrame(f2)?.frameSeq == f2.seq)
         #expect(stream.selectLocalFrame(f2) == nil)
+        stream.clearLocalTarget()
+        #expect(stream.localObservationFreshness.frameIdentity?.frameSeq == f2.seq)
     }
     #endif
 
@@ -752,6 +754,14 @@ struct LocalWindowObservationTests {
         // Simulate metadata suspension crossing the 350ms settle cutoff (410ms).
         try await Task.sleep(for: .milliseconds(410))
         #expect(!stream.isAuthorizedForDelivery(f2))
+        #expect(!stream.hasFreshLocalPair)
+
+        // Window change retirement during metadata await also blocks JPEG delivery.
+        let f3 = try await publish(output, pixels(0))
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: f3)
+        #expect(stream.isAuthorizedForDelivery(f3))
+        stream.noteLocalWindowChange(at: LocalWindowObservation.now)
+        #expect(!stream.isAuthorizedForDelivery(f3))
         #expect(!stream.hasFreshLocalPair)
     }
 }

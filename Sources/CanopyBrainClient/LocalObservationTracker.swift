@@ -1243,6 +1243,11 @@ public struct LocalObservationTracker: Sendable {
         return .stationary
     }
 
+    package mutating func clearTrackedTarget() {
+        trackedTarget = nil
+        lastTargetMovement = .untracked
+    }
+
     /// Evaluates separate AX and frame freshness, one-sided and paired identity checks,
     /// cross-modal skew, own-action unknown state, and optional post-write cutoff.
     public func freshness(
