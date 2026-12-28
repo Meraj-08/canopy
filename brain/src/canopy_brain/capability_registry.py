@@ -384,6 +384,13 @@ def validate_plan(
     context: CompositionContext | None = None,
 ) -> tuple[Descriptor, ...]:
     """Check declared ancestry, permissions, and freshness in proposed order, without dispatch."""
+    return _validate_plan(steps, context=context, prepared=())
+
+
+def _validate_plan(
+    steps: list[dict], *, context: CompositionContext | None, prepared: tuple[Descriptor, ...]
+) -> tuple[Descriptor, ...]:
+    """Only verified projection may supply previously checked parameter contracts."""
     if context is None:
         ctx = CompositionContext()
     elif isinstance(context, CompositionContext):
@@ -407,10 +414,13 @@ def validate_plan(
         }:
             raise InvalidPlan("invalid step fields")
         cmd_id, deps = step["cmd_id"], step["depends_on"]
-        if not _identifier(cmd_id) or cmd_id in ancestors:
+        # For the same immutable step only syntax and parameter checks are
+        # reusable. Rebuild ancestry, permissions and facts even on a hit.
+        checked = len(result) < len(prepared)
+        if (not checked and not _identifier(cmd_id)) or cmd_id in ancestors:
             raise InvalidPlan("invalid or duplicate cmd_id")
         if (not isinstance(deps, list) or len(deps) > len(ancestors)
-                or any(not _identifier(dep) or dep not in ancestors for dep in deps)
+                or any((not checked and not _identifier(dep)) or dep not in ancestors for dep in deps)
                 or len(set(deps)) != len(deps)):
             raise InvalidPlan("dependencies must be distinct earlier cmd_ids")
         parents = set(deps)
@@ -418,7 +428,12 @@ def validate_plan(
             parents.update(ancestors[dep])
         ancestors[cmd_id] = parents
         params = step["parameters"]
-        descriptor = validate_parameters(step["capability"], params)
+        if checked:
+            descriptor = prepared[len(result)]
+            if descriptor is not describe(step["capability"]):
+                raise InvalidPlan("changed capability contract")
+        else:
+            descriptor = validate_parameters(step["capability"], params)
         if ctx.mode not in descriptor.allowed_modes:
             raise InvalidPlan(f"{descriptor.capability.value} not allowed in {ctx.mode.value} mode")
         if ctx.general_actions and ctx.mode != ExecutionMode.DRIVE:

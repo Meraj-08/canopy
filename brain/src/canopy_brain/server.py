@@ -20,7 +20,7 @@ import time
 import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import websockets
 
@@ -42,7 +42,8 @@ from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseErr
 from .pointing import run_pointing
 from .decider import DecisionConfig, DecisionEngine, DecisionKind, direct_only
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
-from .goal_check import APP_NAMES, field_assignments, normalize_app, receipt, task_steps
+from .goal_check import (APP_NAMES, field_assignments, has_independent_readback_evidence,
+                         normalize_app, receipt, task_steps)
 from .guardrails import PromptInjectionGuard
 from .preliminary import PreliminaryAction, PreliminaryKind, is_reversible_command
 from .instant import (InstantMatch, direct_request, match_instant_command, native_paragraph_command,
@@ -84,6 +85,9 @@ from .instant_shortcuts import browser_request
 from .sharing import BASIC_ROLES, COMPANIES, THIS_MAC, SharingChoices, is_local, text_needed, vendor_of
 from .storage.journal import ActionJournal, JournalStatus, UnresolvedWrite
 from .storage.checkpoints import CheckpointStore, PAUSE_SECONDS, REVIEW_AFTER_SECONDS
+from .task_plan import Result, TaskPlan
+from .task_correction import Correction, Intent
+from .task_lifecycle import OwnerSnapshot, TaskLifecycle
 from .task_progress import fingerprint, target_context
 from .streaming_risk import escalate
 from .routines import PLACEHOLDER, RoutineEngine
@@ -367,6 +371,78 @@ class PendingEffect:
         return current is not None and replace(current, value_preview=None) == self.editor
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _PlanObservation:
+    """One local recovery callback binding. Never checkpoint or send this."""
+    task: TaskRecord
+    plan: TaskPlan
+    observation: tuple
+    result: Result | None = None
+
+
+# Bound the entire interruption, including missing finals and a missing Mac pause.
+_STROKE_HOLD_SECONDS = 35.0
+_BARE_STROKE_WAIT = re.compile(r"wait(?:[\s,.!?…।]+wait)*[,.!?…।]*", re.I)
+_STROKE_PAUSE = re.compile(
+    r"^(?:please[, ]+)?(?:wait(?: a (?:moment|second))?|pause(?: here| the task| karo| kar do)?|"
+    r"hold on|ek minute|ek second|thoda ruko|[zj]ara ruko|th[ae]hro|"
+    r"पॉज़?(?: करो)?|एक मिनट|एक सेकंड|थोड़ा रुको|ज़?रा रुको|जरा रुको|ठहरो)(?=$|[\s,.:!?…।—–-])", re.I,
+)
+_STROKE_PAUSE_ALIAS = r"(?:hang on|just wait|thodi der ruko)"
+# Handle only complete requests outside the native pause vocabulary here.
+# Swift can otherwise interpret the final "ruko" in a duration as Stop.
+_STROKE_LOCAL_PAUSE = re.compile(
+    rf"(?:please[, ]+)?(?:{_STROKE_PAUSE_ALIAS}|(?:wait|hold on|pause)(?: (?:a|one|just a) (?:moment|minute|second|sec))?|"
+    r"pause (?:it|that|drawing|the drawing)|"
+    r"(?:ek (?:minute|second)|एक (?:मिनट|सेकंड)) (?:ruko|rukiye|रुको|रुकिए))(?:[, ]+please)?", re.I,
+)
+# Match CommandIntentParser.parseWaitOrRuko: Stop may follow whitespace alone.
+_STROKE_CONTROL_TAIL = re.compile(
+    rf"^(?:please[, ]+)?(?:{_STROKE_PAUSE_ALIAS}|wait|pause|hold on|ruko|roko|ruk jao|ek minute|thoda ruko|"
+    r"रुको|रोको|रुक जाओ|एक मिनट|थोड़ा रुको)[ ,.:!—–।-]+(?P<tail>.+)", re.I,
+)
+# Release only complete ordinary phrases. A pause with an explanation or
+# correction must still hold the next command if the drawing just finished.
+_STROKE_ORDINARY = re.compile(
+    r"(?:please[, ]+)?(?:(?:just )?wait (?:for (?:me|the (?:next )?bus)|until tomorrow|here(?: for me)?|"
+    r"a little longer|a minute for me)|hold on tight|"
+    r"pause (?:(?:the|that|this|my) )?(?:music|song|video|podcast)|"
+    r"hang on (?:tight|to (?:it|this|that|(?:the|my|your) [a-z]+))|"
+    r"wait[,.:!—–।-]+ *(?:stop by tomorrow|hold on tight|say stop))(?:[, ]+please)?", re.I,
+)
+
+
+def _stroke_pause_intent(phrase: str) -> Literal["stop", "pause", "local_pause", "ordinary"] | None:
+    """Classify pause leads only. Direct drawing edits remain native decisions."""
+    clean = phrase.rstrip(",.:!?…।—–- ")
+    if _STROKE_PAUSE.fullmatch(clean) or _BARE_STROKE_WAIT.fullmatch(phrase):
+        return "pause"
+    if _STROKE_LOCAL_PAUSE.fullmatch(clean):
+        return "local_pause"
+    controls = _STROKE_CONTROL_TAIL.fullmatch(clean)
+    if controls:
+        tail = controls["tail"]
+        if not split_wake_prefix(tail)[1] and is_urgent_stop(tail):
+            return "stop"
+    if not controls and not _STROKE_PAUSE.match(clean):
+        return None
+    return "ordinary" if _STROKE_ORDINARY.fullmatch(clean) else "pause"
+
+
+class _SessionDispatch(DesktopDispatch):
+    """Settle the existing receipt normally. Gate only the next send."""
+
+    stroke_hold: asyncio.Event | None = None
+
+    async def wait_for_stroke(self) -> None:
+        while self.stroke_hold is not None:
+            await self.stroke_hold.wait()
+
+    async def execute(self, command: dict[str, Any], permit: dict[str, Any]) -> dict[str, Any]:
+        await self.wait_for_stroke()
+        return await super().execute(command, permit)
+
+
 class BrainSession:
     """Stateful session backing both WebSocket clients and MCP/CLI runs."""
 
@@ -450,6 +526,7 @@ class BrainSession:
         self.mail_selection: tuple[int, str] | None = None
         self.journal: ActionJournal | None = None
         self.other_history: ActionJournal | None = None
+        self._resume_histories: tuple[ActionJournal, ActionJournal] | None = None
         self.history_controls = False
         self.history_offer: HistoryOffer | None = None
         self.history_notice_token: str | None = None
@@ -506,6 +583,9 @@ class BrainSession:
         self.live = LiveSession(LiveConfig(), decider=self.decider)
 
         self.tasks: dict[str, TaskRecord] = {}
+        self._plan_observation: _PlanObservation | None = None
+        self._task_lifecycle: TaskLifecycle | None = None
+        self._verified_command: tuple[str, str, tuple] | None = None
         self.on_progress = None
         self.undo_stack: list[UndoEntry] = []
         self.review: PendingReview | None = None
@@ -700,9 +780,131 @@ class BrainSession:
         )
         return self.decider.config.route_digest(base)
 
+    def _close_task_lifecycle(self, *, pause: bool = False) -> None:
+        lifecycle, self._task_lifecycle = self._task_lifecycle, None
+        binding = self._plan_observation
+        if lifecycle:
+            try:
+                if pause and binding:
+                    lifecycle.interrupt(Correction(binding.task.task_id, binding.plan.plan_revision,
+                                                   "", intent=Intent.PAUSE))
+            except Exception:
+                # Advisory failure cannot delay permit retirement or cancellation.
+                pass
+            finally:
+                # Resume always uses a new connection, even for plain Continue.
+                lifecycle.close()
+
+    def _forget_task_plan(self, *, pause: bool = False) -> None:
+        self._close_task_lifecycle(pause=pause)
+        self._plan_observation = None
+        self._verified_command = None
+
+    def _plan_target(self) -> tuple:
+        return self._subscription_snapshot(), self.observed_window_id, self.observed_display_id
+
+    def _attach_task_lifecycle(self, binding: _PlanObservation, receipt_count: int) -> None:
+        task, plan = binding.task, binding.plan
+        scope = LiveScope(self.active_app, self.observed_window_id, task.task_id, self.scope_id,
+                          self.observed_display_id, self.route_digest())
+        if not scope.complete:
+            return
+
+        def snapshot() -> OwnerSnapshot | None:
+            # Only the current owner may offer advice, never resume from it.
+            # Withhold the snapshot if either history or any delivery is unclear.
+            if (self._plan_observation is not binding or self._plan_target() != binding.observation
+                    or self.tasks.get(task.task_id) is not task or task.status != "running"
+                    or task.text != plan.goal or len(task.verified_prefix) != receipt_count
+                    or self.route_digest() != scope.provider or not self.safety.drive_consent
+                    or not self._verified_plan_prefix(task, plan)
+                    or self.pending_effect or self.review or self.transient_layer or self.has_secure_control()
+                    or not self.journal or not self.other_history
+                    or self.journal.unresolved_count() or self.other_history.unresolved_count()):
+                return None
+            return OwnerSnapshot(plan, scope, self.observation_id, (), receipt_count)
+
+        # No approval or native handle is delegated to the advisory graph.
+        # pause_for_correction revokes session permits independently.
+        self._task_lifecycle = TaskLifecycle(scope, plan, snapshot=snapshot,
+                                             retire_approvals=lambda: None,
+                                             revalidate=lambda *_: None)
+
+    def observe_task_plan(self, task: TaskRecord, plan: TaskPlan | None, receipt_count: int) -> None:
+        """Synchronous recovery notification before dispatch and after observe.
+
+        Accept only a contiguous verified checklist prefix. No native object
+        identity or stopped-write proof is available here: never issue a handle,
+        authorize a command or interpret a plan as goal completion.
+        """
+        try:
+            prior = self._plan_observation
+            self._bind_task_plan(task, plan, receipt_count)
+            if prior is not self._plan_observation:
+                self._close_task_lifecycle()
+            if self._task_lifecycle is None and self._plan_observation and self._plan_observation.result:
+                self._attach_task_lifecycle(self._plan_observation, receipt_count)
+        except Exception:
+            # Optional advice must not interrupt receipt accounting after
+            # dispatch. Drop both halves of the binding without retrying.
+            self._forget_task_plan()
+
+    def _verified_plan_prefix(self, task: TaskRecord, plan: TaskPlan) -> bool:
+        if not plan.results or len(task.steps) < len(plan.results):
+            return False
+        # Duplicate notifications cannot preserve a binding after the verified
+        # prefix has changed or lost proof, even if the count is unchanged.
+        for index, (effect, row) in enumerate(zip(plan.results, task.verified_prefix)):
+            if (type(effect) is not Result or type(effect.receipt) is not int or effect.receipt != index + 1
+                    or row.get("action") != effect.action or task.steps[index].get("state") != "verified"
+                    or not has_independent_readback_evidence(row.get("evidence"), row.get("evidence_source"))):
+                return False
+        return task.verified_prefix[-1].get("after") == self.active_app
+
+    def _bind_task_plan(self, task: TaskRecord, plan: TaskPlan | None, receipt_count: int) -> None:
+        prior, command = self._plan_observation, self._verified_command
+        self._plan_observation = self._verified_command = None
+        if (self.stopped or self.scope_revoked or self.capture_held or self.pending_effect
+                or self.observation_invalidated.is_set() or not self.tracked_observations
+                or self.mode != ExecutionMode.DRIVE or not self.safety.drive_consent
+                or not self.active_app or not self.scope_id or not self.observed_window_id
+                or self.scan_status != "complete" or self.has_secure_control()
+                or self.tasks.get(task.task_id) is not task or task.status != "running"
+                or type(plan) is not TaskPlan or plan.goal != task.text or plan.sent or plan.obstacle
+                or type(receipt_count) is not int or receipt_count != len(task.verified_prefix)
+                or receipt_count != len(plan.results)):
+            return
+        target = self._plan_target()
+        if not receipt_count:
+            self._plan_observation = _PlanObservation(task, plan, target)
+            return
+        if prior is None or prior.task is not task or receipt_count > len(task.steps):
+            return
+        if not self._verified_plan_prefix(task, plan):
+            return
+        if prior.plan is plan and prior.observation == target and command is None:
+            self._plan_observation = prior
+            return
+        result = plan.results[-1]
+        if (command is None or not result.cmd_id
+                or command != (result.cmd_id, result.action, target)
+                or type(result.plan_revision) is not int
+                or type(result.node) is not int or type(plan.plan_revision) is not int
+                or result.plan_revision != prior.plan.plan_revision
+                or plan.steps is not prior.plan.steps or result.node not in prior.plan.ready
+                or len(prior.plan.results) + 1 != receipt_count
+                or any(old is not new for old, new in zip(prior.plan.results, plan.results))):
+            return
+        expected = prior.plan.observe(result.node, task.verified_prefix,
+                                      task.steps[receipt_count - 1]["request"], cmd_id=result.cmd_id)
+        if expected == plan:
+            self._plan_observation = _PlanObservation(task, plan, target, result)
+
     def stop_all(self) -> None:
         """Immediate Esc x2 kill-switch: revokes all outstanding permits and halts live session."""
+        self._forget_task_plan()
         self.stopped = True
+        self.mail_selection = None
         if self.live_bridge:
             self.live_bridge.revoke("session_stopped")
         for producer in self.planner_producers:
@@ -733,6 +935,7 @@ class BrainSession:
         self.app_hints = None
         self.scroll_memory = ScrollFollowupMemory()
         if mode != self.mode or drive_consent is False:
+            self._forget_task_plan()
             self.close_local_planner()
             if self.live_bridge:
                 self.live_bridge.revoke("mode_changed")
@@ -749,6 +952,7 @@ class BrainSession:
         self.scroll_memory = ScrollFollowupMemory()
         if self.action_vision:
             self.action_vision.cancel()
+        self._forget_task_plan()
         self.observation_invalidated.set()
         self.guidance_revision = None
         self.latest_frame_jpeg = None
@@ -827,6 +1031,7 @@ class BrainSession:
         if self.action_vision:
             self.action_vision.cancel()
         self.selections = ()
+        self._forget_task_plan()
         self.capture_held = True
         self.capture_hold_reason = reason
         self.capture_generation = max(self.capture_generation + 1, int(new_generation or 0))
@@ -858,6 +1063,7 @@ class BrainSession:
         if self.action_vision:
             self.action_vision.cancel()
         self.selections = ()
+        self._forget_task_plan()
         self.scope_revoked = True
         self.omission_reason = reason
         self.capture_generation += 1
@@ -1222,6 +1428,17 @@ class BrainSession:
             task.saw_directives = True
         return flagged
 
+    def _resume_history_clear(self) -> bool:
+        if self._resume_histories is None:
+            # Standalone sessions can run without a server or journal.
+            return self.journal is None and self.other_history is None
+        public, private = self._resume_histories
+        try:
+            return (self.journal is public and self.other_history is private
+                    and not public.unresolved_count() and not private.unresolved_count())
+        except (OSError, sqlite3.Error):
+            return False
+
     async def process_command(self, cmd: Command, *, provider_name: str = "direct", native_paragraph: bool = False,
                               gesture_deadline: float | None = None,
                               gesture_frame: tuple[int, bytes | None] | None = None,
@@ -1239,6 +1456,12 @@ class BrainSession:
             if self.background_change_requested or self.active_app != self.target_app:
                 return dict(ok=False, status="blocked", reason="Queue only one change per app.")
             self.background_change_requested = True
+        self._close_task_lifecycle()
+        observed_plan = self._plan_observation
+        if observed_plan and (observed_plan.task is not task or observed_plan.observation != self._plan_target()):
+            self._forget_task_plan()
+            observed_plan = None
+        self._verified_command = None
         admission_ns = now_monotonic_ns()
         entry_revision = self.observation_id
         if (task and not literal_input and cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET,
@@ -1531,6 +1754,14 @@ class BrainSession:
         if cmd.kind == CommandKind.OPEN and destination is None:
             record_outcome(cmd_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Unsupported application"}
+        # Review intentionally holds and releases capture, advancing generation.
+        # The actual window, display, target and observation must still match.
+        if review and not lesson_press and not gesture:
+            binding = replace(binding, capture_generation=self.capture_generation)
+        # Wait before the final scope checks, signing and journal reservation.
+        # No await separates those checks from entering the transport.
+        if isinstance(self.desktop, _SessionDispatch):
+            await self.desktop.wait_for_stroke()
         # A provider may catch CancelledError and still return a proposal.
         if self.stopped or asyncio.current_task().cancelling():
             record_outcome(cmd_id, False, failed_reason="stopped")
@@ -1541,10 +1772,6 @@ class BrainSession:
                 record_outcome(cmd_id, False, failed_reason="stale")
                 return {"ok": False, "status": "stale", "reason": "Planner scope changed",
                         "superseded": self.vision.revision != proposed_picture}
-        # Review intentionally holds and releases capture, advancing generation.
-        # The actual window, display, target and observation must still match.
-        if review and not lesson_press and not gesture:
-            binding = replace(binding, capture_generation=self.capture_generation)
         if (not cmd.is_read_only or live_turn is not None) and (
                 self.observation_invalidated.is_set() or binding != self.current_capture_binding()
                 or proposed_revision != (self.observation_id, self.active_app, self.mode, self.scope_id, self.target_app)):
@@ -1555,7 +1782,10 @@ class BrainSession:
             return {"ok": False, "status": "stale", "reason": "The window image changed before dispatch",
                     "superseded": True}
         # Check after all awaited policy work, immediately before signing.
-        if not cmd.is_read_only and self.pending_effect:
+        # Another session can leave an unresolved effect during inspection,
+        # planning or review. Resume must still be safe across both histories.
+        if not cmd.is_read_only and (self.pending_effect or (
+                task and task.resumed and not self._resume_history_clear())):
             record_outcome(cmd_id, False, failed_reason="handoff")
             return {"ok": False, "status": "handoff", "reason": "Check the previous action before continuing."}
         if gesture and (gesture_deadline is None or not isinstance(self.desktop, DesktopDispatch)
@@ -1812,6 +2042,10 @@ class BrainSession:
                                     scope_id=scroll_scope)
         if destination and result["ok"] and result["status"] == "verified":
             self.last_app = APP_NAMES[destination]
+        if (observed_plan is not None and observed_plan is self._plan_observation
+                and verified and result["ok"] and not partial and not defer_document_receipt
+                and self.observation_id == entry_revision + 1 and not self.pending_effect):
+            self._verified_command = cmd_id, cmd.kind.value, self._plan_target()
         return {**result, "dispatch_certainty": certainty, "cmd_id": cmd_id, "dispatched": True}
 
     async def _settle_mail(self, outcome: JournalStatus) -> bool:
@@ -2091,6 +2325,7 @@ class BrainSession:
                 return await run_live_plan(self, task, task.text, redactions, max_turns=128 - task.attempts,
                                            deadline=1200 - task.active_seconds, resuming=True)
         finally:
+            self._forget_task_plan()
             self.vision.forget_earlier()
 
     @staticmethod
@@ -2132,6 +2367,7 @@ class BrainSession:
                     early=early,
                 )
         finally:
+            self._forget_task_plan()
             self.app_hints = None
             self.vision.forget_earlier()
 
@@ -2757,6 +2993,7 @@ class CanopyBrainServer:
         session.history_controls = bool(self.owner_token and data.get("history_controls") is True)
         session.journal = self.private_journal if private else self.journal
         session.other_history = self.journal if private else self.private_journal
+        session._resume_histories = (self.journal, self.private_journal)
         session.mic_authorized = data.get("mic_authorized") is True
         session.screen_authorized = data.get("screen_authorized") is True
         session.live_provider = self.live_provider
@@ -2887,7 +3124,7 @@ class CanopyBrainServer:
                     if "pointing.v1" in requested:
                         reply["capabilities"].append("pointing.v1")
                 session.permits = PermitIssuer(secret=key)
-                session.desktop = DesktopDispatch(session.session_id, websocket.send, self.action_timeout)
+                session.desktop = _SessionDispatch(session.session_id, websocket.send, self.action_timeout)
                 if (self.host in LOOPBACK_HOSTS and isinstance(requested, list)
                         and all(c in requested for c in ("task.started", "capture.invalidation", GENERAL_CAPABILITY))
                         and (mode == ExecutionMode.BACKGROUND
@@ -3138,6 +3375,11 @@ class CanopyBrainServer:
                         task = TaskRecord(task_id=f"task_{uuid.uuid4().hex[:8]}", text=text, mode=session.mode.value)
                         outcome = await run_pointing(session, task, pointing)
                     elif resuming:
+                        # A new socket has no pending_effect. Both histories
+                        # still fence the desktop even across changes of app,
+                        # session or goal. Never settle effects on Continue.
+                        if not session._resume_history_clear():
+                            saved = None
                         outcome = await session.resume_task(saved, text)
                     else:
                         with task_app_notes(app_notes):
@@ -3418,6 +3660,13 @@ class CanopyBrainServer:
             if correction_paused or session.stopped:
                 return pause_job
             correction_paused = True
+            # Resume always uses a new connection. Retire this connection's
+            # permits immediately, even when draining an already posted result.
+            session.permits.revoke_session(session.session_id)
+            session.mail_selection = None
+            session._forget_task_plan(pause=True)
+            if stroke_timeout:
+                stroke_timeout.cancel()
             early_step = None
             accept_screen = False
             screen_binding = None
@@ -3446,6 +3695,8 @@ class CanopyBrainServer:
                     await asyncio.shield(asyncio.gather(pending, return_exceptions=True))
                 if session.stopped:
                     return
+                # A drained prepare result cannot restore a reviewed selection.
+                session.mail_selection = None
                 # The ordered native reader can prove a queued command never
                 # crossed the write boundary. Never infer this from cancellation,
                 # a late action.result, or a timeout on an older client.
@@ -3483,6 +3734,23 @@ class CanopyBrainServer:
         stroke_changes = False
         stroke_command: str | None = None
         stroke_sequence = 0
+        stroke_packet: int | None = None
+        stroke_timeout: asyncio.TimerHandle | None = None
+        stroke_pausing = False
+
+        def expire_stroke() -> None:
+            nonlocal stroke_packet
+            stroke_packet = None
+            pause_for_correction()
+
+        def release_stroke() -> None:
+            desktop = session.desktop
+            if (not stroke_pausing and not correction_paused and isinstance(desktop, _SessionDispatch)
+                    and desktop.stroke_hold is not None):
+                if stroke_timeout:
+                    stroke_timeout.cancel()
+                desktop.stroke_hold.set()
+                desktop.stroke_hold = None
 
         def drawing_command() -> str | None:
             desktop = session.desktop
@@ -3494,22 +3762,48 @@ class CanopyBrainServer:
             return None
 
         async def settled_correction(text: str, context: VoiceContext, packets: tuple[int, int] | None) -> bool:
+            nonlocal stroke_packet, stroke_pausing
             bounds = {"first_seq": packets[0], "last_seq": packets[1]} if correction_sequences and packets else {}
-            # While awaiting the first write, the Mac can pause after speech onset.
-            # Route that final through the ordinary paused correction checks below.
-            if stroke_command is not None and not correction_paused:
-                # Consume a late final even if the original action has finished. It must
-                # never become another desktop request or change a subsequent drawing.
-                if stroke_command != drawing_command():
+            if stroke_command is not None:
+                if (not packets or packets[0] != stroke_packet or not session.mic_authorized
+                        or session.stopped):
                     return True
+                stroke_packet = None  # Consume once, before yielding to the transport.
                 command, addressed = split_wake_prefix(text)
-                if (addressed and command.strip() and not context.evidence.rejection_reason()
-                        and len(text.encode()) <= 200 and not session.privacy.scrub_request(text)[1]):
-                    await emit("live.stroke", {"cmd_id": stroke_command, "seq": stroke_sequence,
-                                               "text": text.strip(), **bounds})
-                else:
+                literal = (any(c in command for c in '"“”‘«»') or command.count("'") >= 2
+                           or re.match(r"^(?:please[, ]+)?(?:say|write|quote|repeat)\b", command, re.I)
+                           or classify_utterance(text, context).reason == "no_dictation_target")
+                valid = (command.strip() and not context.dictating and not literal
+                         and not context.evidence.rejection_reason() and not session.privacy.scrub_request(text)[1])
+                intent = _stroke_pause_intent(" ".join(command.split())) if valid and addressed else None
+                if intent == "stop":
+                    await spoken_stop("Stopped.")
+                    return True
+                if not correction_paused:
+                    if intent == "local_pause" or (
+                            valid and not addressed and _BARE_STROKE_WAIT.fullmatch(text.strip())):
+                        pause_for_correction()
+                    elif stroke_command != drawing_command() or (intent == "pause" and len(text.encode()) > 200):
+                        # A settled stroke or oversized final cannot reach the native parser.
+                        if intent == "pause":
+                            pause_for_correction()
+                        else:
+                            release_stroke()
+                    elif (not valid or not addressed or len(text.encode()) > 200
+                          or intent == "ordinary"):
+                        release_stroke()
+                        await voice_feedback("Start with Canopy and repeat, or type the change.")
+                    else:
+                        stroke_pausing |= intent == "pause"
+                        release_stroke()
+                        await emit("live.stroke", {"cmd_id": stroke_command, "seq": stroke_sequence,
+                                                   "text": text.strip(), **bounds})
+                    return True
+                # A Mac pause before the first write expects a correction with
+                # the original packet range after it drains. Never relay literals.
+                if literal or context.dictating:
                     await voice_feedback("Start with Canopy and repeat, or type the change.")
-                return True
+                    return True
             if not correction_paused:
                 return False
             # A stroke onset can prompt the Mac to pause after the interrupt returned.
@@ -3559,9 +3853,27 @@ class CanopyBrainServer:
 
         def on_speech_start(started_ns: int) -> None:
             nonlocal speech_start_ns, early_step, stroke_command, stroke_sequence
+            nonlocal stroke_packet, stroke_timeout
             stroke_command = drawing_command()
             if stroke_command is not None:
                 stroke_sequence += 1
+                stroke_packet = voice.speech_packets[0] if voice and voice.speech_packets else None
+                desktop = session.desktop
+                if isinstance(desktop, _SessionDispatch) and desktop.stroke_hold is None and worker:
+                    hold = desktop.stroke_hold = asyncio.Event()
+                    deadline = asyncio.get_running_loop().call_later(_STROKE_HOLD_SECONDS, expire_stroke)
+                    stroke_timeout = deadline
+
+                    def retire_hold(_: asyncio.Task) -> None:
+                        nonlocal stroke_pausing, stroke_packet
+                        if desktop.stroke_hold is hold:
+                            if not correction_paused:
+                                stroke_packet = None
+                            deadline.cancel()
+                            desktop.stroke_hold = None
+                            stroke_pausing = False
+
+                    worker.add_done_callback(retire_hold)
             speech_start_ns = started_ns
             early_step = None
 
@@ -3824,6 +4136,8 @@ class CanopyBrainServer:
                     task.resumable = False
             current_lesson = None
             # No yield until input, review, planning and transcription are revoked.
+            if stroke_timeout:
+                stroke_timeout.cancel()
             session.mic_authorized = False
             session.scroll_memory = ScrollFollowupMemory()
             if session.pending_effect:

@@ -6,10 +6,15 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 import json
 import re
+from typing import TYPE_CHECKING
 
 from . import capability_registry as registry
 from .commands import Command
 from .goal_check import has_independent_readback_evidence
+
+
+if TYPE_CHECKING:
+    from .task_preparation import VerifiedPreparation
 
 
 # Reserve room for the command in the 512-token reply, including for
@@ -161,7 +166,8 @@ class TaskPlan:
         return replace(candidate, results=self.results, sent=self.sent, plan_revision=self.plan_revision + 1)
 
     def project(self, bindings: list[tuple[int, str, Command]], *,
-                prefix: tuple[RegistryStep, ...] = ()) -> tuple[RegistryStep, ...] | None:
+                prefix: tuple[RegistryStep, ...] = (),
+                preparation: VerifiedPreparation | None = None) -> tuple[RegistryStep, ...] | None:
         """Project concrete (node, cmd_id, command) bindings in proposed order.
 
         No inference from goal excerpts. A missing prerequisite, unsupported
@@ -213,7 +219,10 @@ class TaskPlan:
                 tuple(params.items()), tuple(ids[d] for d in node.needs), effect.receipt if effect else None,
             ))
         try:
-            registry.validate_plan([step.as_step() for step in projected])
+            if preparation is None:
+                registry.validate_plan([step.as_step() for step in projected])
+            else:
+                preparation.validate(self, len(prefix), projected)
         except registry.InvalidPlan:
             return None
         return tuple(projected)

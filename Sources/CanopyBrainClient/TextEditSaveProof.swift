@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Foundation
 
@@ -8,6 +9,41 @@ enum TextEditSaveProof {
         guard let id = resolve(scope)?.windowID, id != 0,
               permit == nil || permit == id else { return nil }
         return id
+    }
+
+    // AppKit accepts a valid prefix of a truncated or concatenated file.
+    // Support a single text RTF group. Binary payloads need a separate parser.
+    private static func completeRTF(_ data: Data) -> Bool {
+        guard data.starts(with: #"{\rtf1"#.utf8) else { return false }
+        var depth = 0
+        var escaped = false
+        for (index, byte) in data.enumerated() {
+            if escaped {
+                if byte == 0x62, data[index...].starts(with: "bin".utf8) { return false }
+                escaped = false
+            } else if byte == 0x5C { // backslash
+                escaped = true
+            } else if byte == 0x7B { // {
+                depth += 1
+            } else if byte == 0x7D { // }
+                depth -= 1
+                if depth == 0 {
+                    return data[(index + 1)...].allSatisfy { [9, 10, 13, 32].contains($0) }
+                }
+            }
+        }
+        return false
+    }
+
+    static func diskMatches(_ url: URL, text: String) -> Bool {
+        guard url.isFileURL else { return false }
+        if url.pathExtension.lowercased() == "rtf" {
+            guard let data = try? Data(contentsOf: url), completeRTF(data),
+                  let rich = NSAttributedString(rtf: data, documentAttributes: nil) else { return false }
+            return rich.string.utf8.elementsEqual(text.utf8)
+        }
+        guard let plain = try? String(contentsOf: url, encoding: .utf8) else { return false }
+        return plain.utf8.elementsEqual(text.utf8)
     }
 
     static func stamp(owner: String, window: UInt32?, document: String, text: String) -> String? {

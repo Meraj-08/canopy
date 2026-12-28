@@ -26,6 +26,7 @@ from canopy_brain.realtime import live
 from canopy_brain.realtime.hosted import KEPT_PICTURES, connect_hosted
 from canopy_brain.realtime.live_contract import LIVE_CAPABILITY, LIVE_PROVIDER, LiveScope
 from canopy_brain.server import CanopyBrainServer
+from canopy_brain.sharing import SharingChoices
 from test_continuous_vision import CAPABILITIES, SCOPE, TOKEN, Socket, VisionFixture, jpeg
 
 LIVE = CAPABILITIES + ["vision.action.v1", "budget.reserve.v1", LIVE_CAPABILITY]
@@ -586,6 +587,57 @@ class Revocation(LiveFixture):
         self.say("What is the code?")
         with patch.object(live, "SETTLE_TIMEOUT_S", 0.05):
             self.assertEqual((await self.answer())["status"], "unavailable")
+
+
+class QuestionPictureRetry(LiveFixture):
+    async def _question(self, change):
+        self.accept = False
+        await self.start()
+        await self.read("action.execute")
+        attempts = []
+
+        async def handle(request):
+            attempts.append(request.url.host)
+            if len(attempts) == 1:
+                change()
+                raise httpx.ConnectError("offline", request=request)
+            return await self.model(request)
+
+        self.session.router.adapters[0].transport = httpx.MockTransport(handle)
+        with patch.object(self.session.privacy, "record_egress", wraps=self.session.privacy.record_egress) as audit:
+            self.say("What is happening?")
+            result = await self.answer()
+            self.assertEqual(audit.call_count, 1)
+            self.assertTrue(audit.call_args.kwargs["frame_included"])
+        self.assertEqual(result["route"], "planner")
+        return len(attempts), result["status"], self.session.budget.reservations[-1].status
+
+    async def test_fresh_question_retries_once(self):
+        self.assertEqual(await self._question(lambda: None), (2, "answered", "settled"))
+
+    async def test_replaced_picture_cannot_be_resent(self):
+        def replace():
+            self.bridge.show(live.LivePicture(2, 2.0, jpeg("changed")))
+
+        self.assertEqual(await self._question(replace), (1, "unavailable", "released"))
+
+    async def test_question_retry_requires_original_scope(self):
+        def switch():
+            self.session.scope_id = "another-window"
+
+        self.assertEqual(await self._question(switch), (1, "unavailable", "released"))
+
+    async def test_question_retry_requires_picture_consent(self):
+        def revoke():
+            self.session.sharing = SharingChoices.from_wire({})
+
+        self.assertEqual(await self._question(revoke), (1, "unavailable", "released"))
+
+    async def test_question_retry_honors_stop(self):
+        def stop():
+            self.session.stopped = True
+
+        self.assertEqual(await self._question(stop), (1, "unavailable", "released"))
 
 
 class Fallback(LiveFixture):
