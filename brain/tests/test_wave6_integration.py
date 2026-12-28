@@ -18,8 +18,10 @@ Actual tested paths vs. unwired boundaries / gaps on origin/main:
      - TaskReferences (task_references.py), task_correction.reconcile (task_correction.py),
        and task_preparation.Preparation (task_preparation.py) are merged on origin/main
        but NOT YET wired into server.py or recovery.py. Tests compose them against real
-       ActionJournal / receipt / TaskPlan state using an explicit test-only bridge without
-       claiming runtime wiring exists.
+       ActionJournal / receipt / TaskPlan state using an explicit test-only bridge (which
+       clears references_suspended manually on Continue) without claiming runtime owner
+       integration exists. Stop tests pass preclassified intent=Intent.STOP (testing Stop
+       contract behavior, not Hindi/Hinglish intent parsing).
   3. EXPLICIT MISSING BOUNDARIES & GAPS (never faked, no dependency on unmerged PRs):
      - Section 9 future demonstration-learned reusable procedure entry point (gap only).
      - Runtime owner wiring for TaskReferences, task_correction, and task_preparation.
@@ -958,6 +960,7 @@ class TestWaitContinueAndStopEndToEnd(_OfflineHarness):
         r_client.install_script([f"mail prepare {MAIL_SCOPE} 5", f"mail archive {MAIL_SCOPE} 5", 'done "Finished"', "complete"])
         r_client.send("task.resume", {"resume_id": resume_token, "text": "resume"})
         first_resumed = (await r_client.read("action.execute", skip={"task.started", "task.progress"})).data
+        self.assertEqual(first_resumed["kind"], "inspect")
         self.assertNotEqual(first_resumed["cmd_id"], a_w["cmd_id"])
         self.assertNotEqual(first_resumed["permit"]["permit_id"], a_w["permit"]["permit_id"])
         r_client.send("task.dismiss")
@@ -965,6 +968,14 @@ class TestWaitContinueAndStopEndToEnd(_OfflineHarness):
         await r_client.close()
         for row in self.server.journal.unresolved():
             self.server.journal.release_checked(row.action_id)
+
+        # Replaying the consumed resume_token on another session must fail closed.
+        replay_client = await self.open_client(app=MAIL)
+        replay_client.send("task.resume", {"resume_id": resume_token, "text": "resume"})
+        replay_done = (await replay_client.drain_until("task.updated"))[-1].data["task"]
+        self.assertEqual(replay_done["status"], "blocked")
+        self.assertEqual(replay_client.dispatched, [])
+        await replay_client.close()
 
         # 5. Wait followed by TTL expiry (120s) retires dormant references even without purge,
         #    and Wait followed by an ambiguous correction ("Use the other window") purges them.
