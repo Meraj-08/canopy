@@ -141,13 +141,13 @@ struct VolatileTaskHandleRegistryTests {
             appID: "com.apple.Safari", windowID: windowBrowser, taskID: taskID,
             scopeID: browserScopeID, displayID: displayMain, provider: " "
         )
-        #expect(VolatileTaskHandleRegistry(scope: noWindow, grant: grant, planRevision: 1, goal: "Copy chart") == nil)
-        #expect(VolatileTaskHandleRegistry(scope: noDisplay, grant: grant, planRevision: 1, goal: "Copy chart") == nil)
-        #expect(VolatileTaskHandleRegistry(scope: noProvider, grant: grant, planRevision: 1, goal: "Copy chart") == nil)
+        #expect(VolatileTaskHandleRegistry(scope: noWindow, grant: grant, correctionEpoch: 0, approvalEpoch: 0, planRevision: 1, goal: "Copy chart") == nil)
+        #expect(VolatileTaskHandleRegistry(scope: noDisplay, grant: grant, correctionEpoch: 0, approvalEpoch: 0, planRevision: 1, goal: "Copy chart") == nil)
+        #expect(VolatileTaskHandleRegistry(scope: noProvider, grant: grant, correctionEpoch: 0, approvalEpoch: 0, planRevision: 1, goal: "Copy chart") == nil)
 
         // Switching to an AX-only scope missing displayID purges immediately.
         let reg = VolatileTaskHandleRegistry(
-            scope: browserScope, grant: grant, planRevision: 1, goal: "Copy chart",
+            scope: browserScope, grant: grant, correctionEpoch: 0, approvalEpoch: 0, planRevision: 1, goal: "Copy chart",
             verifiedResults: ["chart": 1]
         )!
         let anchor = nativeAnchor()
@@ -162,7 +162,7 @@ struct VolatileTaskHandleRegistryTests {
 
         // Motion tuple requirement (#299 delta) fails closed when capture/layout metadata is absent.
         let reg2 = VolatileTaskHandleRegistry(
-            scope: browserScope, grant: grant, planRevision: 1, goal: "Copy chart",
+            scope: browserScope, grant: grant, correctionEpoch: 0, approvalEpoch: 0, planRevision: 1, goal: "Copy chart",
             verifiedResults: ["chart": 1]
         )!
         let motionMissing = await reg2.issue(cmdID: "chart", anchor: anchor, requireMotionTuple: true) { req in
@@ -178,7 +178,7 @@ struct VolatileTaskHandleRegistryTests {
         let secureConsent = fullConsent(secure: true)
         // Unknown/local route (SharingCompany == nil) fails closed.
         let regUnknown = VolatileTaskHandleRegistry(
-            scope: browserScope, grant: grant, planRevision: 1, goal: "Copy chart",
+            scope: browserScope, grant: grant, correctionEpoch: 0, approvalEpoch: 0, planRevision: 1, goal: "Copy chart",
             verifiedResults: ["chart": 1]
         )!
         let unknownRes = await regUnknown.issue(cmdID: "chart", anchor: anchor) { req in
@@ -189,7 +189,7 @@ struct VolatileTaskHandleRegistryTests {
 
         // Text allowed but pictures required and denied -> providerConsentDenied.
         let regPics = VolatileTaskHandleRegistry(
-            scope: browserScope, grant: grant, planRevision: 1, goal: "Copy chart",
+            scope: browserScope, grant: grant, correctionEpoch: 0, approvalEpoch: 0, planRevision: 1, goal: "Copy chart",
             verifiedResults: ["chart": 1]
         )!
         let picsRes = await regPics.issue(cmdID: "chart", anchor: anchor) { req in
@@ -204,7 +204,7 @@ struct VolatileTaskHandleRegistryTests {
 
         // Secure/excluded window fails closed.
         let regSecure = VolatileTaskHandleRegistry(
-            scope: browserScope, grant: grant, planRevision: 1, goal: "Copy chart",
+            scope: browserScope, grant: grant, correctionEpoch: 0, approvalEpoch: 0, planRevision: 1, goal: "Copy chart",
             verifiedResults: ["chart": 1]
         )!
         let secureRes = await regSecure.issue(cmdID: "chart", anchor: anchor) { req in
@@ -224,7 +224,7 @@ struct VolatileTaskHandleRegistryTests {
         let slides = slidesScope
         let consent = fullConsent()
         let reg = VolatileTaskHandleRegistry(
-            scope: browser, grant: grant, planRevision: 1, goal: "Copy chart to slides",
+            scope: browser, grant: grant, correctionEpoch: 0, approvalEpoch: 0, planRevision: 1, goal: "Copy chart to slides",
             verifiedResults: ["chart": 1, "paste": 1]
         )!
         let chartIssued = await reg.issue(cmdID: "chart", anchor: chartAnchor) { req in
@@ -265,7 +265,7 @@ struct VolatileTaskHandleRegistryTests {
 
         // Grant change purges immediately.
         let regGrant = VolatileTaskHandleRegistry(
-            scope: browser, grant: grant, planRevision: 1, goal: "Copy chart",
+            scope: browser, grant: grant, correctionEpoch: 0, approvalEpoch: 0, planRevision: 1, goal: "Copy chart",
             verifiedResults: ["chart": 1]
         )!
         _ = await regGrant.issue(cmdID: "chart", anchor: chartAnchor) { req in
@@ -276,7 +276,7 @@ struct VolatileTaskHandleRegistryTests {
 
         // Provider change purges immediately.
         let regProv = VolatileTaskHandleRegistry(
-            scope: browser, grant: grant, planRevision: 1, goal: "Copy chart",
+            scope: browser, grant: grant, correctionEpoch: 0, approvalEpoch: 0, planRevision: 1, goal: "Copy chart",
             verifiedResults: ["chart": 1]
         )!
         _ = await regProv.issue(cmdID: "chart", anchor: chartAnchor) { req in
@@ -306,7 +306,7 @@ struct VolatileTaskHandleRegistryTests {
 
         for badPath in driftedPaths {
             let reg = VolatileTaskHandleRegistry(
-                scope: browserScope, grant: grant, planRevision: 1, goal: "Click export",
+                scope: browserScope, grant: grant, correctionEpoch: 0, approvalEpoch: 0, planRevision: 1, goal: "Click export",
                 verifiedResults: ["export": 1]
             )!
             let issued = await reg.issue(cmdID: "export", anchor: webAnchor) { req in
@@ -338,7 +338,7 @@ struct VolatileTaskHandleRegistryTests {
 
         for (badAnchor, count, expectedReason) in cases {
             let reg = VolatileTaskHandleRegistry(
-                scope: browserScope, grant: grant, planRevision: 1, goal: "Copy chart",
+                scope: browserScope, grant: grant, correctionEpoch: 0, approvalEpoch: 0, planRevision: 1, goal: "Copy chart",
                 verifiedResults: ["chart": 1]
             )!
             let issued = await reg.issue(cmdID: "chart", anchor: anchor) { req in
@@ -366,8 +366,8 @@ struct VolatileTaskHandleRegistryTests {
         let copyAnchor = nativeAnchor(id: copyAnchorID, label: "Copy")
         let consent = fullConsent()
         let reg = VolatileTaskHandleRegistry(
-            scope: browserScope, grant: grant, planRevision: 1, goal: "Copy chart",
-            verifiedResults: ["chart": 1, "copy": 1],
+            scope: browserScope, grant: grant, correctionEpoch: 0, approvalEpoch: 0, planRevision: 1, goal: "Copy chart",
+            verifiedResults: ["chart": 1, "copy": 1], receipts: ["chart": 1, "copy": 2],
             ttl: .seconds(120),
             now: { clock.now() }
         )!
@@ -397,15 +397,20 @@ struct VolatileTaskHandleRegistryTests {
         // Fenced unresolved write blocks Continue even with valid Wait token.
         reg.setFenced(true)
         #expect(reg.continueFromWait(token: waitToken) == .fencedUnresolvedWrite)
+        let replacement = try! #require(reg.currentContext.activeWaitToken)
+        #expect(replacement != waitToken)
+        #expect(reg.continueFromWait(token: waitToken) == .fencedUnresolvedWrite)
+        #expect(reg.currentContext.activeWaitToken == replacement)
         reg.setFenced(false)
         #expect(reg.currentContext.paused) // Clearing fence never auto-resumes.
 
         // Valid one-use token resumes; reusing it fails closed.
-        #expect(reg.continueFromWait(token: waitToken) == nil)
         #expect(reg.continueFromWait(token: waitToken) == .invalidOrReusedWaitToken)
+        #expect(reg.continueFromWait(token: replacement) == nil)
+        #expect(reg.continueFromWait(token: replacement) == .invalidOrReusedWaitToken)
 
         // Ordinary revise() keeps dormant lineage until root-to-leaf reground.
-        #expect(reg.updatePlan(revision: 2, goal: "Copy chart", verifiedResults: ["chart": 1, "copy": 1]) == nil)
+        #expect(reg.updatePlan(revision: 2, goal: "Copy chart", verifiedResults: ["chart": 1, "copy": 1], receipts: ["chart": 1, "copy": 2]) == nil)
         let dormant = await reg.resolve(cmdID: "chart") { req in
             VolatileAnchorObservation(observedSource: req.source, observedActiveScope: req.context.scope, observedAnchor: chartAnchor, consent: consent)
         }
@@ -443,7 +448,7 @@ struct VolatileTaskHandleRegistryTests {
         let slides = slidesScope
         let activeGrant = grant
         let reg = VolatileTaskHandleRegistry(
-            scope: browserScope, grant: activeGrant, planRevision: 1, goal: "Copy chart",
+            scope: browserScope, grant: activeGrant, correctionEpoch: 0, approvalEpoch: 0, planRevision: 1, goal: "Copy chart",
             verifiedResults: ["chart": 1]
         )!
         _ = try! #require(await reg.issue(cmdID: "chart", anchor: anchor) { req in
@@ -467,7 +472,7 @@ struct VolatileTaskHandleRegistryTests {
         // Stale async failure after a newer surface switch does NOT purge the newer context.
         struct SyntheticFailure: Error {}
         let regStaleErr = VolatileTaskHandleRegistry(
-            scope: browserScope, grant: activeGrant, planRevision: 1, goal: "Copy chart",
+            scope: browserScope, grant: activeGrant, correctionEpoch: 0, approvalEpoch: 0, planRevision: 1, goal: "Copy chart",
             verifiedResults: ["chart": 1]
         )!
         _ = try! #require(await regStaleErr.issue(cmdID: "chart", anchor: anchor) { req in
@@ -494,7 +499,7 @@ struct VolatileTaskHandleRegistryTests {
 
         // Stop is terminal and rejects subsequent operations.
         let regStop = VolatileTaskHandleRegistry(
-            scope: browserScope, grant: activeGrant, planRevision: 1, goal: "Copy chart",
+            scope: browserScope, grant: activeGrant, correctionEpoch: 0, approvalEpoch: 0, planRevision: 1, goal: "Copy chart",
             verifiedResults: ["chart": 1]
         )!
         regStop.stop()
@@ -507,7 +512,7 @@ struct VolatileTaskHandleRegistryTests {
 
         // Denied reground purges retained lineage (A3 dc51e56c).
         let regDeniedReground = VolatileTaskHandleRegistry(
-            scope: browserScope, grant: activeGrant, planRevision: 1, goal: "Copy chart",
+            scope: browserScope, grant: activeGrant, correctionEpoch: 0, approvalEpoch: 0, planRevision: 1, goal: "Copy chart",
             verifiedResults: ["chart": 1]
         )!
         _ = try! #require(await regDeniedReground.issue(cmdID: "chart", anchor: anchor) { req in
@@ -528,7 +533,7 @@ struct VolatileTaskHandleRegistryTests {
         let anchor = nativeAnchor()
         let consent = fullConsent()
         let reg = VolatileTaskHandleRegistry(
-            scope: browserScope, grant: grant, planRevision: 1, goal: "Copy chart",
+            scope: browserScope, grant: grant, correctionEpoch: 0, approvalEpoch: 0, planRevision: 1, goal: "Copy chart",
             verifiedResults: ["chart": 1]
         )!
         _ = try! #require(await reg.issue(cmdID: "chart", anchor: anchor) { req in
@@ -538,5 +543,119 @@ struct VolatileTaskHandleRegistryTests {
         #expect(reg.updatePlan(revision: 1, goal: "Copy table", verifiedResults: ["chart": 1]) == .goalChanged)
         #expect(reg.isPurged)
         #expect(reg.entryCount == 0)
+    }
+}
+
+extension VolatileTaskHandleRegistryTests {
+    private func registry(receipts: [String: UInt64] = [:]) -> VolatileTaskHandleRegistry {
+        VolatileTaskHandleRegistry(
+            scope: browserScope, grant: grant, correctionEpoch: 3, approvalEpoch: 8,
+            planRevision: 1, goal: "Copy chart", verifiedResults: ["chart": 1, "copy": 1],
+            receipts: receipts
+        )!
+    }
+
+    private func reading(
+        _ anchor: VolatileFakeAnchor, consent: VolatileConsentSnapshot? = nil
+    ) -> VolatileTaskHandleRegistry.FakeAnchorResolver {
+        let permission = consent ?? fullConsent()
+        return { req in
+            VolatileAnchorObservation(
+                observedSource: req.source, observedActiveScope: req.context.scope,
+                observedAnchor: anchor, consent: permission,
+                captureGeneration: req.expectedCaptureGeneration, layoutRevision: req.expectedLayoutRevision
+            )
+        }
+    }
+
+    @Test func successorUsesOwnerEpochsAndRejectsInvalidGrantOrLifetime() {
+        let old = registry()
+        old.applyCorrection(newRevision: 2, newGoal: "Copy chart")
+        let owner = old.currentContext
+        let successor = VolatileTaskHandleRegistry(
+            scope: browserScope, grant: grant, correctionEpoch: owner.correctionEpoch,
+            approvalEpoch: owner.approvalEpoch, planRevision: 2, goal: "Copy chart"
+        )!
+        #expect(successor.currentContext.approvalEpoch == 9)
+        #expect(successor.currentContext.correctionEpoch == 4)
+        #expect(successor.switchSurface(to: slidesScope, grant: grant, correctionEpoch: 3) == .correctionEpochChanged)
+        let zero = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
+        for (candidate, ttl) in [(zero, Duration.seconds(120)), (grant, .seconds(120) + .nanoseconds(1))] {
+            #expect(VolatileTaskHandleRegistry(
+                scope: browserScope, grant: candidate, correctionEpoch: 0, approvalEpoch: 0,
+                planRevision: 1, goal: "Copy chart", ttl: ttl
+            ) == nil)
+        }
+    }
+
+    @Test func consentSourceAndObservedKindMustMatch() async {
+        let a = nativeAnchor()
+        let wrong = reading(a, consent: fullConsent(company: .anthropic))
+        let denied = await registry().issue(cmdID: "chart", anchor: a, resolve: wrong)
+        #expect(denied.failureReason == .providerConsentDenied)
+        #expect(denied.evidence?.providerConsent == false)
+        for bad in [nativeAnchor(bundle: "other"), nativeAnchor(windowID: 42),
+                    nativeAnchor(displayID: 2), nativeAnchor(documentID: "  ")] {
+            let result = await registry().issue(cmdID: "chart", anchor: bad, resolve: reading(bad))
+            #expect(result.failureReason == .anchorMissingOrMismatched)
+        }
+        for kind: VolatileFakeAnchor.Kind in [.backgroundCrossAppUnsupported, .webControl(webPath())] {
+            let r = registry()
+            let issued = await r.issue(cmdID: "chart", anchor: a, resolve: reading(a))
+            #expect(issued.value != nil)
+            let changed = await r.resolve(cmdID: "chart", resolve: reading(nativeAnchor(kind: kind)))
+            #expect(changed.value == nil && r.isPurged)
+        }
+    }
+
+    @Test func copyNeedsDistinctIdentityAndOrderedImmutableReceipts() async {
+        let a = nativeAnchor(), b = nativeAnchor(id: copyAnchorID)
+        for receipts: [String: UInt64] in [[:], ["chart": 2], ["chart": 2, "copy": 1], ["chart": 2, "copy": 2], ["chart": 2, "copy": 3]] {
+            let r = registry(receipts: receipts)
+            let issued = await r.issue(cmdID: "chart", anchor: a, resolve: reading(a))
+            #expect(issued.value != nil)
+            let copy = receipts["copy"] == 3 ? a : b
+            let result = await r.issue(cmdID: "copy", parent: "chart", anchor: copy, resolve: reading(a))
+            let expected: VolatileHandleFailureReason = copy == a ? .duplicateCommandOrHandle : .resultMissingOrRevisionMismatch
+            #expect(result.failureReason == expected)
+            #expect(r.updatePlan(revision: 2, goal: "Copy chart", verifiedResults: ["chart": 1],
+                                 receipts: ["chart": 7]) == .resultMissingOrRevisionMismatch)
+            #expect(r.isPurged)
+        }
+    }
+
+    @Test func motionRequiresCompleteBoundTuple() async {
+        let a = nativeAnchor()
+        let r = registry()
+        for (gen, rev) in [(UInt64?(1), UInt64?.none), (nil, 2)] {
+            let partial = await r.issue(cmdID: "chart", anchor: a, captureGeneration: gen,
+                                        layoutRevision: rev, resolve: reading(a))
+            #expect(partial.failureReason == .missingCaptureOrLayoutTupleForMotion)
+        }
+        let plain = await r.issue(cmdID: "chart", anchor: a, resolve: reading(a))
+        #expect(plain.evidence?.motionEligible == false)
+        let denied = await r.resolve(cmdID: "chart", requireMotionTuple: true, resolve: reading(a))
+        #expect(denied.failureReason == .missingCaptureOrLayoutTupleForMotion)
+        let bound = await r.issue(cmdID: "copy", anchor: nativeAnchor(id: copyAnchorID),
+                                  captureGeneration: 2, layoutRevision: 3, resolve: reading(nativeAnchor(id: copyAnchorID)))
+        #expect(bound.evidence?.motionEligible == true)
+    }
+
+    @Test func cancelledValidationCannotReturnOrPurgeHandles() async {
+        let r = registry(), a = nativeAnchor()
+        let read = reading(a)
+        let issued = await r.issue(cmdID: "chart", anchor: a, resolve: read)
+        #expect(issued.value != nil)
+        let thrown = await r.resolve(cmdID: "chart") { _ in throw CancellationError() }
+        #expect(thrown.failureReason == .staleValidationDiscarded)
+        let cancelled = await Task {
+            await r.resolve(cmdID: "chart") { request in
+                withUnsafeCurrentTask { $0?.cancel() }
+                return try await read(request)
+            }
+        }.value
+        #expect(cancelled.failureReason == .staleValidationDiscarded)
+        let retry = await r.resolve(cmdID: "chart", resolve: read)
+        #expect(retry.value == issued.value && !r.isPurged)
     }
 }

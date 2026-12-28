@@ -2,6 +2,8 @@ import CoreGraphics
 import CryptoKit
 import Foundation
 
+private let nullIdentity = UUID(uuid: (0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0))
+
 /// Isolated, unwired volatile prototype modeling the native Swift task-bound handle lifecycle
 /// against A3 (`task_references.py` @ `dc51e56c`) and A4 (`task_correction.py` / PR #305 @ `d4f4469f`).
 ///
@@ -48,7 +50,7 @@ public struct VolatileLiveScope: Codable, Sendable, Equatable {
         !appID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !taskID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !provider.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && scopeID != nil
+            && scopeID != nil && scopeID != nullIdentity
             && (windowID ?? 0) != 0
             && (displayID ?? 0) != 0
     }
@@ -211,6 +213,7 @@ public struct VolatileFakeAnchor: Sendable, Equatable {
 
     public var hasValidIdentity: Bool {
         pid > 0 && !bundle.isEmpty && windowID != 0 && displayID != 0
+            && anchorID != nullIdentity && !documentID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !ancestryIDs.isEmpty && !role.isEmpty
     }
 }
@@ -335,8 +338,11 @@ public struct VolatileReferenceEvidence: Sendable, Equatable {
     public let providerConsent: Bool
     public let failureReason: VolatileHandleFailureReason?
 
-    public static func matched(_ handle: UUID) -> Self {
-        Self(matches: [handle], appPermission: true, providerConsent: true, failureReason: nil)
+    /// Only indicates that a complete native tuple was rematched. Never grants input authority.
+    public let motionEligible: Bool
+
+    public static func matched(_ handle: UUID, motionEligible: Bool = false) -> Self {
+        Self(matches: [handle], appPermission: true, providerConsent: true, failureReason: nil, motionEligible: motionEligible)
     }
 
     public static func denied(
@@ -344,7 +350,7 @@ public struct VolatileReferenceEvidence: Sendable, Equatable {
         appPermission: Bool,
         providerConsent: Bool
     ) -> Self {
-        Self(matches: [], appPermission: appPermission, providerConsent: providerConsent, failureReason: reason)
+        Self(matches: [], appPermission: appPermission, providerConsent: providerConsent, failureReason: reason, motionEligible: false)
     }
 }
 
@@ -403,8 +409,8 @@ public final class VolatileTaskHandleRegistry {
 
     private var salt: Data
     private var goalTag: Data?
-    private var correctionEpoch: UInt64 = 0
-    private var approvalEpoch: UInt64 = 0
+    private var correctionEpoch: UInt64
+    private var approvalEpoch: UInt64
     private var planRevision: UInt64
     private var activeScope: VolatileLiveScope
     private var paused = false
@@ -413,6 +419,7 @@ public final class VolatileTaskHandleRegistry {
     private var purged = false
     private var contextSnapshotID = UUID()
     private var verifiedResults: [String: UInt64]
+    private var receipts: [String: UInt64]
     private var entries: [String: Entry] = [:]
 
     public private(set) var lastFailureReason: VolatileHandleFailureReason?
@@ -437,13 +444,21 @@ public final class VolatileTaskHandleRegistry {
     public init?(
         scope: VolatileLiveScope,
         grant: UUID,
+        correctionEpoch: UInt64,
+        approvalEpoch: UInt64,
         planRevision: UInt64,
         goal: String,
         verifiedResults: [String: UInt64] = [:],
+        receipts: [String: UInt64] = [:],
         ttl: Duration = VolatileTaskHandleRegistry.defaultTTL,
         now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
     ) {
-        guard scope.isComplete, planRevision >= 1, ttl > .zero else { return nil }
+        guard scope.isComplete, grant != nullIdentity, planRevision >= 1,
+              correctionEpoch < .max, approvalEpoch < .max,
+              ttl > .zero, ttl <= Self.defaultTTL else { return nil }
+        self.correctionEpoch = correctionEpoch
+        self.approvalEpoch = approvalEpoch
+        self.receipts = receipts
         self.taskID = scope.taskID
         self.grant = grant
         self.provider = scope.provider
@@ -486,11 +501,12 @@ public final class VolatileTaskHandleRegistry {
         purged = true
         entries.removeAll(keepingCapacity: false)
         verifiedResults.removeAll(keepingCapacity: false)
+        receipts.removeAll(keepingCapacity: false)
         salt = Data(repeating: 0, count: salt.count)
         salt.removeAll(keepingCapacity: false)
         goalTag = nil
         activeWaitToken = nil
-        approvalEpoch &+= 1
+        if approvalEpoch < .max { approvalEpoch += 1 }
         lastFailureReason = reason
         replaceSnapshot()
     }
@@ -504,8 +520,12 @@ public final class VolatileTaskHandleRegistry {
             purge(reason: .expired)
             return nil
         }
+        guard approvalEpoch < .max else {
+            purge()
+            return nil
+        }
         paused = true
-        approvalEpoch &+= 1
+        approvalEpoch += 1
         let token = UUID()
         activeWaitToken = token
         replaceSnapshot()
@@ -518,7 +538,8 @@ public final class VolatileTaskHandleRegistry {
         guard !purged else { return }
         fenced = newValue
         if newValue {
-            approvalEpoch &+= 1
+            guard approvalEpoch < .max else { purge(); return }
+            approvalEpoch += 1
         }
         replaceSnapshot()
     }
@@ -532,6 +553,11 @@ public final class VolatileTaskHandleRegistry {
             return .expired
         }
         guard !fenced else {
+            // Consume only a matching Continue. Replays cannot rotate the replacement.
+            if paused, activeWaitToken == token {
+                activeWaitToken = UUID()
+                replaceSnapshot()
+            }
             lastFailureReason = .fencedUnresolvedWrite
             return .fencedUnresolvedWrite
         }
@@ -591,7 +617,8 @@ public final class VolatileTaskHandleRegistry {
     public func updatePlan(
         revision newRevision: UInt64,
         goal: String,
-        verifiedResults updatedResults: [String: UInt64]
+        verifiedResults updatedResults: [String: UInt64],
+        receipts updatedReceipts: [String: UInt64] = [:]
     ) -> VolatileHandleFailureReason? {
         guard !purged else { return .authorityRevokedOrStopped }
         if isExpired {
@@ -607,13 +634,14 @@ public final class VolatileTaskHandleRegistry {
             return .goalChanged
         }
         for (cmdID, entry) in entries {
-            guard updatedResults[cmdID] == entry.resultRevision else {
+            guard updatedResults[cmdID] == entry.resultRevision, updatedReceipts[cmdID] == receipts[cmdID] else {
                 purge(reason: .resultMissingOrRevisionMismatch)
                 return .resultMissingOrRevisionMismatch
             }
         }
         planRevision = newRevision
         verifiedResults = updatedResults
+        receipts = updatedReceipts
         replaceSnapshot()
         return nil
     }
@@ -624,8 +652,9 @@ public final class VolatileTaskHandleRegistry {
         purged = true
         entries.removeAll(keepingCapacity: false)
         verifiedResults.removeAll(keepingCapacity: false)
-        correctionEpoch &+= 1
-        approvalEpoch &+= 1
+        receipts.removeAll(keepingCapacity: false)
+        if correctionEpoch < .max { correctionEpoch += 1 }
+        if approvalEpoch < .max { approvalEpoch += 1 }
         planRevision = max(planRevision, newRevision)
         goalTag = nil
         activeWaitToken = nil
@@ -661,7 +690,7 @@ public final class VolatileTaskHandleRegistry {
         if let err = precheck(context: context, expectedRevision: planRevision) {
             return .fail(err)
         }
-        if requireMotionTuple && (captureGeneration == nil || layoutRevision == nil) {
+        if (captureGeneration == nil) != (layoutRevision == nil) || (requireMotionTuple && captureGeneration == nil) {
             return .fail(.missingCaptureOrLayoutTupleForMotion)
         }
         guard !cmdID.isEmpty, entries[cmdID] == nil else {
@@ -673,6 +702,13 @@ public final class VolatileTaskHandleRegistry {
         if let parent {
             guard let ancestor = entries[parent], ancestor.groundedRevision == planRevision else {
                 return .fail(.parentMissingOrNotGrounded)
+            }
+            guard let previous = receipts[parent], let next = receipts[cmdID],
+                  previous > 0, previous < next else {
+                return .fail(.resultMissingOrRevisionMismatch)
+            }
+            guard ancestor.anchor.anchorID != anchor.anchorID else {
+                return .fail(.duplicateCommandOrHandle)
             }
             let parentCheck = await verify(
                 cmdID: parent,
@@ -765,6 +801,7 @@ public final class VolatileTaskHandleRegistry {
     public func resolve(
         cmdID: String,
         original: Bool = false,
+        requireMotionTuple: Bool = false,
         resolve: FakeAnchorResolver
     ) async -> VolatileHandleOutcome<UUID> {
         let context = currentContext
@@ -785,6 +822,9 @@ public final class VolatileTaskHandleRegistry {
                 targetCmd = parent
                 entry = ancestor
             }
+        }
+        if requireMotionTuple && (entry.captureGeneration == nil || entry.layoutRevision == nil) {
+            return .fail(.missingCaptureOrLayoutTupleForMotion)
         }
         let check = await verify(
             cmdID: targetCmd,
@@ -838,7 +878,9 @@ public final class VolatileTaskHandleRegistry {
             purge(reason: .missingOrIncompleteScope)
             return .fail(.missingOrIncompleteScope)
         }
-        guard anchor.hasValidIdentity else {
+        guard !Task.isCancelled else { return .fail(.staleValidationDiscarded) }
+        guard anchor.hasValidIdentity, anchor.bundle == source.appID,
+              anchor.windowID == source.windowID, anchor.displayID == source.displayID else {
             purge(reason: .anchorMissingOrMismatched)
             return .fail(.anchorMissingOrMismatched)
         }
@@ -854,16 +896,18 @@ public final class VolatileTaskHandleRegistry {
         let observation: VolatileAnchorObservation?
         do {
             observation = try await resolver(request)
+        } catch is CancellationError {
+            return .fail(.staleValidationDiscarded)
         } catch {
             // Isolate stale failures: only purge if the exact context snapshot is still active.
-            if isStillCurrent(context) {
+            if !Task.isCancelled && isStillCurrent(context) {
                 purge(reason: .staleValidationDiscarded)
             }
             return .fail(.staleValidationDiscarded)
         }
 
         // Post-await owner recheck: discard any positive reply if state rotated during `await`.
-        guard isStillCurrent(context) else {
+        guard !Task.isCancelled, isStillCurrent(context) else {
             return .fail(.staleValidationDiscarded)
         }
         guard let observation else {
@@ -877,7 +921,8 @@ public final class VolatileTaskHandleRegistry {
         }
 
         let appOK = observation.consent.appPermissionGranted
-        let providerOK = observation.consent.providerConsentGranted
+        let company = SharingCompany(providerSpec: source.provider)
+        let providerOK = company == observation.consent.sharingCompany && observation.consent.providerConsentGranted
         if observation.consent.excludedBundle || observation.consent.privateOrSecureWindow {
             let evidence = VolatileReferenceEvidence.denied(
                 .excludedOrSecureContent,
@@ -896,7 +941,7 @@ public final class VolatileTaskHandleRegistry {
             purge(reason: .appPermissionDenied)
             return .fail(.appPermissionDenied, evidence: evidence)
         }
-        if observation.consent.sharingCompany == nil {
+        if company == nil || observation.consent.sharingCompany == nil {
             let evidence = VolatileReferenceEvidence.denied(
                 .missingProviderRoute,
                 appPermission: appOK,
@@ -939,7 +984,7 @@ public final class VolatileTaskHandleRegistry {
             purge(reason: .unsupportedBackgroundCrossAppSource)
             return .fail(.unsupportedBackgroundCrossAppSource, evidence: evidence)
         }
-        if !observation.sourceReadable {
+        if !observation.sourceReadable || observation.observedAnchor?.kind == .backgroundCrossAppUnsupported {
             let evidence = VolatileReferenceEvidence.denied(
                 .unsupportedBackgroundCrossAppSource,
                 appPermission: appOK,
@@ -1001,6 +1046,12 @@ public final class VolatileTaskHandleRegistry {
             purge(reason: .ancestryMismatch)
             return .fail(.ancestryMismatch, evidence: evidence)
         }
+        if anchor.kind == .nativeAX && observed.kind != .nativeAX {
+            purge(reason: .webFrameReloadOrDrift)
+            return .fail(.webFrameReloadOrDrift, evidence: .denied(
+                .webFrameReloadOrDrift, appPermission: appOK, providerConsent: providerOK
+            ))
+        }
         if case .webControl(let expectedPath) = anchor.kind {
             guard case .webControl(let observedPath) = observed.kind,
                   expectedPath.matches(observedPath) else {
@@ -1025,7 +1076,7 @@ public final class VolatileTaskHandleRegistry {
             return .fail(.ambiguousOrLookAlike, evidence: evidence)
         }
 
-        return .ok(handle, evidence: .matched(handle))
+        return .ok(handle, evidence: .matched(handle, motionEligible: captureGeneration != nil && layoutRevision != nil))
     }
 
     private func isStillCurrent(_ context: VolatileReferenceContext) -> Bool {
