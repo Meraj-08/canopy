@@ -19,7 +19,8 @@ from .decider import direct_only
 from .redirect import ArchiveRevision
 from .instant import DirectRequest
 from .instant_shortcuts import browser_request
-from .dispatch import DispatchCertainty, SAVE_KEYS, valid_stamp
+from .dispatch import (DispatchCertainty, PREVIEW, THUMBNAILS_ALREADY_CHECKED, THUMBNAILS_CHECKED,
+                       preview_thumbnails, SAVE_KEYS, valid_stamp)
 from .egress.policy import EgressViolation
 from .task_replanning import Rejection
 from .goal_check import (_FIXED_EVIDENCE, _QUOTED, _clauses, _masked_goal, APP_NAMES, CheckNeedsText, ReviewGap, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
@@ -1556,6 +1557,28 @@ class _WindowWatch:
 _StepWatch = _WriteWatch | _ToggleWatch | _WindowWatch
 
 
+def _same_preview_target(expected: tuple[int | None, str | None],
+                         observed: tuple[int | None, str | None]) -> bool:
+    return bool(expected[0]) and expected == observed
+
+
+def _preserves_preview_sidebar(cmd: Command, result: dict, page_focused: bool) -> bool:
+    if cmd.kind in (K.MAXIMIZE, K.MINIMIZE, K.MOVE_WINDOW, K.SCROLL, K.FOCUS):
+        return True
+    if (not result["ok"] or result.get("status") != "verified"
+            or result.get("dispatch_certainty") != DispatchCertainty.OBSERVED_EFFECT):
+        return False
+    evidence = result.get("evidence")
+    if cmd.kind == K.MENU:
+        return (cmd.args.get("target") == "Go" and cmd.args.get("value") in
+                ("Go to Page", "Go to Page…", "Go to Page...") and evidence == "AX page dialog focused")
+    if not page_focused:
+        return False
+    if cmd.kind == K.TYPE:
+        return cmd.args["text"].isdigit() and evidence == "AX selection replacement matched"
+    return cmd.kind == K.PRESS and cmd.args.get("keys") == "return" and evidence == "AX page navigation matched"
+
+
 def _match_step_proof(
     steps: list[dict],
     masked_clauses: list[str] | None,
@@ -1806,6 +1829,17 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     mail_clauses, live_mail, mail_example = mail.route_goal(goal, session.active_app)
     task.steps = task_steps(goal)
     step_masks = _masked_step_clauses(goal, task.steps)
+    thumbnail_steps = {}
+    for index, step in enumerate(task.steps):
+        request = _QUOTED.sub(lambda m: m[0][1:-1] if m[0][1:-1].casefold() == "thumbnails" else m[0],
+                              step["request"].strip())
+        match = re.fullmatch(r"(?:in Preview )?(show|hide) (?:the )?Thumbnails(?: in Preview)?",
+                             request, re.I)
+        if match and (_step_scope_bundle(task.steps, index) or session.active_app) == PREVIEW:
+            thumbnail_steps[index] = match[1].casefold()
+    thumbnail_attempts = 0
+    thumbnail_retry = False
+    preview_window = None
     verified_records: list[_StepProofRecord] = []
     proven_record_idx = 0
     watched_steps: dict[int, _StepWatch] = {}
@@ -2127,6 +2161,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             status, message = "dispatched", sent_summary(sent)
         if status == "completed" and any(s["state"] == "skipped" for s in task.steps):
             status, message = "unverified", "Some requested steps were skipped without proof."
+        if status == "completed" and any(task.steps[i]["state"] != "verified" for i in thumbnail_steps):
+            status, message = "unverified", "Preview's thumbnail selection was not verified."
         if status == "completed" and step_masks and any(
                 step["state"] == "pending" and (write := _QUOTED_WRITE_STEP.fullmatch(mask))
                 and write["verb"].casefold() == "append"
@@ -2856,6 +2892,23 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                               else None)
                 editor_before = (target_context(session.elements, include_values=False)
                                  if next_input and next_input[0] == "edit" else None)
+                choosing_thumbnails = preview_thumbnails(app, cmd.kind.value, cmd.args)
+                page_focused = False
+                if app == PREVIEW and thumbnail_attempts and cmd.kind in (K.TYPE, K.PRESS):
+                    fields = [e for e in session.elements.values() if e.focused]
+                    page_focused = (len(fields) == 1 and usable_editor(fields[0])
+                                    and fields[0].role == "AXTextField" and fields[0].label.casefold() == "page")
+                if choosing_thumbnails:
+                    if preview_window is None:
+                        preview_window = (binding.window_id, scope)
+                    if not _same_preview_target(preview_window, (binding.window_id, scope)):
+                        return finish("stale", "Check the Preview window before selecting Thumbnails.")
+                    if thumbnail_attempts and not thumbnail_retry:
+                        return finish("unverified", "Check Preview before repeating the sidebar command.")
+                    # A retry requires its own native approval, even after a clean refusal.
+                    repeated = repeated or thumbnail_retry
+                    thumbnail_attempts += 1
+                thumbnail_retry = False
                 pending_dispatch = not cmd.is_read_only
                 previously_safe = task.resumable
                 if general and (repeated or changed_again):
@@ -2899,6 +2952,11 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     task.resumable = False
                     # Invalidate before early handoff, stale and Stop exits. A
                     # possibly delivered mutation has no later receipt accounting.
+                    if (app == PREVIEW and cmd.kind != K.OPEN
+                            and not _preserves_preview_sidebar(cmd, result, page_focused)):
+                        for index in thumbnail_steps:
+                            if task.steps[index]["state"] == "verified":
+                                task.steps[index].update(done=False, state="skipped")
                     if cmd.kind in disruptive_actions or (save_stamp and not result["ok"]):
                         invalidate_prior_writes(app, cmd, cursor)
                 if general and result["ok"] and ((repeated and not benign_next_round) or result.get("approved") is True):
@@ -2982,6 +3040,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             and result.get("retryable") and rejected < 2 and
                             (session.active_app, session.mode, session.scope_id) == (app, mode, scope)):
                         return finish(result["status"], result.get("reason") or "Action rejected")
+                    if choosing_thumbnails and general and thumbnail_attempts == 1:
+                        thumbnail_retry = True
                     rejected += 1
                     task.resumable = previously_safe
                     if plan:
@@ -3063,6 +3123,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         verified_edits.add(effect)
                     else:
                         completed.add(key)
+                    if (session.active_app == PREVIEW and not thumbnail_attempts
+                            and (cmd.kind == K.OPEN or (selected and app == PREVIEW and preview_window
+                                 and _same_preview_target(preview_window, (binding.window_id, scope))))):
+                        preview_window = (session.observed_window_id, session.scope_id)
                     if cmd.kind == K.OPEN and session.active_app != app:
                         activation_revision += 1
                     if not cmd.is_read_only:
@@ -3193,7 +3257,21 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                  and result.get("approved") is True
                                  and result.get("dispatch_certainty") == DispatchCertainty.NOT_SENT
                                  and mail.proof_matches(cmd.args["operation"], safe))
-                    if verified or already_placed or mail_read:
+                    # Dispatch validates the exact command, permit and certainty.
+                    # Consume this fresh readback only for the current window and clause.
+                    thumbnail_proof = (
+                        choosing_thumbnails and thumbnail_steps.get(cursor) == "show" and result.get("cmd_id")
+                        and _same_preview_target((binding.window_id, scope),
+                                                 (session.observed_window_id, session.scope_id))
+                        and ((verified and safe == THUMBNAILS_CHECKED)
+                             or (safe == THUMBNAILS_ALREADY_CHECKED and certainty == DispatchCertainty.NOT_SENT))
+                    )
+                    if thumbnail_proof:
+                        task.steps[cursor].update(done=True, state="verified")
+                        cursor += 1
+                        proven_record_idx = len(verified_records)
+                        task.resumable = False
+                    elif verified or already_placed or mail_read:
                         prefix_replayable = True
                         if expected_edit is None:
                             if verified and cmd.kind == K.OPEN:

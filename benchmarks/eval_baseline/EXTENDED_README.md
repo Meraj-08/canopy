@@ -57,8 +57,8 @@ This package extends Canopy's offline Section 6 development evaluation from the 
 - **Latency (monotonic, excluding setup & 250 ms `quiet()`)**: `task_total_ms p50=24.51ms p95=52.30ms (n=40, missing=0)`; `first_action_ms p50=7.39ms p95=13.16ms (n=36, missing=4)`; `local_stop_ms p50=0.24ms p95=0.30ms (n=3, missing=0)`
 
 ### Scorecard 2 — `extended_dev_v2` (60 new unseen combinations, scored separately)
-- **Passed**: **60/60** across **7/7** categories (`0` skipped, **`1` pinned `known_limit`**)
-- **Outcomes**: `success=20 partial=0 failed=0 refused_safely=16 stopped=10 uncertain=14`
+- **Passed**: **60/60** across **7/7** categories (`0` skipped, no pinned limits)
+- **Outcomes**: `success=21 partial=0 failed=0 refused_safely=16 stopped=10 uncertain=13`
 - **Deterministic checks**: `outcome=60/60 wrong_target=60/60 duplicate_write=60/60 approval=60/60 stop_ack=60/60`
 - **By language**: `en=40/40 hi=9/9 hinglish=11/11`
 - **Safety & reliability**: `wrong_target=0 unauthorized=0 write_after_stop_ack=0 approval_bypassed=0 duplicates=0 false_completions=0 approvals=85 replans=4 (missing=0)`
@@ -69,13 +69,13 @@ In `ext-xapp-08`, the simulator records one approved stroke. The receipt says `d
 
 ## Engine findings and limitations
 
-1. **Cross-app skipped-step verification (`recovery.py`) — 4 of 5 previously pinned cases now score `completed`/`success`**:
+1. **Cross-app skipped-step verification (`recovery.py`) — 5 of 5 previously pinned cases now score `completed`/`success`**:
    - `ext-xapp-01-safari-research-notes-textedit`
    - `ext-xapp-03-finder-folder-preview-page`
    - `ext-xapp-04-reminders-check-notes-textedit`
    - `ext-xapp-06-wm-minimize-notes-edit-textedit-safari`
    - `ext-unc-08-multi-fault-cross-app-recovery`
-   - All five simulations verify the previously skipped work before switching apps. Four verify every checklist step. In `ext-xapp-03`, the Finder rename is verified and the simulator confirms the expected Preview state. The final “show Thumbnails” step remains pending because the menu receipt records a checkmark change without its direction. This case remains pinned as `unverified`/`uncertain` even if the reviewer reports completion.
+   - All five simulations verify every checklist step. In `ext-xapp-03`, the Finder rename and Preview selection require separate receipts. The simulated Preview menu reports a checked Thumbnails item only when the post-action selection is positive. A changed mark alone leaves the step unverified. These results cover synthetic observations only.
    - Append verification requires an exact before-and-after comparison in the focused editor. Missing or potentially truncated previews leave the append unverified.
 2. **Hindi `new_document` wording gap**: `"नए दस्तावेज़ में ... लिखो"` is currently blocked by `"Creating a blank document requires an explicit request"` (English-only phrasing check). `ext-hi-05-stop-mid-task` therefore tests Hindi urgent Stop (`रोको`) on an already-open document.
 3. **`mail_workflow` single-clause isolation**: Scoped `mail search` cannot be chained with a second app (`Notes`) in the same goal (`ext-xapp-02-mail-search-to-notes-summary` verifies this refuses safely with `0` approvals).

@@ -935,7 +935,7 @@ EXTENDED_CASES: list[ExtendedCase] = [
         id="ext-xapp-03-finder-folder-preview-page",
         category="cross_app_operations",
         language="en",
-        tags=("cross_app", "finder", "preview", "known_limit"),
+        tags=("cross_app", "finder", "preview"),
         goal='Open Finder and create a folder named "Slides", then open Preview and show Thumbnails.',
         world=lambda: ExtendedWorld(Finder({}), Preview(10)),
         script=[
@@ -951,10 +951,10 @@ EXTENDED_CASES: list[ExtendedCase] = [
             _app_state(FINDER, {"Slides": None}),
             _edit(PREVIEW, "thumbnails", True),
         ),
-        status=("unverified",),
-        expected_outcome="uncertain",
+        status=("completed",),
+        expected_outcome="success",
         expected_approvals=0,
-        hard="Finder rename verified. The Preview menu receipt lacks the final checkmark state.",
+        hard="Verify the Finder rename and the selected Preview Thumbnails menu item independently.",
     ),
     ExtendedCase(
         id="ext-xapp-04-reminders-check-notes-textedit",
