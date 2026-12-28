@@ -69,6 +69,8 @@ class TaskLifecycle:
         self._generation = 0
         self._checking = False
         self._revalidate = revalidate
+        self._clock = clock
+        self._started = clock()
         self._refs = TaskReferences(scope, plan.plan_revision,
                                     current_plan=lambda _: self._plan,
                                     revalidate=self._check_reference, clock=clock)
@@ -81,6 +83,7 @@ class TaskLifecycle:
         """Terminal for Stop, consent revocation, replacement and teardown."""
         with self._lock:
             if self._plan is not None:
+                self._generation += 1
                 self._plan = self._pending = None
                 self._prep.invalidate(Change.STOP)
                 self._refs.purge()
@@ -89,17 +92,28 @@ class TaskLifecycle:
     def _read(self) -> OwnerSnapshot | None:
         if self._plan is None:
             return None
+        generation = self._generation
         try:
             state = self._snapshot()
         except Exception:
             self.close()
             raise
+        if generation != self._generation:
+            return None
         if (type(state) is not OwnerSnapshot or state.plan is not self._plan
                 or type(state.scope) is not LiveScope or state.scope != self._scope
                 or type(state.epoch) is not int or type(state.outstanding) is not tuple):
             self.close()
             return None
         return state
+
+    def _expired(self) -> bool:
+        # The underlying graph only checks its TTL on remember/resolve.
+        # A suspended graph must age out even without a reference lookup.
+        if not 0 <= self._clock() - self._started < 120:
+            self._refs.purge()
+            return True
+        return False
 
     def _advise(self, state: OwnerSnapshot, request: Correction) -> Advice:
         return reconcile(self._scope.task_id, state.plan, request,
@@ -112,6 +126,18 @@ class TaskLifecycle:
         retires this binding so Continue cannot silently undo the correction.
         """
         with self._lock:
+            if request.intent == Intent.STOP:
+                # A local Stop targets this owner regardless of stale metadata.
+                # Teardown must precede even a failing snapshot or stale advice.
+                plan = self._plan
+                self.close()
+                if plan is None:
+                    return Advice(Decision.STOP), None
+                state = self._snapshot()
+                if type(state) is OwnerSnapshot and state.plan is plan and state.scope == self._scope:
+                    stop = Correction(self._scope.task_id, plan.plan_revision, "", intent=Intent.STOP)
+                    return self._advise(state, stop), None
+                return Advice(Decision.STOP, sent=plan.sent), None
             state = self._read()
             if state is None:
                 return Advice(Decision.STALE), None
@@ -121,7 +147,11 @@ class TaskLifecycle:
             if advice.purge_references:
                 self.close()
                 return advice, None
+            generation = self._generation
             self._pause()
+            self._expired()
+            if self._generation != generation + 1:
+                return Advice(Decision.STALE), None
             if (advice.decision == Decision.RECHECK and self._plan is state.plan
                     and state.plan.obstacle is None):
                 self._pending = Inspection(state.scope, state.plan.plan_revision, state.epoch)
@@ -152,6 +182,7 @@ class TaskLifecycle:
                 return False
             if evidence.target_matches is not True or evidence.app_permission is not True:
                 return False
+            self._expired()
             state = self._read()
             if state is None or state.epoch != pending.epoch or not self._clear(state):
                 return False
@@ -167,6 +198,7 @@ class TaskLifecycle:
 
     def _active(self) -> OwnerSnapshot | None:
         if self._paused:
+            self._expired()
             return None
         state = self._read()
         if state is not None and (state.epoch != self._epoch or not self._clear(state)):
@@ -217,7 +249,7 @@ class TaskLifecycle:
                 return False
             ok = self._refs.remember(cmd_id, handle, scope=state.scope,
                                      plan_revision=state.plan.plan_revision, parent=parent)
-            return ok and self._active() is not None
+            return ok and self._active() is not None and not self._expired()
 
     def resolve(self, cmd_id: str, *, original: bool = False) -> UUID | None:
         with self._lock:
@@ -226,4 +258,4 @@ class TaskLifecycle:
                 return None
             result = self._refs.resolve(cmd_id, scope=state.scope,
                                         plan_revision=state.plan.plan_revision, original=original)
-            return result if self._active() is not None else None
+            return result if self._active() is not None and not self._expired() else None

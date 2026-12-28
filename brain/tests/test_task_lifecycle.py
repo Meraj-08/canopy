@@ -2,12 +2,12 @@
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from unittest.mock import patch
-from canopy_brain.capability_registry import discover
 from dataclasses import replace
 import json
 import unittest
 from uuid import UUID
 
+from canopy_brain.capability_registry import discover
 from canopy_brain.realtime.live_contract import LiveScope
 from canopy_brain.task_correction import Correction, Decision, Edit, Intent, Outstanding
 from canopy_brain.task_lifecycle import Evidence, OwnerSnapshot, TaskLifecycle
@@ -125,12 +125,14 @@ class LifecycleTests(unittest.TestCase):
             self.frozen()
         self.now = 120
         self.assertTrue(self.life.checked(self.inspect()))
+        self.now = 119  # Even before the next lookup the dormant graph was purged.
         self.assertIsNone(self.life.resolve("chart"))
 
     def test_stale_request_does_not_retire_or_invalidate(self):
         ticket = self.ticket()
         self.life.prepare(ticket)
-        for request in (replace(STOP, task_id="other"), replace(EDIT, plan_revision=True)):
+        for request in (replace(WAIT, task_id="other"), replace(CONTINUE, plan_revision=0),
+                        replace(EDIT, plan_revision=True)):
             self.assertEqual(self.life.interrupt(request)[0].decision, Decision.STALE)
         self.assertFalse(self.retired)
         self.assertTrue(self.life.take(ticket))
@@ -148,6 +150,14 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.life.take(ticket), ())
         self.assertEqual(self.life.interrupt(CONTINUE)[0].decision, Decision.STALE)
         self.frozen()
+
+        original = self.plan.results[0]
+        self.plan = advice.proposal
+        self.state = replace(self.state, plan=self.plan)
+        successor = self.create()
+        self.assertIs(self.plan.results[0], original)
+        self.assertFalse(successor.remember("chart", HANDLE))
+        self.assertIsNone(successor.resolve("chart"))
 
     def test_ambiguous_edit_purges_dormant_graph(self):
         current = self.inspect()
@@ -179,7 +189,7 @@ class LifecycleTests(unittest.TestCase):
         self.frozen()
 
     def test_stop_or_wait_during_reference_lookup(self):
-        for request in (STOP, WAIT):
+        for request in (STOP, WAIT, EDIT):
             started, release = Event(), Event()
 
             def check(*args):
@@ -260,3 +270,71 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(advice.sent, (2,))
         self.assertIsNone(check)
         self.frozen()
+
+    def test_stale_stop_is_terminal_before_snapshot_and_preserves_fences(self):
+        for request in (replace(STOP, task_id="other"), replace(STOP, plan_revision=0)):
+            self.retired.clear()
+            self.life = self.create()
+            self.assertTrue(self.life.remember("chart", HANDLE))
+            ticket = self.ticket()
+            self.life.prepare(ticket)
+            before = self.state
+            self.state = replace(before, outstanding=(Outstanding("mail.send", None, None),))
+            advice, check = self.life.interrupt(request)
+            self.assertEqual(advice.decision, Decision.STOP)
+            self.assertEqual(advice.outstanding, self.state.outstanding)
+            self.assertIsNone(check)
+            self.assertEqual(self.retired, [True])
+            self.state = before
+            self.assertEqual(self.life.take(ticket), ())
+            self.frozen()
+
+    def test_stop_with_unavailable_snapshot_cannot_leave_live_state(self):
+        def snapshot():
+            if unavailable:
+                self.assertEqual(self.retired, [True])
+                raise RuntimeError("offline")
+            return self.state
+
+        unavailable = False
+        self.life = TaskLifecycle(SCOPE, self.plan, snapshot=snapshot,
+                                  retire_approvals=lambda: self.retired.append(True),
+                                  revalidate=self.check)
+        unavailable = True
+        with self.assertRaises(RuntimeError):
+            self.life.interrupt(STOP)
+        self.frozen()
+
+    def test_reentrant_stop_during_reference_validation(self):
+        def check(*args):
+            if armed:
+                self.life.interrupt(replace(STOP, plan_revision=0))
+            return self.check(*args)
+
+        armed = False
+        self.life = TaskLifecycle(SCOPE, self.plan, snapshot=lambda: self.state,
+                                  retire_approvals=lambda: self.retired.append(True),
+                                  revalidate=check)
+        self.assertTrue(self.life.remember("chart", HANDLE))
+        armed = True
+        self.assertIsNone(self.life.resolve("chart"))
+        self.frozen()
+        self.assertEqual(self.retired, [True])
+
+    def test_expiry_during_last_owner_read(self):
+        reads = 0
+
+        def snapshot():
+            nonlocal reads
+            if armed:
+                reads += 1
+                if reads == 3:  # entrance, post-revalidation, final owner read
+                    self.now = 120
+            return self.state
+
+        armed = False
+        life = TaskLifecycle(SCOPE, self.plan, snapshot=snapshot, retire_approvals=lambda: None,
+                             revalidate=self.check, clock=lambda: self.now)
+        self.assertTrue(life.remember("chart", HANDLE))
+        armed = True
+        self.assertIsNone(life.resolve("chart"))
