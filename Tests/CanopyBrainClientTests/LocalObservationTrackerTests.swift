@@ -587,6 +587,70 @@ struct LocalObservationTrackerTests {
         #expect(tDupMove.invalidationReason == .windowMoved)
     }
 
+    @Test func o1Findings11To13DeferredNoticePartialScanAndGridChange() {
+        func ax(_ gen: UInt64, _ ts: Double, layout: UInt64 = 2, status: String = "complete") -> LocalAXObservationSnapshot {
+            LocalAXObservationSnapshot(
+                scopeID: scopeID,
+                captureGeneration: gen,
+                layoutRevision: layout,
+                timestamp: ts,
+                scope: editorScope,
+                elements: [AXElementSnapshot(ref: 1, role: "AXButton", label: "Apply", frame: [300, 240, 100, 80])],
+                scanStatus: status
+            )
+        }
+        func bound() -> LocalObservationTracker {
+            var t = LocalObservationTracker()
+            t.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10.0)
+            _ = t.ingestFrame(makeFrame(seq: 1, generation: 5, layoutRevision: 2, timestamp: 10.01, luma: flatGrid(30)), now: 10.01)
+            _ = t.ingestAXSnapshot(ax(5, 10.02), now: 10.02)
+            return t
+        }
+
+        // 11: Deferred AX notice during own action followed by ownActionFinished and frame alone
+        // must NOT report freshForRereadOnly until a fresh complete AX snapshot arrives.
+        var tDeferred = bound()
+        _ = tDeferred.ingestWindowEvent(ObservationWindowEvent(kind: .ownActionStarted, timestamp: 10.1, sourcePID: 501, sourceWindowID: 7701), now: 10.1)
+        _ = tDeferred.ingestWindowEvent(ObservationWindowEvent(kind: .axLayoutChanged, timestamp: 10.15, sourcePID: 501, sourceWindowID: 7701), now: 10.15)
+        let fin = tDeferred.ingestWindowEvent(ObservationWindowEvent(kind: .ownActionFinished, timestamp: 10.2, sourcePID: 501, sourceWindowID: 7701), now: 10.2)
+        #expect(fin.route == .recheckAXLocal)
+        _ = tDeferred.ingestFrame(makeFrame(seq: 2, generation: 5, layoutRevision: 2, timestamp: 10.25, luma: flatGrid(30)), now: 10.25)
+        #expect(!tDeferred.freshness(now: 10.26).freshForRereadOnly)
+
+        // 12: Partial AX scan drops AX and requires re-read; earlier frame alone must NOT stay fresh.
+        var tPartial = bound()
+        let partial = tPartial.ingestAXSnapshot(ax(5, 10.1, status: "partial"), now: 10.1)
+        #expect(partial.route == .recheckAXLocal)
+        #expect(!tPartial.freshness(now: 10.11).freshForRereadOnly)
+
+        // 13: Grid size change while a visual change is pending clears pendingVisualChange so
+        // checkPendingVisualChange cannot restore the old-size baseline and blind later changes.
+        var tGrid = bound()
+        var dialogGrid = flatGrid(30)
+        paintRect(in: &dialogGrid, cols: 10...13, rows: 10...13, luma: 240)
+        _ = tGrid.ingestFrame(makeFrame(seq: 2, generation: 5, layoutRevision: 2, timestamp: 10.1, luma: dialogGrid), now: 10.1)
+        func big(_ seq: UInt32, _ ts: Double, _ v: UInt8) -> LocalFrameSample {
+            LocalFrameSample(
+                scopeID: scopeID,
+                sequence: seq,
+                captureGeneration: 5,
+                layoutRevision: 2,
+                timestamp: ts,
+                scope: editorScope,
+                gridWidth: 32,
+                gridHeight: 32,
+                luma: Array(repeating: v, count: 1024)
+            )
+        }
+        _ = tGrid.ingestFrame(big(3, 10.2, 30), now: 10.2)
+        #expect(tGrid.checkPendingVisualChange(now: 10.6) == nil)
+        _ = tGrid.ingestFrame(big(4, 10.7, 220), now: 10.7)
+        let afterGrid = tGrid.ingestFrame(big(5, 10.8, 220), now: 10.8)
+        #expect(afterGrid.visualChange?.kind == .largeSceneChange)
+        #expect(LocalObservationConfig(visualSettleSeconds: 999.0).visualSettleSeconds == 1.0)
+        #expect(LocalObservationConfig(visualSettleSeconds: .nan).visualSettleSeconds == 0.35)
+    }
+
     @Test func measuresSyntheticLocalLatencySeparatelyFromDeviceClaims() throws {
         var tracker = LocalObservationTracker()
         tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 1, layoutRevision: 0, now: 1.0)
