@@ -240,10 +240,13 @@ def release_workflows(args):
             return slots
         selected = args.workflow or "ABC"
         slots = [row for row in slots if row["workflow"] in selected]
-        observations = run_workflows(args.scratch_path, args.workflow)
-        require({(row["workflow"], row["id"]) for row in observations}
-                == {(row["workflow"], row["id"]) for row in slots},
-                "Missing or unexpected native workflow observations")
+        if args.joined_only:
+            slots = [row for row in slots if row["workflow"] != "B" or row["id"] in ("history-fallback", "history-fallback-round")]
+        observations = run_workflows(args.scratch_path, args.workflow, args.joined_only)
+        expected = {(row["workflow"], row["id"]) for row in slots}
+        actual = {(row["workflow"], row["id"]) for row in observations}
+        require(actual == expected,
+                f"Missing native observations {sorted(expected - actual)}; unexpected {sorted(actual - expected)}")
         report = score_workflows(slots, observations)
         for workflow, result in report.items():
             result["live_steps_not_proven_offline"] = NOT_PROVEN[workflow]
@@ -262,6 +265,7 @@ def main():
     commands.add_parser("workflow-plan")
     workflow_run = commands.add_parser("workflow-run", help="Run production workflow paths with synthetic Mac inputs")
     workflow_run.add_argument("--scratch-path", type=lambda p: Path(p).resolve())
+    workflow_run.add_argument("--joined-only", action="store_true", help="Run only the joined-endpoint checks from workflow B")
     workflow_run.add_argument("--workflow", choices=("A", "BC"), help="Run only paragraph or only canvas and Mail")
     prepare = commands.add_parser("prepare")
     prepare.add_argument("root", type=Path)

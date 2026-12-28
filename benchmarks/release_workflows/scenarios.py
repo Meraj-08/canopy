@@ -83,7 +83,7 @@ def cases():
         ("hinglish", "hinglish", "Blank canvas par ek open shape banao.", "Isko thoda right kar do"),
         ("stop-then-correct", "en", "Draw an open chevron in the blank canvas.", "Move it a little right"),
         *[(stage, "en", "Draw an open chevron in the blank canvas.", "") for stage in (
-            "history-release", "history-fallback", "history-fallback-gap", "history-no-click", "stop-during-planner", "stop-at-approval", "stop-before-write", "stop-mid-stroke",
+            "history-release", "history-fallback", "history-fallback-round", "history-fallback-gap", "history-no-click", "stop-during-planner", "stop-at-approval", "stop-before-write", "stop-mid-stroke",
             "stop-at-readback", "stale-reference", "moved-window", "covered-window",
             "document-changed", "lost-result")],
     ]:
@@ -92,10 +92,12 @@ def cases():
         if name == "history-release":
             steps = ["plan", "approve", "partial stroke", "Stop", "history.check", "wrong token",
                      "valid token", "reused token", "new session", "native admission", "corrected line readback"]
-        elif name in ("history-fallback", "history-fallback-gap"):
-            joined = name == "history-fallback"
+        elif name in ("history-fallback", "history-fallback-round", "history-fallback-gap"):
+            joined = name != "history-fallback-gap"
             details["drawing"] = ("Corrected line joined at the existing endpoint" if joined
                                   else "Separate line starting beyond the existing ink")
+            if name == "history-fallback-round":
+                details["renderer"] = "Continuous rounded pen stroke at 2x"
             steps = ["plan", "approve", "partial stroke", "Stop", "disconnect",
                      "native broker acknowledgment (typed Drive panel not run)",
                      "overlap refused on new session", "fresh history.check", "valid token",
@@ -119,3 +121,36 @@ def cases():
     ]:
         yield dict(workflow="C", id=name, language=language, request=SEARCH[language], correction=correction,
                    steps=["review matches", "prepare selection", "revise keep count", "review archive", "archive readback", "replay fence"])
+
+    for language, search, prepare, original, corrections in (
+        ("en", "search for failed PR in Inbox of account Work",
+         "prepare messages matching failed PR in Inbox of account Work for archive keep the newest 2",
+         "archive messages matching failed PR in Inbox of account Work keep the newest 2",
+         ("but keep the newest 5", "leaving the newest 5", "keep the last 5")),
+        ("hi", "Work खाते के Inbox में failed PR खोजो",
+         "Work खाते के Inbox में failed PR से मेल खाते संदेश आर्काइव के लिए चुनो सबसे नए दो रखो",
+         "Work खाते के Inbox में failed PR से मेल खाते संदेश आर्काइव करो सबसे नए दो रखो",
+         ("लेकिन सबसे नए पाँच रखो",)),
+        ("hinglish", "Work account ke Inbox mein failed PR search karo",
+         "Work account ke Inbox mein failed PR se matching messages archive ke liye select karo latest do rakho",
+         "Work account ke Inbox mein failed PR se matching messages archive karo latest do rakho",
+         ("lekin latest paanch rakho",)),
+    ):
+        for index, change in enumerate(corrections, 1):
+            yield dict(workflow="C", id=f"spoken-{language}-{index}", language=language,
+                       request=search, prepare=prepare, original=original, correction=change,
+                       steps=["search", "review matches", "change keep count from 2 to 5", "archive", "readback"])
+
+    for name, request in (
+        ("old-without-count", "archive old messages"),
+        ("matching-old-without-count", "archive old messages matching failed PR"),
+        ("unsupported-unread", "archive unread messages matching failed PR keep the newest 5"),
+        ("ambiguous-account", "archive messages matching failed PR in Inbox keep the newest 5"),
+        ("leading-no", "no, archive messages matching failed PR keep the newest 5"),
+        ("mailbox-switched-during-hold", "archive messages matching failed PR in Inbox of account Work keep the newest 5"),
+        ("count-changed-after-approval", "archive messages matching failed PR in Inbox of account Work keep the newest 5"),
+        ("match-count-changed-after-approval", "archive messages matching failed PR in Inbox of account Work keep the newest 5"),
+    ):
+        yield dict(workflow="C", id=name, language="en", request=request,
+                   correction="keep the last 6" if name == "count-changed-after-approval" else "", refusal=True,
+                   steps=["ground scope and count", "verify refusal sent no archive input"])

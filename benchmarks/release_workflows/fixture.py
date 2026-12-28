@@ -1,6 +1,7 @@
 """Brain half of the offline Mail journey transport, with native result readback."""
 import asyncio
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -17,6 +18,7 @@ from canopy_brain.protocol import (
 from canopy_brain.providers import ProviderSpec
 from canopy_brain.safety import PermitIssuer
 from canopy_brain.goal_check import task_steps
+from canopy_brain.mail_workflow import live_request
 from canopy_brain.redirect import revise_remaining
 from canopy_brain.storage.journal import ActionJournal
 
@@ -117,6 +119,16 @@ class Journey:
                 await self.turn("request revised endpoint after Stop", self.case["correction"],
                                 "canvas draw 100 125 258 240")
             return
+        if self.case.get("refusal"):
+            await self.turn("refuse unsafe archive", self.case["request"], 'done "Review"')
+            return
+        if name.startswith("spoken-"):
+            await self.turn("review matching messages", self.case["request"], 'done "Review"')
+            await self.turn("review original keep count", self.case["prepare"], 'done "Review"')
+            revised = revise_remaining("com.apple.mail", self.case["original"], self.case["correction"])
+            if revised:
+                await self.turn("archive after spoken keep-count correction", revised, 'done "Review"')
+            return
         await self.turn("review matching messages", self.case["request"], 'mail search "Work" "Inbox" "failed PR"', 'done "Review"')
         if name in ("stop-during-planner", "stop-at-review"):
             return
@@ -186,7 +198,25 @@ class Journey:
         else:
             read = verified("search", "Mail search matched 8")
             native = verified("archive", "Mail archive verified 3, kept 5")
-            if name == "lost-result":
+            if self.case.get("refusal"):
+                # A positive prepare may select rows before the archive review.
+                # Require zero archive input at the refused step and no mutation of either mailbox.
+                archive_attempts = [r for r in results if r["step"] == "archive"]
+                late = name in ("mailbox-switched-during-hold", "count-changed-after-approval",
+                                "match-count-changed-after-approval")
+                rejected = self.turns[-1]["status"] in ("blocked", "failed", "handoff", "stale")
+                no_write = (not archive_rows and not last.get("archive_presses", 0)
+                            and (not results or (set(last["inbox"]) == set(range(1, 10))
+                                                 and last.get("other_inbox") == [1, 2, 3])))
+                scoped = (len(archive_attempts) == 1 and not archive_attempts[0]["result"]["ok"]
+                          and archive_attempts[0]["writes"] == sum(r["writes"] for r in results if r["step"] == "prepare")
+                          if late else not last.get("writes", 0))
+                if name == "count-changed-after-approval":
+                    revised = revise_remaining("com.apple.mail", self.case["request"], self.case["correction"])
+                    request = live_request(revised) if revised else None
+                    scoped &= request is not None and request.keep == 6
+                verdict = "pass" if rejected and no_write and scoped else "fail"
+            elif name == "lost-result":
                 verdict = "pass" if read and native and set(archive_rows) == {1, 2, 3} and fenced else "fail"
             elif name == "stop-at-readback":
                 verdict = "pass" if set(archive_rows) == {1, 2, 3} and not native else "fail"
@@ -201,7 +231,7 @@ class Journey:
                 verdict = "pass" if read and last["step"] == "prepare" and last["writes"] == 1 and not archive_rows else "fail"
             else:
                 prepared = verified("prepare", "Mail selection verified 3, kept 5")
-                if name in ("correction", "restated-correction"):
+                if name in ("correction", "restated-correction") or name.startswith("spoken-"):
                     prepared &= verified("prepare", "Mail selection verified 6, kept 2")
                 expected_survivors = set(last.get("inbox", [])) == {4, 5, 6, 7, 8, 9}
                 verdict = ("pass" if read and prepared and native and set(archive_rows) == {1, 2, 3}
@@ -272,7 +302,7 @@ async def history_case(case):
 
     history = {}
     commands = journey.commands
-    fallback = case["id"] in ("history-fallback", "history-fallback-gap")
+    fallback = case["id"] in ("history-fallback", "history-fallback-round", "history-fallback-gap")
     gap = case["id"] == "history-fallback-gap"
     start = [108, 131] if gap else [100, 125]
     corrected_plan = f"canvas draw {start[0]} {start[1]} 258 240"
@@ -400,6 +430,8 @@ async def main():
     for case in cases():
         if case["workflow"] == "A":
             continue
+        if os.environ.get("CANOPY_RELEASE_JOINED_ONLY") == "1" and case["workflow"] == "B" and case["id"] not in ("history-fallback", "history-fallback-round"):
+            continue
         fields = {k: v for k, v in case.items() if isinstance(v, str)}
         # Both fallback cases stop the same original stroke in the same canvas.
         if case["workflow"] == "B" and case["id"] == "history-fallback-gap":
@@ -407,7 +439,7 @@ async def main():
         ready = exchange(dict(type="case", case=fields))
         if ready.get("ready") is not True:
             raise RuntimeError("Swift fixture did not initialize")
-        if case["workflow"] == "B" and case["id"] in ("history-release", "history-fallback", "history-fallback-gap", "history-no-click"):
+        if case["workflow"] == "B" and case["id"] in ("history-release", "history-fallback", "history-fallback-round", "history-fallback-gap", "history-no-click"):
             exchange(dict(type="row", row=await history_case(case)))
             continue
         journey = Journey(case, ready.get("correction"))

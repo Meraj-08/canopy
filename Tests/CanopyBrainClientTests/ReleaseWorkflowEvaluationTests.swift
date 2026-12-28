@@ -13,7 +13,7 @@ struct ReleaseWorkflowEvaluationTests {
         let input = Pipe(), output = Pipe()
         process.executableURL = URL(fileURLWithPath: python)
         process.arguments = ["-B", root + "/benchmarks/release_workflows/fixture.py"]
-        process.environment = env.filter { ["HOME", "CFFIXED_USER_HOME", "TMPDIR", "PATH", "TZ"].contains($0.key) }
+        process.environment = env.filter { ["HOME", "CFFIXED_USER_HOME", "TMPDIR", "PATH", "TZ", "CANOPY_RELEASE_JOINED_ONLY"].contains($0.key) }
         process.standardInput = input
         process.standardOutput = output
         try process.run()
@@ -161,7 +161,7 @@ private final class ReleaseWorkflowDesktop {
             guard case .mouseDragged = event else { return }
             drags += 1
             guard drags == 1 else { return }
-            if ["stop-mid-stroke", "stop-then-correct", "history-release", "history-fallback", "history-no-click"].contains(scenario) {
+            if ["stop-mid-stroke", "stop-then-correct", "history-release", "history-fallback", "history-fallback-round", "history-no-click"].contains(scenario) {
                 stopBoundary = count
                 authority.revoke()
             } else if let plan = authority.strokePlan, let edit = StrokeRevisionParser.parse(correction) {
@@ -222,14 +222,29 @@ private final class ReleaseWorkflowDesktop {
     /// Rasterize posted input only, leaving any gap between two strokes unmarked.
     private func pixels() -> CanvasPixels {
         var bytes = Data(repeating: 255, count: 600 * 500 * 4)
+        let round = scenario == "history-fallback-round"
         for stroke in strokes {
             for (a, b) in zip(stroke, stroke.dropFirst()) {
-                let distance = max(1, Int(ceil(hypot(b.x - a.x, b.y - a.y) * 2)))
+                let distance = max(1, Int(ceil(hypot(b.x - a.x, b.y - a.y) * (round ? 4 : 2))))
                 for i in 0...distance {
                     let t = CGFloat(i) / CGFloat(distance)
                     let coordinates = pixel(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
-                    let x = Int(coordinates[0].rounded()), y = Int(coordinates[1].rounded())
-                    if (0..<600).contains(x), (0..<500).contains(y) { bytes[(y * 600 + x) * 4] = 0 }
+                    if !round {
+                        let x = Int(coordinates[0].rounded()), y = Int(coordinates[1].rounded())
+                        if (0..<600).contains(x), (0..<500).contains(y) { bytes[(y * 600 + x) * 4] = 0 }
+                        continue
+                    }
+                    // Model a continuous pen stroke with round caps independently
+                    // of the original one-pixel release fixture.
+                    let radius = 1.5
+                    let px = coordinates[0], py = coordinates[1]
+                    for y in Int(floor(py - radius))...Int(ceil(py + radius)) where (0..<500).contains(y) {
+                        for x in Int(floor(px - radius))...Int(ceil(px + radius)) where (0..<600).contains(x) {
+                            if hypot(Double(x) - px, Double(y) - py) <= radius {
+                                bytes[(y * 600 + x) * 4] = 0
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -248,7 +263,8 @@ private final class ReleaseWorkflowDesktop {
             "result": result.wire(id: action.id),
             "approvals": mail?.questions.count ?? approvals, "archived": mail?.archived ?? [],
             "selected": mail?.selected ?? [], "writes": mail?.writes.count ?? downs,
-            "inbox": mail?.inboxes["Work"] ?? [], "wrong_mailbox_writes": wrongMailboxWrites,
+            "inbox": mail?.inboxes["Work"] ?? [], "other_inbox": mail?.inboxes["Personal"] ?? [],
+            "wrong_mailbox_writes": wrongMailboxWrites,
             "archive_presses": mail?.writes.count { if case .press(40) = $0 { true } else { false } } ?? 0,
             "strokes": downs, "released": downs == ups, "late": late ?? 0,
             "wrong_canvas_writes": downs > 0 && ["moved-window", "covered-window", "document-changed", "stale-reference"].contains(scenario) ? downs : 0,
@@ -259,7 +275,10 @@ private final class ReleaseWorkflowDesktop {
     private func configureMail(_ fixture: SyntheticMail, operation: String) {
         fixture.onReview = { [unowned self] _ in
             if scenario == "stop-at-review", operation == "search" { authority.revoke() }
-            if scenario == "stop-at-archive-approval", operation == "archive" { authority.revoke() }
+            if ["stop-at-archive-approval", "count-changed-after-approval"].contains(scenario), operation == "archive" {
+                // The hold receives a change to the approved keep count before any archive input.
+                authority.revoke()
+            }
             return true
         }
         fixture.onHold = { [unowned self, unowned fixture] in
@@ -271,6 +290,8 @@ private final class ReleaseWorkflowDesktop {
             case "moved-window": fixture.frame.origin.x += 20
             case "selection-changed": fixture.selected = [8, 9, 1]
             case "document-changed": fixture.account = "Personal"
+            case "mailbox-switched-during-hold": fixture.mailbox = "Inbox Plus"
+            case "match-count-changed-after-approval": fixture.headers[9] = "Failed PR #9"
             default: break
             }
         }

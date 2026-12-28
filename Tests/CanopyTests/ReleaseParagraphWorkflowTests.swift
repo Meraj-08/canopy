@@ -388,6 +388,17 @@ private final class ParagraphFixture {
             confirm: { reason in
                 self.approvals += 1
                 self.approvalReason = reason
+                let notice = ParagraphHandoff.formattingNotice(for: action.kind, transfer: move)
+                let review = ActionConfirmation(app: "TextEdit", title: "Type in editor?", detail: "Release Final",
+                                                reason: reason, text: move.source.text)
+                let card = ApprovalCard.native(review, notice: notice)
+                let expectedNotice = switch self.spec["language"] as? String {
+                case "hi": "सिर्फ़ सादा टेक्स्ट कॉपी होगा। फ़ॉर्मैटिंग मूल दस्तावेज़ में रहेगी।"
+                case "hinglish": "Sirf plain text copy hoga. Formatting original document mein rahegi."
+                default: "Only the words are copied. Formatting stays in the original."
+                }
+                self.check("Copy approval carries formatting notice",
+                           card?.reasons.contains(expectedNotice) == true, detail: notice ?? "")
                 if self.variant == "selection" { self.selection.location = 1 }
                 if self.variant == "document" { self.contents[target] = "Changed during review" }
                 if self.variant == "before-write" { gate.revoke() }
@@ -455,12 +466,12 @@ private final class ParagraphFixture {
                   verified == 1 && writes == [target] && ParagraphTransfer.once(text, in: destination.string))
             if id == "bold-kept" {
                 let range = (text as NSString).range(of: "north pier")
-                let proof = ParagraphBoldProof(before: styled(text, font: "Helvetica"), range: range)
+                let proof = ParagraphBoldProof(before: axStyle(styled(text, font: "Helvetica")), range: range)
                 let sourceParagraph = sourceAfter.attributedSubstring(from: (sourceAfter.string as NSString).range(of: text))
                 let baseline = proof?.readback(editor: origin, focused: origin, selected: range,
-                                               after: sourceParagraph, mark: "✓")
+                                               after: axStyle(sourceParagraph), mark: "✓")
                 let transferred = proof?.readback(editor: target, focused: focus.target?.window, selected: range,
-                                                  after: destination, mark: "✓")
+                                                  after: axStyle(destination), mark: "✓")
                 if case .verified? = baseline {
                     if case .verified? = transferred { formattingPreserved = true }
                     else { formattingPreserved = false }
@@ -487,6 +498,13 @@ private final class ParagraphFixture {
                 "duplicate_writes": max(0, writes.count - 1, copyCount - 1), "approvals": approvals]
         row["formatting_preserved"] = formattingPreserved
         return row
+    }
+
+    private func axStyle(_ editor: NSAttributedString) -> NSAttributedString {
+        let result = NSMutableAttributedString(attributedString: editor)
+        // AppKit's font is for the RTF fixture. AX exposes its own font dictionary.
+        result.removeAttribute(.font, range: NSRange(location: 0, length: result.length))
+        return result
     }
 
     private func rtf(_ editor: NSAttributedString) -> Data? {
