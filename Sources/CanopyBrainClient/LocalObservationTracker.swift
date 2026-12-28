@@ -1278,7 +1278,8 @@ public struct LocalObservationTracker: Sendable {
         if isHeld {
             return makeState(.invalidated, pairingOverride: .unknown, reason: .captureHeld)
         }
-        if requiresRereadAfterMissedEvents || currentWindowKey.map(pendingWindowPairs.contains) == true {
+        if requiresRereadAfterMissedEvents ||
+            (pairing != .paired && currentWindowKey.map(pendingWindowPairs.contains) == true) {
             return makeState(.invalidated, pairingOverride: .unknown, reason: .staleGeneration)
         }
         if let startedAt = ownActionStartedAt {
@@ -1435,7 +1436,6 @@ public struct LocalObservationTracker: Sendable {
         }
 
         lastFrameIdentity = sample.identity
-        if lastAXIdentity != nil, let key = currentWindowKey { pendingWindowPairs.remove(key) }
         latestEvidenceReceivedAt = max(latestEvidenceReceivedAt ?? now, now)
 
         if baselineLuma.isEmpty || gridWidth != sample.gridWidth || gridHeight != sample.gridHeight {
@@ -1742,7 +1742,6 @@ public struct LocalObservationTracker: Sendable {
         }
 
         lastAXIdentity = snapshot.identity
-        if lastFrameIdentity != nil, let key = currentWindowKey { pendingWindowPairs.remove(key) }
         gridResetAXCutoff = nil
         latestEvidenceReceivedAt = max(latestEvidenceReceivedAt ?? now, now)
         requiresRereadAfterMissedEvents = false
@@ -2329,19 +2328,25 @@ public struct LocalObservationTracker: Sendable {
         )
     }
 
-    private func decision(
+    private mutating func decision(
         _ route: LocalEscalationRoute,
         notice: SceneEventNotice?,
         now: Double,
         visual: VisualChangeReport?,
         summary: String
     ) -> LocalObservationDecision {
-        LocalObservationDecision(
+        let state = freshness(now: now)
+        // Identity alone cannot complete recovery. Both reads must pass age,
+        // skew and cutoff checks after visual and AX processing has finished.
+        if state.freshForRereadOnly, state.pairing == .paired, let key = currentWindowKey {
+            pendingWindowPairs.remove(key)
+        }
+        return LocalObservationDecision(
             route: route,
             sceneNotice: notice,
             captureGeneration: captureGeneration,
             layoutRevision: layoutRevision,
-            freshness: freshness(now: now),
+            freshness: state,
             visualChange: visual,
             targetMovement: lastTargetMovement,
             localSummary: summary

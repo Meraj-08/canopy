@@ -861,6 +861,37 @@ struct LocalObservationTrackerTests {
         }
     }
 
+    @Test func unusablePairCannotReleaseRecoveryOnRebind() {
+        for axFirst in [false, true] {
+            for second in [11.0, 15.0] {
+                var tracker = LocalObservationTracker()
+                tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10)
+                tracker.ingestWindowEvent(.init(kind: .eventsCoalescedOrMissed, timestamp: 10.05,
+                                                sourcePID: 501, sourceWindowID: 7701), now: 10.05)
+                func read(ax: Bool, generation: UInt64, time: Double) {
+                    if ax {
+                        tracker.ingestAXSnapshot(.init(scopeID: scopeID, captureGeneration: generation, layoutRevision: 2,
+                                                       timestamp: time, scope: editorScope, elements: []), now: time)
+                    } else {
+                        tracker.ingestFrame(makeFrame(seq: 1, generation: generation, layoutRevision: 2,
+                                                      timestamp: time, luma: flatGrid(30)), now: time)
+                    }
+                }
+                read(ax: axFirst, generation: 5, time: 10.10)
+                read(ax: !axFirst, generation: 5, time: second)
+                #expect(!tracker.freshness(now: second).freshForRereadOnly)
+                tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 6, layoutRevision: 2, now: second + 0.1)
+                read(ax: true, generation: 6, time: second + 0.12)
+                #expect(!tracker.freshness(now: second + 0.12).freshForRereadOnly)
+                read(ax: false, generation: 6, time: second + 0.13)
+                #expect(tracker.freshness(now: second + 0.13).freshForRereadOnly)
+                tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 7, layoutRevision: 2, now: second + 0.2)
+                read(ax: true, generation: 7, time: second + 0.21)
+                #expect(tracker.freshness(now: second + 0.21).freshForRereadOnly)
+            }
+        }
+    }
+
     @Test func replacementPairStaysWithAffectedWindowAndScope() {
         let other = WindowCaptureScope(pid: editorScope.pid, bundle: editorScope.bundle, windowID: 8802,
                                        bounds: editorScope.bounds, display: editorScope.display)
