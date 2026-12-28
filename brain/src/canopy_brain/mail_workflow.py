@@ -18,6 +18,15 @@ _PROOF = {
 }
 FIXED_PROOF = "(?:" + "|".join(_PROOF.values()) + ")"
 _LITERAL = r"\ufffc([0-9]{1,8})\ufffc"
+_HI_MATCH = r"(?:से मेल खाते|वाले)"
+_HINGLISH_ADJECTIVE = r"(?:waale|wale|vaale)"
+_HINGLISH_MATCH = rf"(?:se (?:matching|match karne wale)|{_HINGLISH_ADJECTIVE})"
+_HI_SEARCH = r"(?: वाले(?: संदेश| ईमेल)?)? (?:खोजो|ढूँढो|ढूंढो|सर्च करो)"
+_HINGLISH_SEARCH = rf"(?: {_HINGLISH_ADJECTIVE}(?: messages| emails)?)? (?:search karo|dhundo|dhoondo|khojo)"
+_HI_PREPARE = rf" {_HI_MATCH} संदेश आर्काइव के लिए चुनो"
+_HINGLISH_PREPARE = rf" {_HINGLISH_MATCH} messages archive ke liye select karo"
+_EN_NUMBERS = "zero one two three four five six seven eight nine ten eleven twelve"
+_HINGLISH_NUMBERS = "zero ek do teen chaar|char paanch|panch chhe|chhah saat aath nau das gyarah baarah|barah"
 
 
 @dataclass(frozen=True)
@@ -32,6 +41,7 @@ class Wording:
     cues: str
     example: str
     count_example: str
+    prepare: str = ""
 
 
 # Scope positions are named because Hindi puts the account first. Only masked
@@ -42,30 +52,33 @@ _WORDING = {
         r"(?:search(?: for)?|find) {scope}", r"read selected (?:headers|messages) matching {scope}",
         r"archive (?:all )?(?:messages|emails) matching {scope}",
         r"(?:newest|latest|most recent)", r"(?:keep(?:ing)?|preserv(?:e|ing)|except) (?:the )?",
-        "zero one two three four five six seven eight nine ten eleven twelve",
+        _EN_NUMBERS,
         r"\b(?:archive|smart mailbox|categor(?:y|ies)|search|read|find|favorites)\b",
         'Try this — Search for "PR" in "Inbox" of account "Work".',
         'The Mail plan has the wrong count. Try “keep the newest 5”.'),
     "hi": Wording(
         r"(?:(?:मेल|mail) में )?{account} (?:खाते|अकाउंट) के {mailbox} में {query}",
-        r"{scope} (?:खोजो|ढूँढो|ढूंढो|सर्च करो)",
+        "{scope}" + _HI_SEARCH,
         r"{scope} से मेल खाते (?:चुने हुए|चयनित) (?:संदेश|ईमेल|हेडर) पढ़ो",
-        r"{scope} से मेल खाते (?:सभी )?(?:संदेश|ईमेल) (?:आर्काइव|संग्रहित) करो",
+        rf"{{scope}} {_HI_MATCH} (?:सभी )?(?:संदेश|ईमेल) (?:आर्काइव|संग्रहित) करो",
         r"(?:सबसे नए|सबसे नये|नवीनतम|लेटेस्ट)", r"{order} {count}(?: संदेश| ईमेल)? रखो",
         "शून्य एक दो तीन चार पाँच|पांच छह|छः सात आठ नौ दस ग्यारह बारह",
         r"खोजो|ढूँढो|ढूंढो|सर्च|पढ़ो|आर्काइव|संग्रहित|रखो",
         'ऐसे कहें — "Work" खाते के "Inbox" में "PR" खोजो।',
-        'संख्या मेल नहीं खाती। ऐसे कहें — सबसे नए ५ रखो।'),
+        'संख्या मेल नहीं खाती। ऐसे कहें — सबसे नए ५ रखो।',
+        "{scope}" + _HI_PREPARE),
     "hinglish": Wording(
         r"(?:mail (?:mein|me) )?{account} (?:account|khate) ke {mailbox} (?:mein|me) {query}",
-        r"{scope} (?:search karo|dhundo|dhoondo|khojo)",
+        "{scope}" + _HINGLISH_SEARCH,
         r"{scope} se (?:matching|match karne wale) selected (?:messages|emails|headers) (?:padho|read karo)",
-        r"{scope} se (?:matching|match karne wale) (?:sab |saare |all )?(?:messages|emails) archive karo",
+        rf"{{scope}} {_HINGLISH_MATCH} (?:sab |saare |all )?(?:messages|emails) archive karo",
         r"(?:latest|newest|sabse naye|sabse nae)", r"{order} {count}(?: messages| emails)? rakho",
-        "zero ek do teen chaar|char paanch|panch chhe|chhah saat aath nau das gyarah baarah|barah",
+        " ".join(f"{local}|{english}" if local != english else local
+                 for local, english in zip(_HINGLISH_NUMBERS.split(), _EN_NUMBERS.split(), strict=True)),
         r"\b(?:khojo|dhundo|dhoondo|padho|rakho|(?:archive|search|read) karo|alawa)\b",
         'Aise bolo — "Work" account ke "Inbox" mein "PR" search karo.',
-        'Count galat hai. Aise bolo — latest 5 rakho.'),
+        'Count galat hai. Aise bolo — latest 5 rakho.',
+        "{scope}" + _HINGLISH_PREPARE),
 }
 _EN = _WORDING["en"]
 _WORDS = _EN.numbers.split()
@@ -109,8 +122,8 @@ def _scope_match(part: str, words: Wording, operation: str) -> re.Match | None:
         pattern = _PREFIX + pattern
         if operation == "archive":
             pattern += r"(?: (?P<suffix>.+))?"
-    elif operation == "archive":
-        pattern += rf"(?: {_keep_pattern(words)})?"
+    elif operation in {"archive", "prepare"}:
+        pattern += rf"(?:,? {_keep_pattern(words)})?"
     return re.fullmatch(pattern, part, re.I)
 
 
@@ -118,7 +131,7 @@ def localized_request(part: str) -> tuple[str, re.Match, int] | None:
     if part.count("\ufffc") != 6:
         return None
     for words in (_WORDING["hi"], _WORDING["hinglish"]):
-        for operation in ("search", "read", "archive"):
+        for operation in ("search", "read", "archive", "prepare"):
             if match := _scope_match(part, words, operation):
                 token = match.groupdict().get("count")
                 return operation, match, _value(words, token) if token else 0
@@ -156,7 +169,7 @@ def requested_keep(goal: str) -> int | None:
     # one complete count phrase. An ambiguous preservation request fails closed.
     text = " ".join(goal.casefold().split()).rstrip(".!?।")
     if parsed := localized_request(text):
-        return parsed[2] if parsed[0] == "archive" and (parsed[2] or explicit_all(text)) else None
+        return parsed[2] if parsed[0] in {"archive", "prepare"} and (parsed[2] or explicit_all(text)) else None
     if live := parse_live_clause(text):
         return live.keep if live.operation != "search" else None
     orders = re.findall(rf"\b{_ORDER}\b", text)
@@ -199,7 +212,7 @@ def matches_scope(clauses: list[str], literals: list[str], args: dict) -> bool:
     allowed = {
         "read": {"read"},
         "search": {"search", "archive"},
-        "prepare": {"archive"},
+        "prepare": {"archive", "prepare"},
         "archive": {"archive"},
     }
     if operation not in allowed.get(args["operation"], set()):
@@ -393,16 +406,16 @@ _LIVE = {
         r"and archive the rest matching (.+)",
         r"(?P<query>.+?)(?: in (?!account )(?P<mailbox>.+?))?(?: (?:of|in) account (?P<account>.+))?"),
     "hi": LiveWords(
-        r"(?:(?:मेल|mail) में,? )?", r"(.+) (?:खोजो|ढूँढो|ढूंढो|सर्च करो)",
-        r"(.+) से मेल खाते (?:सभी )?(?:संदेश|ईमेल) (?:आर्काइव|संग्रहित) करो",
-        r"(.+) से मेल खाते संदेश आर्काइव के लिए चुनो", r"खोज के परिणाम आर्काइव करो",
+        r"(?:(?:मेल|mail) में,? )?", r"(.+?)" + _HI_SEARCH,
+        rf"(.+) {_HI_MATCH} (?:सभी )?(?:संदेश|ईमेल) (?:आर्काइव|संग्रहित) करो",
+        r"(.+)" + _HI_PREPARE, r"खोज के परिणाम आर्काइव करो",
         r"(?:(?:लेकिन|पर|और) )?(?:सबसे नए|नवीनतम|आखिरी|अंतिम) {n}(?: संदेश)? (?:रखो|रखते हुए)",
         r"और (.+) से मेल खाते बाकी संदेश आर्काइव करो",
         r"(?:(?P<account>.+?) (?:खाते|अकाउंट) (?:के |में ))?(?:(?P<mailbox>.+?) में )?(?P<query>.+)"),
     "hinglish": LiveWords(
-        r"(?:mail (?:mein|me),? )?", r"(.+) (?:search karo|dhundo|dhoondo|khojo)",
-        r"(.+) se matching (?:sab |saare |all )?(?:messages|emails) archive karo",
-        r"(.+) se matching messages archive ke liye select karo", r"search results archive karo",
+        r"(?:mail (?:mein|me),? )?", r"(.+?)" + _HINGLISH_SEARCH,
+        rf"(.+) {_HINGLISH_MATCH} (?:sab |saare |all )?(?:messages|emails) archive karo",
+        r"(.+)" + _HINGLISH_PREPARE, r"search results archive karo",
         r"(?:(?:lekin|par|aur) )?(?:latest|newest|last|sabse naye|aakhri) {n}(?: messages)? (?:rakho|rakhte hue)",
         r"aur (.+) se matching baaki messages archive karo",
         r"(?:(?P<account>.+?) (?:account|khate) (?:ke |mein |me ))?(?:(?P<mailbox>.+?) (?:mein|me) )?(?P<query>.+)"),
@@ -417,6 +430,7 @@ in of account and or then but keep keeping leaving latest newest last recent mat
 not no never nor neither minus ignore excluding avoid other than don't dont except without unless skip only instead plus
 के में खाते अकाउंट से और या फिर लेकिन पर रखो रखते नए नवीनतम आखिरी अंतिम आर्काइव नहीं नही मत छोड़कर छोडकर अलावा बिना
 account khate ke mein me se aur ya phir lekin par rakho rakhte naye aakhri karo nahi nahin nhi mat alawa alava bina
+वाले waale wale vaale chhodkar
 """.split())
 for _words in _WORDING.values():
     _RESERVED.update(_number_words(_words))

@@ -65,6 +65,15 @@ def revise_remaining(app: str, remaining: str, change: str) -> str | None:
     scope = ArchiveRevision.from_remaining(remaining)
     if app != MAIL or not count or count < 1 or not scope:
         return None
+    if scope.prepare_only:
+        masked = _masked_goal(remaining)
+        parsed = mail.localized_request(masked)
+        if not parsed or not parsed[1]["count"]:
+            return None
+        start, end = parsed[1].span("count")
+        literals = [m[0] for m in _QUOTED.finditer(remaining)]
+        return re.sub(r"\ufffc(\d+)\ufffc", lambda m: literals[int(m[1])],
+                      masked[:start] + str(count) + masked[end:])
     return (f'archive messages matching "{scope.query}" in "{scope.mailbox}" '
             f'of account "{scope.account}" while keeping the newest {count}')
 
@@ -90,9 +99,10 @@ class ArchiveRevision:
             operation, match, _ = parsed
             keep = mail.requested_keep(_masked_goal(remaining))
             literals = [m[0][1:-1] for m in _QUOTED.finditer(remaining)]
-            if operation != "archive" or any('"' in value or not value for value in literals):
+            if operation not in {"archive", "prepare"} or any('"' in value or not value for value in literals):
                 return None
-            return cls(*(literals[int(match[key])] for key in ("account", "mailbox", "query")), keep)
+            return cls(*(literals[int(match[key])] for key in ("account", "mailbox", "query")), keep,
+                       prepare_only=operation == "prepare")
         match = _ARCHIVE.fullmatch(remaining)
         if not match:
             return None

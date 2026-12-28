@@ -24,6 +24,7 @@ from typing import Any
 import websockets
 
 from . import adaptive, lesson, manual_lessons, screen_reading
+from . import mail_workflow as mail
 from .redirect import ArchiveRevision, mail_negation_refusal, revise_remaining
 from .app_hints import AppHints
 from .app_notes import (AppNotes, AppNotesRouter, AppNotesWindowChanged, WINDOW_CHANGED,
@@ -1829,11 +1830,13 @@ class BrainSession:
             return self._no_model(task)
         goal = task.text
         parked_archive = False
+        refusal_cue = request
         if request.strip().casefold() != "resume":
             raw_correction = request.strip()
             done = [s["request"] for s in task.steps if s["done"]]
             remaining = " then ".join(s["request"] for s in task.steps if not s["done"])
-            parked_archive = ArchiveRevision.from_remaining(remaining) is not None
+            archive = ArchiveRevision.from_remaining(remaining)
+            parked_archive = archive is not None
             if ambiguous_relative_date(raw_correction):
                 return blocked()
             resolved_day = correction_date(raw_correction)
@@ -1853,12 +1856,18 @@ class BrainSession:
                 change = revise_remaining(app, remaining, correction["goal"])
                 if not change:
                     return blocked()
+                # “Nahi, newest N rakho” corrects a bound count on a parked Mail task.
+                if (app == mail.APP and archive and archive.account and archive.mailbox and archive.count
+                        and re.match(r"nahi *,", raw_correction, re.I)
+                        and correction["goal"].casefold().startswith("newest ")
+                        and (mail.localized_correction(correction["goal"]) or 0) > 0):
+                    refusal_cue = ""
                 if match := re.fullmatch(rf"use ({day})", change, re.I):
                     change, n = re.subn(rf"\b{day}\b", match[1], remaining, flags=re.I)
                     if n != 1:
                         return blocked()
             goal = " then ".join([*done, change])
-        if mail_negation_refusal(goal, request, active_app=app, parked_archive=parked_archive):
+        if mail_negation_refusal(goal, refusal_cue, active_app=app, parked_archive=parked_archive):
             return blocked()
         screened, redactions = self.privacy.scrub_request(goal)
         if redactions:

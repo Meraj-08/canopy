@@ -27,6 +27,26 @@ class MailRoutingTests(GeneralActFixture):
         self.assertIsNone(mail.live_count("open Notes then keep the newest five"))
         self.assertIsNone(mail.live_request("open Notes then open Mail then search for PR"))
 
+    async def test_matching_words_stay_in_the_active_or_named_app(self):
+        for app, text in [
+            ("com.apple.finder", "PDF waale files dhundo"),
+            ("com.apple.Notes", "meeting wale notes dhundo"),
+            ("com.apple.TextEdit", "draft vaale paragraphs dhundo"),
+            ("com.apple.Safari", "recipe waale pages dhundo"),
+            ("com.apple.freeform", "नक्शे वाले चित्र खोजो"),
+        ]:
+            with self.subTest(app=app):
+                for active, goal in [
+                    (app, text),
+                    (mail.APP, f"open {APP_NAMES[app]} then {text}"),
+                ]:
+                    self.s.active_app = active
+                    self.assertEqual(mail.route_goal(goal, active)[1:], (None, None))
+                    with patch("canopy_brain.server.run_live_plan") as plan:
+                        await self.s.run_task(goal)
+                    plan.assert_awaited_once()
+                    self.assertEqual(plan.await_args.args[2], goal)
+
     async def test_non_mail_corpus_reaches_planner_unchanged(self):
         apps = [
             ("com.apple.finder", "files", "फ़ाइलें"),
