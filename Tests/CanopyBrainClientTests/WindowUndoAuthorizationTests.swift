@@ -25,6 +25,63 @@ import Testing
         #expect(accepted == ["B"])
     }
 
+    enum Restore: CaseIterable { case wrongOrigin, revokedAfterResize, complete }
+
+    @Test(arguments: Restore.allCases)
+    func boundRestoreChecksOriginAndEachWrite(_ scenario: Restore) throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let broker = try ExecutionBroker(directory: folder)
+        let gate = LiveExecutionAuthority(mode: .background)
+        try #require(gate.admit(detector: nil))
+        let grant = try broker.local("undo")
+        defer { broker.finish(grant) }
+        let entry = UUID()
+        let revision = try #require(gate.activeRevision)
+        let bundle = "com.apple.TextEdit"
+        try #require(broker.bindUndo(grant, request: .init(entry: entry, origin: "B", session: "ss",
+            bundle: bundle, authority: gate, revision: revision, deadline: .now.advanced(by: .seconds(30)))))
+        try #require(broker.readyUndo(grant, session: "ss", entry: entry))
+        let action = try NativeGateTests().signed("move_window", args: [
+            "app": "TextEdit", "position": "undo", "value": scenario == .wrongOrigin ? "A" : "B"
+        ], bundle: bundle, id: "restore")
+        if scenario == .wrongOrigin {
+            // Check admission itself before the executor can independently reject the origin.
+            #expect(throws: ExecutionBroker.Failure.revoked) {
+                try broker.consumeDesktopAction(grant, action: action, sessionID: "ss", sourceBundle: bundle)
+            }
+            return
+        }
+
+        let permit = try #require(action.permit)
+        try #require(gate.beginCommand(revision: revision, expiresAt: permit.expiresAt, commandID: action.id))
+        try broker.consumeDesktopAction(grant, action: action, sessionID: "ss", sourceBundle: bundle)
+        let bounds = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let display = WindowDisplay(cocoaBounds: bounds, visible: bounds, primaryTop: 800, id: 1)
+        let history = WindowHistory { .init(displays: [display], focusedWindow: nil) }
+        try #require(history.begin())
+        defer { history.finish() }
+        var writes = [String]()
+        let completed = WindowPlacement.setFrame(from: bounds, to: bounds.insetBy(dx: 100, dy: 50),
+            history: history, allowed: {
+                broker.undoConsent(grant, command: action.id, entry: entry, authority: gate) == .button
+            }) { attribute, _ in
+                guard gate.commitWrite() else { return false }
+                writes.append(attribute)
+                if scenario == .revokedAfterResize && attribute == kAXSizeAttribute {
+                    // Stop the grant only. The command authority alone would still permit the move.
+                    broker.finish(grant, stopped: true)
+                }
+                return true
+            }
+        #expect(gate.isActive)
+        #expect(completed == (scenario == .complete))
+        #expect(writes == (scenario == .complete ? [kAXSizeAttribute, kAXPositionAttribute] : [kAXSizeAttribute]))
+        let result = gate.endCommand(completed ? .success("Synthetic frame matched") : .failure("Interrupted"))
+        broker.returned(grant, result: result)
+        #expect(gate.hasUnresolvedWrite == (scenario == .revokedAfterResize))
+    }
+
     @Test func expiredReservationNeverBecomesReady() throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
