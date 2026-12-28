@@ -8,6 +8,9 @@ final class LocalWindowObservation {
     nonisolated static var now: Double { CMClockGetTime(CMClockGetHostTimeClock()).seconds }
 
     private var tracker = LocalObservationTracker()
+    private var policy: AdaptiveFrameSelectionPolicy?
+    private var policyConsent: UInt64?
+    private var lastDecision: LocalObservationDecision?
     private var source: (generation: UInt64, revision: UInt64, started: Double)?
     private var published: (sequence: UInt32, time: Double)?
     private var pendingRead: (id: UUID, started: Double, consent: UInt64)?
@@ -27,10 +30,12 @@ final class LocalWindowObservation {
             tracker.ingestWindowEvent(.init(kind: .eventsCoalescedOrMissed, timestamp: stamp,
                                             sourcePID: scope.pid, sourceWindowID: scope.windowID), now: now)
         }
+        stopPolicy()
         // A sample captured before delivery may still be in the encoder.
         cutoff = now
         published = nil
         pendingRead = nil
+        lastDecision = nil
         paired = false
     }
 
@@ -47,14 +52,68 @@ final class LocalWindowObservation {
     /// so a newer capture already in the encoder remains eligible.
     func discardEvidence(through stamp: Double) {
         guard stamp.isFinite, stamp > cutoff || (stamp == cutoff && published != nil) else { return }
+        stopPolicy()
         tracker = LocalObservationTracker()
         cutoff = stamp
         published = nil
         pendingRead = nil
+        lastDecision = nil
         paired = false
     }
 
-    func publish(_ frame: CapturedObservationFrame, time: Double, revision: UInt64) {
+    private func stopPolicy() {
+        policy?.stop()
+        policy = nil
+        policyConsent = nil
+    }
+
+    private func currentFrameIdentity(for frame: CapturedObservationFrame, time: Double,
+                                      revision: UInt64) -> NativeObservationIdentity? {
+        guard let scopeID = tracker.boundScopeID, frame.scope.windowID != 0 else { return nil }
+        return NativeObservationIdentity(
+            scopeID: scopeID,
+            windowID: frame.scope.windowID,
+            captureGeneration: frame.captureGeneration,
+            layoutRevision: revision,
+            frameSeq: frame.seq,
+            timestamp: time
+        )
+    }
+
+    /// Forward confirmed tracker classifications (even when invalidated) and fresh
+    /// classifications to `312`'s policy without consuming an unselected frame.
+    /// Skip unpaired/unconfirmed publications so a post-cutoff recovery frame is
+    /// not consumed before its AX read arrives.
+    private func recordDecision(_ decision: LocalObservationDecision, consent: UInt64,
+                                consentIsCurrent: Bool, privacyAllowed: Bool, now: Double,
+                                alwaysForward: Bool = false) {
+        lastDecision = decision
+        guard let policy, let identity = decision.freshness.frameIdentity,
+              identity.frameSeq != nil else { return }
+        let change = decision.visualChange?.kind ?? .unchanged
+        let isConfirmed: Bool
+        switch change {
+        case .localControlChange, .targetVisualShift, .unexpectedOverlayOrRegion, .largeSceneChange:
+            isConfirmed = true
+        case .unchanged, .transientAnimation:
+            isConfirmed = false
+        }
+        guard alwaysForward || isConfirmed || decision.freshness.status == .fresh else { return }
+        _ = policy.evaluate(
+            frame: identity,
+            freshness: decision.freshness.status,
+            change: change,
+            targetChanged: change == .targetVisualShift,
+            backpressured: true,
+            consentRevision: consent,
+            consentIsCurrent: consentIsCurrent,
+            privacyAllowed: privacyAllowed,
+            now: now
+        )
+    }
+
+    func publish(_ frame: CapturedObservationFrame, time: Double, revision: UInt64,
+                 consent: UInt64 = 0, consentIsCurrent: Bool = true, privacyAllowed: Bool = true) {
         let now = Self.now
         paired = false
         pendingRead = nil
@@ -70,21 +129,27 @@ final class LocalWindowObservation {
         // The first AX scan supplies the native surface ID. Subsequent stream
         // publications can update visual change tracking without another scan.
         if let id = tracker.boundScopeID {
-            ingest(frame, time: time, revision: revision, id: id, now: now)
+            let decision = ingest(frame, time: time, revision: revision, id: id, now: now)
+            recordDecision(decision, consent: consent, consentIsCurrent: consentIsCurrent,
+                           privacyAllowed: privacyAllowed, now: now)
         }
     }
 
+    @discardableResult
     private func ingest(_ frame: CapturedObservationFrame, time: Double, revision: UInt64,
-                        id: UUID, now: Double) {
+                        id: UUID, now: Double) -> LocalObservationDecision {
         tracker.ingestFrame(.init(scopeID: id, sequence: frame.seq, captureGeneration: frame.captureGeneration,
                                   layoutRevision: revision, timestamp: time, scope: frame.scope,
                                   gridWidth: 16, gridHeight: 16, luma: frame.sample), now: now)
     }
 
-    func beginRead(consent: UInt64) -> UUID {
+    func beginRead(consent: UInt64, consentIsCurrent: Bool = true, privacyAllowed: Bool = true) -> UUID {
         paired = false
         let now = Self.now
-        tracker.checkPendingVisualChange(now: now)
+        if let settled = tracker.checkPendingVisualChange(now: now) {
+            recordDecision(settled, consent: consent, consentIsCurrent: consentIsCurrent,
+                           privacyAllowed: privacyAllowed, now: now, alwaysForward: true)
+        }
         let id = UUID()
         pendingRead = (id, now, consent)
         return id
@@ -95,7 +160,8 @@ final class LocalWindowObservation {
     }
 
     func finishRead(_ ax: DesktopObservation, read: UUID, frame: CapturedObservationFrame,
-                    revision: UInt64, consent: UInt64) {
+                    revision: UInt64, consent: UInt64, consentIsCurrent: Bool = true,
+                    privacyAllowed: Bool = true) {
         guard let pending = pendingRead, pending.id == read else { return }
         pendingRead = nil
         // Cancellation belongs to this scan, never to its successor.
@@ -113,22 +179,92 @@ final class LocalWindowObservation {
               published.time <= started, ax.bundleID == frame.scope.bundle,
               ax.scanStatus == "complete" else { return }
         let now = Self.now
-        if tracker.boundScopeID != ax.scopeID {
+        let rebound = tracker.boundScopeID != ax.scopeID
+        if rebound {
+            stopPolicy()
             tracker = LocalObservationTracker()
             tracker.bind(scopeID: ax.scopeID, scope: frame.scope, captureGeneration: frame.captureGeneration,
                          layoutRevision: revision, now: source.started)
-            ingest(frame, time: published.time, revision: revision, id: ax.scopeID, now: now)
+            let frameDecision = ingest(frame, time: published.time, revision: revision, id: ax.scopeID, now: now)
+            lastDecision = frameDecision
         }
         guard tracker.lastFrameIdentity?.frameSeq == frame.seq else { return }
-        tracker.ingestAXSnapshot(.init(scopeID: ax.scopeID, captureGeneration: frame.captureGeneration,
-                                       layoutRevision: revision, timestamp: started, scope: frame.scope,
-                                       elements: ax.elements, scanStatus: ax.scanStatus), now: now)
+        let axDecision = tracker.ingestAXSnapshot(.init(scopeID: ax.scopeID, captureGeneration: frame.captureGeneration,
+                                                        layoutRevision: revision, timestamp: started, scope: frame.scope,
+                                                        elements: ax.elements, scanStatus: ax.scanStatus), now: now)
         paired = tracker.lastAXIdentity?.timestamp == started
+        if paired, (policy == nil || policyConsent != consent || rebound) {
+            stopPolicy()
+            let binding = NativeObservationIdentity(
+                scopeID: ax.scopeID,
+                windowID: frame.scope.windowID,
+                captureGeneration: frame.captureGeneration,
+                layoutRevision: revision,
+                frameSeq: nil,
+                timestamp: source.started
+            )
+            policy = AdaptiveFrameSelectionPolicy(binding: binding, consentRevision: consent)
+            policyConsent = consent
+            if let change = lastDecision?.visualChange?.kind, change != .unchanged,
+               axDecision.freshness.status != .fresh {
+                recordDecision(axDecision, consent: consent, consentIsCurrent: consentIsCurrent,
+                               privacyAllowed: privacyAllowed, now: now)
+            }
+        }
     }
 
     func isFresh(sequence: UInt32) -> Bool {
         guard paired, published?.sequence == sequence else { return false }
         let state = tracker.freshness(now: Self.now)
         return state.pairing == .paired && state.freshForRereadOnly
+    }
+
+    /// Ask `312`'s `AdaptiveFrameSelectionPolicy` whether the current paired frame
+    /// should be selected now. Never creates authority, captures, or network traffic.
+    func selectFrame(
+        _ frame: CapturedObservationFrame,
+        backpressured: Bool,
+        consentRevision: UInt64,
+        consentIsCurrent: Bool,
+        privacyAllowed: Bool
+    ) -> NativeObservationIdentity? {
+        let now = Self.now
+        if !consentIsCurrent || !privacyAllowed {
+            reset(.consentRevoked)
+            return nil
+        }
+        if let settled = tracker.checkPendingVisualChange(now: now) {
+            recordDecision(settled, consent: consentRevision, consentIsCurrent: consentIsCurrent,
+                           privacyAllowed: privacyAllowed, now: now, alwaysForward: true)
+        }
+        guard paired, let source, frame.captureGeneration == source.generation,
+              let published, published.sequence == frame.seq,
+              let policy, policyConsent == consentRevision,
+              let identity = currentFrameIdentity(for: frame, time: published.time, revision: source.revision) else {
+            return nil
+        }
+        let state = tracker.freshness(now: now)
+        let change: VisualChangeKind
+        if let lastDecision, lastDecision.freshness.frameIdentity?.frameSeq == frame.seq {
+            change = lastDecision.visualChange?.kind ?? .unchanged
+        } else {
+            change = .unchanged
+        }
+        return policy.evaluate(
+            frame: identity,
+            freshness: state.status,
+            change: change,
+            targetChanged: change == .targetVisualShift,
+            backpressured: backpressured,
+            consentRevision: consentRevision,
+            consentIsCurrent: consentIsCurrent,
+            privacyAllowed: privacyAllowed,
+            now: now
+        )
+    }
+
+    /// Exposes the tracker's latest freshness state for tests and diagnostics without mutating policy.
+    func currentFreshness() -> ObservationFreshnessState {
+        tracker.freshness(now: Self.now)
     }
 }

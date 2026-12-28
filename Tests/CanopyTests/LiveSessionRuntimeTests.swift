@@ -1,7 +1,9 @@
 import ApplicationServices
-import CanopyBrainClient
+@testable import CanopyBrainClient
 import CanopyOverlay
+import CoreVideo
 import Foundation
+import ScreenCaptureKit
 import Testing
 @testable import Canopy
 
@@ -680,4 +682,92 @@ struct LiveSessionRuntimeTests {
         #expect(!session.isRunning && session.blocker == .chargesUnclear(canAccept: false))
         #expect(session.statusLine.contains("cost"))
     }
+
+    #if DEBUG
+    @Test(arguments: [false, true, nil] as [Bool?])
+    func observeTargetGatesVisualBindingOnLocalPair(noticeDuringSettling: Bool?) async throws {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let pid = pid_t.max
+        let target = try #require(DesktopTarget(pid: pid, bundle: "com.example.app",
+                                                window: AXUIElementCreateApplication(pid)))
+        let display = DisplayGeometry(id: 3, widthPt: 1440, heightPt: 900, scale: 2)
+        let bounds = CGRect(x: 0, y: 0, width: 400, height: 300)
+        let scope = WindowCaptureScope(pid: pid, bundle: target.bundle, windowID: 15, bounds: bounds, display: display)
+        let scopeID = UUID()
+
+        let session = LiveSessionController(defaults: defaults, foreground: { target })
+        let authority = LiveExecutionAuthority(mode: .drive)
+        let admitted = authority.admit(startMonitor: { { true } })
+        try #require(admitted)
+        let connection = BrainConnection(authority: authority)
+        let executor = DesktopActionExecutor(ownerToken: "fixture", authority: authority)
+        executor.syntheticWindow = .init(
+            target: target, scope: scope,
+            observation: DesktopObservation(bundleID: target.bundle, elements: [],
+                                            scopeID: scopeID, scanStatus: AXScanStatus.complete.rawValue)
+        )
+        session.recordConnectedProviders(["anthropic:claude-sonnet-5-6"])
+        for kind in SharingKind.allCases { session.setSharing(kind, company: "Anthropic", enabled: true) }
+        session.activeMode = .drive
+        try #require(session.preferences.update { $0.driveConsent = true })
+        session.connection = connection
+        session.authority = authority
+        session.executor = executor
+        session.beginSharingForTask()
+        try #require(session.picturesAllowed)
+
+        let stream = session.makeWindowStream(for: target, windows: WindowFacts(
+            permitted: { true },
+            focused: { _, _ in WindowCaptureScope(pid: pid, bundle: target.bundle, bounds: bounds, display: display) },
+            listed: { [[kCGWindowIsOnscreen as String: true, kCGWindowOwnerPID as String: pid,
+                        kCGWindowNumber as String: $0, kCGWindowName as String: "Editor"]] },
+            find: { _ in nil }
+        ))
+        defer { stream.close() }
+        session.windowStream = stream
+        session.screenCaptureEnabled = true
+        let pinned = try #require(stream.pin(scope))
+        let output = stream.makeOutput(for: pinned)
+        stream.deliver(from: output, scope: pinned)
+
+        var made: CVPixelBuffer?
+        CVPixelBufferCreate(nil, 64, 48, kCVPixelFormatType_32BGRA, nil, &made)
+        let buffer = try #require(made)
+        CVPixelBufferLockBaseAddress(buffer, [])
+        memset(CVPixelBufferGetBaseAddress(buffer), 96, CVPixelBufferGetDataSize(buffer))
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        let wall = Date().timeIntervalSince1970
+        output.receive(status: .complete, pixels: buffer, age: 0, now: wall)
+        let frame = try #require(await output.cache.awaitFreshFrame(since: wall, now: wall, timeout: .seconds(2)))
+
+        if let noticeDuringSettling {
+            let watch = PinnedWindowWatch(pinnedPID: pid, overlayPIDs: [], ownAction: { !noticeDuringSettling })
+            if noticeDuringSettling { watch.rearm() } else { watch.endSettlingForTesting() }
+            stream.localPinnedWatch = watch
+            watch.note(.layout, sourcePID: pid)
+        }
+
+        var selected: [NativeObservationIdentity] = []
+        session.onLocalFrameSelected = { selected.append($0) }
+        session.isRunning = true
+
+        if noticeDuringSettling == nil {
+            await #expect(throws: BrainProtocolError.invalidEnvelope("Not connected")) {
+                try await session.observeTarget(on: connection, target: target)
+            }
+            #expect(selected.map(\.frameSeq) == [frame.seq])
+            #expect(executor.visualScopeID == scopeID)
+        } else {
+            await #expect(throws: CancellationError.self) {
+                try await session.observeTarget(on: connection, target: target)
+            }
+            #expect(selected.isEmpty)
+            #expect(executor.visualScopeID == nil)
+            #expect(!session.isRunning)
+            #expect(session.windowStream == nil)
+            #expect(!stream.isStreaming)
+        }
+    }
+    #endif
 }

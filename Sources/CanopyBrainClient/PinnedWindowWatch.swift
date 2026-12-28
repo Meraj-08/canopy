@@ -35,6 +35,9 @@ final class PinnedWindowWatch: @unchecked Sendable {
     /// A stream may outlive the AX observer. Keep only the host time at which
     /// an unread notice was discarded, independently of the observer lifetime.
     let discardedNoticeAt = OSAllocatedUnfairLock(initialState: -Double.infinity)
+    /// Notices suppressed by the 100 ms install-burst settling window still
+    /// fence local observation freshness without forcing executor refreshes.
+    let settledNoticeAt = OSAllocatedUnfairLock(initialState: -Double.infinity)
 
     /// Called under lock. Normal takeStaleTimestamp delivery has its own fence.
     private func discardPendingNotice() {
@@ -116,7 +119,11 @@ final class PinnedWindowWatch: @unchecked Sendable {
             staleSince = staleSince ?? LocalWindowObservation.now
             return
         }
-        if notice != .document && (settling || quietUntil.map({ ContinuousClock.now < $0 }) == true) { return }
+        if notice != .document && (settling || quietUntil.map({ ContinuousClock.now < $0 }) == true) {
+            let stamp = LocalWindowObservation.now
+            settledNoticeAt.withLock { $0 = max($0, stamp) }
+            return
+        }
         staleSince = staleSince ?? LocalWindowObservation.now
     }
 

@@ -81,6 +81,7 @@ extension LiveSessionController {
                                                  adaptiveLesson: lesson.map { $0.workflow != .photoshop } ?? false),
               let observed = executor.observedTarget, pinnedBackground || foreground() == observed
         else {
+            if let localRead { stream?.discardLocalAXRead(localRead) }
             if mediaRequirement == .imageRequired || sharesText {
                 emergencyStop(reason: "Shared window unavailable", interrupted: true)
                 throw CancellationError()
@@ -278,7 +279,17 @@ extension LiveSessionController {
         if let frame = selected, let stream, stream.target == observed, let scope,
            !WindowCaptureScope.containsSecureControl(in: rawObservation.elements),
            scope.invalidationReason(comparedTo: frame.scope) == nil, stream.isCurrent(frame) {
-            if let localRead { stream.finishLocalAXRead(rawObservation, read: localRead, frame: frame) }
+            if let localRead {
+                stream.finishLocalAXRead(rawObservation, read: localRead, frame: frame)
+                guard stream.hasFreshLocalPair else {
+                    guard captureIsCurrent() else { throw CancellationError() }
+                    try await refuseSharedWindow()
+                    return
+                }
+                if let selectedID = stream.selectLocalFrame(frame, backpressured: false, privacyAllowed: true) {
+                    onLocalFrameSelected?(selectedID)
+                }
+            }
             executor.bindVisualFrame(frame, stream: stream)
             let binding = executor.currentCaptureBinding
             let sent = releasingSelections()
@@ -315,6 +326,7 @@ extension LiveSessionController {
             readGate.pictureSent()
             try await conn.sendScreenFrame(jpeg: frame.jpeg, seq: frame.seq, timestamp: frame.timestamp)
         } else {
+            if let localRead { stream?.discardLocalAXRead(localRead) }
             guard captureIsCurrent() else { throw CancellationError() }
             try await refuseSharedWindow()
         }
@@ -369,7 +381,7 @@ extension LiveSessionController {
         }
         let pump = VisionFramePump(source: .init(candidate: { [weak self] in
             guard let self, !self.stopIfSharingWithdrawn(), isCurrent(), let probe = self.frameProbe,
-                  stream.consentIsCurrent else { return .unchanged }
+                  stream.consentIsCurrent, !stream.hasPendingLocalNotice else { return .unchanged }
             var frame = stream.latest()
             if frame != nil && !stream.hasPixelConflict(with: probe) { return .unchanged }
             // A window that changed once and went still has no fresh frame left to send.
@@ -379,7 +391,11 @@ extension LiveSessionController {
             guard probe.isReplaced(by: frame) else { return .unchanged }
             guard executor.canReplaceVisualFrame(with: frame, stream: stream) else { return .needsObservation }
             // The scan can outlast the picture.
-            return stream.isCurrent(frame) ? .frame(frame) : .expired
+            guard stream.isCurrent(frame) else { return .expired }
+            if let selectedID = stream.selectLocalFrame(frame, backpressured: false, privacyAllowed: true) {
+                self.onLocalFrameSelected?(selectedID)
+            }
+            return .frame(frame)
         }, send: { [weak self] frame in
             guard let self, let probe = self.frameProbe else { throw CancellationError() }
             self.readGate.pictureSent()

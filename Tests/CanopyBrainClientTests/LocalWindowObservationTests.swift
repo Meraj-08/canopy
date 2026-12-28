@@ -477,4 +477,169 @@ struct LocalWindowObservationTests {
         try #require(times.count == 20)
         print("M1 synthetic only, output callback to first local pair, n=20 p95_ms=\(times.sorted()[18]) stale_accepted=\(staleAccepted)/20")
     }
+
+    @Test func lateOldGenerationReadPreservesCurrentGenerationAndFutureResets() async throws {
+        let window = SuppliedWindow()
+        let stream = window.stream()
+        defer { stream.close() }
+        let scan = DesktopObservation(bundleID: window.target.bundle, elements: [])
+        let oldOutput = try start(window, stream)
+        let oldFrame = try await publish(oldOutput, pixels(0))
+        let oldRead = stream.beginLocalAXRead()
+
+        window.bounds.origin.x += 12
+        let moved = WindowCaptureScope(pid: 42, bundle: scan.bundleID, windowID: window.id,
+                                       bounds: window.bounds, display: SuppliedWindow.display)
+        stream.handleObservedLayoutChange(moved)
+        let newOutput = try start(window, stream)
+        let newFrame = try await publish(newOutput, pixels(255))
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: newFrame)
+        try #require(stream.hasFreshLocalPair)
+
+        // Late read from retired generation must neither enter nor wipe current generation.
+        stream.finishLocalAXRead(scan, read: oldRead, frame: oldFrame)
+        #expect(stream.hasFreshLocalPair)
+        #expect(stream.selectLocalFrame(newFrame) != nil)
+        #expect(stream.selectLocalFrame(oldFrame) == nil)
+
+        // A bogus future generation still forces a reset.
+        let bogus = CapturedObservationFrame(seq: newFrame.seq + 1, jpeg: newFrame.jpeg,
+                                             captureGeneration: newFrame.captureGeneration + 9,
+                                             scope: newFrame.scope, sample: newFrame.sample,
+                                             timestamp: newFrame.timestamp)
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: bogus)
+        #expect(!stream.hasFreshLocalPair)
+    }
+
+    @Test func noticeInsideSettlingWindowBlocksUntilFreshPostWindowPair() async throws {
+        let window = SuppliedWindow()
+        let stream = window.stream()
+        defer { stream.close() }
+        let output = try start(window, stream)
+        let watch = PinnedWindowWatch(pinnedPID: 42, overlayPIDs: [], ownAction: { false })
+        stream.localPinnedWatch = watch
+        let scan = DesktopObservation(bundleID: window.target.bundle, elements: [])
+
+        let first = try await publish(output, pixels(0))
+        let read = stream.beginLocalAXRead()
+        watch.rearm()
+        watch.note(.layout, sourcePID: 42)
+        // Executor still coalesces install burst during settling.
+        #expect(watch.takeStale(ownAction: false) == false)
+        stream.finishLocalAXRead(scan, read: read, frame: first)
+        #expect(!stream.hasFreshLocalPair)
+        #expect(stream.selectLocalFrame(first) == nil)
+
+        // Fresh post-notice frame + AX recovers cleanly without starvation.
+        let recovery = try await publish(output, pixels(255))
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: recovery)
+        #expect(stream.hasFreshLocalPair)
+        #expect(stream.selectLocalFrame(recovery)?.frameSeq == recovery.seq)
+        #expect(stream.selectLocalFrame(recovery) == nil)
+    }
+
+    @Test func policyDeliversFirstFreshPairOnceAndRejectsDuplicates() async throws {
+        let window = SuppliedWindow()
+        let stream = window.stream()
+        defer { stream.close() }
+        let output = try start(window, stream)
+        let scan = DesktopObservation(bundleID: window.target.bundle, elements: [])
+
+        let first = try await publish(output, pixels(0))
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: first)
+        try #require(stream.hasFreshLocalPair)
+
+        // Backpressured first check retains the frame; unblocked check delivers exactly once.
+        #expect(stream.selectLocalFrame(first, backpressured: true) == nil)
+        let selected = try #require(stream.selectLocalFrame(first, backpressured: false))
+        #expect(selected.frameSeq == first.seq)
+        #expect(stream.selectLocalFrame(first, backpressured: false) == nil)
+
+        // Equal-timestamp duplicate at stream boundary stays rejected.
+        let dup = try await publish(output, pixels(255), time: stream.localObservationFreshness.frameIdentity?.timestamp ?? LocalWindowObservation.now)
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: dup)
+        #expect(!stream.hasFreshLocalPair)
+        #expect(stream.selectLocalFrame(dup) == nil)
+    }
+
+    #if DEBUG
+    @Test func confirmedChangeInvalidationBlocksSameFrameAndSelectsPostCutoffFrameOnce() async throws {
+        let window = SuppliedWindow()
+        let stream = window.stream()
+        defer { stream.close() }
+        let output = try start(window, stream)
+        let scan = DesktopObservation(bundleID: window.target.bundle, elements: [])
+
+        func solid(_ level: UInt8) throws -> CGImage {
+            let grid = [UInt8](repeating: level, count: 256)
+            let provider = try #require(CGDataProvider(data: Data(grid) as CFData))
+            return try #require(CGImage(width: 16, height: 16, bitsPerComponent: 8,
+                bitsPerPixel: 8, bytesPerRow: 16, space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: [], provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        }
+
+        func enqueue(_ image: CGImage) throws -> Double {
+            let sample = ScreenFramePipeline.lumaSample16x16(image)
+            let host = LocalWindowObservation.now
+            let wall = Date().timeIntervalSince1970
+            try #require(output.cache.admit(timestamp: wall, sample: sample, now: wall))
+            output.channel.continuation.yield(WindowSample(image: image, hostTimestamp: host,
+                                                          timestamp: wall, sample: sample))
+            return wall
+        }
+
+        let t0 = try enqueue(solid(40))
+        let baseline = try #require(await output.cache.awaitFreshFrame(since: t0, now: t0, timeout: .seconds(2)))
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: baseline)
+        try #require(stream.hasFreshLocalPair)
+        #expect(stream.selectLocalFrame(baseline)?.frameSeq == baseline.seq)
+        #expect(stream.selectLocalFrame(baseline) == nil)
+
+        // Single changed frame triggers pendingVisualChange; wait past visualSettleSeconds (0.35s)
+        // with no second publication so checkPendingVisualChange settles it on beginLocalAXRead.
+        let changedImage = try solid(200)
+        let t1 = try enqueue(changedImage)
+        let changed = try #require(await output.cache.awaitFreshFrame(since: t1, now: t1, timeout: .seconds(2)))
+        try await Task.sleep(for: .milliseconds(420))
+
+        // Fresh AX alone against the pre-cutoff frame N must stay blocked.
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: changed)
+        #expect(!stream.hasFreshLocalPair)
+        #expect(stream.selectLocalFrame(changed) == nil)
+
+        // Genuinely post-cutoff frame N+1 + fresh AX recovers and selects once.
+        stream.syntheticStill = { changedImage }
+        let recovery = try #require(try await stream.frame(since: changed.timestamp.nextUp))
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: recovery)
+        #expect(stream.hasFreshLocalPair)
+        #expect(stream.selectLocalFrame(recovery, backpressured: true) == nil)
+        #expect(stream.selectLocalFrame(recovery, backpressured: false)?.frameSeq == recovery.seq)
+        #expect(stream.selectLocalFrame(recovery, backpressured: false) == nil)
+    }
+    #endif
+
+    @Test func stopAndPrivacyLossAreTerminalForPolicySelection() async throws {
+        let window = SuppliedWindow()
+        let stream = window.stream()
+        defer { stream.close() }
+        let output = try start(window, stream)
+        let scan = DesktopObservation(bundleID: window.target.bundle, elements: [])
+
+        let first = try await publish(output, pixels(0))
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: first)
+        try #require(stream.hasFreshLocalPair)
+
+        // Privacy denial terminates selection and resets evidence.
+        #expect(stream.selectLocalFrame(first, backpressured: false, privacyAllowed: false) == nil)
+        #expect(!stream.hasFreshLocalPair)
+        #expect(stream.selectLocalFrame(first, backpressured: false, privacyAllowed: true) == nil)
+
+        // Fresh post-denial pair works on a new policy instance, then close() is terminal.
+        let second = try await publish(output, pixels(255))
+        stream.finishLocalAXRead(scan, read: stream.beginLocalAXRead(), frame: second)
+        #expect(stream.selectLocalFrame(second)?.frameSeq == second.seq)
+        stream.close()
+        #expect(!stream.hasFreshLocalPair)
+        #expect(stream.selectLocalFrame(second) == nil)
+    }
 }

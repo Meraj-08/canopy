@@ -551,6 +551,7 @@ package final class WindowFrameStream {
     private var closed = false
     private let localObservation = LocalWindowObservation()
     private var discardedNoticeAt: OSAllocatedUnfairLock<Double>?
+    private var settledNoticeAt: OSAllocatedUnfairLock<Double>?
     weak var localPinnedWatch: PinnedWindowWatch? {
         willSet {
             if localPinnedWatch !== newValue, localPinnedWatch?.hasUndeliveredNotice == true {
@@ -558,11 +559,17 @@ package final class WindowFrameStream {
             }
             applyDiscardedNotice()
         }
-        didSet { discardedNoticeAt = localPinnedWatch?.discardedNoticeAt }
+        didSet {
+            discardedNoticeAt = localPinnedWatch?.discardedNoticeAt
+            settledNoticeAt = localPinnedWatch?.settledNoticeAt
+        }
     }
 
     private func applyDiscardedNotice() {
-        if let stamp = discardedNoticeAt?.withLock({ $0 }) {
+        let discarded = discardedNoticeAt?.withLock({ $0 }) ?? -Double.infinity
+        let settled = settledNoticeAt?.withLock({ $0 }) ?? -Double.infinity
+        let stamp = max(discarded, settled)
+        if stamp.isFinite {
             localObservation.discardEvidence(through: stamp)
         }
     }
@@ -574,7 +581,8 @@ package final class WindowFrameStream {
             localObservation.reset(.consentRevoked)
             return
         }
-        localObservation.publish(frame, time: time, revision: layoutRevision)
+        localObservation.publish(frame, time: time, revision: layoutRevision,
+                                 consent: consentRevision, consentIsCurrent: true, privacyAllowed: true)
     }
 
     func noteLocalWindowChange(at timestamp: Double) {
@@ -587,14 +595,29 @@ package final class WindowFrameStream {
             localObservation.reset(.consentRevoked)
             return UUID()
         }
-        return localObservation.beginRead(consent: consentRevision)
+        return localObservation.beginRead(consent: consentRevision, consentIsCurrent: true, privacyAllowed: true)
+    }
+
+    package func discardLocalAXRead(_ read: UUID) {
+        localObservation.discardRead(read)
     }
 
     /// Called synchronously after the existing target, consent and cache checks.
     package func finishLocalAXRead(_ observation: DesktopObservation, read: UUID, frame: CapturedObservationFrame) {
         applyDiscardedNotice()
-        guard !closed, authorized(), windows.permitted(), frame.scope == pinned,
-              frame.captureGeneration == generation else {
+        guard !closed, authorized(), windows.permitted(), let pinned,
+              frame.scope.pid == pinned.pid, frame.scope.bundle == pinned.bundle,
+              frame.scope.windowID == pinned.windowID,
+              frame.captureGeneration <= generation else {
+            localObservation.reset(.consentRevoked)
+            return
+        }
+        // A late read from a retired generation must neither enter nor wipe the current generation.
+        guard frame.captureGeneration == generation else {
+            localObservation.discardRead(read)
+            return
+        }
+        guard frame.scope == pinned else {
             localObservation.reset(.consentRevoked)
             return
         }
@@ -604,18 +627,47 @@ package final class WindowFrameStream {
             return
         }
         localObservation.finishRead(observation, read: read, frame: frame, revision: layoutRevision,
-                                    consent: consentRevision)
+                                    consent: consentRevision, consentIsCurrent: true, privacyAllowed: true)
     }
 
-    var hasFreshLocalPair: Bool {
+    package var hasFreshLocalPair: Bool {
+        applyDiscardedNotice()
         guard consentIsCurrent else {
             localObservation.reset(.consentRevoked)
             return false
         }
         guard let frame = latest(), output?.cache.supersedes(frame) == false else { return false }
         guard localPinnedWatch?.hasUndeliveredNotice != true else { return false }
-        applyDiscardedNotice()
         return localObservation.isFresh(sequence: frame.seq)
+    }
+
+    package var hasPendingLocalNotice: Bool {
+        applyDiscardedNotice()
+        return localPinnedWatch?.hasUndeliveredNotice == true
+    }
+
+    /// Delegates local selection decisions to `312`'s `AdaptiveFrameSelectionPolicy`
+    /// without creating captures, provider traffic, authority, or movement.
+    package func selectLocalFrame(_ frame: CapturedObservationFrame, backpressured: Bool = false,
+                                  privacyAllowed: Bool = true) -> NativeObservationIdentity? {
+        applyDiscardedNotice()
+        guard !closed, authorized(), windows.permitted(), consentIsCurrent else {
+            localObservation.reset(.consentRevoked)
+            return nil
+        }
+        guard localPinnedWatch?.hasUndeliveredNotice != true,
+              output?.cache.supersedes(frame) == false else { return nil }
+        return localObservation.selectFrame(
+            frame,
+            backpressured: backpressured,
+            consentRevision: consentRevision,
+            consentIsCurrent: true,
+            privacyAllowed: privacyAllowed
+        )
+    }
+
+    package var localObservationFreshness: ObservationFreshnessState {
+        localObservation.currentFreshness()
     }
 
     private var pinned: WindowCaptureScope?
