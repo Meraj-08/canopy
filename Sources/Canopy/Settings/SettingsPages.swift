@@ -14,17 +14,17 @@ struct WhisperSetupLabel {
 
 extension SettingsScreen {
     @ViewBuilder var general: some View {
-        CardSection("Pip") {
+        CardSection("Canopy") {
             ToggleRow("Open Canopy when I log in", detail: content.loginNote, isOn: $content.login)
             RowDivider()
-            SettingRow("Shortcut to open Pip", detail: content.shortcutNote) {
-                Picker("Shortcut to open Pip", selection: $content.shortcut) {
+            SettingRow("Shortcut to open Canopy", detail: content.shortcutNote) {
+                Picker("Shortcut to open Canopy", selection: $content.shortcut) {
                     if content.shortcut == nil { Text("Not set").tag(String?.none) }
                     ForEach(content.shortcuts, id: \.self) { Text($0).tag(Optional($0)) }
                 }.labelsHidden().fixedSize()
             }
             RowDivider()
-            ToggleRow("Show Pip on screen", isOn: $content.showPip)
+            ToggleRow("Show Canopy on screen", isOn: $content.showPip)
             RowDivider()
             ToggleRow("Save my tasks in history", detail: historyNote, isOn: $content.saveHistory)
         }
@@ -141,6 +141,9 @@ extension SettingsScreen {
 
     @ViewBuilder var voice: some View {
         MessageCard("Live microphone", message: LiveVoiceCopy.instructions, symbol: "mic")
+        CardSection {
+            ToggleRow("Listen when I open Canopy", detail: "After voice setup, start the mic when you open Canopy with a supported window ready. Say “Canopy” before each request.", isOn: $content.listenOnOpen)
+        }
         if content.canDownloadWhisper { whisperSetup }
         if let note = content.voiceNote { MessageCard(message: note, symbol: "info.circle") }
         CardSection("Microphone") {
@@ -162,7 +165,7 @@ extension SettingsScreen {
             permission(.microphone, "For live listening and reviewed voice typing")
         }
         if content.needsVoicePlanner {
-            MessageCard("Choose a model for answers", message: "Whisper turns speech into text. Pip needs a separate model for answers and planned tasks.", symbol: "cpu") {
+            MessageCard("Choose a model for answers", message: "Whisper turns speech into text. Canopy needs a separate model for answers and planned tasks.", symbol: "cpu") {
                 Button("Model settings") { page = .model }
             }
         }

@@ -6,9 +6,9 @@ enum OnboardingStep: Int, CaseIterable, Codable, Sendable {
 
     var title: String {
         switch self {
-        case .welcome: "Hi, I’m Pip."
+        case .welcome: "Hi, I’m Canopy."
         case .model: "Choose who does the thinking"
-        case .permissions: "Let Pip see and use your apps"
+        case .permissions: "Let Canopy see and use your apps"
         case .firstTask: "Try something real"
         }
     }

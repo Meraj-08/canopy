@@ -30,7 +30,7 @@ struct CanopyApp: App {
                         choice: delegate.liveSession.voiceChoice, reviewed: delegate.liveSession.reviewedVoice, assistant: delegate.assistant,
                         shortcut: delegate.shortcut, openWorkspace: delegate.openWorkspace,
                         openHistory: delegate.openHistory, openAnnotations: delegate.openAnnotations,
-                        openSetup: delegate.openSetup, openSettings: delegate.openSettings)
+                        openSettings: delegate.openSettings)
         }
         .menuBarExtraStyle(.window)
         .commands {
@@ -39,7 +39,7 @@ struct CanopyApp: App {
                     .keyboardShortcut(",", modifiers: .command)
             }
             CommandGroup(after: .newItem) {
-                Button("Show Assistant", action: delegate.showAssistant)
+                Button("Show Canopy", action: delegate.showAssistant)
                 Button("Open Command Panel", action: delegate.openCommandPanel)
                 Button("Open Workspace", action: delegate.openWorkspace)
                 Button("Open Annotations", action: delegate.openAnnotations)
@@ -65,7 +65,6 @@ private struct MenuBarHost: View {
     var openWorkspace: () -> Void
     var openHistory: () -> Void
     var openAnnotations: () -> Void
-    var openSetup: () -> Void
     var openSettings: () -> Void
     @StateObject private var presentation = MenuBarPresentation()
 
@@ -85,7 +84,7 @@ private struct MenuBarHost: View {
             }
             Group {
                 if let route = liveSession.confirmedVoice {
-                    Text("Listening · Confirmed local \(route.modelTitle) · \(VoiceRoute.revision.prefix(8)) · \(route.language)")
+                    Text("Listening · \(route.modelTitle)")
                     Text("Say “Canopy” before each request. The mic stays on until you say “Stop” or switch it off.")
                 } else if liveSession.micEnabled {
                     Text("Starting live voice… Waiting for confirmation. Microphone off.")
@@ -161,9 +160,9 @@ private struct MenuBarHost: View {
             Divider()
             HStack {
                 Button("Command Panel") { assistant.showExpanded() }
-                Button("Show Assistant") { assistant.showCompact() }
+                Button("Show Canopy") { assistant.showCompact() }
                 if assistant.isVisible {
-                    Button(liveSession.pipHideStopsWork ? "Hide and stop" : "Hide Assistant") { assistant.hide() }
+                    Button(liveSession.pipHideStopsWork ? "Hide and stop" : "Hide Canopy") { assistant.hide() }
                 }
                 Spacer()
                 Button("Settings…", action: openSettings)

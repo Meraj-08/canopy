@@ -12,7 +12,6 @@ final class AssistantPanelController: NSObject, ObservableObject {
     private let liveSession: LiveSessionController
     private let openWorkspace: () -> Void
     private let openHistory: () -> Void
-    private let openSetup: () -> Void
     private let openSettings: () -> Void
     private var panel: AssistantPanel?
     private var host: AssistantHostingView<AssistantHUDHost>?
@@ -36,12 +35,11 @@ final class AssistantPanelController: NSObject, ObservableObject {
     private var conversationTargetObservation: AnyCancellable?
 
     init(liveSession: LiveSessionController, openWorkspace: @escaping () -> Void,
-         openHistory: @escaping () -> Void, openSetup: @escaping () -> Void,
+         openHistory: @escaping () -> Void,
          openSettings: @escaping () -> Void) {
         self.liveSession = liveSession
         self.openWorkspace = openWorkspace
         self.openHistory = openHistory
-        self.openSetup = openSetup
         self.openSettings = openSettings
     }
 
@@ -285,7 +283,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
         }, openHistory: { [weak self] in
             self?.setExpanded(false)
             self?.openHistory()
-        }, openSetup: openSetup, openSettings: openSettings, hideAssistant: { [weak self] in self?.hide() },
+        }, openSettings: openSettings, hideAssistant: { [weak self] in self?.hide() },
            compactReplyGeometryChanged: { [weak self] in self?.scheduleLayout() })
     }
 
@@ -410,7 +408,6 @@ private struct AssistantHUDHost: View {
     var liveSession: LiveSessionController
     var openWorkspace: () -> Void
     var openHistory: () -> Void
-    var openSetup: () -> Void
     var openSettings: () -> Void
     var hideAssistant: () -> Void
     var compactReplyGeometryChanged: () -> Void
@@ -420,7 +417,7 @@ private struct AssistantHUDHost: View {
         CanopyHUD(liveSession: liveSession, expanded: Binding(
             get: { state.expanded }, set: { setExpanded($0) }
         ), openWorkspace: openWorkspace, openSettings: openSettings, editor: state.editor,
-           hideAssistant: hideAssistant, openSetup: openSetup,
+           hideAssistant: hideAssistant,
            maximumExpandedSize: state.maximumExpandedSize,
            maximumCompactBubbleSize: state.maximumCompactBubbleSize,
            tracksPassiveReplyTarget: state.tracksPassiveReplyTarget, openHistory: openHistory,

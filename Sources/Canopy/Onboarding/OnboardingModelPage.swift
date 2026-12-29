@@ -27,9 +27,9 @@ struct OnboardingModelPage: View {
         if let checking = models.checking { return "Checking \(checking.modelName)…" }
         return switch models.visibleSearch {
         case .found where models.working != nil: "Your model is ready. Finish here or continue to set up app access."
-        case .found: "Choose a model to check that it answers. Pip saves your choice only after a reply."
+        case .found: "Choose a model to check that it answers. Canopy saves your choice only after a reply."
         case .nothingFound: "No model found yet. Add an API key, or install Ollama for a free model that stays on this Mac."
-        case .looking, .couldNotLook: "Pip needs an AI model."
+        case .looking, .couldNotLook: "Canopy needs an AI model."
         }
     }
 
@@ -56,7 +56,7 @@ struct OnboardingModelPage: View {
                 }
             }
         case .couldNotLook:
-            MessageCard("Pip couldn’t look for models", message: "Nothing was changed or sent.", tone: .caution) {
+            MessageCard("Canopy couldn’t look for models", message: "Nothing was changed or sent.", tone: .caution) {
                 Button("Try again") { send(.lookAgain) }.buttonStyle(.canopySecondary)
                 Button("Add a key") { send(.addKey(nil)) }.buttonStyle(.canopyQuiet)
             }
@@ -98,7 +98,7 @@ struct OnboardingModelPage: View {
         switch models.visibleSearch {
         case .looking: return "Looking for models on this Mac"
         case .nothingFound: return "No model found yet"
-        case .couldNotLook: return "Pip couldn’t look for models"
+        case .couldNotLook: return "Canopy couldn’t look for models"
         case .found(let all): return all.count == 1 ? "1 choice" : "\(all.count) choices"
         }
     }
@@ -200,7 +200,7 @@ struct OnboardingAgreement: View {
                 .accessibilityAddTraits(.isHeader)
             Text("When you run a task, your request and the names of the buttons and fields in the app go to \(Text(choice.company).bold()).")
                 .font(.canopyBody).foregroundStyle(.canopyText)
-            Text("By default, Pip leaves out file and note names, page text and screenshots.")
+            Text("By default, Canopy leaves out file and note names, page text and screenshots.")
                 .font(.canopyBody).foregroundStyle(.canopyTextSecondary)
             if let charge = choice.charge { MessageCard(message: charge, tone: .caution) }
             HStack(spacing: Theme.Space.s) {

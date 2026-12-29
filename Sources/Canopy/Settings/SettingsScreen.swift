@@ -65,6 +65,7 @@ struct SettingsContent {
     }
     var login = false
     var showPip = true
+    var listenOnOpen = false
     var saveHistory = true
     var taskRunning = false
     var pointer = false

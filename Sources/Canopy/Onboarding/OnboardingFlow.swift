@@ -129,13 +129,13 @@ struct OnboardingWelcome: View {
                         Text(OnboardingStep.welcome.title).font(.canopyLargeTitle).foregroundStyle(.canopyText)
                             .accessibilityAddTraits(.isHeader)
                             .accessibilityFocused($titleFocused)
-                        Text("Choose a model and check that it answers. Then try a task on your Mac.")
+                        Text("Ask me for help and I’ll answer on screen. You can speak or type.")
                             .font(.canopyBody).foregroundStyle(.canopyTextSecondary)
                     }
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                     CardSection {
-                        SettingRow("Type a request or set up Voice", detail: "Voice is optional. You can set it up later in Settings.", symbol: "mic") {
+                        SettingRow("Type a request or set up Voice", detail: "Set up the mic and choose whether I listen when you open Canopy.", symbol: "mic") {
                             Button("Set up Voice") { send(.openVoice) }.buttonStyle(.canopySecondary)
                         }
                         RowDivider(inset: 60)
@@ -197,7 +197,7 @@ struct OnboardingFooter: View {
                 primary(screen.models.continueTitle, .next)
             } else {
                 Button(screen.models.continueTitle) { send(.next) }.buttonStyle(.canopySecondary)
-                    .help("Without a model, Pip can still follow direct commands, like “open Safari”.")
+                    .help("Without a model, Canopy can still follow direct commands, like “open Safari”.")
             }
         case .permissions:
             if screen.permissions.accessibility.isAllowed {

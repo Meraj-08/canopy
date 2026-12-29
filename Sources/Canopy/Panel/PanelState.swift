@@ -474,7 +474,7 @@ struct PanelPresentation: Equatable {
 
     /// VoiceOver labels of all controls currently shown in `PipWithPanel`.
     var controlLabels: [String] {
-        var names = ["Close Pip's panel", "Pip's panel"]
+        var names = ["Close Canopy’s panel", "Canopy’s panel"]
         if holdsPanel {
             if showsStop { names.append("Stop") }
         } else {

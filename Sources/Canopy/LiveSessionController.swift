@@ -500,6 +500,8 @@ final class LiveSessionController: ObservableObject {
     var inputMonitoringAllowed: () -> Bool = { true }
     var microphoneAllowed: () -> Bool = { false }
     @Published var voiceStartFailure: VoiceStartIssue?
+    @Published var launchVoiceAttempted = false
+    var launchVoiceSuppressed = false
     @Published var requestedSettingsPage: SettingsScreen.Page?
     var liveVoiceQueries = Set<String>()
     @Published var micEnabled = false {

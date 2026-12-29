@@ -7,17 +7,19 @@ package struct ConversationBubble: View {
     package let text: String
     package let maximumSize: CGSize
     package let isStreaming: Bool
+    package let previewLines: Int?
     package let open: () -> Void
     package let dismiss: () -> Void
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
 
-    package init(text: String, maximumSize: CGSize, isStreaming: Bool = false,
+    package init(text: String, maximumSize: CGSize, isStreaming: Bool = false, previewLines: Int? = nil,
                  open: @escaping () -> Void, dismiss: @escaping () -> Void) {
         self.text = text
         self.maximumSize = maximumSize
         self.isStreaming = isStreaming
+        self.previewLines = previewLines
         self.open = open
         self.dismiss = dismiss
     }
@@ -73,6 +75,7 @@ package struct ConversationBubble: View {
     private var reply: some View {
         Text(verbatim: text)
             .font(.callout)
+            .lineLimit(previewLines)
             .foregroundStyle(.primary)
     }
 }

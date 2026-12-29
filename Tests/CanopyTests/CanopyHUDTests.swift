@@ -136,7 +136,7 @@ struct CanopyHUDTests {
         #expect(working.height == 158)
         session.statusLine = "Inspecting the current document."
         let running = try render(session, expanded: false, name: "running")
-        #expect(running.height > working.height)
+        #expect(running.height == working.height)
         #expect(running.width < composer.width)
 
         session.isRunning = false
@@ -199,6 +199,20 @@ struct CanopyHUDTests {
         #expect(listening.width <= 640 && listening.height <= 480)
         #expect(session.hudPresentation().accessibilityValue == "Waiting for review · Mic on")
         #expect(session.pendingApproval != nil && session.draft.text == "Move this block down.")
+    }
+
+    @Test func compactCloudShowsAShortWrittenReply() async throws {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let session = mac.launch().session
+        session.setHUDVisible(true)
+        let goal = "How can I make a checklist in Notes?"
+        let reply = "Put each action on a separate line, then choose the checklist button in Notes."
+        try #require(session.beginTurn(goal: goal, target: nil, mode: .dryRun))
+        await session.handleServerEvent(.assistantText(reply))
+        #expect(session.compactConversationBubble(dismissed: nil)?.text == reply)
+        let image = try render(session, expanded: false, name: "compact-written-reply")
+        #expect(image.width <= 656 && image.height <= 408)
     }
 
     private func render(_ session: LiveSessionController, expanded: Bool, name: String,

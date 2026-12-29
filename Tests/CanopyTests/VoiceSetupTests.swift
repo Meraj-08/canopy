@@ -145,7 +145,7 @@ struct VoiceSetupTests {
         #expect(choice.liveRoute()?.modelID == WhisperModel.base.id)
         #expect(choice.managedModelPath == url.path)
         #expect(pip.issue == nil && pip.label == "Start live voice")
-        #expect(choice.status.contains("Start live voice in Pip"))
+        #expect(choice.status.contains("Start live voice"))
         #expect(choice.status.contains("Live microphone in the leaf menu"))
         #expect(choice.status.contains("draft"))
         #expect(try Data(contentsOf: recovered) == bytes)
@@ -153,9 +153,13 @@ struct VoiceSetupTests {
 
         // Start and revoke on the same actor turn, before a connection can run.
         inputs.target = try #require(DesktopTarget(pid: 12345, bundle: "com.apple.TextEdit", window: nil))
+        session.listenOnDeliberateOpen(optedIn: false)
+        #expect(!session.launchVoiceAttempted && !session.liveEnabled)
         session.draft.editorText.wrappedValue = "Preserve this typed draft"
         let revision = session.draft.revision
         session.setHUDVisible(true)
+        session.listenOnDeliberateOpen(optedIn: true)
+        #expect(!session.launchVoiceAttempted && !session.liveEnabled && session.draft.revision == revision)
         for hide in [false, true] {
             let start = pip.microphoneAction
             start()
@@ -185,6 +189,38 @@ struct VoiceSetupTests {
         }
         await Task.yield()
         #expect(session.connection == nil && !session.liveEnabled && !session.isRunning)
+    }
+
+    @Test func deliberateOpenUsesVerifiedVoicePathAndDoesNotRearmAfterStop() async throws {
+        let id = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: id))
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        defer {
+            try? FileManager.default.removeItem(at: home)
+            defaults.removePersistentDomain(forName: id)
+        }
+        let (choice, inputs, _, _) = try whisperFixture(defaults: defaults, home: home)
+        choice.prepare(.base, download: false)
+        for _ in 0..<200 where choice.busy { try await Task.sleep(for: .milliseconds(10)) }
+        let session = LiveSessionController(defaults: defaults, foreground: { inputs.target }, voiceChoice: choice)
+        session.activeMode = .guide
+        session.setHUDVisible(true)
+        session.accessibilityAllowed = { true }
+        inputs.devices = [VoiceInputDevice(id: "fixture", name: "Test input")]
+        inputs.target = try #require(DesktopTarget(pid: 12345, bundle: "com.apple.TextEdit", window: nil))
+
+        session.listenOnDeliberateOpen(optedIn: true)
+        #expect(session.voiceStartIssue == .microphone && !session.liveEnabled)
+        session.microphoneAllowed = { true }
+        #expect(!session.liveEnabled)
+        session.listenOnDeliberateOpen(optedIn: true)
+        #expect(session.hudPresentation().microphone == .requested && session.requestedVoice != nil)
+        #expect(session.confirmedVoice == nil && !session.screenCaptureEnabled)
+        // Cancel on the same actor turn, before the queued connection can run.
+        session.setMicrophoneEnabled(false)
+        session.listenOnDeliberateOpen(optedIn: true)
+        await Task.yield()
+        #expect(!session.liveEnabled && session.connection == nil && session.requestedVoice == nil)
     }
 
     @Test(arguments: [false, true])

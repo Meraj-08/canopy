@@ -101,6 +101,7 @@ final class SettingsHost: ObservableObject {
         next.login = login.status.isOn
         next.loginNote = login.errorMessage ?? (login.status == .requiresApproval || login.status == .unavailable ? login.status.summary : nil)
         next.showPip = choices.showPip
+        next.listenOnOpen = choices.listenOnOpen
         next.saveHistory = choices.saveHistory
         next.taskRunning = session.isRunning
         next.shortcuts = AssistantShortcut.allCases.map(\.title)
@@ -288,6 +289,7 @@ final class SettingsHost: ObservableObject {
             choices.setShowPip(next.showPip)
             actions.showPip(next.showPip)
         }
+        if next.listenOnOpen != old.listenOnOpen { choices.setListenOnOpen(next.listenOnOpen) }
         if next.saveHistory != old.saveHistory, !choices.setSaveHistory(next.saveHistory) {
             notice = "A task is running. Change this when it has finished."
         }

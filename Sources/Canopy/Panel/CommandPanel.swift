@@ -2,7 +2,7 @@ import CanopyBrainClient
 import CanopyCore
 import SwiftUI
 
-/// Pip's panel: ask, follow a task, and answer what stands in its way.
+/// Canopy’s panel: ask, follow a task, and answer what stands in its way.
 ///
 /// It draws only what `state` says and reports every click through `perform`.
 /// `approval` is the place for a question about the next step (package C1).
@@ -44,7 +44,7 @@ struct CommandPanel<Approval: View>: View {
             .frame(width: width ?? (state.task.state == .asking ? state.approvalWidth : Theme.Size.panelWidth))
             .canopyPanelSurface(shadow: true)
             .accessibilityElement(children: .contain)
-            .accessibilityLabel("Pip's panel")
+            .accessibilityLabel("Canopy’s panel")
             // While Pip works, Escape belongs to Stop alone. While choosing an app, Escape dismisses.
             .onExitCommand {
                 if let ambiguous = state.ambiguousApp {
@@ -195,7 +195,7 @@ struct PanelContent<Approval: View>: View {
         if task.state == .asking {
             StepRow("Waiting for your answer", mark: .working)
             if isCompact {
-                Text("Pip is asking you something").font(.canopyBody).foregroundStyle(.canopyText)
+                Text("Canopy is asking you something").font(.canopyBody).foregroundStyle(.canopyText)
             }
         }
         if let outcome, !outcome.choices.isEmpty || task.canUndo {
@@ -227,7 +227,7 @@ struct PanelContent<Approval: View>: View {
     private var hasStory: Bool { showsSteps || outcome != nil || (!holdsPanel && !task.request.isEmpty) }
 
     private var connectLine: some View {
-        let start = mode == .guide ? "Pip needs a model to guide you. " : "Pip can follow direct commands. "
+        let start = mode == .guide ? "Canopy needs a model to guide you. " : "Canopy can follow direct commands. "
         let finish = mode == .guide ? "." : " for everything else."
         var words = AttributedString(start), link = AttributedString("Connect a model")
         link.link = URL(string: "canopy-panel:connect")
@@ -279,7 +279,7 @@ struct PanelContent<Approval: View>: View {
             Button("History") { perform(.openHistory) }
             Button("Undo last change") { perform(.undo) }.disabled(!task.canUndo)
             Divider()
-            Button(hideStopsWork || task.isRunning || state.isListening ? "Hide and stop" : "Hide Pip") { perform(.hidePip) }
+            Button(hideStopsWork || task.isRunning || state.isListening ? "Hide and stop" : "Hide Canopy") { perform(.hidePip) }
             Button("Settings…") { perform(.openSettings) }
         } label: {
             Label("More", systemImage: "ellipsis")
@@ -328,8 +328,8 @@ struct PipWithPanel<Approval: View>: View {
                 Pip(look, isMoving: true).contentShape(.rect)
             }
             .buttonStyle(.plain)
-            .help("Close Pip's panel")
-            .accessibilityLabel("Close Pip's panel")
+            .help("Close Canopy’s panel")
+            .accessibilityLabel("Close Canopy’s panel")
             .accessibilityValue(look.label)
             panel
         }

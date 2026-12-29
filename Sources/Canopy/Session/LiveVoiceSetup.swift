@@ -1,8 +1,8 @@
 enum LiveVoiceCopy {
     static let start = "Start live voice"
     static let setup = "Set up live voice…"
-    static let verified = "Choose \(start) in Pip or Live microphone in the leaf menu. The panel mic dictates a draft."
-    static let instructions = "Set up Whisper and allow the microphone below. If Pip is hidden, choose Show Assistant in the leaf menu. Focus the intended window, then expand Pip and choose \(start), or turn on Live microphone in the leaf menu. Say “Canopy” before each request and “Stop” to finish. The panel mic makes a draft for review."
+    static let verified = "Choose \(start) in Canopy or Live microphone in the leaf menu. The panel mic dictates a draft."
+    static let instructions = "Set up Whisper and allow the microphone below. Say “Canopy” before each request and “Stop” to finish. \(verified)"
 }
 
 /// Separate from the current task's status and draft. A failed attempt to join a task
@@ -13,7 +13,7 @@ enum VoiceStartIssue: Equatable {
 
     var message: String {
         switch self {
-        case .hidden: "Choose Show Assistant, then start live voice again. Pip must stay visible."
+        case .hidden: "Show Canopy, then start live voice again. Keep the cloud visible."
         case .reviewing: "Finish or stop voice typing before starting live voice."
         case .pendingTranscript: "Use or discard the pending transcript before starting live voice."
         case .busy: "Wait for this task or correction to finish, then start live voice again."
@@ -46,6 +46,17 @@ enum VoiceStartIssue: Equatable {
 }
 
 extension LiveSessionController {
+    func listenOnDeliberateOpen(optedIn: Bool) {
+        guard optedIn, hudVisible == true, !launchVoiceSuppressed,
+              !isRunning, !liveEnabled, !taskStarted, !nativeActionPending,
+              !reviewedVoice.isActive, draft.pendingTranscript == nil, draft.text.isEmpty,
+              historyCheck == nil, !unresolvedIntentPanel.isPresenting, pendingApproval == nil,
+              pausedTask == nil, correctionPhase == .idle, pipWatch.screen == nil,
+              taskState != .ended(.mayHaveChanged) else { return }
+        launchVoiceAttempted = true
+        setMicrophoneEnabled(true)
+    }
+
     func requestVoiceSettings() {
         voiceStartFailure = nil
         if reviewedVoice.activity == .blocked { reviewedVoice.reset() }
@@ -84,7 +95,9 @@ extension LiveSessionController {
     }
 
     func stopVoiceStart(_ issue: VoiceStartIssue) {
+        let attemptedAtLaunch = launchVoiceAttempted
         emergencyStop(reason: issue.message)
         voiceStartFailure = issue
+        launchVoiceAttempted = attemptedAtLaunch
     }
 }

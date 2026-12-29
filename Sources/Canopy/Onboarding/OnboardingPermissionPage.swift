@@ -10,15 +10,15 @@ struct OnboardingPermissionPage: View {
 
     var body: some View {
         OnboardingPage(look: look, title: OnboardingStep.permissions.title,
-                       text: "Allow Accessibility to try a task. Screen Recording is optional for apps Pip can read directly.") {
+                       text: "Allow Accessibility to try a task. Screen Recording is optional for apps Canopy can read directly.") {
             let nextPermission = permissions.all.allSatisfy { $0.1 == .missing || $0.1 == .allowed }
                 ? permissions.all.first { $0.1 == .missing }?.0 : nil
             CardSection {
                 OnboardingPermissionRow(permission: .accessibility, state: permissions.accessibility,
-                                        why: "So Pip can find buttons, click and type", symbol: "accessibility", prominent: nextPermission == .accessibility, send: send)
+                                        why: "So Canopy can find buttons, click and type", symbol: "accessibility", prominent: nextPermission == .accessibility, send: send)
                 RowDivider(inset: 60)
                 OnboardingPermissionRow(permission: .screenRecording, state: permissions.screenRecording,
-                                        why: "So Pip can look at a window when names are not enough",
+                                        why: "So Canopy can look at a window when names are not enough",
                                         symbol: "macwindow", prominent: nextPermission == .screenRecording, send: send)
             }
             if permissions.all.contains(where: { $0.1 == .needsReopen }) { OnboardingReopenCard(send: send) }
@@ -98,7 +98,7 @@ struct OnboardingPermissionHelp: View {
         case .waiting:
             card("Waiting for you in System Settings", permission.allowStep, .accent)
         case .chosenAppsOnly:
-            card("Allowed for some apps", "Pip can only use the apps you picked. Allow all apps, or add more in System Settings.", .caution)
+            card("Allowed for some apps", "Canopy can only use the apps you picked. Allow all apps, or add more in System Settings.", .caution)
         case .olderCopy:
             card("macOS needs you to allow Canopy again", "In Privacy & Security > \(permission.settingsName), remove the old Canopy entry. Then press Allow here.", .caution)
         case .missing, .allowed, .needsReopen:

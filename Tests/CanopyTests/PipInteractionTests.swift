@@ -30,7 +30,7 @@ struct PipInteractionTests {
             var button = PipButton(editor: editor, expanded: expanded, compactActivity: !expanded,
                                    artwork: .init(phase: .working, level: nil, enlarged: false),
                                    status: "Working", stopsWork: true, toggle: { opens += 1 },
-                                   openSetup: {}, hide: { hides += 1 })
+                                   openSettings: {}, hide: { hides += 1 })
             editor.hovering = true
             #expect(editor.showsHideButton(expanded: expanded))
             #expect(opens == 0 && hides == 0)

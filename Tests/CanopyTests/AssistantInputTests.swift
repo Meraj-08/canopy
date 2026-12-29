@@ -45,7 +45,7 @@ struct AssistantInputTests {
             editor.artwork = { [weak panel] in panel?.art.rootView = $0 }
             let button = PipButton(editor: editor, expanded: expanded, compactActivity: false,
                                    artwork: .init(phase: .idle, level: nil, enlarged: false),
-                                   status: nil, toggle: {}, openSetup: {}, hide: {})
+                                   status: nil, toggle: {}, openSettings: {}, hide: {})
             let content = VStack(spacing: 13) {
                 button
                 Button("Stop", action: {}).buttonStyle(.plain)

@@ -1,5 +1,6 @@
 import AppKit
 import CanopyBrainClient
+import CoreServices
 import SwiftUI
 
 @MainActor
@@ -47,7 +48,6 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         liveSession: liveSession,
         openWorkspace: { [weak self] in self?.openWorkspace() },
         openHistory: { [weak self] in self?.openHistory() },
-        openSetup: { [weak self] in self?.openSetup() },
         openSettings: { [weak self] in self?.openSettings() }
     )
     private(set) lazy var shortcut = AssistantShortcutController(
@@ -55,6 +55,8 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     )
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let openedByUser = CanopyOpenEvent.allowsListening(NSAppleEventManager.shared().currentAppleEvent,
+                                                          active: NSApp.isActive)
         if preferences?.unreadable == true {
             openSettings()
             return
@@ -66,6 +68,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 productionE2ERunner = runner
                 Task { await runner.run() }
             } else {
+                listenOnOpenIfReady(openedByUser)
                 Task { await updates.checkAutomaticallyIfDue() }
             }
         } catch {
@@ -134,7 +137,15 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         assistant.rememberDockReopen(at: NSEvent.mouseLocation)
         assistant.showCompact()
+        listenOnOpenIfReady(CanopyOpenEvent.allowsListening(NSAppleEventManager.shared().currentAppleEvent,
+                                                           active: sender.isActive))
         return false
+    }
+
+    private func listenOnOpenIfReady(_ deliberateOpen: Bool) {
+        guard Self.isInstalledApp, productionE2ERunner == nil, deliberateOpen,
+              !liveSession.preferences.unreadable, setupWindow?.isVisible != true else { return }
+        liveSession.listenOnDeliberateOpen(optedIn: choices.listenOnOpen)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -150,14 +161,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
         let menu = NSMenu()
-        let show = menu.addItem(withTitle: "Show Assistant", action: #selector(showAssistant), keyEquivalent: "")
-        show.target = self
-        let panel = menu.addItem(withTitle: "Open Command Panel", action: #selector(openCommandPanel), keyEquivalent: "")
-        panel.target = self
-        let workspace = menu.addItem(withTitle: "Open Workspace", action: #selector(openWorkspace), keyEquivalent: "")
-        workspace.target = self
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "Open Setup", action: #selector(openSetup), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: "").target = self
         return menu
     }
 
@@ -250,7 +254,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if window.isVisible { showPipIfWanted() }
     }
 
-    func openSettings() {
+    @objc func openSettings() {
         let isOpen = settingsWindow?.isVisible == true
         let window = settingsWindowForPresentation()
         if !isOpen { settingsHost?.open() }
@@ -348,5 +352,26 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         NSApp.activate()
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         window?.makeKeyAndOrderFront(nil)
+    }
+}
+
+enum CanopyOpenEvent {
+    static func allowsListening(_ event: NSAppleEventDescriptor?, active: Bool) -> Bool {
+        guard let event, event.eventClass == AEEventClass(kCoreEventClass) else { return false }
+        func has(_ keyword: AEKeyword) -> Bool {
+            event.paramDescriptor(forKeyword: keyword) != nil || event.attributeDescriptor(forKeyword: keyword) != nil
+        }
+        guard !has(AEKeyword(keyAELaunchedAsLogInItem)), !has(AEKeyword(keyAELaunchedAsServiceItem)) else { return false }
+        switch event.eventID {
+        case AEEventID(kAEOpenApplication):
+            return active
+        case AEEventID(kAEReopenApplication):
+            // A background opener can explicitly request that no activation accompany the event.
+            let keyword = AEKeyword(kAEApplicationActivationExpected)
+            return (event.paramDescriptor(forKeyword: keyword) ??
+                    event.attributeDescriptor(forKeyword: keyword))?.booleanValue ?? active
+        default:
+            return false
+        }
     }
 }

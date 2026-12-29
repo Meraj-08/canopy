@@ -17,7 +17,7 @@ struct MenuBarPanel<Approval: View>: View {
                          approval: approval, notesLine: notesLine, notesNotice: notesNotice)
             RowDivider(inset: 0)
             VStack(spacing: 0) {
-                MenuRow(title: "Open Pip", symbol: "cloud") { perform(.openPip) }
+                MenuRow(title: "Open Canopy", symbol: "cloud") { perform(.openPip) }
                 MenuRow(title: "History", symbol: "clock.arrow.circlepath") { perform(.openHistory) }
                 MenuRow(title: "Settings…", symbol: "gearshape") { perform(.openSettings) }
                 RowDivider(inset: 0).padding(.horizontal, 8).padding(.vertical, 4)

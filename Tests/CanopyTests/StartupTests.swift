@@ -1,6 +1,7 @@
 import AppKit
 import CanopyBrainClient
 import CanopySpeech
+import CoreServices
 import SwiftUI
 import Testing
 @testable import Canopy
@@ -161,6 +162,42 @@ final class TestMac {
 
 @MainActor
 struct StartupTests {
+    @Test func listeningRequiresAnExplicitForegroundOpenEvent() {
+        func event(_ id: AEEventID) -> NSAppleEventDescriptor {
+            NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass), eventID: id,
+                                   targetDescriptor: nil, returnID: AEReturnID(kAutoGenerateReturnID),
+                                   transactionID: AETransactionID(kAnyTransactionID))
+        }
+        #expect(!CanopyOpenEvent.allowsListening(nil, active: true))
+        let open = event(AEEventID(kAEOpenApplication))
+        #expect(CanopyOpenEvent.allowsListening(open, active: true))
+        #expect(!CanopyOpenEvent.allowsListening(open, active: false))
+        for key in [keyAELaunchedAsLogInItem, keyAELaunchedAsServiceItem] {
+            let automatic = event(AEEventID(kAEOpenApplication))
+            automatic.setParam(NSAppleEventDescriptor(boolean: true), forKeyword: AEKeyword(key))
+            #expect(!CanopyOpenEvent.allowsListening(automatic, active: true))
+        }
+        let reopen = event(AEEventID(kAEReopenApplication))
+        #expect(!CanopyOpenEvent.allowsListening(reopen, active: false))
+        reopen.setParam(NSAppleEventDescriptor(boolean: true), forKeyword: AEKeyword(kAEApplicationActivationExpected))
+        #expect(CanopyOpenEvent.allowsListening(reopen, active: false))
+        reopen.setParam(NSAppleEventDescriptor(boolean: false), forKeyword: AEKeyword(kAEApplicationActivationExpected))
+        #expect(!CanopyOpenEvent.allowsListening(reopen, active: true))
+    }
+
+    @Test func voiceSettingsSaveLaunchOptInWithoutStartingCapture() {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let run = mac.launch()
+        #expect(!run.choices.listenOnOpen && !run.settings.content.listenOnOpen)
+        #expect(OnboardingStep.welcome.title == "Hi, I’m Canopy.")
+        var content = run.settings.content
+        content.listenOnOpen = true
+        run.settings.apply(content)
+        #expect(run.choices.listenOnOpen && !run.session.liveEnabled)
+        #expect(mac.launch().settings.content.listenOnOpen)
+    }
+
     private func mac(_ body: (TestMac) async throws -> Void) async rethrows {
         let mac = TestMac()
         defer { mac.erase() }
@@ -272,11 +309,13 @@ struct StartupTests {
         }
     }
 
-    @Test func dockSetupEntryTargetsTheIntroduction() throws {
+    @Test func dockEntryTargetsTheSingleSettingsWindow() throws {
         let delegate = CanopyAppDelegate()
-        let item = try #require(delegate.applicationDockMenu(NSApplication.shared)?.item(withTitle: "Open Setup"))
+        let menu = try #require(delegate.applicationDockMenu(NSApplication.shared))
+        #expect(menu.items.map(\.title) == ["Settings…"])
+        let item = try #require(menu.item(withTitle: "Settings…"))
         #expect(item.target === delegate)
-        #expect(item.action == #selector(CanopyAppDelegate.openSetup))
+        #expect(item.action == #selector(CanopyAppDelegate.openSettings))
     }
 
     @Test func oldIntroductionPreservesSkipAndImportsPartialProgressOnlyOnce() async throws {

@@ -41,7 +41,7 @@ struct Pip: View {
 
 extension View {
     /// Gives a Pip that stands alone a name and its state as the value.
-    func pipSpeaks(_ look: MascotExpression, name: String = "Pip") -> some View {
+    func pipSpeaks(_ look: MascotExpression, name: String = "Canopy") -> some View {
         accessibilityElement(children: .ignore)
             .accessibilityHidden(false)
             .accessibilityLabel(name)

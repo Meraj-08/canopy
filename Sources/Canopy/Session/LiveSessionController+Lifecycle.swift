@@ -48,6 +48,8 @@ extension LiveSessionController {
     func emergencyStop(reason: String = "Stopped (Esc×2)", interrupted: Bool = false, takeover: Bool = false,
                        preservingCorrection: Bool = false, unresolvedEffect: Bool = false,
                        transportLost: Bool = false, stopTiming: ResponseTiming.StopTimingContext? = nil) {
+        if micEnabled { launchVoiceSuppressed = true }
+        launchVoiceAttempted = false
         clearParagraphAndPoints()
         executor?.finishWindowRestore(grant: grant, status: nil)
         executor?.clearReferences()

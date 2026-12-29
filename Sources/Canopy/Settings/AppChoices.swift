@@ -1,15 +1,16 @@
 import Combine
 import Foundation
 
-/// Two choices that hold from one launch to the next: whether Pip is on screen, and
-/// whether finished tasks are kept. Both are on until the user turns them off.
+/// Preferences for how Canopy opens and whether finished tasks are kept.
 @MainActor
 final class AppChoices: ObservableObject {
     static let showPipKey = "canopy.showPip"
     static let saveHistoryKey = "canopy.saveHistory"
+    static let listenOnOpenKey = "canopy.listenOnOpen"
 
     @Published private(set) var showPip: Bool
     @Published private(set) var saveHistory: Bool
+    @Published private(set) var listenOnOpen: Bool
     private let defaults: UserDefaults
     private let conversations: ConversationStore
     private var privacy: AnyCancellable?
@@ -19,6 +20,7 @@ final class AppChoices: ObservableObject {
         self.conversations = conversations
         showPip = defaults.object(forKey: Self.showPipKey) as? Bool ?? true
         saveHistory = defaults.object(forKey: Self.saveHistoryKey) as? Bool ?? true
+        listenOnOpen = defaults.bool(forKey: Self.listenOnOpenKey)
         if !saveHistory { conversations.setPrivate(true) }
         // Leaving a private task must not quietly start saving again.
         privacy = conversations.$isPrivate.dropFirst().sink { [weak self] isPrivate in
@@ -33,6 +35,11 @@ final class AppChoices: ObservableObject {
     func setShowPip(_ on: Bool) {
         defaults.set(on, forKey: Self.showPipKey)
         showPip = on
+    }
+
+    func setListenOnOpen(_ on: Bool) {
+        defaults.set(on, forKey: Self.listenOnOpenKey)
+        listenOnOpen = on
     }
 
     /// False while a task is running, because the running task already has its place.

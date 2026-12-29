@@ -35,7 +35,6 @@ struct CanopyHUD: View {
     @ObservedObject var liveSession: LiveSessionController
     @Binding var expanded: Bool
     let openWorkspace: () -> Void
-    let openSetup: () -> Void
     let openSettings: () -> Void
     let hideAssistant: () -> Void
     let maximumExpandedSize: CGSize
@@ -64,7 +63,6 @@ struct CanopyHUD: View {
 
     init(liveSession: LiveSessionController, expanded: Binding<Bool>, openWorkspace: @escaping () -> Void,
          openSettings: @escaping () -> Void, editor: HUDEditor, hideAssistant: @escaping () -> Void,
-         openSetup: @escaping () -> Void = {},
          maximumExpandedSize: CGSize = CGSize(width: 446, height: 600),
          maximumCompactBubbleSize: CGSize? = CGSize(width: 328, height: 146),
          tracksPassiveReplyTarget: Bool = false,
@@ -73,7 +71,6 @@ struct CanopyHUD: View {
         self.liveSession = liveSession
         _expanded = expanded
         self.openWorkspace = openWorkspace
-        self.openSetup = openSetup
         self.openSettings = openSettings
         self.editor = editor
         self.hideAssistant = hideAssistant
@@ -197,7 +194,7 @@ struct CanopyHUD: View {
         let bubbleSize = reply == nil ? nil : maximumCompactBubbleSize
         return VStack(spacing: expanded ? 5 : 2) {
             cloudButton
-                .contextMenu { Button("Open Setup…", action: openSetup) }
+                .contextMenu { Button("Settings…", action: openSettings) }
                 .zIndex(compactActivity ? 1 : 0)
             if expanded {
                 if approvalPending {
@@ -265,9 +262,8 @@ struct CanopyHUD: View {
                 }
             }
             if !expanded {
-                HUDConnectionIndicator(health: liveSession.connectionHealth)
                 if let reply, let bubbleSize {
-                    ConversationBubble(text: reply.text, maximumSize: bubbleSize, isStreaming: reply.isStreaming,
+                    ConversationBubble(text: reply.text, maximumSize: bubbleSize, isStreaming: reply.isStreaming, previewLines: 3,
                                        open: { expanded = true }, dismiss: { editor.dismissedReply = reply.id })
                         .id(reply.id).pipRegion()
                 } else if let reply, !reply.isStreaming {
@@ -294,10 +290,21 @@ struct CanopyHUD: View {
     }
 
     private var showsCompactDetails: Bool {
-        activity != nil || voiceStatus != nil || compactSessionStatus != nil
+        activity != nil || voiceStatus != nil || compactSessionStatus != nil || launchVoiceIssue != nil
+    }
+
+    private var launchVoiceIssue: VoiceStartIssue? {
+        guard liveSession.launchVoiceAttempted, !liveSession.micEnabled else { return nil }
+        return liveSession.voiceStartIssue
     }
 
     private var compactSessionStatus: String? {
+        switch phase {
+        case .thinking, .working, .listening, .microphone, .requesting, .requestingScreen, .sharing:
+            return nil
+        default:
+            break
+        }
         guard let sessionStatus,
               sessionStatus != liveSession.conversationBubbleText?
                 .trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
@@ -334,12 +341,15 @@ struct CanopyHUD: View {
                     Label(activity.title, systemImage: activity.icon)
                 }
             }
-            if let title = liveSession.hudTaskTitle { HUDTaskTitleView(title: title) }
             if let voiceStatus, voiceStatus != activity?.title {
                 detailPill(voiceStatus, icon: voice.activity == .blocked ? "exclamationmark.circle" : "waveform")
             }
             if let compactSessionStatus {
                 detailPill(compactSessionStatus, icon: nil)
+            }
+            if let issue = launchVoiceIssue {
+                detailPill("Microphone off", icon: "mic.slash")
+                    .accessibilityHint(issue.message)
             }
         }
     }
@@ -353,7 +363,7 @@ struct CanopyHUD: View {
         PipButton(editor: editor, expanded: expanded, compactActivity: compactActivity,
                   artwork: PipArtwork(phase: phase, level: liveMic ? liveSession.companion.audioLevel : nil,
                                       enlarged: editor.hovering && !reduceMotion),
-                  status: activity?.title, stopsWork: canStop, toggle: { expanded.toggle() }, openSetup: openSetup, hide: hide)
+                  status: activity?.title, stopsWork: canStop, toggle: { expanded.toggle() }, openSettings: openSettings, hide: hide)
     }
 
     private func hide() {
@@ -560,7 +570,7 @@ struct PipButton: View {
     var stopsWork = false
     var hideLabel: String { stopsWork ? "Hide and stop" : "Hide Assistant" }
     let toggle: () -> Void
-    let openSetup: () -> Void
+    let openSettings: () -> Void
     let hide: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -592,7 +602,7 @@ struct PipButton: View {
         .accessibilityLabel(expanded ? "Collapse Canopy" : "Open Canopy")
         .accessibilityValue(status ?? "Ready")
         .help(expanded ? "Collapse Canopy" : "Open Canopy")
-        .accessibilityAction(named: "Open Setup") { openSetup() }
+        .accessibilityAction(named: "Settings") { openSettings() }
         .accessibilityAction(named: Text(hideLabel), hide)
         .overlay(alignment: .topLeading) {
             if editor.showsHideButton(expanded: expanded) {
