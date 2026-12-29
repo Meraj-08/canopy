@@ -383,12 +383,13 @@ struct ConnectedCommandPanel: View {
     var availableWidth: CGFloat = Theme.Size.panelWidth
     @KitState private var stopPending = false
     @KitState private var watchOpen = false
-    @StateObject private var talk = PanelTalk()
+    @ObservedObject var talk: PanelTalk
     @AppStorage("canopy.holdToTalk") private var holdToTalk = false
 
     var body: some View {
         let link = connection
         VStack(alignment: .leading, spacing: 4) {
+            PipLiveVoiceControl(session: session, openSettings: openSettings)
             LiveTranscriptLine(voice: session.reviewedVoice, continuousPartial: session.livePartialTranscript)
             if session.hudLocalVoiceAvailable {
                 VoiceFailureLine(voice: session.reviewedVoice, draft: session.draft) {
@@ -421,7 +422,6 @@ struct ConnectedCommandPanel: View {
         }
         .onReceive(session.reviewedVoice.objectWillChange) { _ in talk.sync(session.reviewedVoice) }
         .onReceive(session.draft.$pendingTranscript.dropFirst()) { _ in talk.objectWillChange.send() }
-        .onDisappear { talk.cancel(session.reviewedVoice) }
     }
 
     private var panelMode: Binding<PipMode> {

@@ -6,20 +6,20 @@ enum VoiceStartIssue: Equatable {
 
     var message: String {
         switch self {
-        case .hidden: "Choose Show Assistant, then turn on Live microphone again. Pip must stay visible."
-        case .reviewing: "Finish or stop voice typing before turning on Live microphone."
-        case .pendingTranscript: "Use or discard the pending transcript before turning on Live microphone."
-        case .busy: "Wait for this task or correction to finish, then turn on Live microphone again."
-        case .preparing: "Wait for Whisper to finish preparing, then turn on Live microphone again."
+        case .hidden: "Choose Show Assistant, then start live voice again. Pip must stay visible."
+        case .reviewing: "Finish or stop voice typing before starting live voice."
+        case .pendingTranscript: "Use or discard the pending transcript before starting live voice."
+        case .busy: "Wait for this task or correction to finish, then start live voice again."
+        case .preparing: "Wait for Whisper to finish preparing, then start live voice again."
         case .helper: "Use a build of Canopy with the Whisper tool for live listening. You can still type or use Apple voice typing when available."
         case .reviewOnly: "Apple Speech is for drafts. Use the panel mic to dictate, or choose Whisper in Voice settings for live requests."
         case .whisper: "Live listening needs Whisper. In Voice settings, verify, import or download Whisper Base."
-        case .microphone: "In Voice settings, choose Allow next to Microphone. Then turn on Live microphone again."
+        case .microphone: "In Voice settings, choose Allow next to Microphone. Then start live voice again."
         case .device: "Connect a microphone or choose another input device in Voice settings."
         case .accessibility: "Allow Accessibility in General settings, then focus a window outside Canopy."
         case .pointer: "Choose Guide for written help, or allow pointer and keyboard control in Safety settings for Act."
         case .monitoring: "Choose Guide or allow Input Monitoring in General settings for Act."
-        case .target: "Focus the intended window outside Canopy, then turn on Live microphone again."
+        case .target: "Focus the intended window outside Canopy, then start live voice again."
         case .planner: "Check your model and online access in Settings before trying again."
         case .connection: "Couldn’t connect to Canopy’s local helper. Check your model or reopen Canopy and try again."
         case .confirmation: "Canopy couldn’t confirm Whisper. Check Voice settings and try again."
@@ -58,6 +58,11 @@ extension LiveSessionController {
         }
         if voiceChoice.busy { return .preparing }
         if voiceChoice.helper == nil { return .helper }
+        // A model can finish verification in the panel itself, without opening Settings.
+        if voiceStartFailure == .whisper || voiceStartFailure == .reviewOnly {
+            if voiceChoice.liveRoute() != nil { return nil }
+            return voiceChoice.selection.provider == .apple ? .reviewOnly : .whisper
+        }
         return voiceStartFailure
     }
 

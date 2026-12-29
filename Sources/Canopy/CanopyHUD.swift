@@ -50,6 +50,8 @@ struct CanopyHUD: View {
     @AppStorage("canopy.holdToTalk") private var holdToTalk = false
     @FocusState private var fieldFocused: Bool
     @ObservedObject private var voice: VoiceSession
+    // A collapse removes the composer, but Pip and its Stop control remain.
+    @StateObject private var panelTalk = PanelTalk()
     @ObservedObject var editor: HUDEditor
     @ObservedObject private var draft: GoalDraft
     @ObservedObject private var appNotes: AppNotes
@@ -160,7 +162,11 @@ struct CanopyHUD: View {
             updateAppNotesTarget()
             focusComposer()
         }
-        .onDisappear { appNotesEditor.reset(); liveSession.pipWatch.dismiss() }
+        .onDisappear {
+            panelTalk.cancel(voice)
+            appNotesEditor.reset()
+            liveSession.pipWatch.dismiss()
+        }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)) { _ in
             liveSession.pipWatch.cancelPicker()
             appNotesEditor.reset()
@@ -399,7 +405,8 @@ struct CanopyHUD: View {
                 openSettings: openSettings,
                 hidePip: hide,
                 closePanel: { expanded = false },
-                availableWidth: maximumExpandedSize.width
+                availableWidth: maximumExpandedSize.width,
+                talk: panelTalk
             )
         }
     }

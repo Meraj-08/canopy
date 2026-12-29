@@ -10,6 +10,7 @@ struct VoiceSetupTests {
     @MainActor
     private final class Inputs {
         var devices: [VoiceInputDevice] = []
+        var target: DesktopTarget?
     }
 
     private struct Offline: WhisperDownloadTransport, WhisperModelSelfTest {
@@ -79,7 +80,8 @@ struct VoiceSetupTests {
         let inputs = Inputs()
         let choice = VoiceChoice(defaults: defaults, stores: [.base: store], environment: [:], helper: home,
                                  listMicrophones: { inputs.devices })
-        let session = LiveSessionController(defaults: defaults, foreground: { nil }, voiceChoice: choice)
+        let session = LiveSessionController(defaults: defaults, foreground: { inputs.target }, voiceChoice: choice)
+        let pip = PipLiveVoiceControl(session: session, openSettings: {})
         session.activeMode = .guide
         session.microphoneAllowed = { false }
         choice.prepare(.base, download: false)
@@ -89,13 +91,20 @@ struct VoiceSetupTests {
         try #require(choice.liveRoute() != nil)
         #expect(session.voiceStartIssue == nil)
         #expect(!session.micEnabled)
-        session.setMicrophoneEnabled(true)
+        #expect(pip.issue == nil && pip.label == "Start live voice")
+        #expect(pip.detail.contains("Canopy"))
+        pip.microphoneAction()
+        #expect(pip.issue == .microphone)
         #expect(session.voiceStartIssue == .microphone)
         session.microphoneAllowed = { true }
         #expect(!session.micEnabled)
         session.accessibilityAllowed = { false }
         session.setMicrophoneEnabled(true)
         #expect(session.voiceStartIssue == .accessibility)
+        pip.recover(try #require(pip.issue?.settings))
+        #expect(session.requestedSettingsPage == .general && !session.micEnabled)
+        session.requestedSettingsPage = nil
+        session.setMicrophoneEnabled(true)
         #expect(session.voiceStartIssue?.settings == .general)
         session.accessibilityAllowed = { true }
         session.setMicrophoneEnabled(true)
@@ -117,14 +126,51 @@ struct VoiceSetupTests {
         #expect(choice.status.contains("Download and use"))
         #expect(choice.liveRoute() == nil && !session.liveEnabled)
 
+        session.setMicrophoneEnabled(true)
+        #expect(session.voiceStartIssue == .whisper && !session.micEnabled)
         let recovered = home.appendingPathComponent("recovered.bin")
         try bytes.write(to: recovered)
         choice.prepare(.base, download: false, importing: recovered)
         for _ in 0..<200 where choice.busy { try await Task.sleep(for: .milliseconds(10)) }
         #expect(choice.liveRoute()?.modelID == WhisperModel.base.id)
         #expect(choice.managedModelPath == url.path)
+        #expect(pip.issue == nil && pip.label == "Start live voice")
+        #expect(choice.status.contains("Start live voice in Pip"))
         #expect(try Data(contentsOf: recovered) == bytes)
         #expect(session.confirmedVoice == nil && !session.liveEnabled)
+
+        // Start and revoke on the same actor turn, before a connection can run.
+        inputs.target = try #require(DesktopTarget(pid: 12345, bundle: "com.apple.TextEdit", window: nil))
+        session.draft.editorText.wrappedValue = "Preserve this typed draft"
+        let revision = session.draft.revision
+        session.setHUDVisible(true)
+        for hide in [false, true] {
+            let start = pip.microphoneAction
+            start()
+            let route = try #require(session.requestedVoice)
+            let watchdog = try #require(session.voiceWatch)
+            start()
+            #expect(session.requestedVoice == route && session.micEnabled)
+            #expect(session.confirmedVoice == nil && pip.label == "Cancel voice startup")
+            #expect(pip.detail.contains("Microphone off"))
+            let cancel = pip.microphoneAction
+            if hide {
+                session.setHUDVisible(false)
+                session.setHUDVisible(true)
+            } else {
+                cancel()
+            }
+            cancel()
+            start()
+            #expect(watchdog.isCancelled)
+            #expect(!session.micEnabled)
+            #expect(session.requestedVoice == nil)
+            #expect(session.connection == nil && session.authority == nil && !session.isRunning)
+            #expect(session.draft.revision == revision && session.draft.isTypedSubmission("Preserve this typed draft"))
+            #expect(session.foreground() == inputs.target && session.activeMode == .guide)
+        }
+        await Task.yield()
+        #expect(session.connection == nil && !session.liveEnabled && !session.isRunning)
     }
 
     @Test func failedStartDiscardsThePendingRequestAndShowsRecovery() throws {

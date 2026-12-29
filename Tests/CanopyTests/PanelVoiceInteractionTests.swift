@@ -167,6 +167,60 @@ struct PanelVoiceInteractionTests {
         #expect(!panel.state.isListening)
     }
 
+    @Test func liveControlExplainsSetupAndEndsOnlyConfirmedCapture() throws {
+        let id = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: id))
+        defer { defaults.removePersistentDomain(forName: id) }
+        let session = session(defaults)
+        var opened = 0
+        let pip = PipLiveVoiceControl(session: session) { opened += 1 }
+        session.draft.editorText.wrappedValue = "Keep typing"
+        #expect(pip.issue == .whisper && opened == 0)
+        let image = try RenderSupport.image(of: pip.frame(width: 300))
+        #expect(image.pixelsHigh > 0 && opened == 0 && !session.micEnabled)
+        pip.recover(try #require(pip.issue?.settings))
+        #expect(opened == 1 && session.requestedSettingsPage == .voice)
+        #expect(!session.liveEnabled && !session.reviewedVoice.isActive)
+
+        session.requestedVoice = VoiceRoute(selection: UUID(), language: "en")
+        session.micEnabled = true
+        #expect(pip.label == "Cancel voice startup" && !pip.detail.contains("Listening"))
+        session.isLiveStreaming = true
+        #expect(pip.label == "End live voice")
+        #expect(pip.detail.contains("Listening") && pip.detail.contains("Canopy"))
+        session.screenCaptureEnabled = true
+        #expect(pip.detail.contains("whole session"))
+        let end = pip.microphoneAction
+        end()
+        end()
+        #expect(!session.liveEnabled && session.confirmedVoice == nil && session.requestedVoice == nil)
+        #expect(session.canRecord && session.draft.isTypedSubmission("Keep typing"))
+        #expect(!session.isRunning && opened == 1)
+    }
+
+    @Test func pipOwnsItsClickAcrossComposerRecreationAndHideCancels() throws {
+        let id = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: id))
+        defer { defaults.removePersistentDomain(forName: id) }
+        let session = session(defaults)
+        session.setHUDVisible(true)
+        let talk = PanelTalk()
+        let pip = PipLiveVoiceControl(session: session, openSettings: {})
+        try #require(talk.begin(session.reviewedVoice) { _ in Issue.record("Unexpected delivery") })
+        let token = try #require(talk.token)
+        #expect(link(session, talk: talk).state.ownsDictation)
+        #expect(pip.issue == .reviewing)
+        pip.microphoneAction()
+        #expect(!session.micEnabled && session.reviewedVoice.ownsShortcut(token))
+        talk.attach()
+        #expect(link(session, talk: talk).state.ownsDictation && talk.token == token)
+        session.setHUDVisible(false)
+        #expect(!session.reviewedVoice.isActive && !talk.owns(session.reviewedVoice))
+        session.setHUDVisible(true)
+        session.reviewedVoice.endShortcut(token, review: true)
+        #expect(!session.liveEnabled && session.draft.text.isEmpty && !session.isRunning)
+    }
+
     @Test func instructionsMatchTheActualRecordingGesture() {
         #expect(VoiceSession.recordingInstruction(requiresWake: true, held: false).contains("Canopy"))
         #expect(VoiceSession.recordingInstruction(requiresWake: false, held: true).contains("Release"))
