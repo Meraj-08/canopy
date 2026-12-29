@@ -492,7 +492,7 @@ struct StartupTests {
             host.send(.next)
             #expect(host.screen.step == .permissions)
             #expect(run.session.preferences.value.setupCheckedModel == candidate.model.providerSpec)
-            #expect(run.connections.canResumeHostedModel(candidate.model))
+            #expect(run.connections.hasSetupModel(candidate.model))
             #expect(run.session.plannerRoutes.companies == [server.recipient])
             #expect(!run.session.plannerLocalOnly)
             #expect(!run.session.canSelectPlannerModel(server.selection))
@@ -508,11 +508,12 @@ struct StartupTests {
             #expect(!after.session.plannerLocalOnly)
             #expect(after.connections.entry("compatible:chat") == nil)
             // Each launch in TestMac starts with an empty in-memory key store.
-            #expect(!after.connections.canResumeHostedModel(candidate.model))
+            #expect(!after.connections.hasSetupModel(candidate.model))
             try after.session.keychain.setSecret("original-fixture", for: candidate.account)
-            #expect(after.connections.canResumeHostedModel(candidate.model))
+            #expect(!after.connections.hasSetupModel(candidate.model))
             let calls = mac.checks.asked
             await after.connections.look().value
+            #expect(after.connections.hasSetupModel(candidate.model))
             let restored = try #require(after.connections.entry(candidate.model.providerSpec))
             #expect(restored.company == server.recipient && restored.keyCompany == APIKeyCandidate.custom)
             #expect(restored.row.state == .keySaved && restored.selection == candidate.model)
@@ -527,7 +528,7 @@ struct StartupTests {
                                                       inputPerMillion: 1, outputPerMillion: 2))
             #expect(after.session.preferences.update { $0.hostedModel = .compatible(other) })
             #expect(after.session.preferences.value.setupCheckedModel == nil)
-            #expect(!after.connections.canResumeHostedModel(candidate.model))
+            #expect(!after.connections.hasSetupModel(candidate.model))
         }
     }
 
@@ -551,6 +552,66 @@ struct StartupTests {
             #expect(key == nil)
             await run.connections.look().value
             #expect(run.connections.entry(id) == nil)
+            let calls = mac.checks.asked
+            let after = mac.launch()
+            await after.connections.look().value
+            #expect(after.connections.entry(id) == nil)
+            #expect(after.session.preferredPlannerModel == nil)
+            #expect(!after.connections.hasSetupModel(candidate.model))
+            #expect(mac.checks.asked == calls)
+        }
+    }
+
+    @Test func hostedPresenceAndRevisionMustMatchDiscovery() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let candidate = try #require(APIKeyCandidate(hosted: .deepSeekFlash))
+            let failure = await run.connections.testAndUse(candidate, key: "fixture")
+            try #require(failure == nil)
+            let calls = mac.checks.asked
+            let scan = run.connections.look()
+            #expect(run.connections.discovering && !run.connections.hasSetupModel(candidate.model))
+            await scan.value
+            #expect(run.connections.hasSetupModel(candidate.model))
+            #expect(!run.connections.hasSetupModel(HostedModel.deepSeekPro.selection))
+            let cancelled = run.connections.look()
+            cancelled.cancel()
+            await cancelled.value
+            #expect(!run.connections.discovering && !run.connections.hasSetupModel(candidate.model))
+            await run.connections.look().value
+            #expect(run.connections.hasSetupModel(candidate.model))
+            try run.session.keychain.setSecret("replacement-fixture", for: candidate.account)
+            #expect(!run.connections.hasSetupModel(candidate.model))
+            await run.connections.look().value
+            #expect(run.connections.entry(candidate.model.providerSpec)?.row.state == .keySaved)
+            try run.session.keychain.deleteSecret(for: candidate.account)
+            #expect(!run.connections.hasSetupModel(candidate.model))
+            await run.connections.look().value
+            #expect(run.connections.entry(candidate.model.providerSpec) == nil)
+            #expect(mac.checks.asked == calls)
+        }
+    }
+
+    @Test func delayedCustomReplacementCannotRestoreRemovedKey() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let server = try #require(CompatibleServer(baseURL: "https://example.test/v1", model: "chat",
+                                                       inputPerMillion: 1, outputPerMillion: 2))
+            let candidate = try #require(APIKeyCandidate(hosted: .compatible(server)))
+            let failure = await run.connections.testAndUse(candidate, key: "fixture")
+            try #require(failure == nil)
+            await run.connections.look().value
+            mac.checks.pauseNextReply()
+            let late = Task { await run.connections.testAndUse(candidate, key: "replacement-fixture") }
+            defer { mac.checks.releaseReply() }
+            try #require(await until { mac.checks.isWaiting })
+            try #require(run.connections.removeKey(for: APIKeyCandidate.custom))
+            mac.checks.releaseReply()
+            let result = await late.value
+            #expect(result != nil)
+            let key = try run.session.keychain.getSecret(for: candidate.account)
+            #expect(key == nil && run.session.preferredPlannerModel == nil)
+            #expect(run.connections.entry(candidate.model.providerSpec) == nil)
         }
     }
 

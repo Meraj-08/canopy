@@ -251,9 +251,6 @@ final class OnboardingHost: ObservableObject {
         // run a new paid test on launch, or ignore a newer failed check.
         guard !connections.isChecking, connections.failed == nil, connections.search != .failed,
               session.preferences.value.setupCheckedModel == selected.providerSpec else { return false }
-        if ["compatible", "deepseek"].contains(selected.routeID) {
-            return connections.canResumeHostedModel(selected)
-        }
         if let entry = connections.entries.first(where: { $0.selection == selected || $0.id == selected.providerSpec }) {
             if case .blocked = entry.row.state { return false }
             return !entry.toolsUnverified && entry.row.state != .checking
