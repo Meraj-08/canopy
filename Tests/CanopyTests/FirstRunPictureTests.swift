@@ -46,14 +46,10 @@ struct FirstRunPictureTests {
         let reopened = OnboardingHost(session: run.session, connections: run.connections, permissions: run.permissions,
                                       store: OnboardingStore(defaults: mac.defaults), runner: run.runner, startingAt: .welcome)
         reopened.openVoice = run.session.requestVoiceSettings
-        var requested = false
-        let alreadyOpen = settings.task { @MainActor in
-            await Task.yield()
+        let existing = try RenderSupport.image(of: settings, size: Theme.Size.settings, settle: 0.2) {
             reopened.send(.openVoice)
-            requested = run.session.requestedSettingsPage == .voice
+            #expect(run.session.requestedSettingsPage == .voice)
         }
-        let existing = try RenderSupport.image(of: alreadyOpen, size: Theme.Size.settings, settle: 0.2)
-        #expect(requested)
         #expect(run.session.requestedSettingsPage == nil)
         #expect(mac.asked.isEmpty)
         try RenderSupport.save(existing, "first-launch-voice-request-existing-settings")
