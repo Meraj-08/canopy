@@ -304,7 +304,8 @@ extension TaskView {
 extension PanelState {
     /// Pip's look always stands for a real state, via the shared presentation mapping.
     func look(in mode: PipMode) -> MascotExpression {
-        PipPresentation.panelLook(state: self, mode: mode)
+        PipPresentation.panelLook(state: self, mode: mode, dictation: dictation,
+                                  hasPendingTranscript: hasPendingTranscript)
     }
 
     var modelPlace: ModelTag.Place {

@@ -1,5 +1,6 @@
 import AppKit
 import CanopyBrainClient
+import CanopyOverlay
 import Testing
 @testable import Canopy
 
@@ -51,18 +52,23 @@ struct PipInteractionTests {
         }
     }
 
-    @Test func captureFactsSurviveTaskAndReviewPriority() {
-        for phase in [HUDActivity.working, .waiting, .guiding] {
-            let title = PipDisclosure.title(phase: phase, mic: true, windowEnabled: true)
-            #expect(title == phase.label.title + " · Mic on · Window capture requested")
-            #expect(PipDisclosure.title(phase: phase, mic: false, windowEnabled: false) == phase.label.title)
+    @Test(arguments: [false, true], [false, true])
+    func pendingMicAndScreenStayIndependent(mic: Bool, screen: Bool) {
+        let status = HUDPresentation.resolve(companion: CompanionModel(), requesting: mic,
+                                             sharingRequested: screen)
+        #expect(status.microphone == (mic ? .requested : .off))
+        #expect(status.screen == (screen ? .requested : .off))
+        #expect(status.canStop == (mic || screen))
+        #expect(status.accessibilityValue == (status.compactLabel?.title ?? "Ready"))
+        if mic && screen {
+            #expect(status.accessibilityValue == "Starting live microphone · Share starting")
+        } else if screen {
+            #expect(status.accessibilityValue == "Starting screen share")
+        } else if mic {
+            #expect(status.accessibilityValue == "Starting live microphone")
+        } else {
+            #expect(status.accessibilityValue == "Ready")
         }
-        #expect(PipDisclosure.title(phase: .sharing, mic: false, windowEnabled: true) == "Window capture requested")
-        #expect(PipDisclosure.title(phase: .working, mic: false, windowEnabled: false,
-                                    micRequested: true).hasSuffix("Mic requested"))
-        #expect(PipDisclosure.title(phase: .finished, mic: false, windowEnabled: true,
-                                    windowConfirmed: true).contains("Window capture active"))
-        #expect(PipDisclosure.title(phase: .idle, mic: false, windowEnabled: false) != "Ready")
     }
 }
 

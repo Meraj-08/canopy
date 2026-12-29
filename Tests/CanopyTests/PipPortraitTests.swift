@@ -161,6 +161,7 @@ struct PipPortraitTests {
 
     @Test func activitiesNeverLookBetterThanTheyAre() {
         #expect(HUDActivity.unverified.look == .unverified)
+        #expect(HUDActivity.stoppedUnverified.look == .unverified)
         #expect(HUDActivity.unverified.look != .blocked)
         #expect(HUDActivity.unverified.look != .done)
         #expect(HUDActivity.reply.look == .idle)
@@ -168,6 +169,8 @@ struct PipPortraitTests {
         #expect(HUDActivity.preparing.look != .listening)
         #expect(HUDActivity.requesting.look != .watching)
         #expect(HUDActivity.requesting.look != .listening)
+        #expect(HUDActivity.requestingScreen.look == .thinking)
+        #expect(HUDActivity.requestingScreen.look != .watching)
         #expect(HUDActivity.watching.look == .watching)
         #expect(HUDActivity.noModel.look == .noModel)
         let finished = HUDActivity.allCases.filter { $0.look == .done }

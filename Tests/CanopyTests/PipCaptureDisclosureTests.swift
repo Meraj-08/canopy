@@ -49,24 +49,24 @@ struct PipCaptureDisclosureTests {
         let first = stream.makeOutput(for: pinned)
         stream.deliver(from: first, scope: pinned)
         func disclosure() -> String {
-            PipDisclosure.title(phase: session.hudActivity(), mic: false,
-                                windowEnabled: session.screenCaptureEnabled,
-                                windowConfirmed: session.pipHasWindowFrame)
+            session.hudPresentation().accessibilityValue
         }
-        #expect(disclosure() == "Window capture requested")
+        #expect(disclosure() == "Starting screen share")
         let frame = try await publish(first, level: 64)
-        #expect(disclosure() == "Window capture active")
+        #expect(disclosure() == "Sharing screen")
         session.isRunning = true
         session.frameProbe = WindowPlanProbe(frame)
         session.frameProbe = nil
-        #expect(disclosure().hasSuffix("Window capture active"))
+        #expect(disclosure().hasSuffix("Screen shared"))
         session.isRunning = false
+        session.taskView.state = .ended(.sentNotChecked)
+        #expect(disclosure() == "Sharing screen")
         _ = try await publish(first, level: 192)
         #expect(session.pipHasWindowFrame)
         #expect(changes == [false, true])
 
         stream.pause()
-        #expect(session.hudActivity() == .requesting)
+        #expect(session.hudActivity() == .requestingScreen)
         let next = stream.makeOutput(for: pinned)
         stream.deliver(from: next, scope: pinned)
         _ = try await publish(next, level: 96)

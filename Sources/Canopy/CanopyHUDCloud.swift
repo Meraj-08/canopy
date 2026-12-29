@@ -21,14 +21,14 @@ extension HUDActivity {
         case .idle, .reply: .idle
         case .listening, .microphone: .listening
         // Checking the microphone and asking for capture are not yet doing.
-        case .preparing, .requesting, .thinking: .thinking
+        case .preparing, .requesting, .requestingScreen, .thinking: .thinking
         case .working, .transcribing: .working
         case .guiding: .guiding
         case .watching, .sharing: .watching
         case .waiting, .reviewing: .waitingApproval
         // Verified-only success looks finished; typed replies and unverified outcomes never do.
         case .finished: .done
-        case .unverified: .unverified
+        case .unverified, .stoppedUnverified: .unverified
         case .blocked: .blocked
         case .stopped: .stopped
         case .noModel: .noModel

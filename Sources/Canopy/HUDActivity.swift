@@ -3,6 +3,154 @@ import CanopyCore
 import CanopyOverlay
 import CanopySpeech
 
+/// Capture confirmation status for live microphone or screen sharing.
+/// Kept orthogonal to Pip's primary task/outcome state so verified and pending
+/// capture disclosures persist alongside tasks, approvals, and Stop.
+enum HUDCaptureStatus: Equatable, Sendable {
+    case off
+    case requested
+    case live
+}
+
+/// Shared projected status for collapsed Pip, expanded Pip, Workspace, and VoiceOver.
+/// Derived strictly from structured runtime events — never from display prose or privacy facts.
+struct HUDPresentation: Equatable, Sendable {
+    struct Label: Equatable, Sendable {
+        let title: String
+        let icon: String
+    }
+
+    let activity: HUDActivity
+    let look: MascotExpression
+    /// Primary short status title (e.g. "Working", "Waiting for review", "Stopped · Check window").
+    let title: String
+    /// SF Symbol matching the primary status.
+    let icon: String
+    /// Confirmed or pending live microphone status.
+    let microphone: HUDCaptureStatus
+    /// Confirmed or pending live screen-sharing status.
+    let screen: HUDCaptureStatus
+    /// Short persistent capture disclosure appended alongside another primary state
+    /// (e.g. "Mic on", "Mic starting", "Screen shared", "Share starting").
+    let captureDisclosure: String?
+    /// Compact visible pill label, or nil when completely idle with no active capture or outcome.
+    let compactLabel: Label?
+    /// Unified VoiceOver value across collapsed Pip, expanded Pip, and Workspace.
+    let accessibilityValue: String
+    /// True whenever an explicit Stop control must stay reachable.
+    let canStop: Bool
+    /// True when local reviewed voice capture/review hides previous session details.
+    let hidesSessionDetails: Bool
+    /// True when a stop or interruption left an unresolved desktop/canvas effect needing inspection.
+    let stoppedNeedsCheck: Bool
+
+    static func resolve(
+        companion: CompanionModel,
+        running: Bool = false,
+        voice: VoiceControlActivity = .idle,
+        hasSound: Bool = false,
+        reviewing: Bool = false,
+        liveMic: Bool = false,
+        sharing: Bool = false,
+        requesting: Bool = false,
+        sharingRequested: Bool = false,
+        reduceMotion: Bool = false,
+        task: TaskView? = nil,
+        mode: PipMode = .act,
+        pendingReview: Bool = false,
+        stopPending: Bool = false,
+        pausing: Bool = false,
+        watch: WatchPhase? = nil,
+        retired: Bool = false
+    ) -> Self {
+        let micStatus: HUDCaptureStatus = liveMic ? .live : (requesting ? .requested : .off)
+        let screenStatus: HUDCaptureStatus = sharing ? .live : (sharingRequested ? .requested : .off)
+        let activity = HUDActivity.resolve(
+            companion: companion,
+            running: running,
+            voice: voice,
+            hasSound: hasSound,
+            reviewing: reviewing,
+            liveMic: liveMic,
+            sharing: sharing,
+            requesting: requesting,
+            sharingRequested: sharingRequested,
+            reduceMotion: reduceMotion,
+            task: task,
+            mode: mode,
+            pendingReview: pendingReview,
+            stopPending: stopPending || pausing,
+            watch: watch,
+            retired: retired
+        )
+
+        let baseLabel = activity.label
+        let title: String
+        if activity == .thinking && (stopPending || pausing) {
+            title = pausing && !stopPending ? "Pausing" : "Stopping"
+        } else if activity == .waiting, !retired, case .ended(.paused) = task?.state, !pendingReview, task?.state != .asking {
+            title = "Paused"
+        } else {
+            title = baseLabel.title
+        }
+
+        var parts: [String] = []
+        switch micStatus {
+        case .live where activity != .listening && activity != .microphone:
+            parts.append("Mic on")
+        case .requested where activity != .requesting:
+            parts.append("Mic starting")
+        default:
+            break
+        }
+        switch screenStatus {
+        case .live where activity != .sharing:
+            parts.append("Screen shared")
+        case .requested where activity != .requestingScreen:
+            parts.append("Share starting")
+        default:
+            break
+        }
+        let disclosure = parts.isEmpty ? nil : parts.joined(separator: " · ")
+
+        let compactTitle: String?
+        if activity == .idle {
+            compactTitle = disclosure
+        } else if let disclosure {
+            compactTitle = "\(title) · \(disclosure)"
+        } else {
+            compactTitle = title
+        }
+        let compactLabel = compactTitle.map { Label(title: $0, icon: baseLabel.icon) }
+
+        let capturingLocalVoice: Bool = switch voice {
+        case .preparing, .listening, .transcribing: true
+        default: false
+        }
+        let activeWatch: Bool = switch watch {
+        case .checking, .watching: true
+        default: false
+        }
+        let canStop = capturingLocalVoice || running || task?.isRunning == true ||
+            micStatus != .off || screenStatus != .off || activeWatch || stopPending || pausing
+
+        return HUDPresentation(
+            activity: activity,
+            look: activity.look,
+            title: title,
+            icon: baseLabel.icon,
+            microphone: micStatus,
+            screen: screenStatus,
+            captureDisclosure: disclosure,
+            compactLabel: compactLabel,
+            accessibilityValue: compactTitle ?? "Ready",
+            canStop: canStop,
+            hidesSessionDetails: activity.hidesSessionDetails,
+            stoppedNeedsCheck: activity == .stoppedUnverified
+        )
+    }
+}
+
 /// Shared presentation mapping used by both the floating HUD (`HUDActivity`) and
 /// the command panel (`PanelState.look(in:)`). Actual structured events drive state;
 /// display prose and privacy facts never alter Pip's activity or look.
@@ -59,12 +207,23 @@ enum PipPresentation {
         }
     }
 
-    static func panelLook(state: PanelState, mode: PipMode) -> MascotExpression {
+    static func panelLook(state: PanelState, mode: PipMode,
+                          dictation: VoiceControlActivity = .idle,
+                          hasPendingTranscript: Bool = false) -> MascotExpression {
         if state.stopPending, state.task.isRunning { return .thinking }
         if state.task.state == .asking { return .waitingApproval }
         if state.task.isRunning {
             return runningActivity(taskState: state.task.state, blocker: state.task.blocker,
                                    companionState: .idle, mode: mode).look
+        }
+        switch dictation {
+        case .preparing: return .thinking
+        case .listening: return .listening
+        case .transcribing: return .working
+        case .blocked: return .blocked
+        case .cancelled: return .stopped
+        case .idle, .readyForReview:
+            if hasPendingTranscript { return .waitingApproval }
         }
         if state.isListening { return .listening }
         if state.liveVoiceAsked, state.task.blocker == nil { return .blocked }
@@ -84,14 +243,14 @@ enum PipPresentation {
 /// The face and written disclosure share a state. Never interpret display text as a receipt.
 enum HUDActivity: CaseIterable {
     case idle, preparing, listening, microphone, transcribing, reviewing
-    case thinking, working, waiting, guiding, watching, stopped, blocked, unverified, finished, reply
-    case requesting, sharing, noModel
+    case thinking, working, waiting, guiding, watching, stopped, stoppedUnverified, blocked, unverified, finished, reply
+    case requesting, requestingScreen, sharing, noModel
 
     static func resolve(companion: CompanionModel, running: Bool = false,
                         voice: VoiceControlActivity = .idle, hasSound: Bool = false,
                         reviewing: Bool = false, liveMic: Bool = false, sharing: Bool = false,
-                        requesting: Bool = false, reduceMotion: Bool = false,
-                        task: TaskView? = nil, mode: PipMode = .act,
+                        requesting: Bool = false, sharingRequested: Bool = false,
+                        reduceMotion: Bool = false, task: TaskView? = nil, mode: PipMode = .act,
                         pendingReview: Bool = false, stopPending: Bool = false,
                         watch: WatchPhase? = nil, retired: Bool = false) -> Self {
         let isRunning = running || task?.isRunning == true
@@ -108,7 +267,7 @@ enum HUDActivity: CaseIterable {
         }
 
         // 3. Local click/hold-to-talk capture and review while idle.
-        if !isRunning && !liveMic && !sharing && !requesting {
+        if !isRunning && !liveMic && !sharing && !requesting && !sharingRequested {
             switch voice {
             case .preparing: return .preparing
             case .listening: return hasSound && !reduceMotion ? .microphone : .listening
@@ -133,8 +292,9 @@ enum HUDActivity: CaseIterable {
         if case .checking = watch { return .watching }
         if case .watching = watch { return .watching }
 
-        // 6. Awaiting capture confirmation beats stale replies, outcomes and passive sharing.
+        // 6. Awaiting live capture confirmation beats stale replies, outcomes and passive sharing.
         if requesting { return .requesting }
+        if sharingRequested && !liveMic { return .requestingScreen }
 
         // 7. Paused task waits for explicit Resume or End (beats stale guiding state on paused lessons).
         if !retired, case .ended(.paused) = task?.state { return .waiting }
@@ -156,11 +316,20 @@ enum HUDActivity: CaseIterable {
             return PipPresentation.activity(for: blocker)
         }
 
-        // 12. Structured task outcome when present and not retired.
+        // 12. Current confirmed screen sharing stays visible over older idle outcomes/replies
+        // (while liveMic takes the face if both are active, with screen persisted in HUDPresentation).
+        if sharing && !liveMic {
+            return .sharing
+        }
+
+        // 13. Structured task outcome when present and not retired.
         if !retired, case .ended(let end) = task?.state {
             switch end {
             case .mayHaveChanged:
                 // Never mask an unresolved/uncertain desktop change as clean Stopped or Done.
+                if companion.state == .stopped || companion.outcome == .stopped {
+                    return .stoppedUnverified
+                }
                 return .unverified
             case .sentNotChecked, .partly:
                 return companion.state == .stopped ? .stopped : .unverified
@@ -187,10 +356,10 @@ enum HUDActivity: CaseIterable {
             }
         }
 
-        // 13. Direct companion written reply (for standalone callers without a TaskView).
+        // 14. Direct companion written reply (for standalone callers without a TaskView).
         if companion.expression == .reply { return .reply }
 
-        // 14. Direct companion outcome (for standalone callers without a TaskView).
+        // 15. Direct companion outcome (for standalone callers without a TaskView).
         switch companion.outcome {
         case .blocked: return .blocked
         case .unverified: return .unverified
@@ -199,7 +368,7 @@ enum HUDActivity: CaseIterable {
         case nil: break
         }
 
-        // 15. Watch terminal notices when no task outcome owns the HUD.
+        // 16. Watch terminal notices when no task outcome owns the HUD.
         if let watch {
             switch watch {
             case .finished: return .finished
@@ -209,9 +378,10 @@ enum HUDActivity: CaseIterable {
             }
         }
 
-        // 16. Continuous live mic listening, screen sharing, confirmed stop, or idle.
+        // 17. Continuous live mic listening, screen sharing, confirmed stop, or idle.
         if liveMic { return companion.expression == .micActivity && !reduceMotion ? .microphone : .listening }
         if sharing { return .sharing }
+        if sharingRequested { return .requestingScreen }
         return companion.state == .stopped ? .stopped : .idle
     }
 
@@ -251,11 +421,13 @@ enum HUDActivity: CaseIterable {
         case .guiding: ("Guiding", "hand.point.up.left.fill")
         case .watching: ("Watching", "eye")
         case .stopped: ("Stopped", "stop.circle.fill")
+        case .stoppedUnverified: ("Stopped · Check window", "questionmark.circle.fill")
         case .blocked: ("Blocked", "exclamationmark.triangle.fill")
         case .unverified: ("Unverified", "questionmark.circle.fill")
         case .finished: ("Finished", "checkmark.circle.fill")
         case .reply: ("Written reply", "text.bubble.fill")
-        case .requesting: ("Live capture requested", "circle.dotted")
+        case .requesting: ("Starting live microphone", "mic")
+        case .requestingScreen: ("Starting screen share", "rectangle.dashed")
         case .sharing: ("Sharing screen", "rectangle.inset.filled")
         case .noModel: ("No model connected", "cloud")
         }
@@ -269,7 +441,14 @@ extension VoiceControlActivity {
 }
 
 extension LiveSessionController {
-    var hudLiveMic: Bool { micEnabled && isLiveStreaming }
+    /// Confirmed live microphone capture (matches `canopy-203` `confirmedVoice != nil` signal).
+    var hudLiveMic: Bool { micEnabled && confirmedVoice != nil }
+    /// Live microphone was requested and is awaiting route/capture confirmation.
+    var hudMicRequested: Bool { micEnabled && confirmedVoice == nil }
+    /// The authorized stream published a local frame. This does not grant input or prove remote delivery.
+    var hudSharingConfirmed: Bool { pipHasWindowFrame }
+    /// Capture has been requested, but the stream is not publishing frames.
+    var hudSharingRequested: Bool { screenCaptureEnabled && !hudSharingConfirmed }
     var hudLocalVoiceAvailable: Bool { !isRunning && !liveEnabled }
 
     private var hudMode: PipMode {
@@ -283,23 +462,29 @@ extension LiveSessionController {
         return hiddenConversationReplyID != nil && hiddenConversationReplyID == activeEntryID
     }
 
-    func hudActivity(reduceMotion: Bool = false) -> HUDActivity {
-        HUDActivity.resolve(
+    func hudPresentation(reduceMotion: Bool = false, stopPending: Bool = false) -> HUDPresentation {
+        HUDPresentation.resolve(
             companion: companion,
             running: isRunning,
             voice: reviewedVoice.activity,
             hasSound: reviewedVoice.hasSound,
             reviewing: draft.pendingTranscript != nil || draft.reviewingVoice,
             liveMic: hudLiveMic,
-            sharing: pipHasWindowFrame,
-            requesting: (micEnabled && !hudLiveMic) || (screenCaptureEnabled && !pipHasWindowFrame),
+            sharing: hudSharingConfirmed,
+            requesting: hudMicRequested,
+            sharingRequested: hudSharingRequested,
             reduceMotion: reduceMotion,
             task: taskView,
             mode: hudMode,
             pendingReview: pendingApproval != nil || taskView.state == .asking || unresolvedIntentPanel.isPresenting,
-            stopPending: correctionPhase == .draining,
+            stopPending: stopPending,
+            pausing: correctionPhase == .draining,
             watch: pipWatch.screen?.phase,
             retired: hudTaskRetired
         )
+    }
+
+    func hudActivity(reduceMotion: Bool = false) -> HUDActivity {
+        hudPresentation(reduceMotion: reduceMotion).activity
     }
 }

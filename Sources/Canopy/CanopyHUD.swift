@@ -124,19 +124,12 @@ struct CanopyHUD: View {
 
     private var liveMic: Bool { liveSession.hudLiveMic }
 
-    private var phase: HUDActivity {
-        liveSession.hudActivity(reduceMotion: reduceMotion)
+    private var presentation: HUDPresentation {
+        liveSession.hudPresentation(reduceMotion: reduceMotion)
     }
 
-    private var activity: (title: String, icon: String)? {
-        guard phase != .idle || canStop else { return nil }
-        let label = phase.label
-        let title = PipDisclosure.title(
-            phase: phase, mic: liveMic, windowEnabled: liveSession.screenCaptureEnabled,
-            micRequested: liveSession.micEnabled, windowConfirmed: liveSession.pipHasWindowFrame
-        )
-        return (title, label.icon)
-    }
+    private var phase: HUDActivity { presentation.activity }
+    private var activity: HUDPresentation.Label? { presentation.compactLabel }
 
     private var voiceStatus: String? {
         guard voiceAvailable else { return nil }
@@ -642,22 +635,6 @@ extension LiveSessionController {
 
     var pipNeedsSessionStop: Bool {
         isRunning || liveEnabled || nativeActionPending || pendingApproval != nil || correctionPhase != .idle
-    }
-}
-
-enum PipDisclosure {
-    static func title(phase: HUDActivity, mic: Bool, windowEnabled: Bool,
-                      micRequested: Bool = false, windowConfirmed: Bool = false) -> String {
-        let window = windowConfirmed ? "Window capture active" : "Window capture requested"
-        var parts: [String] = []
-        if phase != .sharing && phase != .requesting {
-            parts.append(phase == .idle ? "In progress" : phase.label.title)
-        }
-        if mic && phase != .listening && phase != .microphone { parts.append("Mic on") }
-        if micRequested && !mic { parts.append("Mic requested") }
-        if windowEnabled { parts.append(window) }
-        if parts.isEmpty { return phase.label.title }
-        return parts.joined(separator: " · ")
     }
 }
 
