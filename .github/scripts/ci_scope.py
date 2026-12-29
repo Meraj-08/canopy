@@ -54,6 +54,8 @@ BRIDGE_TEST_SUPPORT = (
     "brain/tests/test_lost_receipts.py",
     "brain/tests/test_partial_undo.py",
     "brain/tests/test_subscription_runtime.py",
+    "brain/tests/test_voice_movement_interruption.py",
+    "brain/tests/test_voice_route.py",
     "brain/tests/test_voice_session.py",
     "brain/tests/window_undo_peer.py",
 )
