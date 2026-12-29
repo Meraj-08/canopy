@@ -48,6 +48,29 @@ final class ApprovalSession: ObservableObject {
     private var clock: Task<Void, Never>?
     private var finished = false
 
+    /// The native owner classifies the original operation before any lossy
+    /// conversion to a presentation card. Unknown facts require handoff.
+    struct Classification: Equatable {
+        enum Kind: Equatable { case type, replace(before: Data?), unknown }
+        enum Privacy { case nonprivate, sensitive, unknown }
+        var kind: Kind
+        var privacy: Privacy
+        var count: Int?
+
+        func permitsReview(of card: ApprovalCard, contents: Data) -> Bool {
+            guard privacy == .nonprivate, count == 1, !card.mayHaveWorked,
+                  card.press == nil, card.address == nil else { return false }
+            switch (kind, card.situation) {
+            case (.type, .type(let text, isPrivate: false)):
+                return contents == Data(text.utf8)
+            case (.replace(.some(let original)), .replace(.some(let before), let text)):
+                return original == Data(before.utf8) && contents == Data(text.utf8)
+            default:
+                return false
+            }
+        }
+    }
+
     /// The owner supplies a fresh question ID and canonical action bytes
     /// including the original value, without permits or credentials. The
     /// object identifies the selection inside the window, even across renames.
@@ -62,6 +85,7 @@ final class ApprovalSession: ObservableObject {
         let authority: UUID
         let revision: UInt64
         let action: Data
+        let classification: Classification?
         let card: ApprovalCard
         let target: InputTargetIdentity
         let object: UUID
@@ -108,7 +132,7 @@ final class ApprovalSession: ObservableObject {
     private var wallTime: () -> Double = { Date().timeIntervalSince1970 }
     private var paused: Duration?
     private(set) var responseID: UUID?
-    var isWaiting: Bool { paused != nil }
+    private(set) var isWaiting = false
     var requiresHandoff: Bool { review == .handoff }
 
     /// - Parameter deadline: may be sooner than the card's own limit, never later.
@@ -142,14 +166,8 @@ final class ApprovalSession: ObservableObject {
         self.now = now
         reply = { decision(context, $0) }
         stillCurrent = { current() == context }
-        // A label or a generic control is insufficient to establish a safe action.
-        switch card.situation {
-        case .replace(.some, let text), .type(let text, isPrivate: false):
-            review = !card.mayHaveWorked && card.press == nil && context.contents == Data(text.utf8)
-                ? mode : .handoff
-        default:
-            review = .handoff
-        }
+        review = context.classification?.permitsReview(of: card, contents: context.contents) == true
+            ? mode : .handoff
         secondsLeft = review == .timed ? 10 : 0
     }
 
@@ -172,17 +190,21 @@ final class ApprovalSession: ObservableObject {
         case "stop", "cancel": withdraw()
         case "no": finish(.declined)
         case "wait":
-            guard let deadline else { return }
-            let remaining = deadline - now()
-            guard remaining > .zero else { return finish(.expired) }
-            paused = remaining
-            self.deadline = nil
-            secondsLeft = Self.seconds(remaining)
+            guard !isWaiting, !requiresHandoff else { return }
+            if let deadline {
+                let remaining = deadline - now()
+                guard remaining > .zero else { return finish(.expired) }
+                paused = remaining
+                self.deadline = nil
+                secondsLeft = Self.seconds(remaining)
+            }
+            isWaiting = true
         case "continue":
-            guard let paused else { return }
-            // tick has just revalidated the original binding, even while paused.
-            deadline = now() + paused
-            self.paused = nil
+            guard isWaiting else { return }
+            // tick revalidated the original binding, even while paused.
+            if let paused { deadline = now() + paused }
+            paused = nil
+            isWaiting = false
         case "yes":
             guard !requiresHandoff, !isWaiting, !mustScroll else { return }
             if let deadline, now() >= deadline { return finish(.expired) }
@@ -289,6 +311,7 @@ final class ApprovalSession: ObservableObject {
         finished = true
         responseID = nil
         paused = nil
+        isWaiting = false
         pending = nil
         matches = nil
         requestFresh = nil

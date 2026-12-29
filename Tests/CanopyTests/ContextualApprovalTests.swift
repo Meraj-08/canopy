@@ -21,6 +21,10 @@ struct ContextualApprovalTests {
         }
         var seconds: Double = 100
         var action = Data("replace-heading".utf8), contents = Data("Saturday".utf8)
+        var classification: ApprovalSession.Classification? = .init(
+            kind: .replace(before: Data("Friday".utf8)), privacy: .nonprivate, count: 1)
+        var press: ApprovalCard.CountedPress?
+        var repeated = false
         var situation = ApprovalCard.Situation.replace(before: "Friday", after: "Saturday")
         var revision: UInt64 = 1, generation: UInt64 = 2
         var window: UInt32 = 3
@@ -31,7 +35,8 @@ struct ContextualApprovalTests {
         var context: ApprovalSession.Context {
             .init(question: question, task: task, session: "session", command: command, permit: permit,
                   turn: turn, generation: epoch, authority: authority, revision: revision, action: action,
-                  card: .init(situation: situation, app: "Notes"),
+                  classification: classification,
+                  card: .init(situation: situation, app: "Notes", press: press, mayHaveWorked: repeated),
                   target: .init(bundleID: "test.notes", pid: 5, windowID: window,
                                 windowBounds: CGRect(x: 0, y: 0, width: 400, height: 300),
                                 displayID: 9, captureGeneration: generation),
@@ -136,13 +141,14 @@ struct ContextualApprovalTests {
     }
 
     @Test(arguments: ["question", "task", "authority", "action", "object", "content", "card",
-                      "window", "scope", "revoked", "lost", "turn", "epoch", "command", "permit", "owner"], [false, true])
+                      "classification", "window", "scope", "revoked", "lost", "turn", "epoch", "command", "permit", "owner"], [false, true])
     func changed(_ field: String, afterContinue: Bool) throws {
         let f = Fixture(), s = try f.show()
         s.respond("wait", for: try #require(s.responseID))
         f.now += .seconds(20)
         if afterContinue { s.respond("continue", for: try #require(s.responseID)) }
         switch field {
+        case "classification": f.classification?.privacy = .sensitive
         case "question": f.question = UUID()
         case "task": f.task = UUID()
         case "authority": f.revision += 1
@@ -287,8 +293,74 @@ struct ContextualApprovalTests {
         #expect(delayed.answers == [.expired])
     }
 
-    @Test func untimedReviewAndHandoff() throws {
+    @Test func untimedWaitRequiresContinueAndAnotherYes() throws {
         let f = Fixture(), s = try f.show(.untimed)
+        let first = try #require(s.responseID)
+        s.respond("wait", for: first)
+        s.respond("wait", for: try #require(s.responseID))
+        f.now += .seconds(3600)
+        s.respond("continue", for: first)
+        let paused = try #require(s.responseID)
+        s.respond("yes", for: paused)
+        #expect(s.isWaiting && s.deadline == nil)
+        #expect(f.requests == 0)
+        let resume = try #require(s.responseID)
+        s.respond("continue", for: resume)
+        s.respond("yes", for: resume)
+        s.respond("yes", for: paused)
+        #expect(!s.isWaiting && s.deadline == nil && f.requests == 0 && f.answers.isEmpty)
+        f.now += .seconds(3600)
+        s.respond("yes", for: try #require(s.responseID))
+        s.complete(try #require(f.requested), action: f.context, permit: f.issue(), validate: f.validate)
+        #expect(f.requests == 1 && f.answers == [.allowed])
+    }
+
+    @Test(arguments: ["stop", "changed"])
+    func untimedWaitVeto(_ reason: String) throws {
+        let f = Fixture(), s = try f.show(.untimed)
+        s.respond("wait", for: try #require(s.responseID))
+        #expect(s.isWaiting)
+        if reason == "changed" { f.object = UUID() }
+        s.respond(reason == "changed" ? "continue" : "stop", for: try #require(s.responseID))
+        #expect(f.answers == [.withdrawn] && f.requests == 0)
+    }
+
+    @Test(arguments: ["missing", "unknownKind", "unknownPrivacy", "sensitive", "unknownBefore",
+                      "missingBeforeOnCard", "mappedAsType", "mappedAsReplacement", "differentBefore",
+                      "differentContents", "repeated", "counted", "multiple", "unknownCount", "explicit"])
+    func ambiguousOrInconsistentActionsRequireHandoff(_ reason: String) throws {
+        let f = Fixture()
+        switch reason {
+        case "missing": f.classification = nil
+        case "unknownKind": f.classification?.kind = .unknown
+        case "unknownPrivacy": f.classification?.privacy = .unknown
+        case "sensitive": f.classification?.privacy = .sensitive
+        case "unknownBefore": f.classification?.kind = .replace(before: nil)
+        case "missingBeforeOnCard": f.situation = .replace(before: nil, after: "Saturday")
+        case "mappedAsType":
+            f.classification?.kind = .replace(before: nil)
+            f.situation = .type("Saturday", isPrivate: false)
+        case "mappedAsReplacement": f.classification?.kind = .type
+        case "differentBefore": f.classification?.kind = .replace(before: Data("Sunday".utf8))
+        case "differentContents": f.contents.append(0)
+        case "repeated": f.repeated = true
+        case "counted": f.press = .init(index: 1, total: 2)
+        case "multiple": f.classification?.count = 2
+        case "unknownCount": f.classification?.count = nil
+        default: break
+        }
+        let session = try f.show(reason == "explicit" ? .handoff : .timed)
+        session.respond("yes", for: try #require(session.responseID))
+        #expect(session.requiresHandoff && session.deadline == nil)
+        #expect(f.requests == 0 && f.answers.isEmpty)
+    }
+
+    @Test func untimedReviewAndHandoff() throws {
+        let f = Fixture()
+        f.classification?.kind = .type
+        f.action = Data("type".utf8)
+        f.situation = .type("Saturday", isPrivate: false)
+        let s = try f.show(.untimed)
         f.now += .seconds(3600)
         #expect(s.deadline == nil && !f.originalLive)
         s.respond("yes", for: try #require(s.responseID))
