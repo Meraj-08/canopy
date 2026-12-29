@@ -159,13 +159,26 @@ final class WindowFrameCache: Sendable {
         let timeout: Task<Void, Never>
     }
 
+    /// One stream frame, reduced twice the same way every time so two of them can be compared.
+    private struct StreamPicture {
+        let grid: [UInt8]
+        let sample: [UInt8]
+    }
+
     private struct State {
         var stopped = false
         var newest = -Double.infinity
         var lastSeen = -Double.infinity
         var observedSample: [UInt8] = []
         var sample: [UInt8] = []
+        var observedPicture: StreamPicture?
+        /// The stream frame that `sample` stands for. A still is reduced differently, so after one
+        /// this is the last stream frame seen before it and `sampleIsStill` is set.
+        var referencePicture: StreamPicture?
+        var sampleIsStill = false
         var latest: CapturedObservationFrame?
+        var motionDetector: LocalMotionDetector
+        var latestMotion: LocalMotionSignal?
         var waiters: [UUID: Waiter] = [:]
         var admittedCount = 0
         var deduplicatedCount = 0
@@ -175,7 +188,8 @@ final class WindowFrameCache: Sendable {
         var wakeupCount = 0
     }
 
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let state: OSAllocatedUnfairLock<State>
+    private let onMotion: (@Sendable (LocalMotionSignal) -> Void)?
     let scope: WindowCaptureScope
     let generation: UInt64
     let layoutRevision: UInt64
@@ -190,8 +204,14 @@ final class WindowFrameCache: Sendable {
         layoutRevision: UInt64 = 0,
         dedupThreshold: Double = 0,
         localizedCellDeltaThreshold: Int = 20,
-        minLocalizedChangedCells: Int = 4
+        minLocalizedChangedCells: Int = 4,
+        motionConfig: LocalMotionConfig = LocalMotionConfig(),
+        onMotion: (@Sendable (LocalMotionSignal) -> Void)? = nil
     ) {
+        var detector = LocalMotionDetector(config: motionConfig)
+        detector.bind(scope: scope, captureGeneration: generation, layoutRevision: layoutRevision)
+        self.state = OSAllocatedUnfairLock(initialState: State(motionDetector: detector))
+        self.onMotion = onMotion
         self.scope = scope
         self.generation = generation
         self.layoutRevision = layoutRevision
@@ -201,6 +221,8 @@ final class WindowFrameCache: Sendable {
     }
 
     var stopped: Bool { state.withLock { $0.stopped } }
+    var latestMotionSignal: LocalMotionSignal? { state.withLock { $0.stopped ? nil : $0.latestMotion } }
+    var motionMetrics: LocalMotionMetrics { state.withLock { $0.motionDetector.metrics } }
 
     var metrics: FreshObservationMetrics {
         state.withLock {
@@ -222,8 +244,12 @@ final class WindowFrameCache: Sendable {
         let pendingWaiters = state.withLock { state -> [Waiter] in
             state.stopped = true
             state.sample = []
+            state.observedPicture = nil
+            state.referencePicture = nil
             state.observedSample = []
             state.latest = nil
+            state.latestMotion = nil
+            state.motionDetector.stop()
             let drained = Array(state.waiters.values)
             state.waiters.removeAll(keepingCapacity: false)
             return drained
@@ -232,6 +258,90 @@ final class WindowFrameCache: Sendable {
             waiter.timeout.cancel()
             waiter.continuation.resume(returning: nil)
         }
+    }
+
+    /// Low-latency local motion evaluation + admission directly at the authorized frame source.
+    /// Runs before `VTCreateCGImageFromCVPixelBuffer` and JPEG encoding so static/noisy frames
+    /// never allocate CoreGraphics images or trigger downstream work.
+    func admit(
+        timestamp: Double,
+        sample: [UInt8],
+        motionGrid: [UInt8],
+        gridWidth: Int,
+        gridHeight: Int,
+        now: Double
+    ) -> Bool {
+        let outcome: (admitted: Bool, signal: LocalMotionSignal?) = state.withLock {
+            guard !$0.stopped, timestamp.isFinite, now.isFinite, timestamp > $0.lastSeen,
+                  timestamp <= now, sample.count == 256,
+                  gridWidth >= 4, gridHeight >= 4, motionGrid.count == gridWidth * gridHeight else {
+                return (false, nil)
+            }
+            $0.lastSeen = timestamp
+            guard now - timestamp <= Self.maxAge else {
+                $0.newest = timestamp
+                $0.sample = []
+                $0.observedPicture = nil
+                $0.referencePicture = nil
+                $0.observedSample = []
+                $0.latest = nil
+                $0.latestMotion = nil
+                $0.motionDetector.reset()
+                return (false, nil)
+            }
+            $0.observedSample = sample
+            let picture = StreamPicture(grid: motionGrid, sample: sample)
+            $0.observedPicture = picture
+            var signal = $0.motionDetector.process(
+                luma: motionGrid,
+                gridWidth: gridWidth,
+                gridHeight: gridHeight,
+                timestamp: timestamp,
+                scope: scope,
+                captureGeneration: generation,
+                layoutRevision: layoutRevision
+            )
+            // Noise suppression needs neighbouring cells to agree, so it calls separated
+            // changes static. It may not decide alone that the retained picture is still true.
+            if signal.kind == .staticScene {
+                if let reference = $0.referencePicture, let change = materialChange(
+                    from: reference, to: picture,
+                    maxFlicker: Int($0.motionDetector.config.maxGlobalFlickerLuma)) {
+                    signal = signal.reportingMaterialChange(cells: change.cells, fraction: change.fraction)
+                }
+            }
+            $0.latestMotion = signal
+
+            if !$0.sample.isEmpty, now - $0.newest <= Self.maxAge {
+                let duplicate: Bool
+                if dedupThreshold == 0 {
+                    duplicate = $0.sample == sample
+                } else {
+                    // The still itself is compared by the older rule. A difference retires it,
+                    // but is no evidence that anything moved.
+                    duplicate = !signal.shouldAdmitFrame
+                        && (!$0.sampleIsStill || isDuplicateSample(previous: $0.sample, current: sample))
+                }
+                if duplicate {
+                    $0.deduplicatedCount += 1
+                    return (false, signal)
+                }
+            }
+            if $0.latest == nil && $0.admittedCount > $0.publishedCount {
+                $0.supersededCount += 1
+            }
+            $0.newest = timestamp
+            $0.sample = sample
+            $0.referencePicture = picture
+            $0.sampleIsStill = false
+            $0.latest = nil
+            $0.admittedCount += 1
+            return (true, signal)
+        }
+        if let signal = outcome.signal {
+            onMotion?(signal)
+        }
+        return outcome.admitted
     }
 
     /// Retire old pixels at admission, before asynchronous compression.
@@ -243,6 +353,8 @@ final class WindowFrameCache: Sendable {
             guard now - timestamp <= Self.maxAge else {
                 $0.newest = timestamp
                 $0.sample = []
+                $0.observedPicture = nil
+                $0.referencePicture = nil
                 $0.observedSample = []
                 $0.latest = nil
                 return false
@@ -260,9 +372,139 @@ final class WindowFrameCache: Sendable {
             }
             $0.newest = timestamp
             $0.sample = sample
+            $0.observedPicture = nil
+            $0.referencePicture = nil
+            $0.sampleIsStill = false
             $0.latest = nil
             $0.admittedCount += 1
             return true
+        }
+    }
+
+    /// How much of the reference picture has materially changed, or nil when it still holds.
+    /// Uses the limits of `isDuplicateSample`, after removing flicker and noise:
+    /// - a few cells that each changed a lot. A 2x2 average moves by the threshold when one of
+    ///   its cells moves by four times that, so the native cell counts where noise blurs the average.
+    /// - many cells that each changed a little, by the mean of either grid. Averages are rounded,
+    ///   so a change can pass the limit in the sample and not in the native grid.
+    ///
+    /// On a quiet window without flicker nothing is removed, so whatever `isDuplicateSample`
+    /// finds changed is found here too.
+    private func materialChange(
+        from old: StreamPicture, to new: StreamPicture, maxFlicker: Int
+    ) -> (cells: Int, fraction: Double)? {
+        guard old.sample.count == 256, new.sample.count == 256,
+              old.grid.count == 1024, new.grid.count == 1024 else { return nil }
+        return old.sample.withUnsafeBufferPointer { oldSample in
+            new.sample.withUnsafeBufferPointer { newSample in
+                old.grid.withUnsafeBufferPointer { oldGrid in
+                    new.grid.withUnsafeBufferPointer { newGrid in
+                        materialChange(oldSample: oldSample, newSample: newSample,
+                                       oldGrid: oldGrid, newGrid: newGrid, maxFlicker: maxFlicker)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs for every noisy frame under the cache lock, so it visits only the occupied bins.
+    private func materialChange(
+        oldSample: UnsafeBufferPointer<UInt8>, newSample: UnsafeBufferPointer<UInt8>,
+        oldGrid: UnsafeBufferPointer<UInt8>, newGrid: UnsafeBufferPointer<UInt8>,
+        maxFlicker: Int
+    ) -> (cells: Int, fraction: Double)? {
+        let cellThreshold = localizedCellDeltaThreshold
+        let nativeThreshold = 4 * localizedCellDeltaThreshold
+        return withUnsafeTemporaryAllocation(of: Int32.self, capacity: 1022) { bins in
+            bins.initialize(repeating: 0)
+            // Bins 0...510 hold signed native deltas, 511...1021 distances from their median.
+            var low = 510
+            var high = 0
+            var i = 0
+            while i < 1024 {
+                let bin = Int(newGrid[i]) &- Int(oldGrid[i]) &+ 255
+                bins[bin] &+= 1
+                if bin < low { low = bin }
+                if bin > high { high = bin }
+                i &+= 1
+            }
+            var seen = 0
+            var middle = low
+            while true {
+                seen &+= Int(bins[middle])
+                if seen >= 512 { break }
+                middle &+= 1
+            }
+            var bin = low
+            while bin <= high {
+                bins[511 &+ abs(bin &- middle)] &+= bins[bin]
+                bin &+= 1
+            }
+            // Median deviation from the median: zero unless most cells vary, so separated
+            // changes never count as noise.
+            seen = 0
+            var deviation = 0
+            while true {
+                seen &+= Int(bins[511 &+ deviation])
+                if seen >= 512 { break }
+                deviation &+= 1
+            }
+
+            // Without noise, flicker moves nearly every cell alike. A shift shared by a mere
+            // majority is a change.
+            let sharesShift = deviation > 0 || Int(bins[511] &+ bins[512]) >= 922
+            let flicker = abs(middle - 255) <= maxFlicker && sharesShift ? middle - 255 : 0
+            // Three standard deviations of the noise. Averaging four cells halves it.
+            let noise = 3 * 1.4826 * Double(deviation)
+            let smallestNative = max(1, Int(min(noise, Double(nativeThreshold)).rounded(.up)))
+            let smallestSample = max(1, Int(min(noise / 2, Double(cellThreshold)).rounded(.up)))
+
+            var localized = 0
+            var sampleSum = 0
+            var sampleCells = 0
+            i = 0
+            while i < 256 {
+                let signed = Int(newSample[i]) &- Int(oldSample[i]) &- flicker
+                let change = signed < 0 ? 0 &- signed : signed
+                if change >= smallestSample {
+                    sampleSum &+= change
+                    sampleCells &+= 1
+                }
+                if change >= cellThreshold {
+                    localized &+= 1
+                } else {
+                    let corner = (i >> 4) &* 64 &+ (i & 15) &* 2
+                    let a = Int(newGrid[corner]) &- Int(oldGrid[corner]) &- flicker
+                    let b = Int(newGrid[corner &+ 1]) &- Int(oldGrid[corner &+ 1]) &- flicker
+                    let c = Int(newGrid[corner &+ 32]) &- Int(oldGrid[corner &+ 32]) &- flicker
+                    let d = Int(newGrid[corner &+ 33]) &- Int(oldGrid[corner &+ 33]) &- flicker
+                    if a >= nativeThreshold || a <= -nativeThreshold || b >= nativeThreshold || b <= -nativeThreshold
+                        || c >= nativeThreshold || c <= -nativeThreshold || d >= nativeThreshold || d <= -nativeThreshold {
+                        localized &+= 1
+                    }
+                }
+                i &+= 1
+            }
+            if localized >= minLocalizedChangedCells { return (localized, Double(localized) / 256) }
+            guard dedupThreshold > 0 else { return nil }
+            if Double(sampleSum) / Double(256 * 255) >= dedupThreshold {
+                return (sampleCells, Double(sampleCells) / 256)
+            }
+
+            var nativeSum = 0
+            var nativeCells = 0
+            bin = low
+            while bin <= high {
+                let change = abs(bin &- 255 &- flicker)
+                if change >= smallestNative {
+                    let count = Int(bins[bin])
+                    nativeSum &+= change &* count
+                    nativeCells &+= count
+                }
+                bin &+= 1
+            }
+            guard Double(nativeSum) / Double(1024 * 255) >= dedupThreshold else { return nil }
+            return (nativeCells, Double(nativeCells) / 1024)
         }
     }
 
@@ -326,6 +568,8 @@ final class WindowFrameCache: Sendable {
             }
             state.newest = frame.timestamp
             state.sample = frame.sample
+            state.referencePicture = state.observedPicture
+            state.sampleIsStill = true
             state.latest = frame
             state.publishedCount += 1
             return drainMatchingWaiters(state: &state, frame: frame)
@@ -466,16 +710,33 @@ struct WindowSample: Sendable {
 final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, Sendable {
     let cache: WindowFrameCache
     let channel = AsyncStream.makeStream(of: WindowSample.self, bufferingPolicy: .bufferingNewest(1))
+    /// Motion waiting for the main actor. Bounded here, where frames arrive, so a busy main
+    /// actor never leaves more than this behind.
+    let motion: AsyncStream<LocalMotionSignal>
+    private let motionSource: AsyncStream<LocalMotionSignal>.Continuation
     private let onError: (@Sendable () -> Void)?
 
-    init(cache: WindowFrameCache, onError: (@Sendable () -> Void)? = nil) {
+    init(
+        cache: WindowFrameCache,
+        motion: (stream: AsyncStream<LocalMotionSignal>, continuation: AsyncStream<LocalMotionSignal>.Continuation)
+            = WindowStreamOutput.motionQueue(),
+        onError: (@Sendable () -> Void)? = nil
+    ) {
         self.cache = cache
+        self.motion = motion.stream
+        self.motionSource = motion.continuation
         self.onError = onError
+    }
+
+    static func motionQueue()
+        -> (stream: AsyncStream<LocalMotionSignal>, continuation: AsyncStream<LocalMotionSignal>.Continuation) {
+        AsyncStream.makeStream(of: LocalMotionSignal.self, bufferingPolicy: .bufferingNewest(8))
     }
 
     func finish() {
         cache.stop()
         channel.continuation.finish()
+        motionSource.finish()
     }
 
     func interrupt() {
@@ -509,13 +770,38 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, Send
             interrupt()
             return
         }
+        let timestamp = now - age
+        // Fast path: extract 32x32 motion grid + 16x16 sample directly from 32BGRA CVPixelBuffer.
+        // Static and noisy frames are dropped here without allocating a CGImage or JPEG buffer.
+        if let grids = LocalMotionGridExtractor.extract(from: pixels) {
+            guard cache.admit(
+                timestamp: timestamp,
+                sample: grids.sample16x16,
+                motionGrid: grids.motionLuma,
+                gridWidth: grids.gridWidth,
+                gridHeight: grids.gridHeight,
+                now: now
+            ) else { return }
+            var converted: CGImage?
+            guard VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &converted) == noErr,
+                  let image = converted else { interrupt(); return }
+            channel.continuation.yield(WindowSample(image: image, hostTimestamp: sourceTime, timestamp: timestamp, sample: grids.sample16x16))
+            return
+        }
+        // Fallback for non-32BGRA pixel formats.
         var converted: CGImage?
         guard VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &converted) == noErr,
               let image = converted else { interrupt(); return }
-        let sample = ScreenFramePipeline.lumaSample16x16(image)
-        let timestamp = now - age
-        guard cache.admit(timestamp: timestamp, sample: sample, now: now) else { return }
-        channel.continuation.yield(WindowSample(image: image, hostTimestamp: sourceTime, timestamp: timestamp, sample: sample))
+        let grids = LocalMotionGridExtractor.extract(from: image)
+        guard cache.admit(
+            timestamp: timestamp,
+            sample: grids.sample16x16,
+            motionGrid: grids.motionLuma,
+            gridWidth: grids.gridWidth,
+            gridHeight: grids.gridHeight,
+            now: now
+        ) else { return }
+        channel.continuation.yield(WindowSample(image: image, hostTimestamp: sourceTime, timestamp: timestamp, sample: grids.sample16x16))
     }
 }
 
@@ -542,6 +828,7 @@ package final class WindowFrameStream {
     private var stream: SCStream?
     private var output: WindowStreamOutput?
     private var consumer: Task<Void, Never>?
+    var motionDelivery: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
     private var restart: Task<Void, Never>?
     private(set) var generation: UInt64 = 0
@@ -778,6 +1065,9 @@ package final class WindowFrameStream {
     private var layoutRecoveryCount = 0
     private var externalWakeupCount = 0
     private var wakeupContinuations: [UUID: AsyncStream<ObservationWakeup>.Continuation] = [:]
+    var motionContinuations: [UUID: AsyncStream<LocalMotionSignal>.Continuation] = [:]
+    var isStreamClosed: Bool { closed }
+    var activeMotionCache: WindowFrameCache? { output?.cache }
     package var isStreaming: Bool { output?.cache.stopped == false }
     package var currentScope: WindowCaptureScope? { pinned }
     package var currentTargetBounds: CGRect? { pinned?.bounds }
@@ -885,6 +1175,7 @@ package final class WindowFrameStream {
             continuation.finish()
         }
         wakeupContinuations.removeAll()
+        finishMotionSubscribers()
     }
 
     package func pause() {
@@ -908,6 +1199,8 @@ package final class WindowFrameStream {
         output = nil
         consumer?.cancel()
         consumer = nil
+        motionDelivery?.cancel()
+        motionDelivery = nil
         watchdog?.cancel()
         watchdog = nil
         stream?.stopCapture(completionHandler: { _ in })
@@ -1102,17 +1395,19 @@ package final class WindowFrameStream {
 
     /// Receives samples for the current generation, whatever produces them.
     func makeOutput(for scope: WindowCaptureScope) -> WindowStreamOutput {
+        let sourceGeneration = generation
+        let sourceConsent = consentRevision
+        let motion = WindowStreamOutput.motionQueue()
         let cache = WindowFrameCache(
             scope: scope,
-            generation: generation,
+            generation: sourceGeneration,
             layoutRevision: layoutRevision,
             dedupThreshold: 0.008,
             localizedCellDeltaThreshold: 20,
-            minLocalizedChangedCells: 4
+            minLocalizedChangedCells: 4,
+            onMotion: { motion.continuation.yield($0) }
         )
-        let sourceGeneration = generation
-        let sourceConsent = consentRevision
-        return WindowStreamOutput(cache: cache) { [weak self] in
+        return WindowStreamOutput(cache: cache, motion: motion) { [weak self] in
             Task { @MainActor [weak self] in
                 self?.handleStreamInterruption(generation: sourceGeneration, consent: sourceConsent)
             }
@@ -1146,6 +1441,7 @@ package final class WindowFrameStream {
         output = sink
         localObservation.attach(generation: cache.generation, revision: layoutRevision)
         let expectedLayoutRevision = layoutRevision
+        deliverMotion(sink.motion, from: cache)
         consumer = Task { [weak self] in
             for await sample in sink.channel.stream {
                 guard let self, self.output === sink, !Task.isCancelled, !cache.stopped else { break }
