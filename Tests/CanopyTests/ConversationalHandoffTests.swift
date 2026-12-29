@@ -161,7 +161,11 @@ struct ConversationalHandoffTests {
     @Test func groundedGuideFollowUpRoutesThroughProductionPointerGateAfterModeSwitch() throws {
         let store = ConversationStore(inMemory: true, now: { now })
         let window = try makeTarget(pid: 100_053, bundle: "com.apple.finder")
-        let session = makeSession(store: store, foreground: { window })
+        var focusedWindow: DesktopTarget? = window
+        let session = makeSession(store: store, foreground: { focusedWindow })
+        session.setMicrophoneEnabled(true)
+        #expect(!session.micEnabled && session.confirmedVoice == nil)
+        #expect(!session.screenCaptureEnabled)
         try seedGuideTurn(store)
 
         session.boundTarget = window
@@ -186,6 +190,24 @@ struct ConversationalHandoffTests {
         #expect(session.taskView.blocker == .needsPointer)
         #expect(session.draft.text == "Press “Show Toolbar” in finder")
         #expect(!session.isRunning && session.grant == nil)
+
+        let draft = session.draft.text
+        _ = actPanel.perform(.allowPointer)
+        #expect(session.preferences.effective.driveConsent)
+        #expect(session.draft.text == draft)
+        #expect(!session.isRunning && session.connection == nil && session.grant == nil)
+
+        focusedWindow = nil
+        _ = actPanel.perform(.submit(draft))
+        #expect(!session.isRunning && session.authority == nil)
+        #expect(session.grant == nil && session.draft.text == draft)
+
+        // Stop from the same panel must not replay the rejected handoff or erase ordinary typed text.
+        _ = actPanel.perform(.fillCommand("Show me another option."))
+        _ = actPanel.perform(.stop)
+        #expect(session.draft.text == "Show me another option.")
+        #expect(!session.isRunning && session.grant == nil && session.connection == nil)
+        #expect(!session.micEnabled && !session.screenCaptureEnabled)
     }
 
     @Test func staleAmbiguousChangedAndStoppedGuideTargetsNeverStageOrClick() throws {
