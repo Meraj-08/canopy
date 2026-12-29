@@ -64,7 +64,9 @@ extension LiveSessionController {
                        preservingCorrection: Bool = false, unresolvedEffect: Bool = false,
                        transportLost: Bool = false, stopTiming: ResponseTiming.StopTimingContext? = nil,
                        keepListening: Bool = false) {
-        let retainAudio = keepListening && liveAudioIsCurrent() && hudVisible != false &&
+        // A takeover checkpoint has no parked speech consumer on a new socket.
+        // Keep it available for explicit typed Resume without opening a dead mic.
+        let retainAudio = keepListening && !takeover && liveAudioIsCurrent() && hudVisible != false &&
             !external && !conversations.isPrivate && !progressPrivate && !backgroundSchedule.running &&
             !unresolvedEffect && authority?.hasUnresolvedWrite != true && currentTurn?.uncertain != true &&
             historyCheck == nil && !unreportedReservation && connection != nil && voiceHandoff == nil
@@ -191,9 +193,9 @@ extension LiveSessionController {
         revokeVoiceDraftRecovery()
         if !retainAudio {
             inputDriver.removeEscapeMonitors()
-        } else if activeMode == .drive && defaults === UserDefaults.standard {
+        } else if activeMode == .drive {
             // The retiring Drive detector owned Esc×2. Cover the handshake gap.
-            inputDriver.installDoubleEscapeMonitor { [weak self] inputMs in
+            registerEscapeMonitor { [weak self] inputMs in
                 self?.doubleEscape(inputMs: inputMs)
             }
         }
@@ -207,7 +209,7 @@ extension LiveSessionController {
             isLiveStreaming = false
         }
         isRunning = false
-        statusLine = reason
+        statusLine = takeover && pausedTask != nil ? "Paused. Microphone off. Type Resume to continue." : reason
         if let stoppedWrite {
             let alreadyMatching: Bool
             if case .check(_, _, let command?) = historyCheck {

@@ -188,6 +188,68 @@ struct InterruptRedirectTests {
         }
     }
 
+    @Test func driveEscapeHandlerCoversGapBeforeNewDetector() async throws {
+        try await running { session, _, _ in
+            listen(session, at: .now)
+            var trigger: LiveSessionController.EscapeHandler?
+            session.registerEscapeMonitor = { trigger = $0 }
+            session.handoffConnect = { _ in Issue.record("Escape must cancel the pending reconnect") }
+            session.stopTask()
+            let handoff = try #require(session.voiceHandoff)
+            let escape = try #require(trigger)
+            escape(nil)
+            await handoff.value
+            #expect(!session.micEnabled && !session.isLiveStreaming && session.voiceHandoff == nil)
+            #expect(session.connection == nil && session.pausedTask == nil && !session.isRunning)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func takeoverKeepsCheckpointWithoutReopeningAudio(inTarget: Bool) async throws {
+        let target = try #require(DesktopTarget(pid: 100001, bundle: "test.editor", window: nil))
+        try await running(foreground: { inTarget ? target : nil }) { session, gate, id in
+            session.boundTarget = target
+            listen(session, at: .now)
+            session.handoffConnect = { _ in Issue.record("Takeover must not start a voice socket") }
+            var event = TakeoverEvent(kind: .keyPress, timestampMs: 1000)
+            event.inTargetApp = inTarget
+            session.handleTakeover(event, gate: gate)
+            await Task.yield()
+            #expect(session.pausedTask == id && session.taskState == .ended(.takenOver))
+            #expect(!session.isRunning && !session.micEnabled && !session.isLiveStreaming)
+            #expect(session.voiceHandoff == nil && session.connection == nil && !gate.commitWrite())
+            #expect(session.statusLine.contains("Type Resume"))
+            session.stopTask()
+            #expect(session.pausedTask == nil)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func muteKeepsConfirmedPauseButNoMediaGrants(spoken: Bool) async throws {
+        try await running { session, gate, id in
+            listen(session, at: .now)
+            let retired = try #require(session.requestedVoice)
+            await session.handleServerEvent(.taskPausing)
+            await session.handleServerEvent(.taskPaused(resumeID: id, uncertain: false))
+            try #require(session.pausedTask == id && session.correctionPhase == .parked)
+            session.resumeLiveMicrophone = true
+            session.correctionScreenTarget = DesktopTarget(pid: 100001, bundle: "test.editor", window: nil)
+            if spoken {
+                let raw = #"{"type":"live.state","session":"s","data":{"state":"stopped","control":"mic_off"}}"#
+                let event = try #require(BrainServerEvent.parse(jsonString: raw, expectedSession: "s"))
+                await session.handleServerEvent(event)
+            } else {
+                session.setMicrophoneEnabled(false)
+            }
+            await session.handleServerEvent(.voiceReady(retired))
+            #expect(session.pausedTask == id && !session.isRunning && session.connection == nil)
+            #expect(!session.micEnabled && !session.resumeLiveMicrophone && session.correctionScreenTarget == nil)
+            #expect(session.correctionPhase == .idle && !gate.commitWrite())
+            session.doubleEscape(inputMs: nil)
+            #expect(session.pausedTask == nil)
+        }
+    }
+
     @Test func earlierBrainPauseStillRequiresNewSpeechToResume() async throws {
         try await running { session, gate, id in
             let start = ContinuousClock.now

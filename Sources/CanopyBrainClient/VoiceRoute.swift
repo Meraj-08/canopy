@@ -47,7 +47,7 @@ enum VoiceGate: Equatable {
                 return .voiceUnavailable("Voice confirmation mismatch")
             }
             self = .listening(route)
-        case .spokenTaskStop:
+        case .spokenTaskStop, .spokenMicOff:
             guard case .listening = self else {
                 self = .closed
                 return .voiceStopped(message: "Stopped")

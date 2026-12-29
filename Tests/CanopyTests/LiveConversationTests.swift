@@ -85,7 +85,7 @@ struct LiveConversationTests {
         }
     }
 
-    @Test(arguments: ["button", "spoken", "takeover"])
+    @Test(arguments: ["button", "spoken"])
     func stopRetiresWorkBeforeVoiceCanReconnect(_ control: String) async throws {
         try await withRecording { session, conn in
             try #require(session.beginLiveVoiceTurn(requestID: "task", on: conn))
@@ -101,7 +101,6 @@ struct LiveConversationTests {
             let gate = try #require(session.authority)
             switch control {
             case "spoken": await session.handleServerEvent(.spokenTaskStop)
-            case "takeover": session.emergencyStop(takeover: true, keepListening: true)
             default: session.stopTask()
             }
             #expect(!gate.isActive && !session.taskStarted && !session.isRunning)
@@ -118,7 +117,7 @@ struct LiveConversationTests {
             #expect(handoff.accessibilityValue.contains("Mic on · Reconnecting"))
             #expect(handoff.startupAwareTitle == handoff.accessibilityValue)
             #expect(handoff.compactLabel?.title == handoff.accessibilityValue)
-            #expect((session.pausedTask != nil) == (control == "takeover"))
+            #expect(session.pausedTask == nil)
             // Hide or mic-off during the handshake must permanently retire capture.
             if control == "button" { session.setHUDVisible(false) }
             else { session.setMicrophoneEnabled(false) }

@@ -78,7 +78,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case privacyRedacted(count: Int)
     case liveState(String)
     case voiceReady(VoiceRoute)
-    case spokenTaskStop
+    case spokenTaskStop, spokenMicOff
     case voiceStopped(message: String)
     case voiceUnavailable(String)
     case voiceFeedback(String)
@@ -310,8 +310,9 @@ public enum BrainServerEvent: Sendable, Equatable {
 
         case "live.state":
             guard let state = data["state"] as? String else { return nil }
-            if expectedSession != nil, state == "stopped", data["control"] as? String == "stop_task" {
-                return .spokenTaskStop
+            if expectedSession != nil, state == "stopped" {
+                if data["control"] as? String == "stop_task" { return .spokenTaskStop }
+                if data["control"] as? String == "mic_off" { return .spokenMicOff }
             }
             if state == "stopped",
                let message = (data["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),

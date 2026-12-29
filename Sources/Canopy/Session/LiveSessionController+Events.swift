@@ -78,6 +78,7 @@ extension LiveSessionController {
             return
         }
         switch event {
+        case .spokenMicOff: return setMicrophoneEnabled(false)
         case .spokenTaskStop: return stopTask(stopTiming: .init(inputMs: nil))
         case .assistantPartial(let partial): return receiveStreamingReply(partial)
         case .liveReply(let reply): return receiveLiveReply(reply)
@@ -497,7 +498,7 @@ extension LiveSessionController {
                 finishBackgroundStep(queuedStep.id, completed: verifiedQueueTurn && !unresolved && authority?.isActive == true)
             }
 
-        case .spokenTaskStop, .taskPausing, .taskPaused, .liveCorrection, .liveReply, .liveView: return
+        case .spokenTaskStop, .spokenMicOff, .taskPausing, .taskPaused, .liveCorrection, .liveReply, .liveView: return
         case .budgetReservation: return // Handled before task-specific filtering.
         case .budgetUpdate(let report):
             if recordBudget(report), report.remainingUSD == 0 { stopAtSpendingLimit() }

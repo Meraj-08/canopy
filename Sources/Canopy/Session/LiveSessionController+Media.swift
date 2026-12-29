@@ -13,7 +13,13 @@ extension LiveSessionController {
     func setMicrophoneEnabled(_ enabled: Bool) {
         guard enabled != micEnabled else { return }
         guard enabled else {
-            return emergencyStop(reason: "Microphone stopped", preservingCorrection: pausedTask != nil)
+            let parked = pausedTask != nil && !taskStarted && !isRunning && !nativeActionPending &&
+                authority?.hasUnresolvedWrite != true
+            // Keep the checkpoint, never its old media grants.
+            resumeLiveMicrophone = false
+            correctionScreenTarget = nil
+            return emergencyStop(reason: parked ? "Paused. Microphone off. Type Resume to continue." : "Microphone stopped",
+                                 preservingCorrection: parked)
         }
         voiceStartFailure = nil
         guard voiceStartIssue == nil else { return }
@@ -247,7 +253,7 @@ extension LiveSessionController {
         await Self.sendCapturedAudio(generation: generation, activeGeneration: {
             self.activeVoiceGeneration(on: conn)
         }, send: {
-            try await conn.sendAudioPCM16(pcm, seq: seq)
+            try await self.sendVoicePCM(conn, pcm, seq)
         }, onFailure: {
             self.emergencyStop(reason: "Voice connection lost.")
         })

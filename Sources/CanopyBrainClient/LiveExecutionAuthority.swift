@@ -150,7 +150,7 @@ public final class LiveExecutionAuthority: Sendable {
                 $0.lastCommandID = action.id
                 $0.unwrittenCommand = $0.command == nil && !$0.unresolved ? action.id : nil
             }
-        case .spokenTaskStop, .voiceStopped, .liveState("stopped"):
+        case .spokenTaskStop, .spokenMicOff, .voiceStopped, .liveState("stopped"):
             let now = ContinuousClock.now
             state.withLock {
                 if $0.stopRequestedAt == nil { $0.stopRequestedAt = now }

@@ -80,7 +80,7 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
         self.stt.canned_text = "Mic off."
         self.feed(1)
         state = (await self.read("live.state")).data
-        self.assertNotIn("control", state)
+        self.assertEqual(state["control"], "mic_off")
         self.assertEqual(state["state"], "stopped")
         self.assertFalse(self.session.mic_authorized)
         self.assertTrue(self.socket.sent.empty())
@@ -767,6 +767,17 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
         await self.read("task.pausing")
         await self.read("task.paused")
         self.assertTrue(self.receipt.cancelled())
+
+    async def test_mic_off_keeps_parked_checkpoint_without_resuming(self):
+        await self.check_resumable_wait("Canopy, wait")
+        self.stt.canned_text = "Mic off"
+        self.feed(3)
+        state = (await self.read("live.state")).data
+        self.assertEqual(state["control"], "mic_off")
+        self.assertFalse(self.session.mic_authorized)
+        self.assertIn(self.progress_id, self.server.paused)
+        self.assert_unreserved()
+        self.assertTrue(self.socket.sent.empty())
 
     async def test_process_command_addressed_wait_preserves_checkpoint(self):
         await self.check_resumable_wait("Canopy, wait")

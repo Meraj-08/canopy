@@ -101,6 +101,9 @@ final class LiveSessionController: ObservableObject {
         try await conn.setLive(true, route: route, liveCorrections: true, strokeRevisions: drive)
     }
     lazy var captureDeviceCurrent: @MainActor () -> Bool = { [weak self] in self?.inputMonitor.isCurrent == true }
+    var sendVoicePCM: @MainActor (BrainConnection, Data, UInt32) async throws -> Void = { conn, pcm, seq in
+        try await conn.sendAudioPCM16(pcm, seq: seq)
+    }
     var acceptAudioAfter: ContinuousClock.Instant?
     var lastAudio = ContinuousClock.now
     var confirmedVoice: VoiceRoute? { isLiveStreaming ? requestedVoice : nil }
@@ -714,6 +717,12 @@ final class LiveSessionController: ObservableObject {
         }
     )
     let inputDriver = LiveCGEventDriver()
+    typealias EscapeHandler = @MainActor (Double?) -> Void
+    lazy var registerEscapeMonitor: @MainActor (@escaping EscapeHandler) -> Void = { [weak self] handler in
+        guard let self, self.defaults === UserDefaults.standard ||
+            Bundle.main.executableURL?.lastPathComponent == "Canopy" else { return }
+        self.inputDriver.installDoubleEscapeMonitor(onTriggerWithInputMs: handler)
+    }
     private let reviewStop = LiveCGEventDriver()
     let keychain: any SecretStoring
 

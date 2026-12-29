@@ -215,7 +215,18 @@ struct VoiceSetupTests {
         #expect(session.audioDestination(captured: sampleBeforeStop) == nil)
         let cutoff = try #require(session.acceptAudioAfter)
         #expect(session.audioDestination(captured: cutoff) == nil)
-        #expect(session.audioDestination(captured: cutoff + .milliseconds(1)) === replacement)
+        var sent: [UInt32] = []
+        session.sendVoicePCM = { conn, _, seq in
+            #expect(conn === replacement)
+            sent.append(seq)
+        }
+        for (index, captured) in [sampleBeforeStop, cutoff, cutoff + .milliseconds(1)].enumerated() {
+            if let conn = session.audioDestination(captured: captured) {
+                await session.forwardCapturedAudio(Data([0, 0]), seq: UInt32(index),
+                                                   generation: session.mediaGeneration, on: conn)
+            }
+        }
+        #expect(sent == [2])
         #expect(!session.beginLiveVoiceTurn(requestID: "late", on: retired))
         #expect(!session.beginLiveVoiceTurn(requestID: "prior", on: replacement))
         #expect(session.beginLiveVoiceTurn(requestID: "fresh", on: replacement))

@@ -520,8 +520,8 @@ extension LiveSessionController {
             break
         }
 
-        if mode != .drive && defaults === UserDefaults.standard {
-            inputDriver.installDoubleEscapeMonitor { [weak self] inputMs in
+        if mode != .drive && voiceHandoff == nil {
+            registerEscapeMonitor { [weak self] inputMs in
                 self?.doubleEscape(inputMs: inputMs)
             }
         }
