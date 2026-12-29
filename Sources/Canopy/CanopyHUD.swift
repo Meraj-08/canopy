@@ -7,6 +7,7 @@ import SwiftUI
 @MainActor
 final class HUDEditor: ObservableObject {
     var artwork: ((PipArtwork) -> Void)?
+    var cloudPress = PipPress()
     var hitRegions: [CGRect] = []
     @Published var voiceOpen = false
     @Published var showsRunDetails = false
@@ -19,6 +20,7 @@ final class HUDEditor: ObservableObject {
     }
 
     func panelDidHide() {
+        cloudPress = PipPress()
         hitRegions = []
         artwork = nil
         hovering = false
@@ -97,8 +99,12 @@ struct CanopyHUD: View {
         }
     }
 
-    private var canStop: Bool { capturingVoice || liveSession.isRunning || liveSession.liveEnabled }
-    private var compactActivity: Bool { !expanded && canStop && activity != nil }
+    private var canStop: Bool { capturingVoice || liveSession.pipNeedsSessionStop }
+    private var panelHasStop: Bool {
+        PanelSessionFacts.task(liveSession.taskView, sessionRunning: liveSession.isRunning).isRunning
+    }
+
+    private var compactActivity: Bool { !expanded && canStop }
     private var voiceAvailable: Bool { liveSession.hudLocalVoiceAvailable }
     private var sessionStatus: String? {
         if let reply = liveSession.streamingReply { return reply }
@@ -121,12 +127,11 @@ struct CanopyHUD: View {
     }
 
     private var activity: (title: String, icon: String)? {
-        guard phase != .idle else { return nil }
+        guard phase != .idle || canStop else { return nil }
         let label = phase.label
-        if liveMic && phase != .listening && phase != .microphone {
-            return (label.title + " · Mic on", label.icon)
-        }
-        return label
+        let title = PipDisclosure.title(phase: phase, mic: liveMic,
+                                         windowEnabled: liveSession.screenCaptureEnabled)
+        return (title, label.icon)
     }
 
     private var voiceStatus: String? {
@@ -166,9 +171,7 @@ struct CanopyHUD: View {
         .onChange(of: liveSession.activeMode) { _, _ in appNotesEditor.reset() }
         .onChange(of: expanded) { _, expanded in
             if !expanded {
-                appNotesEditor.reset()
-                liveSession.pipWatch.cancelPicker()
-                if liveSession.voiceDraftReview.stage == .editing { liveSession.discardVoiceDraft() }
+                liveSession.pipDidCollapse(notes: appNotesEditor)
             }
             focusComposer()
         }
@@ -193,6 +196,14 @@ struct CanopyHUD: View {
                 .contextMenu { Button("Open Setup…", action: openSetup) }
                 .zIndex(compactActivity ? 1 : 0)
             if expanded {
+                if canStop && (!panelHasStop || liveSession.liveEnabled) {
+                    HStack {
+                        if let activity { Text(activity.title).font(.callout) }
+                        if !panelHasStop {
+                            Button("Stop", role: .destructive, action: stop)
+                        }
+                    }.pipRegion()
+                }
                 HUDConnectionIndicator(health: liveSession.connectionHealth)
                 FittedPanel(maxSize: maximumExpandedSize) {
                     VStack(alignment: .leading, spacing: 5) {
@@ -329,7 +340,7 @@ struct CanopyHUD: View {
         PipButton(editor: editor, expanded: expanded, compactActivity: compactActivity,
                   artwork: PipArtwork(phase: phase, level: liveMic ? liveSession.companion.audioLevel : nil,
                                       enlarged: editor.hovering && !reduceMotion),
-                  status: activity?.title, toggle: { expanded.toggle() }, openSetup: openSetup, hide: hide)
+                  status: activity?.title, stopsWork: canStop, toggle: { expanded.toggle() }, openSetup: openSetup, hide: hide)
     }
 
     private func hide() {
@@ -442,7 +453,7 @@ struct CanopyHUD: View {
 
     private func stop() {
         if capturingVoice { voice.stop() }
-        if liveSession.isRunning || liveSession.liveEnabled {
+        if liveSession.pipNeedsSessionStop {
             liveSession.emergencyStop(
                 reason: "Stopped",
                 stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .assistantPanel)
@@ -531,13 +542,23 @@ struct PipButton: View {
     let compactActivity: Bool
     let artwork: PipArtwork
     let status: String?
+    var stopsWork = false
+    var hideLabel: String { stopsWork ? "Hide and stop" : "Hide Assistant" }
     let toggle: () -> Void
     let openSetup: () -> Void
     let hide: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    func clickCloud() {
+        if !editor.cloudPress.dragged { toggle() }
+    }
+
+    func clickHide() {
+        if !editor.cloudPress.dragged { hide() }
+    }
+
     var body: some View {
-        Button(action: toggle) {
+        Button(action: clickCloud) {
             Group {
                 if editor.artwork != nil {
                     // Keep the input surface nontransparent to the window server.
@@ -557,7 +578,7 @@ struct PipButton: View {
         .accessibilityValue(status ?? "Ready")
         .help(expanded ? "Collapse Canopy" : "Open Canopy")
         .accessibilityAction(named: "Open Setup") { openSetup() }
-        .accessibilityAction(named: "Hide Assistant", hide)
+        .accessibilityAction(named: Text(hideLabel), hide)
         .overlay(alignment: .topLeading) {
             if editor.showsHideButton(expanded: expanded) {
                 hideButton
@@ -567,7 +588,7 @@ struct PipButton: View {
     }
 
     private var hideButton: some View {
-        Button(action: hide) {
+        Button(action: clickHide) {
             Image(systemName: "xmark")
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.white.opacity(0.8))
@@ -578,9 +599,30 @@ struct PipButton: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Hide Assistant")
-        .accessibilityHint("Stops current activity. Reopen Canopy with the shortcut or Dock icon.")
-        .help("Hide Assistant and stop current activity")
+        .accessibilityLabel(hideLabel)
+        .accessibilityHint("Reopen Canopy with the shortcut or Dock icon.")
+        .help(hideLabel)
         .padding(.leading, 5)
+    }
+}
+
+extension LiveSessionController {
+    // Only dismiss transient UI. Privacy and expiry still revoke voice drafts in the session.
+    func pipDidCollapse(notes: AppNotesReviewEditor) {
+        notes.reset()
+        pipWatch.cancelPicker()
+    }
+
+    var pipNeedsSessionStop: Bool {
+        isRunning || liveEnabled || nativeActionPending || pendingApproval != nil || correctionPhase != .idle
+    }
+}
+
+enum PipDisclosure {
+    static func title(phase: HUDActivity, mic: Bool, windowEnabled: Bool) -> String {
+        var parts = [phase == .idle ? "In progress" : phase.label.title]
+        if mic && phase != .listening && phase != .microphone { parts.append("Mic on") }
+        if windowEnabled && phase != .sharing { parts.append("Window capture enabled") }
+        return parts.joined(separator: " · ")
     }
 }
