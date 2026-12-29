@@ -365,7 +365,7 @@ struct InterruptRedirectTests {
         #expect(data["correction"] as? String == "")
     }
 
-    @Test(arguments: ["fresh", "review", "changed", "stopDuringObservation"])
+    @Test(arguments: ["fresh", "review", "workspaceReview", "workspaceCancel", "changed", "stopDuringObservation"])
     func composerResumeSendsOriginalCheckpointOnly(_ scenario: String) async throws {
         try await exerciseComposerResume(scenario)
     }
@@ -378,11 +378,14 @@ struct InterruptRedirectTests {
         try await running(foreground: { focused }, checkpoint: checkpoint) { session, oldGate, id in
             session.setHUDVisible(true)
             session.boundTarget = target
+            let hiddenSteps = session.taskSteps
             session.taskSteps = []
             let old = try #require(session.connection)
             session.handleTakeover(.init(kind: .mouseClick, timestampMs: 1000), gate: oldGate)
             try #require(session.pausedTask == id && session.connection == nil)
-            if scenario == "review" {
+            let workspaceReview = scenario == "workspaceReview" || scenario == "workspaceCancel"
+            let needsReview = scenario == "review" || workspaceReview
+            if needsReview {
                 var aged = DrivePause()
                 aged.hold(id, now: .now - .seconds(301))
                 session.drivePause = aged
@@ -411,13 +414,39 @@ struct InterruptRedirectTests {
             defer { session.submissionFixture = nil }
             session.draft.editorText.wrappedValue = "Resume"
             try #require(session.submitDraft())
-            if scenario == "review" {
-                try #require(session.drivePause.reviewing && session.submissionFixture?.task == nil)
+            if needsReview {
+                try #require(session.showsPausedTaskReview && !session.showsTaskSteps && session.submissionFixture?.task == nil)
                 let before = await connection.loopbackEnvelopes
                 #expect(before?.isEmpty == true)
-                let panel = PanelConnection(session: session, stopPending: false, mode: .act,
-                                            openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
-                _ = panel.perform(.continueTask)
+                if workspaceReview {
+                    let workspace = WorkspaceView(liveSession: session)
+                    let originalConversation = session.progressConversation
+                    if scenario == "workspaceReview" {
+                        try RenderSupport.pictures("workspace-empty-checkpoint-review", of: workspace, looks: [.light])
+                    }
+                    session.progressConversation = UUID()
+                    session.taskSteps = hiddenSteps
+                    #expect(!session.showsPausedTaskReview && !session.showsTaskSteps)
+                    session.confirmPausedTask()
+                    #expect(session.submissionFixture?.task == nil && session.pausedTask == id)
+                    if scenario == "workspaceReview" {
+                        try RenderSupport.pictures("workspace-other-conversation-checkpoint", of: workspace, looks: [.light])
+                    }
+                    session.taskSteps = []
+                    session.progressConversation = originalConversation
+                    if scenario == "workspaceCancel" {
+                        session.stopTask()
+                        #expect(session.pausedTask == nil && session.drivePause.revoked.contains(id))
+                        #expect(session.submissionFixture?.task == nil && observations == 0)
+                        #expect(await connection.loopbackEnvelopes?.isEmpty == true)
+                        return
+                    }
+                    session.confirmPausedTask()
+                } else {
+                    let panel = PanelConnection(session: session, stopPending: false, mode: .act,
+                                                openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+                    _ = panel.perform(.continueTask)
+                }
             }
             let submitted = try #require(session.submissionFixture?.task)
             await submitted.value
@@ -440,7 +469,7 @@ struct InterruptRedirectTests {
                 #expect(frames.isEmpty)
                 return
             }
-            try checkResume(frames, checkpoint: id, confirmed: scenario == "review")
+            try checkResume(frames, checkpoint: id, confirmed: needsReview)
             try send(frames[0])
             gate.revoke()
             do {

@@ -125,13 +125,13 @@ struct SettingsRecoveryTests {
         let run = mac.launch()
         run.settings.refreshSystemAccess()
         #expect(run.settings.content.permissions[.inputMonitoring] == .allowed)
-        #expect(!run.settings.content.escapeMonitorActive)
+        #expect(run.settings.content.escapeReadiness == .idle)
         #expect(run.session.preferences.update { $0.driveConsent = true })
         run.settings.refreshSystemAccess()
-        #expect(!run.settings.content.escapeMonitorActive)
+        #expect(run.settings.content.escapeReadiness == .idle)
         mac.granted = []
         run.settings.refreshSystemAccess()
-        #expect(!run.settings.content.escapeMonitorActive)
+        #expect(run.settings.content.escapeReadiness == .unavailable)
     }
 
     @Test func activeTaskPreventsHelperRestartEvenWithStaleSettings() {
