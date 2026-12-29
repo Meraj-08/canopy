@@ -210,6 +210,7 @@ _KNOWN_APP_NAMES = tuple(sorted(set(APP_NAMES.values()), key=len, reverse=True))
 _SCROLL_DOWN = re.compile(r"\b(?:down|neeche)\b|नीचे", re.I)
 _SCROLL_UP = re.compile(r"\b(?:up|oopar)\b|ऊपर", re.I)
 _DICTATION_VERB = re.compile(r"^(?:type|लिखो|likho) (.+)$", re.I)
+_MINIMIZE_OBJECTIVE = re.compile(r"\bminimi[sz](?:e|ed|ing)\b|मिनिमाइज़|मिनिमाइज", re.I)
 
 
 def _objective_matches_app(objective: str, after: object) -> bool:
@@ -283,7 +284,8 @@ def _matches_observation(goal: str, step: Node, row: dict, verified_clause: str 
                 if (step.objective.casefold() == pos.casefold()
                         or re.search(rf"(?<!\w){re.escape(pos)}(?!\w)", step.objective, re.I)):
                     return verified_clause is None or step.objective.casefold() in verified_clause.casefold()
-        if action == "minimize" and evidence == "AX minimized state matched":
+        if (action == "minimize" and evidence == "AX minimized state matched"
+                and _MINIMIZE_OBJECTIVE.search(step.objective)):
             return verified_clause is None or step.objective in verified_clause
         return False
     if kind == ResultKind.SCROLL:
@@ -311,6 +313,7 @@ class TaskPlan:
     obstacle: Obstacle | None = None
     plan_revision: int = 1
     sent: tuple[int, ...] = ()
+    _blocked_deps: tuple[tuple[ResultKind, str, tuple[int, ...]], ...] = field(default=(), repr=False)
 
     @classmethod
     def parse(cls, goal: str, payload: str) -> TaskPlan:
@@ -405,17 +408,23 @@ class TaskPlan:
             for r in self.results if r.kind in _SINGLE_SHOT_WRITES
         }
         old_blocked_indices = self.blocked
-        unblocked_keys = {
-            (node.output, node.objective)
-            for i, node in enumerate(self.steps, 1)
-            if i not in fixed_set and i not in old_blocked_indices
-        }
+        unblocked_counts: dict[tuple[ResultKind, str], int] = {}
+        for i, node in enumerate(self.steps, 1):
+            if i not in fixed_set and i not in old_blocked_indices:
+                k = (node.output, node.objective)
+                unblocked_counts[k] = unblocked_counts.get(k, 0) + 1
         blocked_ancestors: dict[tuple[ResultKind, str], frozenset[int]] = {}
+        for prev_kind, prev_obj, prev_sent in self._blocked_deps:
+            kept = frozenset(prev_sent) & sent_set
+            if kept:
+                key = (prev_kind, prev_obj)
+                blocked_ancestors[key] = blocked_ancestors.get(key, frozenset()) | kept
         for old_i in old_blocked_indices:
             key = (self.steps[old_i - 1].output, self.steps[old_i - 1].objective)
             anc = _ancestors(self.steps, old_i) & sent_set
             blocked_ancestors[key] = blocked_ancestors.get(key, frozenset()) | anc
 
+        used_unblocked: dict[tuple[ResultKind, str], int] = {}
         for index, node in enumerate(candidate.steps, 1):
             if index in fixed_set:
                 continue
@@ -428,11 +437,22 @@ class TaskPlan:
                 required = _ancestors(self.steps, index) & sent_set
                 if not required.issubset(_ancestors(candidate.steps, index)):
                     raise ValueError("Cannot bypass uncertain dependency")
-            elif key in blocked_ancestors and key not in unblocked_keys:
+            elif key in blocked_ancestors:
                 if not blocked_ancestors[key].issubset(_ancestors(candidate.steps, index)):
-                    raise ValueError("Cannot bypass uncertain dependency")
+                    used_unblocked[key] = used_unblocked.get(key, 0) + 1
+                    if used_unblocked[key] > unblocked_counts.get(key, 0):
+                        raise ValueError("Cannot bypass uncertain dependency")
 
-        return replace(candidate, results=self.results, sent=self.sent, plan_revision=self.plan_revision + 1)
+        retained_blocked = tuple(
+            sorted((kind, obj, tuple(sorted(anc))) for (kind, obj), anc in blocked_ancestors.items())
+        )
+        return replace(
+            candidate,
+            results=self.results,
+            sent=self.sent,
+            plan_revision=self.plan_revision + 1,
+            _blocked_deps=retained_blocked,
+        )
 
     def project(self, bindings: list[tuple[int, str, Command]], *,
                 prefix: tuple[RegistryStep, ...] = (),

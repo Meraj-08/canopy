@@ -369,6 +369,112 @@ class BoundedLongerPlanTests(unittest.TestCase):
         self.assertEqual(ok.blocked, (6, 7))
         self.assertEqual(ok.ready, (4,))
 
+    def test_uncertain_dependencies_survive_successive_revisions_with_independent_progress(self):
+        """Repro for PR #346 P2: dropping blocked nodes in rev 1 then appending them in rev 2 must fail."""
+        goal = (
+            'Open TextEdit, create a new blank document, type "23 amber tiles", '
+            'open Notes, inspect Notes, open Finder, maximize Finder'
+        )
+        steps = [
+            ["app", "TextEdit", []],
+            ["document", "new blank document", [1]],
+            ["text", "23 amber tiles", [2]],
+            ["app", "Notes", []],
+            ["observation", "inspect Notes", [4]],
+            ["app", "Finder", [3]],
+            ["window", "maximize Finder", [6]],
+        ]
+        plan = TaskPlan.parse(goal, compact([[], steps]))
+        receipts = [dict(action="open", activated="TextEdit", evidence="Foreground app verified")]
+        plan = plan.observe(1, receipts, cmd_id="c1")
+        receipts.append(dict(
+            action="new_document", after="com.apple.TextEdit", document_id="draft-1",
+            readback_matched=True, evidence="AX verified a new focused blank unsaved TextEdit document",
+            evidence_source="ax_readback",
+        ))
+        plan = plan.observe(2, receipts, cmd_id="c2")
+        uncertain = plan.mark_sent(3)
+        self.assertEqual(uncertain.blocked, (6, 7))
+        self.assertEqual(uncertain.ready, (4,))
+
+        # Rev 1: drop blocked tail [6, 7] via [5, [], []] while pursuing independent Notes branch.
+        rev1 = uncertain.revise(compact([5, [], []]))
+        self.assertEqual(rev1.sent, (3,))
+        self.assertEqual(rev1.ready, (4,))
+
+        # Rev 2 immediately after rev 1: appending Finder with [1] only must FAIL.
+        with self.assertRaisesRegex(ValueError, "uncertain dependency"):
+            rev1.revise(compact([5, [], [["app", "Finder", [1]]]]))
+        with self.assertRaisesRegex(ValueError, "uncertain dependency"):
+            rev1.revise(compact([5, [], [["window", "maximize Finder", [1]]]]))
+        # Same attack via full 2-element payload must also FAIL.
+        with self.assertRaisesRegex(ValueError, "uncertain dependency"):
+            rev1.revise(compact([[], steps[:5] + [["app", "Finder", [1]]]]))
+
+        # Valid independent progress & resolution on Notes (nodes 4 -> 5) still succeeds!
+        receipts.append(dict(action="open", activated="Notes", evidence="Foreground app verified"))
+        prog1 = rev1.observe(4, receipts, cmd_id="c4")
+        self.assertEqual(prog1.ready, (5,))
+        receipts.append(dict(action="inspect", after="com.apple.Notes", evidence="AX window observed",
+                             evidence_source="ax_readback"))
+        prog2 = prog1.observe(5, receipts, cmd_id="c5")
+        self.assertEqual(prog2.progress["verified"], 4)
+        self.assertEqual(prog2.sent, (3,))
+        self.assertEqual(prog2.ready, ())
+
+        # Even after independent branch finishes, appending Finder without sent ancestor 3 still FAILS.
+        with self.assertRaisesRegex(ValueError, "uncertain dependency"):
+            prog2.revise(compact([5, [], [["app", "Finder", [4]]]]))
+
+        # Re-appending Finder WITH its required sent ancestor [3] is allowed and stays strictly blocked.
+        kept_blocked = prog2.revise(compact([5, [], [["app", "Finder", [3]]]]))
+        self.assertEqual(kept_blocked.blocked, (6,))
+        self.assertEqual(kept_blocked.ready, ())
+
+        # Two-step replace-then-append attack (replace node 6 in rev 1, append Finder in rev 2) also FAILS.
+        replaced = uncertain.revise(compact([5, [], [["observation", "inspect Notes", [5]]]]))
+        with self.assertRaisesRegex(ValueError, "uncertain dependency"):
+            replaced.revise(compact([6, [], [["app", "Finder", [1]]]]))
+
+    def test_window_minimize_cannot_satisfy_maximize_and_positive_minimize_advances(self):
+        """Repro for PR #346 P2: minimize receipt must require minimization objective."""
+        goal = "Open Finder, maximize Finder, minimize Finder, open Notes"
+        plan_max = TaskPlan.parse(goal, compact([[], [
+            ["app", "Finder", []],
+            ["window", "maximize Finder", [1]],
+            ["app", "Notes", [2]],
+        ]]))
+        r = [dict(action="open", activated="Finder", evidence="Foreground app verified")]
+        plan_max = plan_max.observe(1, r, cmd_id="f1")
+
+        # Opposite action: verified minimize Finder MUST NOT satisfy "maximize Finder" or unlock Notes!
+        min_row = dict(action="minimize", after="com.apple.finder",
+                       evidence="AX minimized state matched", evidence_source="ax_readback")
+        after_opposite = plan_max.observe(2, r + [min_row], verified_clause=None, cmd_id="f2")
+        self.assertEqual(len(after_opposite.results), 1)
+        self.assertEqual(after_opposite.sent, (2,))
+        self.assertEqual(after_opposite.blocked, (3,))
+        self.assertEqual(after_opposite.ready, ())
+
+        # Matching positive control: verified minimize Finder DOES satisfy "minimize Finder" and unlocks Notes.
+        plan_min = TaskPlan.parse(goal, compact([[], [
+            ["app", "Finder", []],
+            ["window", "minimize Finder", [1]],
+            ["app", "Notes", [2]],
+        ]])).observe(1, r, cmd_id="f1")
+        after_positive = plan_min.observe(2, r + [min_row], verified_clause=None, cmd_id="f2")
+        self.assertEqual(len(after_positive.results), 2)
+        self.assertEqual(after_positive.sent, ())
+        self.assertEqual(after_positive.ready, (3,))
+
+        # Opposite direction: verified maximize Finder MUST NOT satisfy "minimize Finder".
+        max_row = dict(action="maximize", after="com.apple.finder", position="maximize",
+                       evidence="AX window geometry matched", evidence_source="ax_window_geometry")
+        after_max_on_min = plan_min.observe(2, r + [max_row], verified_clause=None, cmd_id="f2")
+        self.assertEqual(len(after_max_on_min.results), 1)
+        self.assertEqual(after_max_on_min.sent, (2,))
+        self.assertEqual(after_max_on_min.ready, ())
+
     def test_verified_preparation_across_extended_twelve_step_projection(self):
         goal = (
             "Open Notes, inspect, minimize, open TextEdit, inspect, left half, "
@@ -816,6 +922,69 @@ class LongUnseenTaskAndInterruptionLoopTests(GeneralActFixture):
         self.assertEqual(self.prompts[5]["task_plan"]["progress"]["verified"], 5)
         self.assertEqual(self.prompts[5]["task_plan"]["constraints"],
                          [["quantity", "23"], ["restriction", "without sending"]])
+
+    async def test_live_minimize_on_maximize_node_does_not_release_dependents_or_reset_stalled(self):
+        """Opposite-action minimize in recovery loop freezes node, keeps dependents blocked, and does not reset stalled."""
+        goal = "Review Finder to maximize Finder before opening Notes"
+        p1 = compact([[], [
+            ["app", "Finder", []],
+            ["window", "maximize Finder", [1]],
+            ["app", "Notes", [2]],
+        ]])
+        self.s.local_only = True
+        # Turn 1: open Finder (verified -> stalled=0).
+        # Turn 2: minimize Finder on "maximize Finder" node -> must NOT verify or reset stalled (stalled=1).
+        # Turns 3..11: 9 distinct plain scroll turns (non-plan-advancing) -> reaches stalled==10 on turn 12
+        # ONLY because turn 2 did NOT reset stalled!
+        replies = [
+            f"plan 1 {p1} :: open Finder",
+            "node 2 :: minimize Finder",
+            *(f"scroll 400 300 0 -{100 + i}" for i in range(10)),
+        ]
+        # Vary a benign control label across turns (same window_id) so visits[state] does not fire before stalled>=10.
+        outcomes = [
+            (verified("Foreground app verified"), [button(1, "Start")], "com.apple.finder", 10),
+            (verified("AX minimized state matched"), [button(1, "AfterMin")], "com.apple.finder", 11),
+            *((verified("AX scroll matched"), [button(1, f"View {i}")], "com.apple.finder", 11) for i in range(10)),
+        ]
+        task = await self.run_goal(replies, outcomes, goal)
+        self.assertEqual(task["status"], "blocked", task)
+        self.assertEqual(task["summary"], "No task progress in ten attempts")
+        # Exactly 11 dispatches before stall cutoff (1 open + 1 opposite minimize + 9 inspects = 10 stalled turns).
+        self.assertEqual(len(self.commands), 11)
+        after_min = self.prompts[2]["task_plan"]
+        self.assertEqual(after_min["progress"]["verified"], 1)
+        self.assertEqual(after_min["sent"], [2])
+        self.assertEqual(after_min["blocked"], [3])
+        self.assertEqual(after_min["ready"], [])
+
+        # Matching positive control: minimize Finder on "minimize Finder" node DOES verify, release Notes, and complete.
+        self.setUp()
+        self.s.local_only = True
+        pos_goal = "Review Finder to minimize Finder before opening Notes"
+        p_pos = compact([[], [
+            ["app", "Finder", []],
+            ["window", "minimize Finder", [1]],
+            ["app", "Notes", [2]],
+        ]])
+        pos_task = await self.run_goal(
+            [
+                f"plan 1 {p_pos} :: open Finder",
+                "node 2 :: minimize Finder",
+                "node 3 :: open Notes",
+                'done "Minimized Finder and opened Notes"',
+                "complete",
+            ],
+            [
+                (verified("Foreground app verified"), [], "com.apple.finder", 10),
+                (verified("AX minimized state matched"), [], "com.apple.finder", 11),
+                (verified("Foreground app verified"), [], "com.apple.Notes", 20),
+            ],
+            pos_goal,
+        )
+        self.assertEqual(pos_task["status"], "completed", pos_task)
+        self.assertEqual(self.prompts[2]["task_plan"]["progress"]["verified"], 2)
+        self.assertEqual(self.prompts[2]["task_plan"]["ready"], [3])
 
 
 class LongPlanInterruptionReconciliationTests(unittest.TestCase):
