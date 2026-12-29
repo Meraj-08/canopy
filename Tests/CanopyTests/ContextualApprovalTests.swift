@@ -320,6 +320,25 @@ struct ContextualApprovalTests {
         #expect(f.commits == 0 && f.answers == [.withdrawn])
     }
 
+    @Test(arguments: ["originalBytes", "newBytes", "selectionID", "commandBytes"])
+    func replacementDriftDuringValidation(_ change: String) throws {
+        let f = Fixture(), s = try f.show()
+        s.respond("yes", for: try #require(s.responseID))
+        let request = try #require(f.requested)
+        let binding = f.context, token = f.issue()
+        s.complete(request, action: binding, permit: token) { _, _ in
+            switch change {
+            case "originalBytes": f.classification?.kind = .replace(before: Data("Thursday".utf8))
+            case "newBytes": f.contents.append(0)
+            case "selectionID": f.object = UUID()
+            default: f.action.append(0)
+            }
+            return true
+        }
+        s.complete(request, action: binding, permit: token, validate: f.validate)
+        #expect(f.commits == 0 && f.answers == [.withdrawn])
+    }
+
     @Test func expirationDuringFinalValidationVetoesCommit() throws {
         let f = Fixture(), session = try f.show()
         session.respond("yes", for: try #require(session.responseID))
