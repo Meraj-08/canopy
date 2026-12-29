@@ -146,6 +146,7 @@ struct AXWindowScan<Node: Hashable> {
     private(set) var collections: [Node] = []
     /// Controls that carry a sensitive word but take no text.
     private(set) var worded: Set<Node> = []
+    private var names: [String: [Node]] = [:]
     private(set) var groups: [String: Group] = [:]
     private(set) var privateWindow: DesktopObservation?
     private(set) var blocked = false
@@ -164,7 +165,6 @@ struct AXWindowScan<Node: Hashable> {
         }
         hasUntraced = visible.count < traversal.nodes.count
         if status == .complete, hasUntraced { status = .truncated }
-        var names: [String: [Node]] = [:]
         for node in visible {
             let role = reader.role(node)
             let title = reader.text(node, kAXTitleAttribute), description = reader.text(node, kAXDescriptionAttribute)
@@ -278,8 +278,8 @@ struct AXWindowScan<Node: Hashable> {
     }
 
     func keepsGuide(_ handle: Node, named name: String, group: Group?) -> Bool {
-        !name.isEmpty && !blocked && !human && status == .complete && controls.contains(handle)
-            && groups[name] == group
+        !name.isEmpty && !blocked && !human && status == .complete
+            && names[name]?.contains(handle) == true && groups[name] == group
     }
 
     /// The same controls carry this name, in the same order, places and surroundings.

@@ -85,6 +85,13 @@ struct AXReadCacheTests {
             return read(rows, display: filter.axDisplayLabel).scan
         }
 
+        #expect(scan(["Open", "Other"]).keepsGuide(1, named: "Open", group: nil))
+        #expect(!scan(["Other", "Open"]).keepsGuide(1, named: "Open", group: nil))
+        #expect(!scan(["Other"]).keepsGuide(1, named: "Open", group: nil))
+        let unrelated = scan(["Other", "Open", "Open"])
+        let otherGroup = try #require(unrelated.groups["Open"])
+        #expect(!unrelated.keepsGuide(1, named: "Open", group: otherGroup))
+
         let prefix = String(repeating: "Open project ", count: 8)
         let name = filter.axDisplayLabel(prefix + "A")
         try #require(name.count == 96 && name == filter.axDisplayLabel(prefix + "B"))
