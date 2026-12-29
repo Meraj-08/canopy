@@ -4,7 +4,7 @@ import Foundation
 /// Saving what the user picked on the introduction and Settings screens.
 extension LiveSessionController {
     /// Call only after the user pressed Use for this exact model and it answered.
-    func saveChosenModel(_ model: PlannerModelSelection, hosted: HostedModel? = nil) -> Bool {
+    func saveChosenModel(_ model: PlannerModelSelection, hosted: HostedModel? = nil, setupKeyVersion: String? = nil) -> Bool {
         guard canApplySetup, !reviewedVoice.isActive, lesson == nil, lessonResume == nil else { return false }
         let special = ["compatible", "deepseek"].contains(model.routeID)
         guard special == (hosted != nil), hosted == nil || hosted?.selection == model else { return false }
@@ -18,6 +18,7 @@ extension LiveSessionController {
             $0.subscriptionAllowCloud = plan
             $0.hostedModel = hosted
             $0.preferredPlannerModel = model.providerSpec
+            $0.setupKeyVersion = setupKeyVersion
             $0.providerManagedPlannerModel = plan ? model.providerSpec : nil
             $0.providerChain = ""
             $0.retiredModel = nil

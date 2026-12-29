@@ -33,6 +33,7 @@ public final class Preferences: ObservableObject {
         fileprivate var setupDecisionRecorded: Bool?
         public var reviewedSetupAccess: Bool?
         public var setupCheckedModel: String?
+        public var setupKeyVersion: String?
         public var draft: Proposal?
         // Exact progress for the legacy screens, never applied as runtime grants.
         var setupProgress: Data?
@@ -56,9 +57,13 @@ public final class Preferences: ObservableObject {
         public var integration = BrainIntegrationMode.canopyUsesPlanner.rawValue
         public var maxSpendUSD = 2.0
         public var providerChain = ""
-        public var preferredPlannerModel: String?
+        public var preferredPlannerModel: String? {
+            didSet { if oldValue != preferredPlannerModel { setupKeyVersion = nil } }
+        }
         /// Non-secret destination approved with the exact primary model. Never used for a backup.
-        public var hostedModel: HostedModel?
+        public var hostedModel: HostedModel? {
+            didSet { if oldValue != hostedModel { setupKeyVersion = nil } }
+        }
         public var approvedHostedModel: HostedModel? {
             guard let hostedModel, preferredPlannerModel == hostedModel.selection.providerSpec,
                   providerChain.isEmpty, plannerFallback == nil else { return nil }

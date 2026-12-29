@@ -976,7 +976,7 @@ final class LiveSessionController: ObservableObject {
          brainRoot: URL? = nil, pythonExecutable: String? = nil, port: Int = 8765,
          conversations: ConversationStore? = nil, preferences: Preferences? = nil,
          voiceChoice: VoiceChoice? = nil, isolatedWriter: ExecutionBroker? = nil,
-         appNotes: AppNotes? = nil,
+         appNotes: AppNotes? = nil, isolatedKeys: InMemorySecretStore? = nil,
          modelExists: @escaping (String) -> Bool = { _ in true }) {
         // SwiftPM tests and synthetic sessions never open or recover the real archive.
         let production = defaults === UserDefaults.standard && Bundle.main.executableURL?.lastPathComponent == "Canopy"
@@ -1004,7 +1004,7 @@ final class LiveSessionController: ObservableObject {
         self.brainRoot = brainRoot
         self.pythonExecutable = pythonExecutable
         self.port = port
-        self.keychain = production ? KeychainStore() : InMemorySecretStore()
+        self.keychain = production ? KeychainStore() : (isolatedKeys ?? InMemorySecretStore())
         if production {
             microphoneAllowed = { PermissionManager.currentSnapshot().microphone }
             accessibilityAllowed = { PermissionManager.currentSnapshot().accessibility }

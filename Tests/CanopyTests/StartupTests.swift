@@ -112,6 +112,7 @@ final class TestMac {
     let defaults: UserDefaults
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("canopy-startup-" + UUID().uuidString)
     let notesStore = InMemorySecretStore()
+    let keys = InMemorySecretStore()
     let login = FakeLogin()
     let checks = ScriptedChecks(ScriptedChecks.everything)
     var granted: Set<CanopyPermission> = []
@@ -148,7 +149,7 @@ final class TestMac {
         previousStore = conversations
         let session = LiveSessionController(defaults: defaults, foreground: foreground, conversations: conversations,
                                             preferences: preferences, voiceChoice: voiceChoice,
-                                            appNotes: AppNotes(storage: notesStore))
+                                            appNotes: AppNotes(storage: notesStore), isolatedKeys: keys)
         let connections = ModelConnections(session: session, checks: checks)
         let permissions = PermissionWatcher(history: PermissionGrantHistory(defaults: defaults, signature: signature), read: { [unowned self] in
             PermissionSnapshot(screenRecording: granted.contains(.screenRecording), accessibility: granted.contains(.accessibility),
@@ -614,9 +615,6 @@ struct StartupTests {
             #expect(after.session.plannerRoutes.companies == [server.recipient])
             #expect(!after.session.plannerLocalOnly)
             #expect(after.connections.entry("compatible:chat") == nil)
-            // Each launch in TestMac starts with an empty in-memory key store.
-            #expect(!after.connections.hasSetupModel(candidate.model))
-            try after.session.keychain.setSecret("original-fixture", for: candidate.account)
             #expect(!after.connections.hasSetupModel(candidate.model))
             let calls = mac.checks.asked
             await after.connections.look().value
@@ -691,11 +689,48 @@ struct StartupTests {
             #expect(!run.connections.hasSetupModel(candidate.model))
             await run.connections.look().value
             #expect(run.connections.entry(candidate.model.providerSpec)?.row.state == .keySaved)
+            #expect(!run.connections.hasSetupModel(candidate.model))
             try run.session.keychain.deleteSecret(for: candidate.account)
             #expect(!run.connections.hasSetupModel(candidate.model))
             await run.connections.look().value
             #expect(run.connections.entry(candidate.model.providerSpec) == nil)
             #expect(mac.checks.asked == calls)
+        }
+    }
+
+    @Test func lateReplyCannotApproveReplacementAcrossLaunches() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let candidate = try #require(APIKeyCandidate(hosted: .deepSeekFlash))
+            let id = candidate.model.providerSpec
+            let failure = await run.connections.testAndUse(candidate, key: "fixture")
+            try #require(failure == nil)
+            await run.connections.look().value
+            mac.checks.pauseNextReply()
+            defer { mac.checks.releaseReply() }
+            let pending = try #require(run.connections.use(id, agreed: true))
+            try #require(await until { mac.checks.isWaiting })
+            let calls = mac.checks.asked
+            try mac.keys.setSecret("replacement-fixture", for: candidate.account)
+            await run.connections.look().value
+            mac.checks.releaseReply()
+            await pending.value
+            #expect(!run.connections.hasSetupModel(candidate.model))
+            #expect(!run.connections.canRetry(id))
+            let after = mac.launch()
+            await after.connections.look().value
+            #expect(!after.connections.hasSetupModel(candidate.model))
+            #expect(after.connections.use(id, agreed: false) == nil)
+            #expect(mac.checks.asked == calls)
+            await after.connections.use(id, agreed: true)?.value
+            #expect(mac.checks.asked == calls + [id])
+            #expect(after.connections.hasSetupModel(candidate.model))
+            let unchanged = mac.launch()
+            await unchanged.connections.look().value
+            #expect(unchanged.connections.hasSetupModel(candidate.model))
+            #expect(mac.checks.asked == calls + [id])
+            let data = try #require(mac.defaults.data(forKey: Preferences.key))
+            #expect(data.range(of: Data("fixture".utf8)) == nil)
         }
     }
 
@@ -787,6 +822,13 @@ struct StartupTests {
             #expect(run.session.preferredPlannerModel?.providerSpec == id && !run.session.plannerLocalOnly)
             let after = mac.launch()
             #expect(after.session.preferredPlannerModel?.providerSpec == id && !after.session.plannerLocalOnly)
+            await after.connections.look().value
+            #expect(after.connections.hasSetupModel(google.model))
+            let calls = mac.checks.asked
+            try mac.keys.setSecret("different-fixture", for: google.account)
+            await after.connections.look().value
+            #expect(!after.connections.hasSetupModel(google.model))
+            #expect(mac.checks.asked == calls)
         }
     }
 

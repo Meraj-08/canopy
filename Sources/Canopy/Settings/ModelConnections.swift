@@ -51,6 +51,7 @@ final class ModelConnections: ObservableObject {
         var toolsUnverified = false
         var hosted: HostedModel?
         var keyRevision: UUID?
+        var keyVersion: String?
         var keyAccount: String? {
             guard kind == .key, let selection else { return nil }
             if let hosted { return hosted.keychainAccount }
@@ -145,7 +146,8 @@ final class ModelConnections: ObservableObject {
         case (.key, .keySaved), (.key, .working):
             guard !session.plannerLocalOnly, let account = row.keyAccount,
                   let version = row.keyRevision, session.keychain.keyRevision(for: account) == version,
-                  hasKey(account) else { return false }
+                  let checked = session.preferences.effective.setupKeyVersion, row.keyVersion == checked,
+                  session.keychain.setupKeyVersion(for: account) == checked, hasKey(account) else { return false }
             if ["compatible", "deepseek"].contains(selected.routeID) {
                 guard let hosted = row.hosted, hosted.selection == selected,
                       hosted == session.preferences.effective.approvedHostedModel else { return false }
@@ -197,14 +199,21 @@ final class ModelConnections: ObservableObject {
                         charge: hosted.disclosure + " A fixed test sentence may be billed. " + candidate.taskDisclosure,
                         hosted: hosted))
                 }
+                var versions: [String: String] = [:]
                 for index in rows.indices {
                     if let account = rows[index].keyAccount {
                         rows[index].keyRevision = session.keychain.keyRevision(for: account)
+                        if versions[account] == nil { versions[account] = session.keychain.setupKeyVersion(for: account) }
+                        rows[index].keyVersion = versions[account]
+                        if states[rows[index].id] == .working, rows[index].selection == session.preferredPlannerModel,
+                           versions[account] != session.preferences.effective.setupKeyVersion {
+                            states[rows[index].id] = nil
+                        }
                     }
                 }
                 for old in previous {
                     let next = rows.first { $0.id == old.id }
-                    if old.hosted != next?.hosted || old.keyRevision != next?.keyRevision ||
+                    if old.hosted != next?.hosted || old.keyRevision != next?.keyRevision || old.keyVersion != next?.keyVersion ||
                         (old.selection != nil && old.selection != next?.selection) || next == nil ||
                         (old.kind == .plan && next?.row.state != .signedIn) {
                         agreed.remove(old.id)
@@ -355,6 +364,8 @@ final class ModelConnections: ObservableObject {
                   hosted.selection == model else { return nil }
         }
         let keyRevision = entry.keyAccount.flatMap { session.keychain.keyRevision(for: $0) }
+        let checkedVersion = entry.keyAccount.flatMap { session.keychain.setupKeyVersion(for: $0) }
+        guard now || (keyRevision == entry.keyRevision && checkedVersion == entry.keyVersion) else { return nil }
         if entry.company != nil {
             guard now || agreed.contains(id) else { return nil }
             agreed.insert(id)
@@ -370,6 +381,7 @@ final class ModelConnections: ObservableObject {
             guard let self, self.check?.id == token else { return false }
             guard !Task.isCancelled, session.generation == generation, session.contextRevision == context,
                   session.activeEntryID == entryID, session.preferences.effective.revision == settings,
+                  entry.keyAccount.flatMap({ session.keychain.setupKeyVersion(for: $0) }) == checkedVersion,
                   entry.keyAccount.flatMap({ session.keychain.keyRevision(for: $0) }) == keyRevision else {
                 self.agreed.remove(id)
                 self.stopCheck()
@@ -422,7 +434,9 @@ final class ModelConnections: ObservableObject {
             switch result {
             case .success:
                 let backup = self.session.plannerFallback
-                let saved = purpose == .main ? self.session.saveChosenModel(model, hosted: entry.hosted) : self.session.saveBackupModel(model)
+                let saved = purpose == .main
+                    ? self.session.saveChosenModel(model, hosted: entry.hosted, setupKeyVersion: checkedVersion)
+                    : self.session.saveBackupModel(model)
                 self.states[id] = saved ? .working : before
                 if !saved { self.states[id] = .blocked(.busy); self.failed = id }
                 if saved, purpose == .main {
@@ -571,6 +585,7 @@ final class ModelConnections: ObservableObject {
         let generation = session.generation, context = session.contextRevision
         let store = session.keychain, account = candidate.account
         let version = store.keyRevision(for: account)
+        let previousVersion = store.setupKeyVersion(for: account)
         let hold = min(Self.replyLimitUSD, session.remainingAllowance)
         guard hold > 0 else { return "Your spending limit has been reached." }
         let probe = Task { [checks] in
@@ -591,11 +606,13 @@ final class ModelConnections: ObservableObject {
         }
         guard !Task.isCancelled, !probe.isCancelled, session.activeEntryID == entryID, session.canApplySetup, session.generation == generation,
               session.contextRevision == context, session.preferences.effective.revision == revision,
+              store.setupKeyVersion(for: account) == previousVersion,
               store.keyRevision(for: account) == version else { return unavailable }
         do {
             let old = try store.getSecret(for: account)
             try store.setSecret(key, for: account)
-            guard session.saveChosenModel(candidate.model, hosted: candidate.hosted) else {
+            guard let checked = store.setupKeyVersion(for: account),
+                  session.saveChosenModel(candidate.model, hosted: candidate.hosted, setupKeyVersion: checked) else {
                 if let old { try store.setSecret(old, for: account) }
                 else { try store.deleteSecret(for: account) }
                 return unavailable

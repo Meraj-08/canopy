@@ -8,11 +8,14 @@ public protocol SecretStoring: Sendable {
     func deleteSecret(for account: String) throws
     func configuredAccounts(_ accounts: [String]) -> [String]
     func keyRevision(for account: String) -> UUID?
+    /// Nonsecret item metadata stable across launches, independent of session reply proofs.
+    func setupKeyVersion(for account: String) -> String?
 }
 
 public extension SecretStoring {
     /// Stores without revision tracking cannot attest that a proof is current.
     func keyRevision(for account: String) -> UUID? { nil }
+    func setupKeyVersion(for account: String) -> String? { nil }
 }
 
 /// Proofs are session-only. All handles to the same Keychain service share
@@ -67,12 +70,13 @@ public struct KeychainStore: SecretStoring, Sendable {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        let update = [kSecValueData as String: data]
+        // Rotate atomically with the secret, even for two writes in the same second.
+        let update = [kSecValueData as String: data, kSecAttrGeneric as String: Data(UUID().uuidString.utf8)]
         let updated = SecItemUpdate(query as CFDictionary, update as CFDictionary)
         if updated == errSecSuccess { invalidate(account); return }
         guard updated == errSecItemNotFound else { throw KeychainError.unhandledStatus(updated) }
         var addQuery = query
-        addQuery[kSecValueData as String] = data
+        addQuery.merge(update) { _, new in new }
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         let status = SecItemAdd(addQuery as CFDictionary, nil)
         guard status == errSecSuccess else { throw KeychainError.unhandledStatus(status) }
@@ -108,6 +112,27 @@ public struct KeychainStore: SecretStoring, Sendable {
             throw KeychainError.unhandledStatus(status)
         }
         invalidate(account)
+    }
+
+    public func setupKeyVersion(for account: String) -> String? {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecUseAuthenticationContext as String: context,
+            kSecReturnAttributes as String: true,
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let attributes = result as? [String: Any],
+              let modified = attributes[kSecAttrModificationDate as String] as? Date else { return nil }
+        // Older items predate the write tag. Their first explicit check records the modification date.
+        let tag = (attributes[kSecAttrGeneric as String] as? Data)
+            .flatMap { UUID(uuidString: String(decoding: $0, as: UTF8.self)) }
+        return (tag?.uuidString ?? "legacy") + ":" + String(modified.timeIntervalSinceReferenceDate.bitPattern)
     }
 
     /// nil means access was denied or the Keychain could not answer without UI.
@@ -153,6 +178,10 @@ public final class InMemorySecretStore: SecretStoring, @unchecked Sendable {
 
     public func keyRevision(for account: String) -> UUID? {
         lock.withLock { revisions[account] }
+    }
+
+    public func setupKeyVersion(for account: String) -> String? {
+        keyRevision(for: account)?.uuidString
     }
 
     public init() {}
