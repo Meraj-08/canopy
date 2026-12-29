@@ -198,4 +198,23 @@ struct SettingsRecoveryTests {
         #expect(!run.settings.content.canRestartHelper)
         #expect(run.settings.content.notice?.contains("idle") == true)
     }
+
+    @Test func voiceHandoffBlocksRestartEvenAfterTheButtonWasPressed() async {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let run = mac.launch()
+        #expect(run.settings.content.canRestartHelper)
+        run.settings.send(.restart)
+        run.session.voiceHandoff = Task<Void, Never> {}
+        run.settings.refresh()
+        #expect(!run.settings.content.canRestartHelper)
+        for _ in 0..<20 where run.settings.content.notice == nil { await Task.yield() }
+        #expect(run.settings.content.notice?.contains("left running") == true)
+        run.settings.send(.restart)
+        #expect(run.settings.content.notice?.contains("idle") == true)
+        #expect(!run.session.requiresFreshSetupPlan)
+        run.session.voiceHandoff = nil
+        run.settings.refresh()
+        #expect(run.settings.content.canRestartHelper)
+    }
 }

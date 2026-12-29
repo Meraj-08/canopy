@@ -98,7 +98,7 @@ final class SettingsHost: ObservableObject {
     private var restarting = false
 
     private var helperIdle: Bool {
-        session.canApplySetup && !session.reviewedVoice.isActive && session.pausedTask == nil
+        session.canApplySetup && session.voiceHandoff == nil && !session.reviewedVoice.isActive && session.pausedTask == nil
             && session.pendingApproval == nil && session.lesson == nil && session.lessonResume == nil
             && !session.backgroundSchedule.running && session.pipWatch.phase == .closed
             && !session.micEnabled && !session.taskStarted && !session.voiceChoice.busy
