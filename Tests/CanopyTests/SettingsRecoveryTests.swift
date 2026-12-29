@@ -43,6 +43,30 @@ struct SettingsRecoveryTests {
         #expect(watcher.state(.microphone) == .denied)
     }
 
+    @Test func listeningPreferenceCannotBeEnabledBeforeVoiceIsReady() {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let run = mac.launch()
+        var change = run.settings.content
+        change.listenOnOpen = true
+        run.settings.apply(change)
+        #expect(!run.choices.listenOnOpen && mac.asked.isEmpty)
+
+        mac.granted = [.microphone]
+        run.settings.refreshSystemAccess()
+        change = run.settings.content
+        change.listenOnOpen = true
+        run.settings.apply(change)
+        #expect(!run.choices.listenOnOpen && mac.asked.isEmpty)
+
+        run.choices.setListenOnOpen(true)
+        run.settings.refresh()
+        change = run.settings.content
+        change.listenOnOpen = false
+        run.settings.apply(change)
+        #expect(!run.choices.listenOnOpen && !run.session.liveEnabled)
+    }
+
     @Test func returningFromLoginSettingsRereadsStatusAndPreviewOnlyOpensSheet() {
         let mac = TestMac()
         defer { mac.erase() }

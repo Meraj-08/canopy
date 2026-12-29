@@ -195,7 +195,10 @@ extension SettingsScreen {
     @ViewBuilder var voice: some View {
         MessageCard("Live microphone", message: "Choose a live model and allow microphone access to speak. Stop ends a task. Switch off the mic to end listening.", symbol: "mic")
         CardSection {
-            ToggleRow("Listen when I open Canopy", detail: "Start listening on a deliberate open when a supported window and verified live model are ready. Apple Speech creates drafts for review.", isOn: $content.listenOnOpen)
+            ToggleRow("Listen when I open Canopy",
+                      detail: "Allow the microphone and verify a live speech model to listen on a deliberate open. Apple Speech creates drafts for review.",
+                      isOn: $content.listenOnOpen)
+                .disabled(!content.listenOnOpen && (content.permissions[.microphone] != .allowed || content.activeWhisper == nil))
         }
         if content.canDownloadWhisper { whisperSetup }
         if let note = content.voiceNote { MessageCard(message: note, symbol: "info.circle") }

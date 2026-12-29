@@ -329,7 +329,14 @@ final class SettingsHost: ObservableObject {
             choices.setShowPip(next.showPip)
             actions.showPip(next.showPip)
         }
-        if next.listenOnOpen != old.listenOnOpen { choices.setListenOnOpen(next.listenOnOpen) }
+        if next.listenOnOpen != old.listenOnOpen {
+            permissions.refresh()
+            if !next.listenOnOpen || (permissions.state(.microphone).isAllowed && session.voiceChoice.liveRoute() != nil) {
+                choices.setListenOnOpen(next.listenOnOpen)
+            } else {
+                notice = "Allow the microphone and verify a live speech model before turning on listening."
+            }
+        }
         if next.saveHistory != old.saveHistory, !choices.setSaveHistory(next.saveHistory) {
             notice = "A task is running. Change this when it has finished."
         }
@@ -617,7 +624,7 @@ struct SettingsHostView: View {
 struct UnreadableSettings: View {
     @KitState private var confirmingReset = false
     @KitState private var resetFailed = false
-    private let resetFailure = "Canopy couldn’t save fresh settings. Your original settings are still in place."
+    private let resetFailure = "Canopy couldn’t confirm that fresh settings were saved. Try again or quit."
     let startFresh: () -> Bool
 
     var body: some View {

@@ -4,7 +4,9 @@ import Testing
 
 private final class RecordingDefaults: UserDefaults, @unchecked Sendable {
     var writes: [[String: Any]] = []
+    var rejectRecordWrite = false
     override func set(_ value: Any?, forKey key: String) {
+        if rejectRecordWrite && key == Preferences.key { return }
         super.set(value, forKey: key)
         writes.append(dictionaryRepresentation())
     }
@@ -129,6 +131,19 @@ struct PreferencesTests {
                 #expect(!store.unreadable && !store.value.driveConsent && store.value.localOnly)
             }
         }
+    }
+
+    @Test func failedFreshSettingsSaveLeavesUnreadableRecordInPlace() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(RecordingDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let original = Data("unreadable preferences".utf8)
+        defaults.set(original, forKey: Preferences.key)
+        let preferences = Preferences(defaults: defaults)
+        #expect(preferences.unreadable && defaults.data(forKey: Preferences.key) == original)
+        defaults.rejectRecordWrite = true
+        #expect(!preferences.startFresh())
+        #expect(preferences.unreadable && defaults.data(forKey: Preferences.key) == original)
     }
 
     @Test func unrelatedSaveCannotRestoreRevokedAccess() throws {

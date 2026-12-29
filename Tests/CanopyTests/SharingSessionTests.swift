@@ -546,8 +546,105 @@ struct SharingSessionTests {
         }
     }
 
+    @Test(.enabled(if: python != nil))
+    func freshSetupAnswersFromSharedSyntheticNotesWithMicrophoneDenied() async throws {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let pid = pid_t.max
+        let target = try #require(DesktopTarget(pid: pid, bundle: "com.apple.Notes",
+                                                window: AXUIElementCreateApplication(pid)))
+        let run = mac.launch(foreground: { target })
+        let host = try #require(run.introduction)
+        let chat = run.session
+        let delegate = CanopyAppDelegate()
+        chat.microphoneAllowed = { false }
+        CanopyAppDelegate.configureActivation(host, choices: run.choices, shortcut: delegate.shortcut) {
+            chat.setHUDVisible(true)
+            chat.listenOnDeliberateOpen(optedIn: run.choices.listenOnOpen)
+        }
+        host.send(.next)
+        host.send(.next)
+        try #require(host.screen.step == .model)
+        await run.connections.look().value
+        let key = try #require(APIKeyCandidate(company: "Google", model: "gemini-3.5-flash-lite"))
+        try #require(await host.testAndUseKey(key, "fixture-key") == nil)
+        host.refresh()
+        try #require(host.screen.models.canContinue)
+        host.send(.next)
+        host.send(.next)
+        host.send(.listenOnOpen(true))
+        host.send(.activate)
+        #expect(chat.hudVisible == true && !run.choices.listenOnOpen && mac.asked.isEmpty)
+
+        try await withRecordedBrain(answer: true, notes: true) { url, token, requests in
+            // Inject the already authenticated socket, window facts and the selected AX row.
+            // The panel, task admission, text sharing, planner dispatch and reply are real.
+            let gate = LiveExecutionAuthority(mode: .dryRun)
+            try #require(gate.admit(detector: nil))
+            let connection = BrainConnection(url: url, ownerToken: token, authority: gate)
+            try await connection.connect(reportTaskStarts: true, screenAuthorized: true, localOnly: false,
+                                         expectedProviders: [key.model.providerSpec], trackReservations: false)
+            try #require(chat.preparePreviewTyping())
+            chat.connectedMode = .dryRun
+            chat.connectionState = .connected
+            chat.connection = connection
+            chat.authority = gate
+            chat.recordConnectedProviders([key.model.providerSpec])
+            let executor = DesktopActionExecutor(ownerToken: token, authority: gate)
+            chat.executor = executor
+            executor.connect(to: chat.readGate)
+            let display = DisplayGeometry(id: 3, widthPt: 1440, heightPt: 900, scale: 2)
+            let bounds = CGRect(x: 0, y: 0, width: 400, height: 300)
+            let scope = WindowCaptureScope(pid: pid, bundle: target.bundle, windowID: 15, bounds: bounds, display: display)
+            let selection = AXSelection(container: "AXList", label: "Selected note", count: 1, items: [
+                .init(kind: "item", position: 1, text: ["Rehearsal is Friday at 4 PM."], withheld: false)
+            ])
+            executor.syntheticWindow = .init(target: target, scope: scope, observation: DesktopObservation(
+                bundleID: target.bundle, elements: [], selections: [selection]))
+            try #require(chat.setSharing(.text, company: "Google", enabled: true))
+            let stream = chat.makeWindowStream(for: target, windows: WindowFacts(
+                permitted: { true }, focused: { _, _ in scope },
+                listed: { [[kCGWindowIsOnscreen as String: true, kCGWindowOwnerPID as String: pid,
+                            kCGWindowNumber as String: $0, kCGWindowName as String: "Notes"]] },
+                find: { _ in (id: 15, display: display) }
+            ))
+            chat.windowStream = stream
+            chat.screenCaptureEnabled = true
+
+            let events = await connection.eventStream()
+            let pump = Task { @MainActor in
+                for await event in events { await chat.handleServerEvent(event) }
+            }
+            defer {
+                pump.cancel()
+                chat.emergencyStop()
+            }
+            let goal = "When is the rehearsal in the selected note?"
+            let panel = PanelConnection(session: chat, stopPending: false, mode: .guide, openPip: {},
+                                        openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+            panel.draftText.wrappedValue = goal
+            _ = panel.perform(.submit(goal))
+            try #require(chat.activeRequest == goal)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            while chat.isRunning && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try #require(!chat.isRunning, chat.statusLine)
+            #expect(chat.compactConversationBubble(dismissed: nil)?.text == "Friday at 4 PM.")
+            #expect(chat.conversations.selectedConversation?.entries.last?.reply == "Friday at 4 PM.")
+            #expect(!chat.micEnabled && chat.confirmedVoice == nil && chat.verifiedActions.isEmpty)
+            let sent = try String(contentsOf: requests, encoding: .utf8)
+            #expect(sent.contains(goal) && sent.contains("Rehearsal is Friday at 4 PM."))
+        }
+        let relaunched = mac.launch()
+        #expect(relaunched.introduction == nil)
+        #expect(relaunched.session.preferredPlannerModel == key.model)
+        #expect(!relaunched.choices.listenOnOpen)
+    }
+
     /// The real brain on this Mac. Requests to companies are only written to a file.
     func withRecordedBrain(voice: Bool = false, answer: Bool = false, localOnly: Bool = false, canvas: Bool = false,
+                                   notes: Bool = false,
                                    _ body: (URL, String, URL) async throws -> Void) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -572,6 +669,7 @@ struct SharingSessionTests {
         }
         if localOnly { server.environment?["TEST_LOCAL"] = "1" }
         if answer { server.environment?["TEST_ANSWER"] = "1" }
+        if notes { server.environment?["TEST_NOTES"] = "1" }
         server.arguments = ["-B", "-s", "-c", """
         import asyncio, json, os, signal, httpx, websockets
         from pathlib import Path
@@ -584,7 +682,10 @@ struct SharingSessionTests {
             with open("requests", "ab") as output:
                 output.write(request.content)
             if os.getenv("TEST_ANSWER") and request.url.host == "generativelanguage.googleapis.com":
-                candidate = {"content": {"parts": [{"text": 'answer "ok"'}]}, "finishReason": "STOP"}
+                answer = "ok"
+                if os.getenv("TEST_NOTES"):
+                    answer = "Friday at 4 PM." if b"Rehearsal is Friday at 4 PM." in request.content else "The note was unavailable."
+                candidate = {"content": {"parts": [{"text": "answer " + json.dumps(answer)}]}, "finishReason": "STOP"}
                 content = "data: " + json.dumps({"candidates": [candidate]}) + "\\n\\n"
                 return httpx.Response(200, content=content)
             return httpx.Response(503)
