@@ -625,4 +625,270 @@ struct LocalMotionDetectorTests {
         #expect(delivered.count >= 4)
         #expect(delivered.allSatisfy { !$0.authorizesWrite && $0.windowID == scope.windowID })
     }
+
+    // MARK: - 6. Material sparse changes, delivery-time revocation, and decoding invariants
+
+    private static let sparseCells = [(4, 4), (4, 12), (12, 4), (12, 12)]
+
+    private func productionCache() -> WindowFrameCache {
+        WindowFrameCache(
+            scope: scope, generation: 1, layoutRevision: 0,
+            dedupThreshold: 0.008, localizedCellDeltaThreshold: 20, minLocalizedChangedCells: 4
+        )
+    }
+
+    private func admit(_ grid: [UInt8], to cache: WindowFrameCache, at time: Double) -> Bool {
+        cache.admit(
+            timestamp: time,
+            sample: LocalMotionGridExtractor.downsample16x16(from: grid, width: 32, height: 32),
+            motionGrid: grid, gridWidth: 32, gridHeight: 32, now: time
+        )
+    }
+
+    private func raisingSparseCells(_ grid: [UInt8], by delta: Int = 100) -> [UInt8] {
+        var changed = grid
+        for (row, col) in Self.sparseCells {
+            changed[row * 32 + col] = UInt8(clamping: Int(changed[row * 32 + col]) + delta)
+        }
+        return changed
+    }
+
+    private func capturedFrame(_ grid: [UInt8], seq: UInt32, at time: Double) -> CapturedObservationFrame {
+        CapturedObservationFrame(
+            seq: seq, jpeg: Data([1]), captureGeneration: 1, scope: scope,
+            sample: LocalMotionGridExtractor.downsample16x16(from: grid, width: 32, height: 32),
+            timestamp: time
+        )
+    }
+
+    @Test(arguments: [15, 30, 60])
+    func sparseMaterialStartupChangeRetiresThePreviousFrame(fps: Int) {
+        let step = 1.0 / Double(fps)
+        let before = flatGrid(40)
+        let after = raisingSparseCells(before)
+
+        // Published first frame: the change must retire it.
+        let cache = productionCache()
+        #expect(admit(before, to: cache, at: 10))
+        #expect(cache.publish(capturedFrame(before, seq: 1, at: 10)))
+        #expect(admit(after, to: cache, at: 10 + step))
+        #expect(cache.latest(now: 10 + step) == nil)
+        #expect(cache.latestMotionSignal?.motionDetected == true)
+        #expect(cache.latestMotionSignal?.shouldAdmitFrame == true)
+        #expect(cache.latestMotionSignal?.authorizesWrite == false)
+        #expect(cache.publish(capturedFrame(after, seq: 2, at: 10 + step)))
+        #expect(!admit(after, to: cache, at: 10 + 2 * step))
+        #expect(cache.latestMotionSignal?.motionDetected == false)
+        #expect(cache.latest(now: 10 + 2 * step)?.seq == 2)
+        // The reverse change is just as material.
+        #expect(admit(before, to: cache, at: 10 + 3 * step))
+
+        // First frame still compressing: its late publication must be refused.
+        let delayed = productionCache()
+        #expect(admit(before, to: delayed, at: 10))
+        #expect(admit(after, to: delayed, at: 10 + step))
+        #expect(!delayed.publish(capturedFrame(before, seq: 1, at: 10)))
+        #expect(delayed.latest(now: 10 + step) == nil)
+        #expect(delayed.publish(capturedFrame(after, seq: 2, at: 10 + step)))
+    }
+
+    @Test(arguments: [15, 30, 60])
+    func sparseMaterialChangeIsAdmittedOverNoiseWithoutNoisyAdmissions(fps: Int) throws {
+        let frames = buildSequence(.noisy, fps: fps)
+        let cache = productionCache()
+        var falseAdmissions = 0
+        var falseSignals = 0
+        var latencies: [Double?] = []
+        let clock = ContinuousClock()
+        // Without the change, only the normal 1.5 s refresh may admit a noisy frame.
+        var lastAdmitted = -Double.infinity
+        for frame in frames {
+            let refreshDue = frame.timestamp - lastAdmitted > WindowFrameCache.maxAge
+            let began = clock.now
+            let admitted = admit(frame.grid32, to: cache, at: frame.timestamp)
+            let elapsed = (clock.now - began).components
+            latencies.append(Double(elapsed.seconds) * 1_000 + Double(elapsed.attoseconds) / 1e15)
+            if admitted { lastAdmitted = frame.timestamp }
+            if admitted && !refreshDue { falseAdmissions += 1 }
+            if cache.latestMotionSignal?.motionDetected == true { falseSignals += 1 }
+        }
+        print("W13.7 cache noisy \(fps)fps falseAdmissions=\(falseAdmissions)/\(frames.count - 1) falseSignals=\(falseSignals)")
+        // One 15 FPS pass has 60 samples, where three stalls elsewhere on the Mac decide the p95.
+        while latencies.count < 960 {
+            let repeated = productionCache()
+            for frame in frames {
+                let began = clock.now
+                _ = admit(frame.grid32, to: repeated, at: frame.timestamp)
+                let elapsed = (clock.now - began).components
+                latencies.append(Double(elapsed.seconds) * 1_000 + Double(elapsed.attoseconds) / 1e15)
+            }
+        }
+        let p95 = try #require(TelemetrySpanMath.nearestRankPercentile(latencies, percentile: 95))
+        print(String(format: "W13.7 cache noisy %dfps admission p95=%.3fms", fps, p95))
+        #expect(p95 < 2.0)
+        #expect(falseAdmissions == 0)
+        #expect(falseSignals == 0)
+
+        // Every noisy frame in the first second is a possible moment for the change. Frame 0 is left
+        // out: its noise spike sits on changed cell (4, 4), so the real change there is 65 smaller.
+        let quietStart = Array(frames.dropFirst())
+        #expect(frames[0].grid32[4 * 32 + 4] > 100)
+        func framesUntilAdmitted(changeAt index: Int, by delta: Int) -> Int? {
+            let changed = productionCache()
+            for frame in quietStart[..<index] { _ = admit(frame.grid32, to: changed, at: frame.timestamp) }
+            // Stay inside one frame lifetime so the periodic refresh cannot count as detection.
+            for later in index..<(index + fps / 3) {
+                let frame = quietStart[later]
+                if admit(raisingSparseCells(frame.grid32, by: delta), to: changed, at: frame.timestamp) { return later - index }
+            }
+            return nil
+        }
+        for delta in [160, 100] {
+            let delays = (1..<fps).map { framesUntilAdmitted(changeAt: $0, by: delta) }
+            let missed = delays.count { $0 == nil }
+            let immediate = delays.count { $0 == 0 }
+            print("W13.7 cache sparse +\(delta) over noise \(fps)fps immediate=\(immediate)/\(delays.count) missed=\(missed) worstDelayFrames=\(delays.compactMap { $0 }.max() ?? -1)")
+            #expect(missed == 0)
+            if delta == 160 { #expect(immediate == delays.count) }
+        }
+    }
+
+    @MainActor private func makeStream(authorized: @escaping @MainActor () -> Bool = { true }) throws -> WindowFrameStream {
+        let fixture = scope
+        let target = try #require(DesktopTarget(pid: fixture.pid, bundle: fixture.bundle, window: AXUIElementCreateApplication(fixture.pid)))
+        let stream = WindowFrameStream(target: target, authorized: authorized, lostConsent: {}, windows: WindowFacts(
+            permitted: { true },
+            focused: { _, _ in fixture },
+            listed: { _ in [[
+                kCGWindowIsOnscreen as String: true,
+                kCGWindowOwnerPID as String: fixture.pid,
+                kCGWindowNumber as String: fixture.windowID,
+                kCGWindowName as String: "MotionFixture"
+            ]] },
+            find: { _ in (fixture.windowID, fixture.display) }
+        ))
+        try #require(stream.pin(fixture) == fixture)
+        return stream
+    }
+
+    /// Connects a source for the current generation and queues `count` real signals from it.
+    @MainActor private func queueSignals(_ count: Int, fps: Int, on stream: WindowFrameStream) async throws {
+        let sink = stream.makeOutput(for: scope)
+        stream.deliver(from: sink, scope: scope)
+        let start = Date().timeIntervalSince1970 - Double(count) / Double(fps)
+        for index in 0..<count {
+            let pixels = try makeBGRA(rect: (x: 40 + index * 20, y: 40, w: 40, h: 40, luma: 180))
+            sink.receive(status: .complete, pixels: pixels, age: 0, now: start + Double(index) / Double(fps),
+                         hostTimestamp: LocalWindowObservation.now)
+        }
+        try await Task.sleep(for: .milliseconds(30))
+    }
+
+    @MainActor private final class Received {
+        var signals: [LocalMotionSignal] = []
+    }
+
+    @MainActor private func collect(_ updates: AsyncStream<LocalMotionSignal>, into received: Received) -> Task<Void, Never> {
+        Task { @MainActor in
+            for await signal in updates { received.signals.append(signal) }
+        }
+    }
+
+    @MainActor @Test(arguments: [15, 30, 60])
+    func pauseRevokesQueuedMotionAndANewSourceStillDelivers(fps: Int) async throws {
+        let stream = try makeStream()
+        let updates = stream.localMotionUpdates()
+        try await queueSignals(4, fps: fps, on: stream)
+        stream.pause()
+        let received = Received()
+        let reader = collect(updates, into: received)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(received.signals.isEmpty)
+
+        // The same subscription keeps working for the next authorized source.
+        try await queueSignals(3, fps: fps, on: stream)
+        #expect(received.signals.count == 3)
+        #expect(received.signals.allSatisfy { $0.captureGeneration == stream.currentGeneration })
+        stream.close()
+        await reader.value
+    }
+
+    @MainActor @Test func closeLayoutChangeConsentLossAndAgeRevokeQueuedMotion() async throws {
+        let closed = try makeStream()
+        let closedUpdates = closed.localMotionUpdates()
+        try await queueSignals(4, fps: 30, on: closed)
+        closed.close()
+        let afterClose = Received()
+        await collect(closedUpdates, into: afterClose).value
+        #expect(afterClose.signals.isEmpty)
+
+        let moved = try makeStream()
+        let movedUpdates = moved.localMotionUpdates()
+        try await queueSignals(4, fps: 30, on: moved)
+        let bounds = scope.bounds.offsetBy(dx: 20, dy: 0)
+        moved.handleObservedLayoutChange(WindowCaptureScope(
+            pid: scope.pid, bundle: scope.bundle, windowID: scope.windowID, bounds: bounds, display: scope.display))
+        let afterMove = Received()
+        let moveReader = collect(movedUpdates, into: afterMove)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(afterMove.signals.isEmpty)
+        moved.close()
+        await moveReader.value
+
+        var allowed = true
+        let revoked = try makeStream(authorized: { allowed })
+        let revokedUpdates = revoked.localMotionUpdates()
+        try await queueSignals(4, fps: 30, on: revoked)
+        allowed = false
+        let afterRevoke = Received()
+        let revokeReader = collect(revokedUpdates, into: afterRevoke)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(afterRevoke.signals.isEmpty)
+        revoked.close()
+        await revokeReader.value
+
+        // A reader that was away longer than a frame may live gets no old motion.
+        let slow = try makeStream()
+        let slowUpdates = slow.localMotionUpdates()
+        try await queueSignals(1, fps: 30, on: slow)
+        try await Task.sleep(for: .seconds(WindowFrameCache.maxAge + 0.1))
+        let afterWait = Received()
+        let slowReader = collect(slowUpdates, into: afterWait)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(afterWait.signals.isEmpty)
+        slow.close()
+        await slowReader.value
+    }
+
+    @Test func decodingRefusesWriteAuthorityAndKeepsInitializerBounds() throws {
+        let signal = LocalMotionSignal(
+            kind: .moving, motionDetected: true, shouldAdmitFrame: true, windowID: 7,
+            captureGeneration: 1, layoutRevision: 0, frameSeq: 3, timestamp: 10,
+            normalizedBounds: CGRect(x: 0, y: 0, width: 0.5, height: 0.5),
+            motionVector: LocalMotionVector(
+                dxGrid: 1, dyGrid: 0, dxNormalized: 0.1, dyNormalized: 0, dxPt: 3, dyPt: 0,
+                velocityPtPerSecX: 90, velocityPtPerSecY: 0, confidence: 0.5),
+            confidence: 0.5
+        )
+        let data = try JSONEncoder().encode(signal)
+        #expect(try JSONDecoder().decode(LocalMotionSignal.self, from: data) == signal)
+        let valid = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+
+        var forged = valid
+        forged["authorizes_write"] = true
+        let forgedData = try JSONSerialization.data(withJSONObject: forged)
+        #expect(throws: DecodingError.self) { try JSONDecoder().decode(LocalMotionSignal.self, from: forgedData) }
+
+        var outOfRange = valid
+        outOfRange["confidence"] = 9
+        outOfRange["processing_latency_ms"] = -4
+        var vector = try #require(valid["motion_vector"] as? [String: Any])
+        vector["confidence"] = 9
+        outOfRange["motion_vector"] = vector
+        let bounded = try JSONDecoder().decode(
+            LocalMotionSignal.self, from: JSONSerialization.data(withJSONObject: outOfRange))
+        #expect(bounded.confidence == 1)
+        #expect(bounded.processingLatencyMs == 0)
+        #expect(bounded.motionVector?.confidence == 1)
+    }
 }

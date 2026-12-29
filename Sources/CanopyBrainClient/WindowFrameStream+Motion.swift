@@ -21,7 +21,35 @@ extension WindowFrameStream {
 
     /// Subscribes to read-only local motion signals emitted directly at the authorized frame source.
     /// Bounded (`bufferingNewest(8)`) so slow consumers never create backpressure on frame capture.
+    ///
+    /// Each value is checked again when it is read: one queued before a pause, close, layout
+    /// change or loss of consent is dropped. A caller that suspends after receiving a value
+    /// must call `isCurrentLocalMotion` again before relying on it.
     package func localMotionUpdates() -> AsyncStream<LocalMotionSignal> {
+        let queued = queuedLocalMotion()
+        return AsyncStream(unfolding: { [weak self] in
+            for await signal in queued {
+                if await self?.isCurrentLocalMotion(signal) == true { return signal }
+            }
+            return nil
+        })
+    }
+
+    /// Whether a signal still describes the source that is authorized and connected now.
+    /// Every pause, close and layout change advances the generation.
+    package func isCurrentLocalMotion(
+        _ signal: LocalMotionSignal,
+        now: Double = Date().timeIntervalSince1970
+    ) -> Bool {
+        guard !isStreamClosed, isStreaming, captureIsAuthorized,
+              signal.kind != .invalidated,
+              signal.captureGeneration == currentGeneration,
+              signal.layoutRevision == currentLayoutRevision,
+              signal.windowID == currentScope?.windowID else { return false }
+        return signal.timestamp <= now && now - signal.timestamp <= WindowFrameCache.maxAge
+    }
+
+    private func queuedLocalMotion() -> AsyncStream<LocalMotionSignal> {
         let id = UUID()
         return AsyncStream(bufferingPolicy: .bufferingNewest(8)) { continuation in
             if isStreamClosed {

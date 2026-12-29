@@ -165,6 +165,8 @@ final class WindowFrameCache: Sendable {
         var lastSeen = -Double.infinity
         var observedSample: [UInt8] = []
         var sample: [UInt8] = []
+        /// The 32x32 grid `sample` was reduced from. Empty when `sample` came from a still.
+        var sampleGrid: [UInt8] = []
         var latest: CapturedObservationFrame?
         var motionDetector: LocalMotionDetector
         var latestMotion: LocalMotionSignal?
@@ -233,6 +235,7 @@ final class WindowFrameCache: Sendable {
         let pendingWaiters = state.withLock { state -> [Waiter] in
             state.stopped = true
             state.sample = []
+            state.sampleGrid = []
             state.observedSample = []
             state.latest = nil
             state.latestMotion = nil
@@ -268,6 +271,7 @@ final class WindowFrameCache: Sendable {
             guard now - timestamp <= Self.maxAge else {
                 $0.newest = timestamp
                 $0.sample = []
+                $0.sampleGrid = []
                 $0.observedSample = []
                 $0.latest = nil
                 $0.latestMotion = nil
@@ -275,7 +279,7 @@ final class WindowFrameCache: Sendable {
                 return (false, nil)
             }
             $0.observedSample = sample
-            let signal = $0.motionDetector.process(
+            var signal = $0.motionDetector.process(
                 luma: motionGrid,
                 gridWidth: gridWidth,
                 gridHeight: gridHeight,
@@ -284,6 +288,17 @@ final class WindowFrameCache: Sendable {
                 captureGeneration: generation,
                 layoutRevision: layoutRevision
             )
+            // Noise suppression needs neighbouring cells to agree, so it calls separated
+            // changes static. It may not decide alone that the retained picture is still true.
+            if signal.kind == .staticScene {
+                let changed = materialCellCount(
+                    previous: $0.sample, current: sample,
+                    previousGrid: $0.sampleGrid, currentGrid: motionGrid,
+                    maxFlicker: Int($0.motionDetector.config.maxGlobalFlickerLuma))
+                if changed >= minLocalizedChangedCells {
+                    signal = signal.reportingMaterialChange(changedSampleCells: changed)
+                }
+            }
             $0.latestMotion = signal
 
             if !$0.sample.isEmpty, now - $0.newest <= Self.maxAge {
@@ -303,6 +318,7 @@ final class WindowFrameCache: Sendable {
             }
             $0.newest = timestamp
             $0.sample = sample
+            $0.sampleGrid = motionGrid
             $0.latest = nil
             $0.admittedCount += 1
             return (true, signal)
@@ -322,6 +338,7 @@ final class WindowFrameCache: Sendable {
             guard now - timestamp <= Self.maxAge else {
                 $0.newest = timestamp
                 $0.sample = []
+                $0.sampleGrid = []
                 $0.observedSample = []
                 $0.latest = nil
                 return false
@@ -339,10 +356,50 @@ final class WindowFrameCache: Sendable {
             }
             $0.newest = timestamp
             $0.sample = sample
+            $0.sampleGrid = []
             $0.latest = nil
             $0.admittedCount += 1
             return true
         }
+    }
+
+    /// Sample cells that differ materially from the last admitted picture, after removing
+    /// a uniform brightness shift small enough to be flicker.
+    ///
+    /// A 2x2 average moves by the threshold when one of its cells moves by four times that.
+    /// Checking the cell itself finds the same change where noise would blur the average.
+    private func materialCellCount(
+        previous: [UInt8], current: [UInt8],
+        previousGrid: [UInt8], currentGrid: [UInt8],
+        maxFlicker: Int
+    ) -> Int {
+        guard previous.count == 256, current.count == 256 else { return 0 }
+        var histogram = [Int](repeating: 0, count: 511)
+        for i in 0..<256 { histogram[Int(current[i]) - Int(previous[i]) + 255] += 1 }
+        var median = -255
+        var seen = 0
+        for (bin, count) in histogram.enumerated() {
+            seen += count
+            if seen * 2 >= 256 {
+                median = bin - 255
+                break
+            }
+        }
+        let flicker = abs(median) <= maxFlicker ? median : 0
+        let hasGrids = previousGrid.count == 1024 && currentGrid.count == 1024
+        var changed = 0
+        for i in 0..<256 {
+            if abs(Int(current[i]) - Int(previous[i]) - flicker) >= localizedCellDeltaThreshold {
+                changed += 1
+            } else if hasGrids {
+                let corner = (i / 16) * 64 + (i % 16) * 2
+                func moved(_ cell: Int) -> Bool {
+                    abs(Int(currentGrid[cell]) - Int(previousGrid[cell]) - flicker) >= 4 * localizedCellDeltaThreshold
+                }
+                if moved(corner) || moved(corner + 1) || moved(corner + 32) || moved(corner + 33) { changed += 1 }
+            }
+        }
+        return changed
     }
 
     private func isDuplicateSample(previous: [UInt8], current: [UInt8]) -> Bool {
@@ -405,6 +462,7 @@ final class WindowFrameCache: Sendable {
             }
             state.newest = frame.timestamp
             state.sample = frame.sample
+            state.sampleGrid = []
             state.latest = frame
             state.publishedCount += 1
             return drainMatchingWaiters(state: &state, frame: frame)
@@ -884,6 +942,7 @@ package final class WindowFrameStream {
     private var wakeupContinuations: [UUID: AsyncStream<ObservationWakeup>.Continuation] = [:]
     var motionContinuations: [UUID: AsyncStream<LocalMotionSignal>.Continuation] = [:]
     var isStreamClosed: Bool { closed }
+    var captureIsAuthorized: Bool { authorized() }
     var activeMotionCache: WindowFrameCache? { output?.cache }
     package var isStreaming: Bool { output?.cache.stopped == false }
     package var currentScope: WindowCaptureScope? { pinned }

@@ -71,6 +71,22 @@ public struct LocalMotionVector: Codable, Sendable, Equatable {
         self.confidence = min(1.0, max(0.0, confidence.isFinite ? confidence : 0.0))
     }
 
+    /// Decodes through the initializer so its bounds also hold for received values.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            dxGrid: try values.decode(Double.self, forKey: .dxGrid),
+            dyGrid: try values.decode(Double.self, forKey: .dyGrid),
+            dxNormalized: try values.decode(Double.self, forKey: .dxNormalized),
+            dyNormalized: try values.decode(Double.self, forKey: .dyNormalized),
+            dxPt: try values.decode(Double.self, forKey: .dxPt),
+            dyPt: try values.decode(Double.self, forKey: .dyPt),
+            velocityPtPerSecX: try values.decode(Double.self, forKey: .velocityPtPerSecX),
+            velocityPtPerSecY: try values.decode(Double.self, forKey: .velocityPtPerSecY),
+            confidence: try values.decode(Double.self, forKey: .confidence)
+        )
+    }
+
     public var speedPtPerSec: Double {
         hypot(velocityPtPerSecX, velocityPtPerSecY)
     }
@@ -181,6 +197,62 @@ public struct LocalMotionSignal: Codable, Sendable, Equatable {
         self.motionVector = motionVector
         self.confidence = min(1.0, max(0.0, confidence.isFinite ? confidence : 0.0))
         self.processingLatencyMs = processingLatencyMs.isFinite ? max(0, processingLatencyMs) : 0
+    }
+
+    /// Refuses a value claiming write authority, and decodes the rest through the initializer
+    /// so `authorizesWrite` cannot be anything but `false`.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        guard try !values.decode(Bool.self, forKey: .authorizesWrite) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .authorizesWrite, in: values,
+                debugDescription: "A local motion signal never authorizes a write")
+        }
+        self.init(
+            kind: try values.decode(LocalMotionKind.self, forKey: .kind),
+            motionDetected: try values.decode(Bool.self, forKey: .motionDetected),
+            shouldAdmitFrame: try values.decode(Bool.self, forKey: .shouldAdmitFrame),
+            windowID: try values.decode(UInt32.self, forKey: .windowID),
+            captureGeneration: try values.decode(UInt64.self, forKey: .captureGeneration),
+            layoutRevision: try values.decode(UInt64.self, forKey: .layoutRevision),
+            frameSeq: try values.decodeIfPresent(UInt32.self, forKey: .frameSeq),
+            timestamp: try values.decode(Double.self, forKey: .timestamp),
+            deltaTimeSeconds: try values.decode(Double.self, forKey: .deltaTimeSeconds),
+            activeCellCount: try values.decode(Int.self, forKey: .activeCellCount),
+            activeFraction: try values.decode(Double.self, forKey: .activeFraction),
+            peakBlockDelta: try values.decode(Double.self, forKey: .peakBlockDelta),
+            estimatedNoiseSigma: try values.decode(Double.self, forKey: .estimatedNoiseSigma),
+            globalFlickerOffset: try values.decode(Double.self, forKey: .globalFlickerOffset),
+            normalizedBounds: try values.decodeIfPresent(CGRect.self, forKey: .normalizedBounds),
+            windowPointBounds: try values.decodeIfPresent(CGRect.self, forKey: .windowPointBounds),
+            centroidNormalized: try values.decodeIfPresent(CGPoint.self, forKey: .centroidNormalized),
+            centroidWindowPt: try values.decodeIfPresent(CGPoint.self, forKey: .centroidWindowPt),
+            motionVector: try values.decodeIfPresent(LocalMotionVector.self, forKey: .motionVector),
+            confidence: try values.decode(Double.self, forKey: .confidence),
+            processingLatencyMs: try values.decode(Double.self, forKey: .processingLatencyMs)
+        )
+    }
+
+    /// The same reading, reported as a change the detector alone took for noise.
+    /// Counts 16x16 sample cells; there is no single region or direction to report.
+    func reportingMaterialChange(changedSampleCells: Int) -> LocalMotionSignal {
+        LocalMotionSignal(
+            kind: .subtleChange,
+            motionDetected: true,
+            shouldAdmitFrame: true,
+            windowID: windowID,
+            captureGeneration: captureGeneration,
+            layoutRevision: layoutRevision,
+            frameSeq: frameSeq,
+            timestamp: timestamp,
+            deltaTimeSeconds: deltaTimeSeconds,
+            activeCellCount: changedSampleCells,
+            activeFraction: Double(changedSampleCells) / 256,
+            peakBlockDelta: peakBlockDelta,
+            estimatedNoiseSigma: estimatedNoiseSigma,
+            globalFlickerOffset: globalFlickerOffset,
+            processingLatencyMs: processingLatencyMs
+        )
     }
 }
 
