@@ -371,6 +371,49 @@ struct SharingSessionTests {
         }
     }
 
+    @Test(.enabled(if: python != nil))
+    func firstTypedQuestionWithMicrophoneDeniedReturnsACloudReply() async throws {
+        defer { clean() }
+        try await withRecordedBrain(answer: true) { url, token, requests in
+            let selected = PlannerModelSelection(routeID: "gemini", modelID: "gemini-3.5-flash-lite")
+            let gate = LiveExecutionAuthority(mode: .dryRun)
+            try #require(gate.admit(detector: nil))
+            let connection = BrainConnection(url: url, ownerToken: token, authority: gate)
+            try await connection.connect(reportTaskStarts: true, localOnly: false,
+                                         expectedProviders: [selected.providerSpec])
+            let chat = session(provider: selected.providerSpec)
+            chat.setHUDVisible(true)
+            chat.activeMode = .dryRun
+            chat.microphoneAllowed = { false }
+            chat.connectedMode = .dryRun
+            chat.connectionState = .connected
+            chat.connection = connection
+            chat.authority = gate
+            chat.executor = DesktopActionExecutor(ownerToken: token)
+            defer { chat.emergencyStop() }
+
+            let events = await connection.eventStream()
+            let pump = Task { @MainActor in
+                for await event in events { await chat.handleServerEvent(event) }
+            }
+            defer { pump.cancel() }
+            let goal = "Explain sorting in one short sentence."
+            let panel = PanelConnection(session: chat, stopPending: false, mode: .guide, openPip: {},
+                                        openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+            panel.draftText.wrappedValue = goal
+            _ = panel.perform(.submit(goal))
+            try #require(chat.activeRequest == goal)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while chat.isRunning && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(!chat.isRunning && !chat.liveEnabled && chat.confirmedVoice == nil)
+            #expect(chat.compactConversationBubble(dismissed: nil)?.text == "ok")
+            #expect(chat.conversations.selectedConversation?.entries.last?.reply == "ok")
+            #expect(try String(contentsOf: requests, encoding: .utf8).contains(goal))
+        }
+    }
+
     /// The real brain on this Mac. Requests to companies are only written to a file.
     func withRecordedBrain(voice: Bool = false, answer: Bool = false, localOnly: Bool = false, canvas: Bool = false,
                                    _ body: (URL, String, URL) async throws -> Void) async throws {
