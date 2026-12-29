@@ -436,6 +436,34 @@ class BoundedLongerPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "uncertain dependency"):
             replaced.revise(compact([6, [], [["app", "Finder", [1]]]]))
 
+    def test_placement_and_scroll_require_matching_receipts(self):
+        def check(kind, objective, row, matches):
+            plan = TaskPlan.parse(objective + ", open Notes", compact([[], [
+                [kind, objective, []], ["app", "Notes", [1]],
+            ]]))
+            observed = plan.observe(1, [row], verified_clause=None, cmd_id="c1")
+            self.assertEqual(observed.progress["verified"], int(matches))
+            self.assertEqual(observed.ready, (2,) if matches else ())
+            self.assertEqual(observed.blocked, () if matches else (2,))
+
+        for objective, position, display, matches in [
+            ("move Finder left on display 2", "left", 1, False),
+            ("move Finder left on display 2", "left", None, False),
+            ("move Finder left on display 2", "left on display 2", 1, False),
+            ("move Finder left on display 2", "left on display 2", 2, True),
+            ("move Finder top left", "left", 1, False),
+            ("move Finder left", "top left", 1, False),
+            ("move Finder top-left", "top left", 1, True),
+        ]:
+            with self.subTest(objective=objective, position=position, display=display):
+                check("window", objective, dict(action="move_window", after="com.apple.finder",
+                      position=position, display_id=display, evidence="AX window geometry matched",
+                      evidence_source="ax_window_geometry"), matches)
+        for app in ("Notes", "Safari"):
+            with self.subTest(app=app):
+                check("scroll", "scroll down in Safari", dict(action="scroll", after="com.apple." + app,
+                      dy=-400, evidence="AX scroll matched", evidence_source="ax_readback"), app == "Safari")
+
     def test_window_minimize_cannot_satisfy_maximize_and_positive_minimize_advances(self):
         """Repro for PR #346 P2: minimize receipt must require minimization objective."""
         goal = "Open Finder, maximize Finder, minimize Finder, open Notes"
@@ -922,6 +950,32 @@ class LongUnseenTaskAndInterruptionLoopTests(GeneralActFixture):
         self.assertEqual(self.prompts[5]["task_plan"]["progress"]["verified"], 5)
         self.assertEqual(self.prompts[5]["task_plan"]["constraints"],
                          [["quantity", "23"], ["restriction", "without sending"]])
+
+    async def test_mismatched_placement_and_scroll_do_not_reset_stall(self):
+        for app, kind, objective, command, evidence in [
+            ("Finder", "window", "move Finder left on display 2", "move_window Finder left",
+             "AX position and size matched"),
+            ("Notes", "scroll", "scroll down in Safari", "scroll 400 300 0 -400", "AX scroll matched"),
+        ]:
+            with self.subTest(objective=objective):
+                self.setUp()
+                self.s.local_only = True
+                bundle = "com.apple.finder" if app == "Finder" else "com.apple.Notes"
+                plan = compact([[], [["app", app, []], [kind, objective, [1]], ["app", "Preview", [2]]]])
+                task = await self.run_goal(
+                    [f"plan 1 {plan} :: open {app}", f"node 2 :: {command}",
+                     *(f"scroll 400 300 0 -{100+i}" for i in range(10))],
+                    [(verified("Foreground app verified"), [button(1, "Start")], bundle, 10),
+                     (verified(evidence), [button(1, "After")], bundle, 10),
+                     *((verified("AX scroll matched"), [button(1, f"View {i}")], bundle, 10) for i in range(10))],
+                    f"Review {app} to {objective} before opening Preview",
+                )
+                self.assertEqual(task["summary"], "No task progress in ten attempts")
+                self.assertEqual(len(self.commands), 11)
+                state = self.prompts[2]["task_plan"]
+                self.assertEqual(state["progress"]["verified"], 1)
+                self.assertEqual(state["ready"], [])
+                self.assertEqual(state["blocked"], [3])
 
     async def test_live_minimize_on_maximize_node_does_not_release_dependents_or_reset_stalled(self):
         """Opposite-action minimize in recovery loop freezes node, keeps dependents blocked, and does not reset stalled."""

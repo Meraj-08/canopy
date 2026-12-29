@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING
 
 from . import capability_registry as registry
 from .commands import Command
-from .goal_check import APP_NAMES, _QUOTED, has_independent_readback_evidence
+from .goal_check import (APP_NAMES, _POSITION, _QUOTED, _extract_display_id,
+                         _normalize_position, has_independent_readback_evidence)
 
 
 if TYPE_CHECKING:
@@ -225,6 +226,23 @@ def _objective_matches_app(objective: str, after: object) -> bool:
     return bool(actual and any(name.casefold() == actual.casefold() for name in mentioned))
 
 
+def _matches_placement(objective: str, row: dict) -> bool:
+    position = row.get("position")
+    if not isinstance(position, str):
+        return False
+    requested = _normalize_position(objective)
+    actual = _normalize_position(position)
+    display = _extract_display_id(requested)
+    if display is not None:
+        if _extract_display_id(actual) != display or row.get("display_id", display) != display:
+            return False
+    if re.search(r"\b(?:maximi[sz]e|full ?screen)\b", requested):
+        return bool(re.fullmatch(r"maximize(?: on (?:display|monitor) [1-9]\d?)?", actual))
+    wanted = _POSITION.search(requested)
+    observed = _POSITION.fullmatch(actual)
+    return bool(wanted and observed and wanted[1] == observed[1])
+
+
 def _matches_observation(goal: str, step: Node, row: dict, verified_clause: str | None) -> bool:
     """Match only locally verified clauses or exact independent readback fields."""
     if step.objective == verified_clause:
@@ -279,18 +297,17 @@ def _matches_observation(goal: str, step: Node, row: dict, verified_clause: str 
         if not _objective_matches_app(step.objective, after):
             return False
         if action in ("move_window", "maximize"):
-            pos = row.get("position")
-            if isinstance(pos, str) and pos.strip():
-                if (step.objective.casefold() == pos.casefold()
-                        or re.search(rf"(?<!\w){re.escape(pos)}(?!\w)", step.objective, re.I)):
-                    return verified_clause is None or step.objective.casefold() in verified_clause.casefold()
+            return _matches_placement(step.objective, row) and (
+                verified_clause is None or step.objective.casefold() in verified_clause.casefold()
+            )
         if (action == "minimize" and evidence == "AX minimized state matched"
                 and _MINIMIZE_OBJECTIVE.search(step.objective)):
             return verified_clause is None or step.objective in verified_clause
         return False
     if kind == ResultKind.SCROLL:
         dy = row.get("dy")
-        if action == "scroll" and type(dy) is int and dy != 0:
+        if (action == "scroll" and type(dy) is int and dy != 0
+                and _objective_matches_app(step.objective, after)):
             down = bool(_SCROLL_DOWN.search(step.objective))
             up = bool(_SCROLL_UP.search(step.objective))
             if (down and dy > 0) or (up and dy < 0):
