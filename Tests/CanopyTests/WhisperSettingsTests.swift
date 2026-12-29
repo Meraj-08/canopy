@@ -15,6 +15,21 @@ struct WhisperSettingsTests {
         }
     }
 
+    @Test func importOnlyOfferedForMissingPermittedBaseWithHelper() {
+        var state = SettingsContent(version: "", shortcuts: [], language: .india, whisperSize: "", keyCompanies: [])
+        #expect(!state.canImportWhisperBase)
+        state.permittedWhisper = [.base]
+        #expect(state.canImportWhisperBase)
+        state.whisperCopies = [.base]
+        #expect(!state.canImportWhisperBase)
+        state.whisperCopies = []
+        state.whisperBusy = true
+        #expect(!state.canImportWhisperBase)
+        state.whisperBusy = false
+        state.canDownloadWhisper = false
+        #expect(!state.canImportWhisperBase)
+    }
+
     @Test func explicitDownloadOnlyForTheChosenMissingModel() {
         var state = SettingsContent(version: "", shortcuts: [], language: .india, whisperSize: "", keyCompanies: [])
         state.permittedWhisper = [.base, .small]

@@ -78,6 +78,11 @@ struct SettingsContent {
     var activeWhisper: WhisperModel?
     var permittedWhisper: Set<WhisperModel> = []
 
+    var canImportWhisperBase: Bool {
+        if case .prepareWhisper(.base, download: true)? = setupRequest(for: .base) { return true }
+        return false
+    }
+
     func setupRequest(for model: WhisperModel) -> SettingsRequest? {
         guard canDownloadWhisper, !whisperBusy, activeWhisper != model,
               permittedWhisper.contains(model) else { return nil }
@@ -244,7 +249,7 @@ enum SettingsRequest {
     case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String), signOut(ModelAccountCheck)
     case refresh, check(ModelRow), signIn(ModelRow), help(ModelRow), getOllama, stopPlan, chooseAnotherModel
     case use(ModelRow, shareText: Bool, creditNotice: String?), alternative(ModelRow?)
-    case localOnly(Bool), goOnline(LiveSessionController.OnlineConfirmation), prepareWhisper(WhisperModel, download: Bool), cancelWhisper, configureTools, previewReport, activity, restart
+    case localOnly(Bool), goOnline(LiveSessionController.OnlineConfirmation), prepareWhisper(WhisperModel, download: Bool), importWhisperBase, cancelWhisper, configureTools, previewReport, activity, restart
     case setObservation(UUID, Bool), revokeObservation(UUID)
     case openPermission(CanopyPermission), revokeScreenPermission, openHelp, checkUpdates, openRelease, dismissInstallNotice
 }

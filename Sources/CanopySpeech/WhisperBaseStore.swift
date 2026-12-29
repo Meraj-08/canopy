@@ -10,12 +10,15 @@ public enum WhisperBaseProgress: Equatable, Sendable {
 }
 
 public enum WhisperBaseError: LocalizedError, Equatable, Sendable {
+    case invalidImport, alreadyInstalled
     case missingModel, missingHelper, missingFixture, incompatibleHelper, busy, unsafePath
     case insufficientSpace, invalidResponse, incompleteDownload, integrity, selfTest
     case fileOperation(Int32)
 
     public var errorDescription: String? {
         switch self {
+        case .invalidImport: "Choose a readable local Whisper Base file (ggml-base.bin)."
+        case .alreadyInstalled: "Canopy already has Whisper Base. Choose Verify and use."
         case .missingModel: "The Whisper model is missing."
         case .missingHelper: "The bundled Whisper helper is missing."
         case .missingFixture: "The bundled Whisper test audio is missing."
@@ -147,6 +150,19 @@ public actor WhisperBaseStore {
         allowDownload: Bool = true,
         progress: @escaping @Sendable (WhisperBaseProgress) -> Void = { _ in }
     ) async throws -> WhisperBaseLease {
+        try await prepare(allowDownload: allowDownload, importing: nil, progress: progress)
+    }
+
+    /// Only called for a file explicitly selected by the user. Never falls back to a download.
+    package func importBase(from source: URL,
+                            progress: @escaping @Sendable (WhisperBaseProgress) -> Void = { _ in }) async throws -> WhisperBaseLease {
+        guard pin.model == .base, source.isFileURL, (source.host ?? "").isEmpty || source.host == "localhost"
+        else { throw WhisperBaseError.invalidImport }
+        return try await prepare(allowDownload: false, importing: source, progress: progress)
+    }
+
+    private func prepare(allowDownload: Bool, importing source: URL?,
+                         progress: @escaping @Sendable (WhisperBaseProgress) -> Void) async throws -> WhisperBaseLease {
         guard job == nil else { throw WhisperBaseError.busy }
         try Task.checkCancellation()
         let task = Task.detached { [home, pin, transport, selfTest] in
@@ -156,16 +172,18 @@ public actor WhisperBaseStore {
             do {
                 let directory = try ModelDirectory(home: home, model: pin.model, create: false, exclusive: false, helper: helper)
                 let model = try directory.open(pin.model.filename)
+                guard source == nil else { throw WhisperBaseError.alreadyInstalled }
                 progress(.verifying)
                 try model.verify(pin)
                 progress(.testingModel)
                 try await selfTest.run(model: directory.path(of: model))
                 lease = try directory.lease(for: model, pin: pin)
             } catch WhisperBaseError.missingModel {
-                guard allowDownload else { throw WhisperBaseError.missingModel }
+                guard allowDownload || source != nil else { throw WhisperBaseError.missingModel }
                 let directory = try ModelDirectory(home: home, model: pin.model, create: true, exclusive: true, helper: helper)
                 // An offline import may have won the lock before us.
                 if let model = try directory.openIfPresent(pin.model.filename) {
+                    guard source == nil else { throw WhisperBaseError.alreadyInstalled }
                     progress(.verifying)
                     try model.verify(pin)
                     progress(.testingModel)
@@ -174,7 +192,7 @@ public actor WhisperBaseStore {
                     lease = try directory.lease(for: model, pin: pin)
                 } else {
                     let fingerprint = try await WhisperDownload(transport: transport, pin: pin)
-                        .install(in: directory, selfTest: selfTest, progress: progress)
+                        .install(in: directory, selfTest: selfTest, importing: source, progress: progress)
                     lease = WhisperBaseLease(directory: directory, pin: pin, fingerprint: fingerprint)
                 }
             }

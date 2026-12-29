@@ -116,6 +116,15 @@ struct VoiceSetupTests {
         #expect(!choice.installed.contains(.base))
         #expect(choice.status.contains("Download and use"))
         #expect(choice.liveRoute() == nil && !session.liveEnabled)
+
+        let recovered = home.appendingPathComponent("recovered.bin")
+        try bytes.write(to: recovered)
+        choice.prepare(.base, download: false, importing: recovered)
+        for _ in 0..<200 where choice.busy { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(choice.liveRoute()?.modelID == WhisperModel.base.id)
+        #expect(choice.managedModelPath == url.path)
+        #expect(try Data(contentsOf: recovered) == bytes)
+        #expect(session.confirmedVoice == nil && !session.liveEnabled)
     }
 
     @Test func failedStartDiscardsThePendingRequestAndShowsRecovery() throws {

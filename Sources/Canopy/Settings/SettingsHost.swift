@@ -409,6 +409,21 @@ final class SettingsHost: ObservableObject {
             session.applyModelChangeWhenIdle()
         case let .prepareWhisper(model, download):
             session.voiceChoice.prepare(model, download: download)
+        case .importWhisperBase:
+            guard content.canImportWhisperBase else { return }
+            let panel = NSOpenPanel()
+            panel.title = "Import Whisper Base"
+            panel.message = "Choose ggml-base.bin. Canopy will verify and test a copy before using it."
+            panel.prompt = "Import and use"
+            panel.canChooseDirectories = false
+            panel.allowsMultipleSelection = false
+            panel.resolvesAliases = false
+            let selection = session.voiceChoice.selection.id
+            panel.begin { [weak self] result in
+                guard let self, result == .OK, let source = panel.url,
+                      session.voiceChoice.selection.id == selection, content.canImportWhisperBase else { return }
+                session.voiceChoice.prepare(.base, download: false, importing: source)
+            }
         case .cancelWhisper: session.voiceChoice.cancel()
         case .configureTools: sheet = .tools
         case .setObservation(let id, let allowed):

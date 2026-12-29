@@ -201,8 +201,14 @@ extension SettingsScreen {
                     Button("Cancel") { send(.cancelWhisper) }.accessibilityLabel("Cancel Whisper")
                 }
             } else {
-                Text("Start with Whisper Base. Verify an existing copy or download one from Hugging Face. Canopy checks and tests it before switching.")
+                Text("Start with Whisper Base. Canopy verifies and tests each model on this Mac before switching. Downloads come from Hugging Face.")
                     .font(.callout).foregroundStyle(.secondary)
+                if content.canImportWhisperBase {
+                    SettingRow("Already have ggml-base.bin?", detail: "Canopy copies the file and leaves the original in place.") {
+                        Button("Import Whisper Base…") { send(.importWhisperBase) }
+                    }
+                    RowDivider()
+                }
                 ForEach(WhisperModel.allCases) { model in
                     let size = model == .base ? content.whisperSize :
                         ByteCountFormatter.string(fromByteCount: model.byteCount, countStyle: .file)

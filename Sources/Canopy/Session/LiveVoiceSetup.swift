@@ -12,7 +12,7 @@ enum VoiceStartIssue: Equatable {
         case .busy: "Wait for this task or correction to finish, then turn on Live microphone again."
         case .preparing: "Wait for Whisper to finish preparing, then turn on Live microphone again."
         case .helper: "Use a build of Canopy with the Whisper tool for live listening. You can still type or use Apple voice typing when available."
-        case .whisper: "Live listening needs Whisper. In Voice settings, verify or download Whisper Base."
+        case .whisper: "Live listening needs Whisper. In Voice settings, verify, import or download Whisper Base."
         case .microphone: "In Voice settings, choose Allow next to Microphone. Then turn on Live microphone again."
         case .device: "Connect a microphone or choose another input device in Voice settings."
         case .accessibility: "Allow Accessibility in General settings, then focus a window outside Canopy."
