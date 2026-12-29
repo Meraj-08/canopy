@@ -14,6 +14,7 @@ final class HUDEditor: ObservableObject {
     @Published var hovering = false
     @Published var hoveringPanel = false
     @Published var dismissedReply: UUID?
+    @Published var expandedReply: UUID?
 
     func showsHideButton(expanded: Bool) -> Bool {
         hovering || (!expanded && hoveringPanel)
@@ -23,6 +24,7 @@ final class HUDEditor: ObservableObject {
         cloudPress = PipPress()
         hitRegions = []
         artwork = nil
+        expandedReply = nil
         hovering = false
         hoveringPanel = false
         voiceOpen = false
@@ -128,6 +130,7 @@ struct CanopyHUD: View {
 
     private var phase: HUDActivity { presentation.activity }
     private var activity: HUDPresentation.Label? { presentation.compactLabel }
+    private var compactStatusTitle: String? { phase == .requesting ? "Connecting… · Mic off" : activity?.title }
 
     private var voiceStatus: String? {
         guard voiceAvailable else { return nil }
@@ -263,8 +266,12 @@ struct CanopyHUD: View {
             }
             if !expanded {
                 if let reply, let bubbleSize {
-                    ConversationBubble(text: reply.text, maximumSize: bubbleSize, isStreaming: reply.isStreaming, previewLines: 3,
-                                       open: { expanded = true }, dismiss: { editor.dismissedReply = reply.id })
+                    let readingFullAnswer = editor.expandedReply == reply.id
+                    ConversationBubble(text: reply.text, maximumSize: bubbleSize, isStreaming: reply.isStreaming,
+                                       previewLines: readingFullAnswer ? nil : 3,
+                                       readingFullAnswer: readingFullAnswer,
+                                       open: { editor.expandedReply = readingFullAnswer ? nil : reply.id },
+                                       dismiss: { editor.dismissedReply = reply.id })
                         .id(reply.id).pipRegion()
                 } else if let reply, !reply.isStreaming {
                     detailPill("Reply ready", icon: "text.bubble")
@@ -313,9 +320,9 @@ struct CanopyHUD: View {
 
     private var compactDetails: some View {
         VStack(spacing: 2) {
-            if let activity, canStop {
+            if let compactStatusTitle, canStop {
                 HStack(spacing: 1) {
-                    Text(activity.title).font(.callout.weight(.medium))
+                    Text(compactStatusTitle).font(.callout.weight(.medium))
                     Button(role: .destructive, action: stop) {
                         RoundedRectangle(cornerRadius: 1.2)
                             .fill(.black)
@@ -363,7 +370,8 @@ struct CanopyHUD: View {
         PipButton(editor: editor, expanded: expanded, compactActivity: compactActivity,
                   artwork: PipArtwork(phase: phase, level: liveMic ? liveSession.companion.audioLevel : nil,
                                       enlarged: editor.hovering && !reduceMotion),
-                  status: activity?.title, stopsWork: canStop, toggle: { expanded.toggle() }, openSettings: openSettings, hide: hide)
+                  status: expanded ? activity?.title : compactStatusTitle, stopsWork: canStop,
+                  toggle: { expanded.toggle() }, openSettings: openSettings, hide: hide)
     }
 
     private func hide() {
