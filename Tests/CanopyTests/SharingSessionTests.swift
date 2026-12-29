@@ -629,7 +629,7 @@ struct SharingSessionTests {
             while chat.isRunning && ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(20))
             }
-            try #require(!chat.isRunning, chat.statusLine)
+            try #require(!chat.isRunning, "\(chat.statusLine)")
             #expect(chat.compactConversationBubble(dismissed: nil)?.text == "Friday at 4 PM.")
             #expect(chat.conversations.selectedConversation?.entries.last?.reply == "Friday at 4 PM.")
             #expect(!chat.micEnabled && chat.confirmedVoice == nil && chat.verifiedActions.isEmpty)
