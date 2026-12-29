@@ -9,6 +9,14 @@ import os
 import SwiftUI
 
 extension LiveSessionController {
+    /// Stop clears boundTarget synchronously. Keep only the original window
+    /// and the read-only foreground lookup for the remaining fade.
+    func pointerWithdrawalTarget() -> (@MainActor () -> Bool)? {
+        guard activeMode == .drive, let target = boundTarget, target.window != nil,
+              preferences.effective.agentCursorVisible else { return nil }
+        return { [foreground] in foreground() == target }
+    }
+
     func strokePointer(for gate: LiveExecutionAuthority, revision: UInt64, target: DesktopTarget)
         -> @MainActor (CGPoint) -> Void {
         let session = generation

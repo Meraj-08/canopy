@@ -9,7 +9,8 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct PointerWithdrawalTests {
-    @Test(arguments: ["retreat", "reduced", "detached", "otherDisplay", "stop", "replacement"])
+    @Test(arguments: ["retreat", "reduced", "detached", "switchBeforeFrame", "closeDuringFade",
+                      "otherDisplay", "stop", "replacement"])
     func takeoverReleasesBeforeAnyRetreat(_ scenario: String) async throws {
         let domain = "PointerWithdrawal." + UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))
@@ -17,7 +18,10 @@ struct PointerWithdrawalTests {
         let pid = pid_t.max
         let target = try #require(DesktopTarget(pid: pid, bundle: "com.example.canvas",
                                                window: AXUIElementCreateApplication(pid)))
-        let session = LiveSessionController(defaults: defaults, foreground: { target },
+        let other = try #require(DesktopTarget(pid: pid, bundle: target.bundle,
+                                              window: AXUIElementCreateApplication(pid - 1)))
+        var focused: DesktopTarget? = target
+        let session = LiveSessionController(defaults: defaults, foreground: { focused },
                                             conversations: ConversationStore(inMemory: true))
         let gate = LiveExecutionAuthority(mode: .drive)
         try #require(gate.admit { { true } })
@@ -56,14 +60,15 @@ struct PointerWithdrawalTests {
         overlay.reduceMotion = { scenario == "reduced" }
         overlay.renderOffscreen = { placement, alpha in
             guard let placement else { removals += 1; return }
+            if scenario == "closeDuringFade", frames.count == 2 { focused = nil }
             frames.append((CGPoint(x: placement.frame.minX + placement.tip.x,
                                    y: placement.frame.minY + placement.tip.y), alpha))
         }
-        overlay.canWithdraw = {
+        overlay.withdrawalTarget = { [weak session] in
             guard case .mouseUp = transport.events.last else {
-                Issue.record("Input must be released before withdrawal"); return false
+                Issue.record("Input must be released before withdrawal"); return nil
             }
-            return scenario != "detached"
+            return session?.pointerWithdrawalTarget()
         }
         overlay.cloudCenter = { CGPoint(x: scenario == "otherDisplay" ? 1400 : 600, y: 850) }
         let pointer = session.strokePointer(for: gate, revision: revision, target: target)
@@ -76,15 +81,18 @@ struct PointerWithdrawalTests {
                 pointer(point)
                 if !down {
                     #expect(overlay.isVisible)
+                    if scenario == "detached" { focused = nil }
                     session.handleTakeover(.init(kind: .mouseClick, timestampMs: 42), gate: gate)
+                    #expect(session.boundTarget == nil)
+                    let immediate = ["reduced", "detached", "otherDisplay"].contains(scenario)
+                    #expect(overlay.isWithdrawing == !immediate)
+                    if scenario == "switchBeforeFrame" { focused = other }
                 }
             })
         #expect(!result.ok && !gate.isActive)
         try #require(transport.events.count == 3)
         guard case .mouseUp = transport.events.last else { Issue.record("Missing mouse up"); return }
         #expect(!overlay.isVisible && overlay.lifecycle.lastDismissReason == .takeover)
-        let animated = ["retreat", "stop", "replacement"].contains(scenario)
-        #expect(overlay.isWithdrawing == animated)
         pointer(.zero)
         #expect(!overlay.isVisible)
         if scenario == "stop" { session.stopTask() }
@@ -95,6 +103,8 @@ struct PointerWithdrawalTests {
         #expect(frames.first?.0 == CGPoint(x: 220, y: 600))
         if scenario == "retreat" {
             #expect(frames.contains { $0.1 < 1 && $0.0.y > 660 })
+        } else if scenario == "closeDuringFade" {
+            #expect(frames.count == 3)
         } else if scenario == "replacement" {
             #expect(overlay.isVisible && frames.last?.0 == CGPoint(x: 200, y: 700))
             overlay.hide()

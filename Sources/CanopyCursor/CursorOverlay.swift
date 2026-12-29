@@ -369,7 +369,7 @@ public final class CursorOverlay {
     private var presented: Bool { renderOffscreen == nil ? panel.isVisible : placement != nil }
     package private(set) var isWithdrawing = false
     package var cloudCenter: (() -> CGPoint?)?
-    package var canWithdraw: (() -> Bool)?
+    package var withdrawalTarget: (() -> (@MainActor () -> Bool)?)?
     package var passiveWindowID: UInt32? {
         guard isVisible, currentState == .moving, panel.isVisible, isClickThroughAndNonActivating, panel.windowNumber > 0 else { return nil }
         return UInt32(exactly: panel.windowNumber)
@@ -532,7 +532,7 @@ public final class CursorOverlay {
         let retreat = reason == .takeover && isVisible
         lifecycle.dismiss(reason)
         guard retreat, motionEnabled, !reduceMotion(), let placement,
-              canWithdraw?() == true, let cloud = cloudCenter?(),
+              let stillOnTarget = withdrawalTarget?(), stillOnTarget(), let cloud = cloudCenter?(),
               let path = CursorRetreat(start: placement,
                                        cloud: cloud, screens: displays()) else {
             cancelAndOrderOut()
@@ -543,14 +543,18 @@ public final class CursorOverlay {
         pointer.cursorState = .moving
         pointer.setAccessibilityLabel(nil)
         let generation = lifecycle.generation
+        let start = ContinuousClock.now
         motion = Task { [weak self] in
-            let start = ContinuousClock.now
             while !Task.isCancelled, let self, self.lifecycle.generation == generation {
+                guard self.motionEnabled, self.presented, !self.reduceMotion(),
+                      self.cloudCenter?() == cloud, stillOnTarget() else {
+                    self.cancelAndOrderOut()
+                    return
+                }
+                // A foreground lookup can take longer than the remaining fade.
                 let elapsed = start.duration(to: .now).components
                 let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
-                guard seconds < 0.16, self.motionEnabled, self.presented,
-                      !self.reduceMotion(),
-                      self.cloudCenter?() == cloud else {
+                guard seconds < 0.16 else {
                     self.cancelAndOrderOut()
                     return
                 }

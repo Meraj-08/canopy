@@ -51,10 +51,8 @@ final class AssistantPanelController: NSObject, ObservableObject {
                   panel.isVisible, panel.isOnActiveSpace else { return nil }
             return self.pipPose(in: panel.frame).center
         }
-        liveSession.agentCursor.canWithdraw = { [weak liveSession] in
-            guard let liveSession, liveSession.activeMode == .drive, let target = liveSession.boundTarget,
-                  target.window != nil, liveSession.foreground() == target else { return false }
-            return liveSession.preferences.effective.agentCursorVisible
+        liveSession.agentCursor.withdrawalTarget = { [weak liveSession] in
+            liveSession?.pointerWithdrawalTarget()
         }
         NotificationCenter.default.addObserver(self, selector: #selector(displaysChanged(_:)),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
