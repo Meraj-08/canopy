@@ -476,10 +476,12 @@ private struct ConversationWorkspace: View {
         guard locked else { return nil }
         return {
             if capturing { voice.stop() }
-            if session.isRunning || session.liveEnabled {
+            if session.pipNeedsTaskStop {
                 session.stopTask(
                     stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .workspace)
                 )
+            } else if session.micEnabled {
+                session.setMicrophoneEnabled(false)
             }
         }
     }
@@ -812,18 +814,14 @@ private struct WorkspaceComposer: View {
                 .accessibilityLabel(title)
                 .help(title + " (⌘↩)")
         }
-        if capturing || activity {
-            Button(role: .destructive) {
-                if capturing { voice.stop() }
-                if session.isRunning || session.liveEnabled {
-                    session.stopTask(
-                        stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .workspace)
-                    )
-                }
-            } label: { actionCircle("stop.fill", enabled: true) }
+        if let stopActivity {
+            let label = session.pipNeedsTaskStop ? "Stop task" : capturing ? "Stop recording" : "Turn off microphone"
+            Button(role: .destructive, action: stopActivity) {
+                actionCircle("stop.fill", enabled: true)
+            }
             .buttonStyle(.plain)
-            .accessibilityLabel("Stop")
-            .help("Stop current activity")
+            .accessibilityLabel(label)
+            .help(label)
             .keyboardShortcut(.cancelAction)
         }
     }

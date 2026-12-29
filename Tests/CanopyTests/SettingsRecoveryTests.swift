@@ -56,6 +56,60 @@ struct SettingsRecoveryTests {
         #expect(mac.asked.isEmpty)
     }
 
+    @Test(arguments: ["connecting", "native action", "microphone handoff"])
+    func restartRechecksIdleAtClickAndDispatch(_ busy: String) async {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let run = mac.launch()
+        func setBusy() {
+            switch busy {
+            case "connecting": run.session.connectionAttempt = Task<Void, Error> {}
+            case "native action": run.session.nativeActionPending = true
+            default: run.session.voiceHandoff = Task {}
+            }
+        }
+        func clearBusy() {
+            run.session.connectionAttempt?.cancel()
+            run.session.connectionAttempt = nil
+            run.session.nativeActionPending = false
+            run.session.voiceHandoff?.cancel()
+            run.session.voiceHandoff = nil
+        }
+        defer { clearBusy() }
+
+        #expect(run.settings.content.canRestartHelper)
+        setBusy()
+        run.settings.send(.restart)
+        #expect(!run.settings.content.canRestartHelper)
+        #expect(run.settings.content.notice == "Restart is available when Canopy is idle.")
+
+        clearBusy()
+        run.settings.refresh()
+        #expect(run.settings.content.canRestartHelper)
+        run.settings.send(.restart)
+        setBusy()
+        for _ in 0..<50 where run.settings.content.notice != "Canopy became busy. The helper was left running." {
+            await Task.yield()
+        }
+        #expect(run.settings.content.notice == "Canopy became busy. The helper was left running.")
+    }
+
+    @Test func inputMonitoringPermissionAloneDoesNotArmEmergencyStop() {
+        let mac = TestMac()
+        defer { mac.erase() }
+        mac.granted = [.accessibility, .inputMonitoring]
+        let run = mac.launch()
+        run.settings.refreshSystemAccess()
+        #expect(run.settings.content.permissions[.inputMonitoring] == .allowed)
+        #expect(!run.settings.content.escapeMonitorActive)
+        #expect(run.session.preferences.update { $0.driveConsent = true })
+        run.settings.refreshSystemAccess()
+        #expect(!run.settings.content.escapeMonitorActive)
+        mac.granted = []
+        run.settings.refreshSystemAccess()
+        #expect(!run.settings.content.escapeMonitorActive)
+    }
+
     @Test func activeTaskPreventsHelperRestartEvenWithStaleSettings() {
         let mac = TestMac()
         defer { mac.erase() }

@@ -29,7 +29,7 @@ struct WorkspaceTranscript: View {
     private var earlierTurns: String { "canopy-workspace-earlier-turns" }
 
     private var stopAction: (() -> Void)? {
-        guard session.isRunning || session.liveEnabled else { return nil }
+        guard session.pipNeedsTaskStop else { return nil }
         return {
             session.stopTask(
                 stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .workspace)

@@ -102,7 +102,7 @@ final class SettingsHost: ObservableObject {
             && session.pendingApproval == nil && session.lesson == nil && session.lessonResume == nil
             && !session.backgroundSchedule.running && session.pipWatch.phase == .closed
             && !session.micEnabled && !session.taskStarted && !session.voiceChoice.busy
-            && session.connectionAttempt == nil && !session.nativeActionPending && session.voiceHandoff == nil
+            && session.voiceHandoff == nil
     }
 
     private var canChangeAppHints: Bool {
