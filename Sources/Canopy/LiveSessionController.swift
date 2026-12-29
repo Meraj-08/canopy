@@ -977,6 +977,7 @@ final class LiveSessionController: ObservableObject {
         }
     }
 
+    var hostedApproval: HostedLaunchApproval?
     // A changed selection requires a fresh helper even if the user switches
     // back before the next request and the original arguments match.
     var requiresFreshSetupPlan = false

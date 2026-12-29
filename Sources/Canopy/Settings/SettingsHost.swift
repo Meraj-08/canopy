@@ -53,6 +53,7 @@ final class SettingsHost: ObservableObject {
         self.login = login
         self.updates = updates
         self.removal = removal
+        removal.compatibleServer = { [weak connections] in connections?.server }
         self.hasActivity = hasActivity
         defaults = session.defaults
         content = SettingsContent(version: SettingsContent.bundleVersion(), shortcuts: [], shortcut: nil,
@@ -204,17 +205,26 @@ final class SettingsHost: ObservableObject {
         next.connected = next.eligible
         next.savedKeys = connections.savedKeys
         // OpenRouter models can't be checked yet, so a new key would do nothing. A saved one can be removed.
-        next.keyCompanies = KeySheet.companies + (connections.savedKeys.contains("OpenRouter") ? ["OpenRouter"] : [])
+        next.keyCompanies = KeySheet.companies(for: connections) + (connections.savedKeys.contains("OpenRouter") ? ["OpenRouter"] : [])
         next.droppedBackup = connections.droppedBackup
         next.retired = saved.retiredModel.map(RunReceipt.friendlyModelName)
         next.online = session.onlineConfirmation
         next.chooseAgain = session.preferences.effective.needsRouteSelection == true
         let main = session.preferredPlannerModel
             ?? saved.providerChain.split(separator: ",").first.flatMap { PlannerModelSelection(providerSpec: String($0)) }
+        next.needsHostedApproval = main.map { model in
+            LiveSessionController.isHosted(model) && session.hostedApproval?.approvedModel(
+                for: session.preferences.effective, chain: model.providerSpec, secrets: session.keychain) == nil
+        } ?? false
         next.onlinePaused = next.online != nil && main.map(ModelIdentity.isLocal) != true
-        next.active = main.map { model in
+        next.active = main.flatMap { model -> ModelRow? in
+            if !connections.hostedSetupEnabled && LiveSessionController.isHosted(model) { return nil }
             let id = Self.row(model)
             let who = ModelIdentity(model)
+            if let hosted = HostedModel(selection: model, server: saved.compatibleServer) {
+                return connections.entries.first { $0.selection == model && $0.company == hosted.recipient }?.row
+                    ?? ModelRow(id: id, name: who.name, company: hosted.recipient, state: .keySaved)
+            }
             return connections.entry(id)?.row ?? ModelRow(id: id, name: who.name, company: who.isKnown ? who.company : "its server", state: .keySaved)
         }
         next.alternative = session.plannerFallback.map { model in
@@ -387,7 +397,9 @@ final class SettingsHost: ObservableObject {
         case .signIn(let row): connections.signIn(row.id)
         case .help(let row): actions.openURL(ModelHelp.page(for: row.id))
         case .getOllama: actions.openURL(ModelHelp.ollama)
-        case .use(let row, _, _): connections.use(row.id, agreed: true)
+        case .use(let row, _, let notice):
+            guard let entry = connections.entry(row.id), entry.row == row, entry.charge == notice else { return }
+            connections.use(row.id, agreed: true)
         case .alternative(nil):
             connections.cancelBackupCheck()
             if !session.saveBackupModel(nil) { notice = "Canopy couldn’t save this. Nothing was changed. Try again." }
@@ -499,7 +511,7 @@ struct SettingsHostView: View {
         if preferences.unreadable {
             UnreadableSettings(startFresh: startFresh)
         } else {
-            SettingsScreen(content: host.binding, send: host.send, saveKey: host.saveKey)
+            SettingsScreen(content: host.binding, send: host.send, saveKey: host.saveKey, saveServer: host.connections.saveServer)
                 .sheet(item: $host.sheet) { sheet in
                     switch sheet {
                     case .notes: AppNotesSettings(notes: host.session.appNotes, conversations: host.session.conversations)
