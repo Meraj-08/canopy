@@ -60,14 +60,7 @@ struct VoiceSetupTests {
         #expect(!session.liveEnabled && session.requestedVoice == nil)
     }
 
-    @Test func verifiedWhisperStillNeedsPermissionDeviceAndTarget() async throws {
-        let id = UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: id))
-        let home = FileManager.default.temporaryDirectory.appendingPathComponent(id)
-        defer {
-            try? FileManager.default.removeItem(at: home)
-            defaults.removePersistentDomain(forName: id)
-        }
+    private func whisperFixture(defaults: UserDefaults, home: URL) throws -> (VoiceChoice, Inputs, URL, Data) {
         let directory = home.appendingPathComponent("Library/Application Support/Canopy/SpeechModels")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
@@ -81,6 +74,18 @@ struct VoiceSetupTests {
         let inputs = Inputs()
         let choice = VoiceChoice(defaults: defaults, stores: [.base: store], environment: [:], helper: home,
                                  listMicrophones: { inputs.devices })
+        return (choice, inputs, url, bytes)
+    }
+
+    @Test func verifiedWhisperStillNeedsPermissionDeviceAndTarget() async throws {
+        let id = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: id))
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        defer {
+            try? FileManager.default.removeItem(at: home)
+            defaults.removePersistentDomain(forName: id)
+        }
+        let (choice, inputs, url, bytes) = try whisperFixture(defaults: defaults, home: home)
         let session = LiveSessionController(defaults: defaults, foreground: { inputs.target }, voiceChoice: choice)
         let pip = PipLiveVoiceControl(session: session, openSettings: {})
         session.activeMode = .guide
@@ -182,32 +187,91 @@ struct VoiceSetupTests {
         #expect(session.connection == nil && !session.liveEnabled && !session.isRunning)
     }
 
-    @Test func startupDoesNotFollowADifferentWindowOrCanopy() throws {
+    @Test(arguments: [false, true])
+    func confirmationStaysWithItsOriginalRecordingAndWindow(joining: Bool) async throws {
         let id = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: id))
-        defer { defaults.removePersistentDomain(forName: id) }
-        let inputs = Inputs()
-        let choice = VoiceChoice(defaults: defaults, environment: [:], helper: nil, listMicrophones: { [] })
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        defer {
+            try? FileManager.default.removeItem(at: home)
+            defaults.removePersistentDomain(forName: id)
+        }
+        let (choice, inputs, _, _) = try whisperFixture(defaults: defaults, home: home)
+        choice.prepare(.base, download: false)
+        for _ in 0..<200 where choice.busy { try await Task.sleep(for: .milliseconds(10)) }
         let session = LiveSessionController(defaults: defaults, foreground: { inputs.target }, voiceChoice: choice)
         session.activeMode = .guide
-        let original = try #require(DesktopTarget(pid: 12345, bundle: "com.apple.TextEdit",
-                                                 window: AXUIElementCreateApplication(12345)))
-        let changed = try #require(DesktopTarget(pid: original.pid, bundle: original.bundle, window: nil))
-        session.voiceStartupTarget = original
-        session.boundTarget = original
-        inputs.target = original
-        #expect(session.voiceStartupTargetIsCurrent)
-        inputs.target = changed
-        #expect(!session.voiceStartupTargetIsCurrent)
-        session.boundTarget = changed
-        #expect(!session.voiceStartupTargetIsCurrent)
-        inputs.target = DesktopTarget(pid: 12345, bundle: "dev.canopy.Canopy", window: nil)
-        #expect(inputs.target == nil)
+        session.draft.editorText.wrappedValue = "Keep this typed draft"
+        session.microphoneAllowed = {
+            Issue.record("Rejected confirmation reached microphone setup")
+            return false
+        }
+        // Opaque AX identities only. No queries or windows are opened.
+        let original = try #require(DesktopTarget(pid: 100001, bundle: "test.editor",
+                                                 window: AXUIElementCreateApplication(100001)))
+        let second = try #require(DesktopTarget(pid: original.pid, bundle: original.bundle,
+                                               window: AXUIElementCreateApplication(100002)))
+        let other = try #require(DesktopTarget(pid: 100003, bundle: "test.other", window: nil))
+        #expect(original != second && original.pid == second.pid)
+        #expect(DesktopTarget(pid: 100004, bundle: "dev.canopy.Canopy", window: nil) == nil)
         #expect(DesktopTarget(pid: getpid(), bundle: original.bundle, window: nil) == nil)
-        #expect(!session.voiceStartupTargetIsCurrent)
-        session.stopVoiceStart(.target)
-        #expect(session.voiceStartupTarget == nil && !session.liveEnabled)
-        #expect(session.voiceStartFailure == .target)
+
+        // Start at the confirmation boundary with an unconnected socket. This
+        // exercises real event dispatch without launching a helper or reading AX.
+        func pending() throws -> (VoiceRoute, BrainConnection) {
+            let route = try #require(choice.liveRoute())
+            let gate = LiveExecutionAuthority(mode: .guide)
+            try #require(gate.admit(detector: nil))
+            let conn = BrainConnection(authority: gate)
+            inputs.target = original
+            session.connection = conn
+            session.authority = gate
+            session.isRunning = joining
+            session.taskStarted = joining
+            session.boundTarget = original
+            session.voiceStartupTarget = original
+            session.voiceStartFailure = nil
+            session.requestedVoice = route
+            session.micEnabled = true
+            return (route, conn)
+        }
+
+        for replacement: DesktopTarget? in [second, other, nil] {
+            let (route, conn) = try pending()
+            let generation = session.mediaGeneration
+            #expect(session.connectionForVoiceConfirmation(route) === conn)
+            inputs.target = replacement
+            await session.handleServerEvent(.voiceReady(route))
+            #expect(session.voiceStartIssue == .target && session.statusLine == VoiceStartIssue.target.message)
+            #expect(!session.micEnabled && !session.isLiveStreaming && session.requestedVoice == nil)
+            #expect(session.voiceStartupTarget == nil && session.connection == nil)
+            #expect(session.draft.isTypedSubmission("Keep this typed draft"))
+            await LiveSessionController.sendCapturedAudio(generation: generation, activeGeneration: {
+                session.activeVoiceGeneration(on: conn)
+            }, send: { Issue.record("Forwarded audio after target change") },
+               onFailure: { Issue.record("Retired recording affected another start") })
+        }
+        let (changed, _) = try pending()
+        inputs.target = second
+        session.boundTarget = second
+        await session.handleServerEvent(.voiceReady(changed))
+        #expect(session.voiceStartIssue == .target && !session.liveEnabled)
+
+        let (old, _) = try pending()
+        session.setMicrophoneEnabled(false)
+        let (current, conn) = try pending()
+        let generation = session.mediaGeneration
+        await session.handleServerEvent(.voiceReady(old))
+        #expect(session.connection === conn && session.mediaGeneration == generation)
+        #expect(session.micEnabled && session.requestedVoice == current && session.voiceStartIssue == nil)
+        #expect(session.connectionForVoiceConfirmation(current) === conn)
+        #expect(session.activeVoiceGeneration(on: conn) == nil && !session.isLiveStreaming)
+
+        let wrong = VoiceRoute(selection: UUID(), recording: current.recording, language: current.language)
+        await session.handleServerEvent(.voiceReady(wrong))
+        #expect(session.voiceStartIssue == .confirmation && session.statusLine == VoiceStartIssue.confirmation.message)
+        #expect(session.activeVoiceGeneration(on: conn) == nil && !session.liveEnabled)
+        #expect(session.draft.isTypedSubmission("Keep this typed draft"))
     }
 
     @Test func liveSetupNamesTheAvailableControlsAndWakePhrase() {

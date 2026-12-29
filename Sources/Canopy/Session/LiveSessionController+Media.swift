@@ -198,9 +198,13 @@ extension LiveSessionController {
         }
     }
 
+    func activeVoiceGeneration(on conn: BrainConnection) -> Int? {
+        connection === conn && isLiveStreaming ? mediaGeneration : nil
+    }
+
     func forwardCapturedAudio(_ pcm: Data, seq: UInt32, generation: Int, on conn: BrainConnection) async {
         await Self.sendCapturedAudio(generation: generation, activeGeneration: {
-            self.connection === conn && self.isLiveStreaming ? self.mediaGeneration : nil
+            self.activeVoiceGeneration(on: conn)
         }, send: {
             try await conn.sendAudioPCM16(pcm, seq: seq)
         }, onFailure: {
@@ -215,15 +219,27 @@ extension LiveSessionController {
         return boundTarget == target && foreground() == target
     }
 
+    func connectionForVoiceConfirmation(_ route: VoiceRoute) -> BrainConnection? {
+        // A queued event from a retired recording cannot stop its replacement.
+        // The socket still rejects any mismatch on its own pending route.
+        guard micEnabled, let requestedVoice, requestedVoice.recording == route.recording else { return nil }
+        guard !isLiveStreaming, requestedVoice == route,
+              voiceChoice.liveRoute(recording: route.recording) == route, let conn = connection else {
+            stopVoiceStart(.confirmation)
+            return nil
+        }
+        guard voiceStartupTargetIsCurrent else {
+            stopVoiceStart(.target)
+            return nil
+        }
+        return conn
+    }
+
     // A missing speech provider must never leave the microphone running.
     func beginCapture(_ route: VoiceRoute) async throws {
-        guard micEnabled, !isLiveStreaming, requestedVoice == route,
-              voiceChoice.liveRoute(recording: route.recording) == route, let conn = connection else {
-            return stopVoiceStart(.confirmation)
-        }
+        guard let conn = connectionForVoiceConfirmation(route) else { return }
         let current = mediaGeneration
         do {
-            guard boundTarget == voiceStartupTarget else { return stopVoiceStart(.target) }
             if !isRunning {
                 do { try await observeTarget(on: conn, target: boundTarget) }
                 catch {
