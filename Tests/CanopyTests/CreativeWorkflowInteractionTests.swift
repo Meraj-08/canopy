@@ -78,6 +78,11 @@ struct CreativeWorkflowInteractionTests {
         #expect(session.connection === socket && session.stoppedWrite != nil)
         #expect(session.taskState == .ended(.mayHaveChanged))
         #expect(session.companion.state == .stopped)
+        let stopped = session.hudPresentation()
+        #expect(stopped.activity == .stoppedUnverified && stopped.stoppedNeedsCheck)
+        #expect(stopped.look == .unverified)
+        #expect(stopped.compactLabel?.title == "Stopped · Check window")
+        #expect(stopped.accessibilityValue == stopped.compactLabel?.title)
 
         let panelBeforeNotice = try renderedSize(
             of: ConnectedCommandPanel(session: session, openPip: {}, openHistory: {},
@@ -188,6 +193,7 @@ struct CreativeWorkflowInteractionTests {
         #expect(session.canCheckHistory(token, on: socket))
         #expect(session.taskState == .ended(.mayHaveChanged))
         #expect(session.companion.state == .stopped)
+        #expect(session.hudPresentation().accessibilityValue == "Stopped · Check window")
     }
 
     @Test func handoffWithPendingHistoryCheckMapsToUncertainAcrossExpandedAndCollapsedPip() async throws {
