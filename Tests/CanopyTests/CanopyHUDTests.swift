@@ -1,4 +1,5 @@
 import AppKit
+import CanopyBrainClient
 import SwiftUI
 import Testing
 @testable import Canopy
@@ -183,6 +184,20 @@ struct CanopyHUDTests {
                                   maximumSize: CGSize(width: 320, height: 240), hosted: true)
         #expect(expanded.width <= 640 && expanded.height <= 480)
         #expect(session.hudPresentation().accessibilityValue == "Waiting for review · Mic requested")
+
+        session.micEnabled = false
+        let unconfigured = try render(session, expanded: true, name: "voice-approval-unconfigured",
+                                      maximumSize: CGSize(width: 320, height: 240), hosted: true)
+        #expect(unconfigured.width <= 640 && unconfigured.height <= 480)
+        #expect(session.hudPresentation().accessibilityValue == "Waiting for review")
+
+        session.micEnabled = true
+        session.requestedVoice = VoiceRoute(selection: UUID(), language: "en")
+        session.isLiveStreaming = true
+        let listening = try render(session, expanded: true, name: "voice-approval-listening",
+                                   maximumSize: CGSize(width: 320, height: 240), hosted: true)
+        #expect(listening.width <= 640 && listening.height <= 480)
+        #expect(session.hudPresentation().accessibilityValue == "Waiting for review · Mic on")
         #expect(session.pendingApproval != nil && session.draft.text == "Move this block down.")
     }
 
