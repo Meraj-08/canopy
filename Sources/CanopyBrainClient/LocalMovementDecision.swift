@@ -654,31 +654,9 @@ public enum LocalMovementDecisionEngine {
         }
 
         // 10. Bounded motion geometry checks (capped to hard maxima regardless of policy source).
-        let effectiveMaxStep = BoundedMotionPolicy.bounded(
-            policy.maxStepDeltaPt,
-            min: BoundedMotionPolicy.minAllowedStepDeltaPt,
-            max: BoundedMotionPolicy.maxAllowedStepDeltaPt
-        )
-        let effectiveMaxTotal = BoundedMotionPolicy.bounded(
-            policy.maxTotalMotionPt,
-            min: BoundedMotionPolicy.minAllowedTotalMotionPt,
-            max: BoundedMotionPolicy.maxAllowedTotalMotionPt
-        )
         let step = input.proposedStep
-        let points = [step.currentPoint, step.nextPoint]
-        guard points.allSatisfy({ $0.x.isFinite && $0.y.isFinite }),
-              step.cumulativeTravelPt.isFinite, step.cumulativeTravelPt >= 0 else {
-            return make(.haltAndReleaseInput, .motionUnboundedOrOutOfBounds)
-        }
-        let stepDist = step.stepDistancePt
-        guard stepDist.isFinite, stepDist <= effectiveMaxStep else {
-            return make(.haltAndReleaseInput, .motionUnboundedOrOutOfBounds)
-        }
-        guard (step.cumulativeTravelPt + stepDist) <= effectiveMaxTotal else {
-            return make(.haltAndReleaseInput, .motionUnboundedOrOutOfBounds)
-        }
-        guard input.observedScope.bounds.contains(step.currentPoint),
-              input.observedScope.bounds.contains(step.nextPoint) else {
+        guard permitsStep(from: step.currentPoint, to: step.nextPoint, traveled: step.cumulativeTravelPt,
+                          bounds: input.observedScope.bounds, policy: policy) else {
             return make(.haltAndReleaseInput, .motionUnboundedOrOutOfBounds)
         }
         if let display = input.observedDisplay {
@@ -693,5 +671,24 @@ public enum LocalMovementDecisionEngine {
         }
 
         return make(.allowBoundedStep, .ready)
+    }
+
+    /// Geometry only. Visual moves bind the native hit directly, without a planner element ref.
+    static func permitsStep(from start: CGPoint, to end: CGPoint, traveled: Double,
+                            bounds: CGRect, policy: BoundedMotionPolicy) -> Bool {
+        let effectiveMaxStep = BoundedMotionPolicy.bounded(
+            policy.maxStepDeltaPt,
+            min: BoundedMotionPolicy.minAllowedStepDeltaPt,
+            max: BoundedMotionPolicy.maxAllowedStepDeltaPt
+        )
+        let effectiveMaxTotal = BoundedMotionPolicy.bounded(
+            policy.maxTotalMotionPt,
+            min: BoundedMotionPolicy.minAllowedTotalMotionPt,
+            max: BoundedMotionPolicy.maxAllowedTotalMotionPt
+        )
+        let distance = hypot(end.x - start.x, end.y - start.y)
+        return traveled.isFinite && traveled >= 0 && distance.isFinite &&
+            distance <= effectiveMaxStep && traveled + distance <= effectiveMaxTotal &&
+            bounds.contains(start) && bounds.contains(end)
     }
 }

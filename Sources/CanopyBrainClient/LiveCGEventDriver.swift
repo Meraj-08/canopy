@@ -546,7 +546,8 @@ public final class LiveCGEventDriver {
         verifyReadback: (@MainActor () -> DragDropReadback)? = nil,
         displaySelector: String? = nil,
         displaysProvider: (@MainActor () -> [WindowDisplay])? = nil,
-        allowAppearanceChangeAfterWrite: Bool = false
+        allowAppearanceChangeAfterWrite: Bool = false,
+        refreshMovement: (@MainActor () async -> Bool)? = nil
     ) async -> NativeInputOutcome {
         guard authority.mode == .drive else {
             return .refused(.requiresDriveMode("Visual coordinate control requires Drive mode."))
@@ -619,18 +620,67 @@ public final class LiveCGEventDriver {
 
         switch request.operation {
         case .move:
-            guard authority.commitWrite() else { return .refused(.authorityRevoked) }
-            let current = transport.currentCursorLocation() ?? postResolution.startAXPoint
+            guard let refreshMovement, let revision = authority.activeRevision,
+                  !authority.hasUnresolvedWrite else {
+                return .refused(.targetMismatch("Fresh movement observations are required."))
+            }
+            let goal = postResolution.startAXPoint
+            let policy = BoundedMotionPolicy()
+            var travel = 0.0
             var steps = 0
-            for pt in Self.interpolatePoints(from: current, to: postResolution.startAXPoint, speed: .standard) {
-                guard !Task.isCancelled, verifyLiveTarget() != nil, authority.isActive else {
-                    let released = settleHeldInputs()
-                    return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: released)
+            var retries = 2
+            var previous: CGPoint?
+            func active() -> Bool {
+                !Task.isCancelled && authority.activeRevision == revision &&
+                    authority.stopTimingSnapshot().stopRequestedAt == nil
+            }
+            func stopped() -> NativeInputOutcome {
+                let released = settleHeldInputs()
+                return .interrupted(.targetMismatch("Movement stopped before confirmed arrival."),
+                                    stepsExecuted: steps, releasedInputs: released)
+            }
+            while active() {
+                // Always suspend between events, even with a cached observation.
+                await Task.yield()
+                guard active() else { return stopped() }
+                guard await refreshMovement() else {
+                    guard active(), retries > 0 else { return stopped() }
+                    retries -= 1
+                    continue
                 }
-                transport.post(.mouseMoved(point: pt, tag: magicTag))
+                guard active(), let snapshot = sampleSnapshot(),
+                      case .success(let resolved) = VisualCoordinateValidator.validate(
+                        request, against: snapshot, displays: displays),
+                      resolved == postResolution, let cursor = transport.currentCursorLocation(),
+                      request.scope.bounds.contains(cursor), resolved.display.containsPointSafely(cursor),
+                      active() else { return stopped() }
+                let dx = goal.x - cursor.x, dy = goal.y - cursor.y
+                let remaining = hypot(dx, dy)
+                // Small delivery error can be corrected. Large unexpected motion is takeover.
+                if let previous {
+                    let drift = hypot(previous.x - cursor.x, previous.y - cursor.y)
+                    guard drift <= 8 else { return stopped() }
+                    travel += drift
+                }
+                guard remaining.isFinite, travel + remaining <= policy.maxTotalMotionPt else { return stopped() }
+                if previous == goal && remaining <= 0.5 {
+                    return .dispatched("Visual pointer moved to verified coordinate", steps: steps)
+                }
+                guard steps < 32 else { return stopped() }
+                let stride = policy.maxStepDeltaPt - 0.001 // Leave room for rounding on diagonals.
+                let next = remaining <= stride ? goal :
+                    CGPoint(x: cursor.x + dx * stride / remaining, y: cursor.y + dy * stride / remaining)
+                let distance = hypot(next.x - cursor.x, next.y - cursor.y)
+                guard LocalMovementDecisionEngine.permitsStep(from: cursor, to: next, traveled: travel,
+                        bounds: request.scope.bounds, policy: policy),
+                      resolved.display.containsPointSafely(next),
+                      active(), authority.commitWrite() else { return stopped() }
+                transport.post(.mouseMoved(point: next, tag: magicTag))
+                previous = next
+                travel += distance
                 steps += 1
             }
-            return .dispatched("Visual pointer moved to verified coordinate", steps: steps)
+            return stopped()
 
         case .click(let button, let clickCount, let modifiers):
             if let displaySelector, let displaysProvider {
