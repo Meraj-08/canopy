@@ -467,6 +467,7 @@ struct HUDActivityTests {
         #expect(bothPending.activity == .requesting && bothPending.look == .thinking)
         #expect(bothPending.microphone == .requested && bothPending.screen == .requested)
         #expect(bothPending.compactLabel?.title == "Mic requested · Window capture requested")
+        #expect(bothPending.startupAwareTitle == "Connecting… · Mic off · Window capture requested")
         #expect(bothPending.canStop)
 
         let micLiveScreenPending = HUDPresentation.resolve(companion: CompanionModel(), liveMic: true, sharingRequested: true)
@@ -476,6 +477,24 @@ struct HUDActivityTests {
 
         let neither = HUDPresentation.resolve(companion: CompanionModel())
         #expect(neither.activity == .idle && neither.compactLabel == nil && neither.accessibilityValue == "Ready" && !neither.canStop)
+    }
+
+    @Test func handoffDisclosesRetainedCaptureWhileForwardingIsPaused() {
+        let status = HUDPresentation.resolve(companion: CompanionModel(), liveMic: true,
+                                             reconnectingMic: true, sharingRequested: true)
+        #expect(status.microphone == .live)
+        #expect(status.screen == .requested)
+        #expect(status.accessibilityValue.contains("Mic on · Reconnecting"))
+        #expect(status.accessibilityValue.contains("Window capture requested"))
+        #expect(status.startupAwareTitle == status.accessibilityValue)
+        for (end, title) in [(TaskEnd.stopped, "Stopped"), (.paused(until: .distantFuture), "Paused")] {
+            let stopped = HUDPresentation.resolve(companion: CompanionModel(), liveMic: true,
+                                                  reconnectingMic: true, task: TaskView(state: .ended(end)))
+            #expect(stopped.accessibilityValue == title + " · Mic on · Reconnecting")
+            #expect(stopped.startupAwareTitle == stopped.accessibilityValue)
+        }
+        let ready = HUDPresentation.resolve(companion: CompanionModel(), liveMic: true)
+        #expect(ready.accessibilityValue == "Listening")
     }
 
     @Test func projectedHUDStatusKeepsMicAndScreenPersistentAlongsideTaskApprovalAndStop() {

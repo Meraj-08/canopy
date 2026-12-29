@@ -111,12 +111,20 @@ struct LiveConversationTests {
             #expect(session.mediaGeneration != media && session.activeVoiceGeneration(on: conn) == nil)
             #expect(session.livePartialTranscript.isEmpty && session.draft.text == "Unsaved follow-up")
             #expect(session.micEnabled && session.isLiveStreaming && session.voiceHandoff != nil)
+            let handoff = session.hudPresentation()
+            #expect(session.hudLiveMic && !session.hudMicRequested)
+            #expect(handoff.microphone == .live && handoff.canStop)
+            #expect(handoff.activity != .listening && handoff.activity != .microphone)
+            #expect(handoff.accessibilityValue.contains("Mic on · Reconnecting"))
+            #expect(handoff.startupAwareTitle == handoff.accessibilityValue)
+            #expect(handoff.compactLabel?.title == handoff.accessibilityValue)
             #expect((session.pausedTask != nil) == (control == "takeover"))
             // Hide or mic-off during the handshake must permanently retire capture.
             if control == "button" { session.setHUDVisible(false) }
             else { session.setMicrophoneEnabled(false) }
             await session.forwardCapturedAudio(Data([0, 0]), seq: 1, generation: media, on: conn)
             #expect(!session.isLiveStreaming && !session.micEnabled && session.voiceHandoff == nil)
+            #expect(session.hudPresentation().microphone == .off)
             #expect(session.connection == nil && session.draft.text == "Unsaved follow-up")
         }
     }

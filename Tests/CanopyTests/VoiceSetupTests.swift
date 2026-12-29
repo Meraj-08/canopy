@@ -94,7 +94,7 @@ struct VoiceSetupTests {
         #expect(mac.launch().settings.content.listenOnOpen)
     }
 
-    @Test(arguments: ["nextRequest", "escapeDuring", "escapeAcross", "escapeAfter"])
+    @Test(arguments: ["nextRequest", "escapeDuring", "escapeAcross", "escapeAfter", "failedReconnect"])
     func stopReconfirmsExistingCaptureOffline(_ ending: String) async throws {
         let id = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: id))
@@ -159,6 +159,11 @@ struct VoiceSetupTests {
             #expect(owner.connection === conn && owner.micEnabled)
             await owner.handleServerEvent(.voiceReady(original))
             #expect(owner.voiceHandoff != nil && owner.audioDestination(captured: .now) == nil)
+            let reconnecting = owner.hudPresentation()
+            #expect(reconnecting.microphone == .live)
+            #expect(reconnecting.accessibilityValue.contains("Mic on · Reconnecting"))
+            #expect(reconnecting.startupAwareTitle == reconnecting.accessibilityValue)
+            if ending == "failedReconnect" { throw URLError(.cannotConnectToHost) }
             // Model the idle Drive detector without installing any event taps.
             let authority = try #require(owner.authority)
             let detector = HumanTakeoverDetector(revoking: authority)
@@ -198,11 +203,15 @@ struct VoiceSetupTests {
         await session.forwardCapturedAudio(Data([0, 0]), seq: 1, generation: oldMedia, on: retired)
         if ending != "nextRequest" {
             #expect(!session.micEnabled && !session.isLiveStreaming && session.captureID == nil)
+            #expect(session.hudPresentation().microphone == .off)
+            #expect(!session.hudPresentation().accessibilityValue.contains("Reconnecting"))
             #expect(session.connection == nil && session.audioDestination(captured: .now) == nil)
             return
         }
         let replacement = try #require(session.connection)
         #expect(session.captureID == device && session.micEnabled && session.isLiveStreaming)
+        #expect(session.hudPresentation().microphone == .live)
+        #expect(!session.hudPresentation().accessibilityValue.contains("Reconnecting"))
         #expect(session.audioDestination(captured: sampleBeforeStop) == nil)
         let cutoff = try #require(session.acceptAudioAfter)
         #expect(session.audioDestination(captured: cutoff) == nil)

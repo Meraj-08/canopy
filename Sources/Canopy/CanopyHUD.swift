@@ -130,7 +130,7 @@ struct CanopyHUD: View {
 
     private var phase: HUDActivity { presentation.activity }
     private var activity: HUDPresentation.Label? { presentation.compactLabel }
-    private var compactStatusTitle: String? { phase == .requesting ? "Connecting… · Mic off" : activity?.title }
+    private var compactStatusTitle: String? { presentation.startupAwareTitle }
 
     private var voiceStatus: String? {
         guard voiceAvailable else { return nil }
@@ -392,7 +392,7 @@ struct CanopyHUD: View {
         PipButton(editor: editor, expanded: expanded, compactActivity: compactActivity,
                   artwork: PipArtwork(phase: phase, level: liveMic ? liveSession.companion.audioLevel : nil,
                                       enlarged: editor.hovering && !reduceMotion),
-                  status: expanded ? activity?.title : compactStatusTitle, stopsWork: canStop,
+                  status: presentation.accessibilityValue, stopsWork: canStop,
                   toggle: {
                       if !expanded && !liveSession.accessibilityAllowed() {
                           _ = liveSession.preparePreviewTyping()
