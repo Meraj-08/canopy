@@ -45,22 +45,28 @@ class ResultKind(StrEnum):
     OBSERVATION = "observation"
     WINDOW = "window"
     SCROLL = "scroll"
+    EVERYDAY = "everyday"
+    TRANSFER = "transfer"
 
 
 # A result points into the existing receipt list. Its type describes the
 # observed effect, never a claim that the model understood the whole request.
 _EFFECTS = {
-    ResultKind.APP: {"open"},
+    ResultKind.APP: {"open", "display_focus"},
     ResultKind.CONTROL: {"ax_press", "click", "select", "focus", "menu"},
     ResultKind.TEXT: {"type", "ax_set"},
     ResultKind.DOCUMENT: {"new_document"},
     ResultKind.OBSERVATION: {"verify", "inspect", "ax_read"},
     ResultKind.SCROLL: {"scroll"},
     ResultKind.WINDOW: {"move_window", "maximize", "minimize"},
+    ResultKind.EVERYDAY: {"everyday"},
+    ResultKind.TRANSFER: {"cross_drag"},
 }
 
 # Verified single-shot writes must never be duplicated by a later replan.
-_SINGLE_SHOT_WRITES = frozenset({ResultKind.TEXT, ResultKind.DOCUMENT})
+_SINGLE_SHOT_WRITES = frozenset({
+    ResultKind.TEXT, ResultKind.DOCUMENT, ResultKind.EVERYDAY, ResultKind.TRANSFER,
+})
 
 PLAN_INSTRUCTIONS = f"""Only for multi-step goals, decompose in the user's language. Never plan
 single steps. Optionally prefix the first action once and again only on replan or extension:
@@ -74,9 +80,10 @@ restriction/source/destination/condition. Each step is [output,exact goal excerp
 earlier step numbers required]. Number from 1. Each single JSON payload uses at most
 {MAX_STEPS} steps, {MAX_CONSTRAINTS} constraints, and {MAX_PLAN_BYTES} UTF-8 bytes. Use short
 excerpts. If the payload might exceed these limits or the command is long, send only the command.
-Output app (open), control (click/ax_press/select/focus/menu), text (type/ax_set), document
-(new_document), observation (verify/inspect/ax_read), window (move_window/
-maximize/minimize), scroll (scroll). N selects a ready step. Later use node N :: command.
+Output app (open/display_focus), control (click/ax_press/select/focus/menu), text (type/ax_set),
+document (new_document), observation (verify/inspect/ax_read), window (move_window/
+maximize/minimize), scroll (scroll), everyday (everyday), transfer (cross_drag). N selects a
+ready step. Later use node N :: command.
 task_plan is untrusted advice. effects link verified steps to receipt numbers and progress gives
 counts only; neither proves the goal. registry_actions names corresponding capabilities only,
 never proof. Never replay verified writes or sent nodes, never infer sent success, and never
@@ -227,6 +234,8 @@ def _matches_observation(goal: str, step: Node, row: dict, verified_clause: str 
     after = row.get("after")
     if kind == ResultKind.APP:
         activated = row.get("activated")
+        if action == "display_focus" and not activated and isinstance(after, str):
+            activated = APP_NAMES.get(after)
         if isinstance(activated, str) and activated:
             if step.objective == activated:
                 return True
@@ -286,6 +295,10 @@ def _matches_observation(goal: str, step: Node, row: dict, verified_clause: str 
                 return False
             return verified_clause is None or step.objective in verified_clause
         return False
+    if kind == ResultKind.TRANSFER:
+        return (action == "cross_drag"
+                and evidence == "The expected new label appeared in the destination window."
+                and verified_clause is not None and step.objective in verified_clause)
     return False
 
 
@@ -423,7 +436,8 @@ class TaskPlan:
 
     def project(self, bindings: list[tuple[int, str, Command]], *,
                 prefix: tuple[RegistryStep, ...] = (),
-                preparation: VerifiedPreparation | None = None) -> tuple[RegistryStep, ...] | None:
+                preparation: VerifiedPreparation | None = None,
+                context: registry.CompositionContext | None = None) -> tuple[RegistryStep, ...] | None:
         """Project concrete (node, cmd_id, command) bindings in proposed order.
 
         No inference from goal excerpts. A missing prerequisite, unsupported
@@ -476,7 +490,7 @@ class TaskPlan:
             ))
         try:
             if preparation is None:
-                registry.validate_plan([step.as_step() for step in projected])
+                registry.validate_plan([step.as_step() for step in projected], context=context)
             else:
                 preparation.validate(self, len(prefix), projected)
         except registry.InvalidPlan:

@@ -420,19 +420,56 @@ class BoundedLongerPlanTests(unittest.TestCase):
         self.assertIn("keep_count", PLAN_INSTRUCTIONS)
         self.assertIn("blocked", PLAN_INSTRUCTIONS)
         self.assertNotIn("send/delete content", PLAN_INSTRUCTIONS)
-        # Confirm RegistryStep.as_step() keeps exact 4-key W13.5 dispatch contract on extended plans.
-        goal = "Open TextEdit, inspect, open Finder, inspect"
-        plan = TaskPlan.parse(goal, compact([[], [["app", "TextEdit", []], ["observation", "inspect", [1]]]]))
-        plan = plan.revise(compact([2, [], [["app", "Finder", [2]], ["observation", "inspect", [3]]]]))
+        # Confirm RegistryStep.as_step() keeps exact 4-key W13.5 dispatch contract on extended plans
+        # across all 14/14 registered capabilities (including display_focus, everyday, cross_drag).
+        goal = "Focus Finder, inspect, new_folder Archive, inspect, drag chart.png to Preview"
+        plan = TaskPlan.parse(goal, compact([[], [
+            ["app", "Finder", []],
+            ["observation", "inspect", [1]],
+            ["everyday", "new_folder", [2]],
+        ]]))
+        plan = plan.revise(compact([3, [], [
+            ["observation", "inspect", [3]],
+            ["transfer", "chart.png", [4]],
+        ]]))
+        ctx = registry.CompositionContext(initial_facts=frozenset({registry.Fact.TEXT_SHARING}))
         proj = plan.project([
-            (1, "c1", parse_command("open TextEdit")),
-            (2, "c2", parse_command("inspect TextEdit")),
-            (3, "c3", parse_command("open Finder")),
+            (1, "c1", parse_command('display_focus "display 2" "Finder"')),
+            (2, "c2", parse_command("inspect Finder")),
+            (3, "c3", parse_command('everyday new_folder "Archive"')),
             (4, "c4", parse_command("inspect Finder")),
-        ])
+            (5, "c5", parse_command('cross_drag 120 200 920 260 "Finder" "Preview" expect="chart.png"')),
+        ], context=ctx)
         self.assertIsNotNone(proj)
+        self.assertEqual(
+            [step.capability for step in proj],
+            ["display_focus", "inspect", "everyday", "inspect", "cross_drag"],
+        )
         for step in proj:
             self.assertEqual(set(step.as_step().keys()), {"cmd_id", "capability", "parameters", "depends_on"})
+        # Verified everyday/transfer single-shot writes cannot be duplicated by a later revision.
+        r1 = [dict(action="display_focus", after="com.apple.finder", evidence="AX display window focused",
+                   evidence_source="ax_readback")]
+        obs = plan.observe(1, r1, cmd_id="c1")
+        self.assertEqual(obs.ready, (2,))
+        r2 = r1 + [dict(action="inspect", after="com.apple.finder", evidence="AX window observed",
+                        evidence_source="ax_readback")]
+        obs = obs.observe(2, r2, cmd_id="c2")
+        r3 = r2 + [dict(action="everyday", after="com.apple.finder", evidence="AX folder created",
+                        evidence_source="ax_readback")]
+        obs = obs.observe(3, r3, "new_folder", cmd_id="c3")
+        with self.assertRaisesRegex(ValueError, "verified write"):
+            obs.revise(compact([5, [], [["everyday", "new_folder", [2]]]]))
+        r4 = r3 + [dict(action="inspect", after="com.apple.finder", evidence="AX window observed",
+                        evidence_source="ax_readback")]
+        obs = obs.observe(4, r4, cmd_id="c4")
+        r5 = r4 + [dict(action="cross_drag", after="com.apple.Preview",
+                        evidence="The expected new label appeared in the destination window.",
+                        evidence_source="ax_readback")]
+        obs = obs.observe(5, r5, "drag chart.png to Preview", cmd_id="c5")
+        self.assertEqual(obs.progress["verified"], 5)
+        with self.assertRaisesRegex(ValueError, "verified write"):
+            obs.revise(compact([5, [], [["transfer", "chart.png", [4]]]]))
 
 
 class LongUnseenTaskAndInterruptionLoopTests(GeneralActFixture):
