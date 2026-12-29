@@ -21,6 +21,27 @@ struct MultiProfileBrowserVerificationTests {
     private let sharedTitle = "Bengaluru to Mysore Trains - 20 Trains"
     private let ixigoURL = URL(string: "https://www.ixigo.com/by-train-rail/bengaluru-to-mysore-by-train?date=2026-12-20")!
 
+    @Test func aPendingTitleCannotMakeAnotherProfileUnique() throws {
+        let work = BrowserTabIdentity(profile: workProfile, windowID: 201, tabID: "work",
+                                      title: sharedTitle, url: ixigoURL)
+        func personal(_ title: String) -> BrowserTabIdentity {
+            BrowserTabIdentity(profile: personalProfile, windowID: 202, tabID: "personal",
+                               title: title, url: ixigoURL)
+        }
+        let task = WebTask()
+        let request = BrowserTargetRequest(expectedTitle: sharedTitle)
+        let scoped = BrowserTargetRequest(requiredProfileID: workProfile.id, expectedTitle: sharedTitle)
+        for title in ["", "  \n"] {
+            let candidates = [work, personal(title)]
+            #expect(try task.bindTarget(request: scoped, candidates: candidates) == work)
+            #expect(throws: BrowserTargetBlocker.noMatchingTab) {
+                _ = try task.bindTarget(request: request, candidates: candidates)
+            }
+            #expect(task.boundTab == nil)
+        }
+        #expect(try task.bindTarget(request: request, candidates: [personal("Other"), work]) == work)
+    }
+
     @Test func identicalPageTitlesAcrossProfilesAreDisambiguatedOrBlocked() throws {
         let workTab = BrowserTabIdentity(
             profile: workProfile,
@@ -252,8 +273,13 @@ struct MultiProfileBrowserVerificationTests {
         func makeLoadedPage(profile: BrowserProfile, windowID: UInt32, html: String) async throws -> BrowserPage {
             let page = BrowserPage(profile: profile, windowID: windowID, bodyHTML: html)
             page.open(ixigoURL)
-            for _ in 0..<150 where page.loading { try await Task.sleep(for: .milliseconds(50)) }
+            // Navigation completion and WKWebView.title updates can arrive separately.
+            for _ in 0..<150 {
+                if page.error != nil || (!page.loading && page.tabIdentity?.title == sharedTitle) { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
             try #require(page.error == nil && !page.loading)
+            try #require(page.tabIdentity?.title == sharedTitle)
             return page
         }
 
