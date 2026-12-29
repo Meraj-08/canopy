@@ -239,7 +239,12 @@ struct PointerConsentPanelTests {
             state: .ended(.sentNotChecked)
         )
         let unverifiedMessage = PanelMessage(end: .sentNotChecked, task: unverifiedTask)
-        #expect(unverifiedMessage.title == "Finished, please check")
+        #expect(unverifiedMessage.title == "Sent, please check")
+        #expect(!unverifiedMessage.title.contains("Finished"))
+        let unverifiedLine = try #require(unverifiedMessage.line)
+        #expect(unverifiedLine.contains("Pip sent 1 step in Mail, but could not confirm the result."))
+        #expect(unverifiedLine.contains("No model used."))
+        #expect(!unverifiedLine.contains("Pip did"))
         #expect(unverifiedMessage.choices.isEmpty)
 
         // Takeover explicitly requires user choice and never resumes silently.
@@ -247,5 +252,90 @@ struct PointerConsentPanelTests {
         let takeoverMessage = PanelMessage(end: .takenOver, task: takeoverTask)
         #expect(takeoverMessage.title == "You took over")
         #expect(takeoverMessage.choices.map(\.action) == [.continueTask, .endTask])
+    }
+
+    @Test func needsNamesAndTextChoicesAreTruthfulAndDeclineDoesNotOpenSettings() throws {
+        defer { defaults.removePersistentDomain(forName: domain) }
+        var known = PanelState(
+            task: TaskView(app: "Notes", blocker: .needsNamesAndText),
+            savedRecipients: SavedRecipients(main: .company("OpenAI"))
+        )
+        let message = PanelMessage(blocker: .needsNamesAndText, state: known)
+        #expect(message.choices == [.init("Open Settings", .shareNamesAlways), .init("Not now", .declineSharing)])
+        #expect(message.line == "A task may go to OpenAI.")
+
+        known.savedRecipients = SavedRecipients(main: .unknown)
+        let unknownMessage = PanelMessage(blocker: .needsNamesAndText, state: known)
+        #expect(unknownMessage.choices == [.init("Not now", .declineSharing)])
+
+        let session = makeSession()
+        session.taskView = TaskView(app: "Notes", blocker: .needsNamesAndText)
+        var openedSettings = 0
+        let connection = PanelConnection(
+            session: session,
+            stopPending: false,
+            mode: .act,
+            openPip: {},
+            openHistory: {},
+            openSettings: { openedSettings += 1 },
+            hidePip: {},
+            closePanel: {}
+        )
+        _ = connection.perform(.declineSharing)
+        #expect(openedSettings == 0)
+        #expect(session.taskView.blocker == nil)
+        #expect(!session.preferences.effective.driveConsent)
+    }
+
+    @Test func blockedPreflightUpdatesCompactHUDStatusAndWatchClearsNeedsPointer() {
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = makeSession()
+        let connection = makePanel(session)
+        connection.draftText.wrappedValue = "Open Calculator"
+        _ = connection.perform(.submit("Open Calculator"))
+
+        #expect(session.taskView.blocker == .needsPointer)
+        #expect(session.hudActivity() == .blocked)
+        #expect(session.statusLine == "Pip needs your OK to use your pointer and keyboard.")
+
+        // Switching to Watch clears the stale .needsPointer blocker and blocked companion state.
+        session.chooseMode(.watch, openPip: {})
+        #expect(session.taskView.blocker == nil)
+        #expect(session.hudActivity() == .idle)
+        #expect(session.statusLine == "Ready")
+
+        // Return to Act and verify allowPointer clears blocked status cleanly.
+        session.chooseMode(.act, openPip: {})
+        _ = connection.perform(.submit("Open Calculator"))
+        #expect(session.taskView.blocker == .needsPointer && session.hudActivity() == .blocked)
+        _ = connection.perform(.allowPointer)
+        #expect(session.taskView.blocker == nil && session.hudActivity() == .idle && session.statusLine == "Ready")
+    }
+
+    @Test func failedPreferenceSaveKeepsPointerPromptActionableForAllowAndDecline() {
+        defer { defaults.removePersistentDomain(forName: domain) }
+        defaults.set(Data("not-json".utf8), forKey: Preferences.key)
+        let session = makeSession()
+        #expect(session.preferences.unreadable)
+
+        let connection = makePanel(session)
+        connection.draftText.wrappedValue = "Open Calculator"
+        _ = connection.perform(.submit("Open Calculator"))
+        #expect(session.taskView.blocker == .needsPointer)
+
+        _ = connection.perform(.allowPointer)
+        #expect(session.taskView.blocker == .needsPointer)
+        #expect(!session.preferences.effective.driveConsent)
+        #expect(session.hudActivity() == .blocked)
+        #expect(session.statusLine == "Canopy couldn’t save your choice. Nothing was changed.")
+        #expect(session.draft.text == "Open Calculator" && nothingStarted(session))
+
+        _ = connection.perform(.declinePointer)
+        #expect(session.taskView.blocker == .needsPointer)
+        #expect(!session.preferences.effective.driveConsent)
+        #expect(session.preferences.value.pointerAnswered == nil)
+        #expect(session.hudActivity() == .blocked)
+        #expect(session.statusLine == "Canopy couldn’t save your choice. Nothing was changed.")
+        #expect(session.draft.text == "Open Calculator" && nothingStarted(session))
     }
 }

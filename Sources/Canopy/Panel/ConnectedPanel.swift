@@ -121,9 +121,11 @@ struct PanelConnection {
             if !session.isRunning { session.conversations.setPrivate(true) }
         case .connectModel, .chooseModel, .openModelSettings, .signIn, .replaceKey, .acceptCharges,
              .useLocalModel, .changeLimit, .allowAccessibility, .allowScreenRecording, .allowInputMonitoring,
-             .continueWithoutPicture, .usePicture, .shareNamesOnce, .shareNamesAlways, .declineSharing,
+             .continueWithoutPicture, .usePicture, .shareNamesOnce, .shareNamesAlways,
              .openSettings:
             openSettings()
+        case .declineSharing:
+            if session.taskView.blocker == .needsNamesAndText { session.taskView.blocker = nil }
         case .allowPointer:
             // Persist Act pointer access only; never silently resubmit or mutate the draft.
             if mode == .act { _ = session.allowPointer() }

@@ -1026,6 +1026,13 @@ final class LiveSessionController: ObservableObject {
             if isRunning || liveEnabled || nativeActionPending || grant != nil {
                 emergencyStop(reason: "Stopped to switch to Watch")
             }
+            if taskView.blocker == .needsPointer {
+                taskView.blocker = nil
+                if companion.outcome == .blocked {
+                    statusLine = "Ready"
+                    companion.transition(to: .idle, text: statusLine)
+                }
+            }
             invalidateGuidance()
             pipWatch.prepare(pipWatchTarget())
             return openPip()
@@ -1077,16 +1084,22 @@ final class LiveSessionController: ObservableObject {
         followPointerChoice()
         guard !isRunning, activeMode != .dryRun else { return true }
         let blocker: Blocker
+        let blockedLine: String
         if !accessibilityAllowed() {
             blocker = .noAccessibility
+            blockedLine = "Pip needs Accessibility before it can act."
         } else if activeMode == .drive, !preferences.effective.driveConsent {
             blocker = .needsPointer
+            blockedLine = "Pip needs your OK to use your pointer and keyboard."
         } else if activeMode == .drive, !inputMonitoringAllowed() {
             blocker = .noInputMonitoring
+            blockedLine = "Pip needs Input Monitoring before it can start."
         } else {
             return true
         }
         if pausedTask == nil { taskView = TaskView(blocker: blocker) } else { taskView.blocker = blocker }
+        statusLine = blockedLine
+        companion.finishTask(status: "blocked", text: blockedLine, listening: isLiveStreaming)
         return false
     }
 
@@ -1095,17 +1108,25 @@ final class LiveSessionController: ObservableObject {
         guard taskView.blocker == .needsPointer else { return false }
         guard preferences.update({ $0.driveConsent = true; $0.pointerAnswered = true }) else {
             statusLine = "Canopy couldn’t save your choice. Nothing was changed."
+            companion.finishTask(status: "blocked", text: statusLine, listening: isLiveStreaming)
             return false
         }
         taskView.blocker = nil
+        statusLine = "Ready"
+        companion.transition(to: .idle, text: statusLine)
         return true
     }
 
     /// Not now is remembered, so Pip asks once. It never turns the pointer on.
     func declinePointer() {
         guard taskView.blocker == .needsPointer else { return }
+        guard preferences.update({ $0.pointerAnswered = true }) else {
+            statusLine = "Canopy couldn’t save your choice. Nothing was changed."
+            companion.finishTask(status: "blocked", text: statusLine, listening: isLiveStreaming)
+            return
+        }
         taskView.blocker = nil
-        if preferences.update({ $0.pointerAnswered = true }) { followPointerChoice() }
+        followPointerChoice()
         statusLine = "Ready"
         companion.transition(to: .idle, text: statusLine)
     }

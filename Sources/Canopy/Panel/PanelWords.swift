@@ -31,8 +31,8 @@ extension PanelMessage {
         case .sentNotChecked:
             let steps = Self.steps(task.count(.checked, .sent, .unsure))
             let place = app.map { " in \($0)" } ?? ""
-            self.init(title: "Finished, please check",
-                      line: Self.join("Pip did \(steps) but could not confirm the result\(place).",
+            self.init(title: "Sent, please check",
+                      line: Self.join("Pip sent \(steps)\(place), but could not confirm the result.",
                                       task.usedModel ? nil : "No model used."),
                       tone: .caution, symbol: "eye.circle.fill")
         case .partly:
@@ -168,7 +168,7 @@ extension PanelMessage {
                       choices: [.init("Allow", .allowScreenRecording), .init("Try without it", .continueWithoutPicture)])
         case .needsNamesAndText:
             let grants: [Choice] = line.mayGrant
-                ? [.init("Just this task", .shareNamesOnce), .init("Always", .shareNamesAlways)]
+                ? [.init("Open Settings", .shareNamesAlways)]
                 : []
             self.init(title: "Pip needs to read names and text in \(app ?? "this app")",
                       line: PanelCopy.recipients(state),
