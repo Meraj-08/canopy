@@ -700,6 +700,9 @@ struct StartupTests {
     @Test func explicitRecheckBeforeRediscoveryAcceptsOnlyTheVerifiedReplacement() async throws {
         try await mac { mac in
             let run = mac.launch()
+            let host = try #require(run.introduction)
+            host.send(.next)
+            try #require(host.screen.step == .model)
             let candidate = try #require(APIKeyCandidate(hosted: .deepSeekFlash))
             let id = candidate.model.providerSpec
             let failure = await run.connections.testAndUse(candidate, key: "fixture")
@@ -713,6 +716,12 @@ struct StartupTests {
             await check.value
             #expect(run.connections.entry(id)?.row.state == .working)
             #expect(run.connections.hasSetupModel(candidate.model))
+            host.refresh()
+            host.send(.next)
+            try #require(host.screen.step == .permissions && host.screen.savedModelState == .ready)
+            host.send(.next)
+            #expect(host.screen.showsActivation)
+            #expect(mac.checks.asked == calls + [id])
             await run.connections.look().value
             #expect(run.connections.hasSetupModel(candidate.model))
             #expect(mac.checks.asked == calls + [id])
