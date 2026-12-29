@@ -245,7 +245,66 @@ struct InterruptRedirectTests {
         #expect(status == 0)
     }
 
-    @Test(arguments: ["fresh", "review", "changed"])
+    @Test(arguments: [false, true])
+    func delayedResumeHonorsSameConnectionStop(stop: Bool) async throws {
+        let authority = LiveExecutionAuthority(mode: .drive)
+        try #require(authority.admit { { true } })
+        let connection = BrainConnection(authority: authority)
+        await connection.beginEnvelopeLoopback(session: "current")
+        let checkpoint = UUID()
+        let (ready, scheduled) = AsyncStream<Void>.makeStream()
+        let (release, dispatch) = AsyncStream<Void>.makeStream()
+        defer { scheduled.finish(); dispatch.finish() }
+        let pending = Task { @MainActor in
+            scheduled.yield(())
+            var permission = release.makeAsyncIterator()
+            guard await permission.next() != nil else { throw CancellationError() }
+            try await connection.resumeTask(checkpoint, correction: nil, confirmed: true)
+        }
+        var started = ready.makeAsyncIterator()
+        _ = await started.next()
+        let before = await connection.loopbackEnvelopes
+        #expect(before?.isEmpty == true && authority.isActive)
+
+        // The offline socket has no live mic handshake. Feed a confirmed voice
+        // gate's result to the same authority as the ordered socket reader.
+        let route = VoiceRoute(selection: UUID(), language: "en")
+        var voice = VoiceGate.listening(route)
+        let raw = #"{"type":"task.updated","session":"current","data":{"task":{"status":"stopped"},"control":"stop_task"}}"#
+        let expected = await connection.sessionID
+        if stop {
+            let event = try #require(BrainServerEvent.parse(jsonString: raw, expectedSession: expected))
+            let checked = voice.receive(event)
+            try #require(checked == .spokenTaskStop)
+            connection.authority?.received(checked)
+            #expect(!authority.isActive && voice == .endingAtTaskStop)
+        }
+        dispatch.yield(())
+        if stop {
+            await #expect(throws: CancellationError.self) { try await pending.value }
+            await #expect(throws: CancellationError.self) { try await connection.sendTextRequest("Resume") }
+            let after = await connection.loopbackEnvelopes
+            #expect(after == before && !pending.isCancelled)
+        } else {
+            try await pending.value
+            let sent = await connection.loopbackEnvelopes
+            let frames = try #require(sent)
+            try checkResume(frames, checkpoint: checkpoint, confirmed: true)
+        }
+    }
+
+    private func checkResume(_ frames: [Data], checkpoint: UUID, confirmed: Bool) throws {
+        try #require(frames.count == 1)
+        let decoded = try JSONSerialization.jsonObject(with: frames[0])
+        let envelope = try #require(decoded as? [String: Any])
+        #expect(envelope["type"] as? String == "task.resume")
+        let data = try #require(envelope["data"] as? [String: Any])
+        #expect(data["resume_id"] as? String == checkpoint.uuidString.lowercased())
+        #expect(data["confirmed"] as? Bool == confirmed)
+        #expect(data["correction"] as? String == "")
+    }
+
+    @Test(arguments: ["fresh", "review", "changed", "stopDuringObservation"])
     func composerResumeSendsOriginalCheckpointOnly(_ scenario: String) async throws {
         try await exerciseComposerResume(scenario)
     }
@@ -283,6 +342,10 @@ struct InterruptRedirectTests {
                 observations += 1
                 owner.boundTarget = target
                 if scenario == "changed" { focused = nil }
+                if scenario == "stopDuringObservation" {
+                    try #require(owner.connection === conn && owner.drivePause.isResuming)
+                    owner.stopTask()
+                }
             })
             defer { session.submissionFixture = nil }
             session.draft.editorText.wrappedValue = "Resume"
@@ -301,19 +364,23 @@ struct InterruptRedirectTests {
             #expect(!session.micEnabled && !session.screenCaptureEnabled && session.pendingApproval == nil)
             let sent = await connection.loopbackEnvelopes
             let frames = try #require(sent)
+            if scenario == "stopDuringObservation" {
+                #expect(session.connection == nil && !session.isRunning && !gate.isActive)
+                #expect(session.drivePause.revoked.contains(id))
+                // Disconnect may already have emitted the cleanup acknowledgement.
+                for frame in frames {
+                    let decoded = try JSONSerialization.jsonObject(with: frame)
+                    let envelope = try #require(decoded as? [String: Any])
+                    #expect(envelope["type"] as? String == "task.dismiss")
+                }
+                return
+            }
             if scenario == "changed" {
                 #expect(frames.isEmpty)
                 return
             }
-            try #require(frames.count == 1)
+            try checkResume(frames, checkpoint: id, confirmed: scenario == "review")
             try send(frames[0])
-            let decoded = try JSONSerialization.jsonObject(with: frames[0])
-            let envelope = try #require(decoded as? [String: Any])
-            #expect(envelope["type"] as? String == "task.resume")
-            let data = try #require(envelope["data"] as? [String: Any])
-            #expect(data["resume_id"] as? String == id.uuidString.lowercased())
-            #expect(data["confirmed"] as? Bool == (scenario == "review"))
-            #expect(data["correction"] as? String == "")
             gate.revoke()
             do {
                 try await connection.resumeTask(id, correction: nil, confirmed: true)
