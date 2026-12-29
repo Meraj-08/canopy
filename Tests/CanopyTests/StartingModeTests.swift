@@ -43,8 +43,8 @@ struct StartingModeTests {
 
         let state = panel(session).state
         let question = try #require(PanelPresentation(state: state, mode: .act).blocker)
-        #expect(question.title == "Let Pip use your pointer and keyboard?")
-        #expect(question.choices.map(\.title) == ["Allow", "Not now"])
+        #expect(question.title == "Turn on pointer and keyboard for Act?")
+        #expect(question.choices.map(\.title) == ["Turn on for Act", "Keep off"])
         // Asking twice is still only asking.
         _ = panel(session).perform(.submit("Open Calculator"))
         #expect(!session.preferences.effective.driveConsent && nothingStarted(session))
@@ -91,6 +91,11 @@ struct StartingModeTests {
         var connection = panel(session)
         connection.openSettings = { opened += 1 }
         _ = connection.perform(.allowPointer)
+        // Turning on pointer access saves the choice and keeps the draft without running it.
+        #expect(session.preferences.effective.driveConsent && session.taskView.blocker == nil)
+        #expect(session.draft.text == "Open Calculator" && nothingStarted(session))
+        // The next explicit submit checks macOS Input Monitoring before anything starts.
+        _ = connection.perform(.submit(session.draft.text))
         #expect(session.taskView.blocker == .noInputMonitoring && session.draft.text == "Open Calculator")
         #expect(nothingStarted(session))
         let card = try #require(PanelPresentation(state: connection.state, mode: .act).blocker)
@@ -121,7 +126,11 @@ struct StartingModeTests {
         #expect(!session.submitDraft())
         _ = panel(session).perform(.allowPointer)
         #expect(session.preferences.effective.driveConsent)
-        // The same request went on to the next check, which needs a window.
+        // Turning on pointer access clears the prompt and keeps the draft without retrying it.
+        #expect(session.taskView.blocker == nil && session.draft.text == "Open Calculator")
+        #expect(nothingStarted(session))
+        // An explicit submit now proceeds to the next check, which needs a window.
+        _ = panel(session).perform(.submit(session.draft.text))
         #expect(session.taskView.blocker == .noWindow && session.draft.text == "Open Calculator")
 
         let again = launch()

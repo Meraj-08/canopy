@@ -178,10 +178,13 @@ extension PanelMessage {
             self.init(title: "Which app?", line: "Click the window you want, or name the app.",
                       tone: .accent, symbol: "macwindow.on.rectangle")
         case .needsPointer:
-            self.init(title: "Let Pip use your pointer and keyboard?",
-                      line: "Pip will switch apps, click and type. \(PanelCopy.takeover).",
+            self.init(title: "Turn on pointer and keyboard for Act?",
+                      line: "Saves this for future Act tasks until you turn it off in Settings > Safety. "
+                          + "Pip will switch apps, click and type, and still ask before sensitive steps. "
+                          + "\(PanelCopy.takeover). Turning it on keeps your draft here without running it. "
+                          + "Keep off remembers to leave it off in Act.",
                       tone: .accent, symbol: "cursorarrow.motionlines",
-                      choices: [.init("Allow", .allowPointer), .init("Not now", .declinePointer)])
+                      choices: [.init("Turn on for Act", .allowPointer), .init("Keep off", .declinePointer)])
         case .noInputMonitoring:
             self.init(title: "Pip needs Input Monitoring",
                       line: "It lets Pip notice when you take over. \(CanopyPermission.inputMonitoring.allowStep)",

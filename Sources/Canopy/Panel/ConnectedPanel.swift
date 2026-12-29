@@ -125,9 +125,10 @@ struct PanelConnection {
              .openSettings:
             openSettings()
         case .allowPointer:
-            if session.allowPointer(), mode != .watch { submitReviewed(session.draft.text) }
+            // Persist Act pointer access only; never silently resubmit or mutate the draft.
+            if mode == .act { _ = session.allowPointer() }
         case .declinePointer:
-            session.declinePointer()
+            if mode == .act { session.declinePointer() }
         case .openHistory:
             openHistory()
         case .hidePip:
@@ -152,7 +153,8 @@ struct PanelConnection {
         PanelDraftGate.submit(text, draft: session.draft, isPrivate: session.conversations.isPrivate,
                               keepAfterRefusal: {
             !(reviewingVoice && session.voiceDraftReview.stage == .idle) &&
-                !(interruptedWithoutCheckpoint && session.correctionPhase == .idle)
+                !(interruptedWithoutCheckpoint && session.correctionPhase == .idle) &&
+                !(session.taskView.blocker == .needsPointer && session.draft.text == text)
         }) {
             session.submitDraft()
         }
