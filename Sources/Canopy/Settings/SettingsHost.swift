@@ -83,6 +83,12 @@ final class SettingsHost: ObservableObject {
         refresh()
     }
 
+    func refreshSystemAccess() {
+        permissions.refresh()
+        login.refresh()
+        refresh()
+    }
+
     var binding: Binding<SettingsContent> {
         Binding(get: { self.content }, set: { self.apply($0) })
     }
@@ -110,6 +116,7 @@ final class SettingsHost: ObservableObject {
             ($0, Self.access(permissions.state($0), $0))
         })
         next.login = login.status.isOn
+        next.loginRequiresApproval = login.status == .requiresApproval
         next.loginNote = login.errorMessage ?? (login.status == .requiresApproval || login.status == .unavailable ? login.status.summary : nil)
         next.showPip = choices.showPip
         next.listenOnOpen = choices.listenOnOpen
@@ -380,7 +387,10 @@ final class SettingsHost: ObservableObject {
         notice = nil
         defer { refresh() }
         switch request {
-        case .recheckAccess: permissions.refresh()
+        case .openLoginItems: login.openSystemSettings()
+        case .recheckAccess:
+            permissions.refresh()
+            login.refresh()
         case .openSpeechPermission:
             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition") {
                 actions.openURL(url)
@@ -582,18 +592,28 @@ struct SettingsHostView: View {
                 } message: { Text($0.message) }
                 .task { await host.permissions.watch() }
                 .onAppear { host.open() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    host.refreshSystemAccess()
+                }
         }
     }
 }
 
 struct UnreadableSettings: View {
+    @KitState private var confirmingReset = false
     let startFresh: () -> Void
 
     var body: some View {
         VStack(spacing: Theme.Space.l) {
             Pip(.blocked, width: 84)
-            MessageCard(message: "Pip couldn’t read your saved settings. Your choices were not changed.", tone: .caution) {
-                Button("Start with fresh settings", action: startFresh).buttonStyle(.canopySecondary)
+            MessageCard(message: "Canopy couldn’t read your saved settings. Your choices were not changed.", tone: .caution) {
+                Button("Start with fresh settings…") { confirmingReset = true }.buttonStyle(.canopySecondary)
+                    .confirmationDialog("Replace unreadable settings?", isPresented: $confirmingReset, titleVisibility: .visible) {
+                        Button("Replace settings", role: .destructive, action: startFresh)
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("This replaces your saved preferences with defaults. It does not clear task history or API keys.")
+                    }
                 Button("Quit") { NSApp.terminate(nil) }.buttonStyle(.canopyQuiet)
             }
         }

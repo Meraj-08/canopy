@@ -43,6 +43,19 @@ struct SettingsRecoveryTests {
         #expect(watcher.state(.microphone) == .denied)
     }
 
+    @Test func returningFromLoginSettingsRereadsStatusAndPreviewOnlyOpensSheet() {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let run = mac.launch()
+        #expect(!run.settings.content.login)
+        mac.login.box.on = true
+        run.settings.refreshSystemAccess()
+        #expect(run.settings.content.login)
+        run.settings.send(.previewReport)
+        #expect(run.settings.sheet == .report)
+        #expect(mac.asked.isEmpty)
+    }
+
     @Test func activeTaskPreventsHelperRestartEvenWithStaleSettings() {
         let mac = TestMac()
         defer { mac.erase() }

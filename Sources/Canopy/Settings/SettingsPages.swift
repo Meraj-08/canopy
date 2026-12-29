@@ -31,6 +31,12 @@ extension SettingsScreen {
         }
         CardSection("Open Canopy") {
             ToggleRow("Open Canopy when I log in", detail: content.loginNote, isOn: $content.login)
+            if content.loginRequiresApproval {
+                RowDivider()
+                SettingRow("Approve Canopy in System Settings") {
+                    Button("Open Login Items") { send(.openLoginItems) }
+                }
+            }
             RowDivider()
             SettingRow("Shortcut to open Canopy", detail: content.shortcutNote) {
                 Picker("Shortcut to open Canopy", selection: $content.shortcut) {
@@ -63,7 +69,7 @@ extension SettingsScreen {
                 else { Button("Check for updates") { send(.checkUpdates) }.disabled(content.checkingUpdate) }
             }.disabled(content.localOnly)
             RowDivider()
-            SettingRow("Help", detail: "How Pip works, and how to stop it") { Button("Open help") { send(.openHelp) } }
+            SettingRow("Help", detail: "How Canopy works, and how to stop it") { Button("Open help") { send(.openHelp) } }
             RowDivider()
             SettingRow("About Canopy", detail: content.version) {
                 Button("View licences") { send(.licences) }
@@ -136,7 +142,7 @@ extension SettingsScreen {
                 Button("Reopen Canopy") { send(.reopen) }
             }
         case .limited:
-            SettingRow(item.rawValue, detail: "Pip can only use the apps you picked.") {
+            SettingRow(item.rawValue, detail: "Canopy can only use the apps you picked.") {
                 manage(item)
             }
         case .lost, .missing:
@@ -154,7 +160,7 @@ extension SettingsScreen {
     }
 
     @ViewBuilder var safety: some View {
-        MessageCard("Pip always asks before", message: "Sending, deleting, paying or doing anything it’s unsure about. You type passwords yourself.",
+        MessageCard("Sensitive actions", message: "Review sends, purchases and deletions before confirming. Type passwords yourself.",
                     symbol: "lock.shield")
         CardSection("Pointer and keyboard") {
             ToggleRow("Let Pip use my pointer and keyboard",
@@ -384,7 +390,7 @@ extension SettingsScreen {
         CardSection("Tasks on this Mac") {
             ToggleRow("Save my tasks in history", detail: historyNote, isOn: $content.saveHistory)
             RowDivider()
-            SettingRow("Task history", detail: "Review what Pip did and which steps it checked.", symbol: "clock.arrow.circlepath") {
+            SettingRow("Task history", detail: "Review what Canopy did and which steps it checked.", symbol: "clock.arrow.circlepath") {
                 Button("Open history") { send(.history) }.buttonStyle(.canopyPrimary)
             }
         }

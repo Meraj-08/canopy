@@ -64,6 +64,7 @@ struct SettingsContent {
         return access != .allowed
     }
     var login = false
+    var loginRequiresApproval = false
     var showPip = true
     var listenOnOpen = false
     var saveHistory = true
@@ -248,7 +249,7 @@ struct SettingsContent {
 }
 
 enum SettingsRequest {
-    case recheckAccess, openSpeechPermission
+    case recheckAccess, openSpeechPermission, openLoginItems
     case allow(CanopyPermission), reopen, introduction, licences, source, history, clearHistory
     case forgetAppHints
     case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String), signOut(ModelAccountCheck)
