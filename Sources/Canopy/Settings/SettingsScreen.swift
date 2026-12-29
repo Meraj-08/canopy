@@ -107,6 +107,7 @@ struct SettingsContent {
     var pairedAgents: [PairedAgentRow] = []
     var pairedObservationBlock: String?
     var hasActivity = false
+    var windowSharingStatus = "Off"
     var learnAppHints = false
     var canChangeAppHints = false
     var hasAppHints = false
@@ -288,7 +289,7 @@ struct SettingsScreen: View {
         var title: String {
             switch self {
             case .history: "history"
-            case .notes: "notes"
+            case .notes: "app notes and hints"
             case .keys: "keys"
             case .key(let company): "\(company) API key"
             }
@@ -370,8 +371,8 @@ struct SettingsScreen: View {
                             privacy
                         case .voice: voice
                         case .history:
-                            history
-                            memory
+                            taskHistory
+                            taskMemory
                         case .advanced:
                             safety
                             advanced

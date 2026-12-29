@@ -287,6 +287,7 @@ extension SettingsScreen {
     }
 
     @ViewBuilder var privacy: some View {
+        taskPermissions
         CardSection {
             ToggleRow("Keep everything on this Mac", detail: "Only models on this Mac can be used.",
                       isOn: Binding(get: { content.localOnly }, set: { on in
@@ -346,36 +347,10 @@ extension SettingsScreen {
                 }
             }
         }
-    }
-
-    @ViewBuilder var memory: some View {
-        CardSection("App learning") {
-            ToggleRow("Learn scrolling and window placement",
-                      detail: "Only for local Act tasks in this conversation. Verified action names expire after 30 minutes. Turning this off clears them.",
-                      isOn: $content.learnAppHints)
-            RowDivider()
-            SettingRow("Keep hints in memory on this Mac") {
-                Button("Forget hints") { send(.forgetAppHints) }.disabled(!content.hasAppHints)
+        CardSection("API keys") {
+            SettingRow("Saved model keys") {
+                Button("Delete API keys…", role: .destructive) { deletion = .keys }.buttonStyle(.canopyDanger)
             }
-        }.disabled(!content.canChangeAppHints)
-        CardSection("Notes about apps") {
-            ForEach(content.notes, id: \.self) { name in
-                SettingRow(name) { Button("Edit note") { send(.editNote(name)) }.accessibilityLabel("Edit note for \(name)") }
-                RowDivider()
-            }
-            SettingRow("Review notes and optional window preferences before using them.") { Button("Add note") { send(.addNote) } }
-        }
-        CardSection("Delete my history, notes and keys") {
-            ViewThatFits(in: .horizontal) {
-                HStack { removalButtons }
-                VStack(alignment: .leading) { removalButtons }
-            }.padding(12)
-        }
-    }
-
-    @ViewBuilder private var removalButtons: some View {
-        ForEach([Removal.history, .notes, .keys], id: \.title) { item in
-            Button("Delete \(item.title)…", role: .destructive) { deletion = item }.buttonStyle(.canopyDanger)
         }
     }
 
@@ -384,21 +359,6 @@ extension SettingsScreen {
             guard content.recipients.contains(company) || (!enabled && content.savedOnly.contains(company)) else { return }
             if enabled { content[keyPath: key].insert(company) } else { content[keyPath: key].remove(company) }
         })
-    }
-
-    @ViewBuilder var history: some View {
-        CardSection("Tasks on this Mac") {
-            ToggleRow("Save my tasks in history", detail: historyNote, isOn: $content.saveHistory)
-            RowDivider()
-            SettingRow("Task history", detail: "Review what Canopy did and which steps it checked.", symbol: "clock.arrow.circlepath") {
-                Button("Open history") { send(.history) }.buttonStyle(.canopyPrimary)
-            }
-        }
-        CardSection {
-            SettingRow("Delete saved tasks", detail: "Keeps your notes and API keys.") {
-                Button("Clear history…", role: .destructive) { deletion = .history }.buttonStyle(.canopyDanger)
-            }
-        }
     }
 
     @ViewBuilder var advanced: some View {

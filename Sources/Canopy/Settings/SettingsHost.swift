@@ -186,6 +186,7 @@ final class SettingsHost: ObservableObject {
         } else {
             nil
         }
+        next.windowSharingStatus = session.windowSharingStatus
         next.learnAppHints = session.appExperience.hints.enabled
         next.canChangeAppHints = canChangeAppHints
         next.hasAppHints = !session.appExperience.hints.entries.isEmpty
@@ -503,6 +504,10 @@ final class SettingsHost: ObservableObject {
             return
         }
         // The store must be able to refresh its snapshot after the file is removed.
+        if category == .notes && (session.liveEnabled || session.reviewedVoice.isActive || session.pausedTask != nil) {
+            notice = "End the task, listening and sharing before deleting memory. Nothing was deleted."
+            return
+        }
         if category == .history && !session.conversations.canChangeSelection() {
             notice = "Stop voice input or screen sharing before deleting history. Nothing was deleted."
             return
@@ -512,7 +517,14 @@ final class SettingsHost: ObservableObject {
             notice = try removal.confirmPendingDeletion().message
             switch category {
             case .history: break
-            case .notes: session.appNotes.reload()
+            case .notes:
+                session.appNotes.reload()
+                session.appExperience.hints.clear()
+                if let preview = session.memoryMutationPreview {
+                    session.memoryMutationPreview = nil
+                    session.clearLocalMemoryReply(matching: preview.message)
+                }
+                notice = "Cleared app notes and hints. Task history and API keys were kept."
             case .keys: connections.keysWereDeleted()
             }
         } catch { notice = error.localizedDescription }
