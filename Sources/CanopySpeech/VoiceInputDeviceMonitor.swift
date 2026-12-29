@@ -115,8 +115,13 @@ package final class VoiceInputDeviceMonitor {
             &target,
             size
         ) == noErr else { return false }
+        return boundInput(of: engine) == deviceID
+    }
+
+    package static func boundInput(of engine: AVAudioEngine) -> AudioDeviceID? {
+        guard let audioUnit = engine.inputNode.audioUnit else { return nil }
         var actual = AudioDeviceID(kAudioObjectUnknown)
-        var actualSize = size
+        var actualSize = UInt32(MemoryLayout<AudioDeviceID>.size)
         guard AudioUnitGetProperty(
             audioUnit,
             kAudioOutputUnitProperty_CurrentDevice,
@@ -124,11 +129,11 @@ package final class VoiceInputDeviceMonitor {
             0,
             &actual,
             &actualSize
-        ) == noErr else { return false }
-        return actual == deviceID
+        ) == noErr, actual != kAudioObjectUnknown else { return nil }
+        return actual
     }
 
-    private static func defaultInput() -> AudioDeviceID? {
+    package static func defaultInput() -> AudioDeviceID? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultInputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,

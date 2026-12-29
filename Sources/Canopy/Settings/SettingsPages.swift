@@ -219,7 +219,7 @@ extension SettingsScreen {
             }
             permission(.microphone, "For live listening and reviewed voice typing")
             if let session = modelManagement?.session {
-                MicrophoneTestView(session: session)
+                MicrophoneTestView(session: session, allowed: content.permissions[.microphone] == .allowed)
             }
         }
         if content.needsVoicePlanner {

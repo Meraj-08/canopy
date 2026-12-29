@@ -393,7 +393,7 @@ struct SettingsScreen: View {
                         case .general:
                             general
                             if let session = modelManagement?.session {
-                                CardSection("Microphone") { MicrophoneTestView(session: session) }
+                                CardSection("Microphone") { MicrophoneTestView(session: session, allowed: content.permissions[.microphone] == .allowed) }
                             }
                         case .model: models
                         case .privacy:

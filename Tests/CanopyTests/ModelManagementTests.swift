@@ -151,30 +151,74 @@ extension ModelManagementTests {
         }
     }
 
-    @MainActor @Test func micTestRejectsAndReleasesForCompetingActivity() {
-        final class Activity {
-            @Published var live = false
-            @Published var working = false
-            let reviewing = ObservableObjectPublisher()
+    @MainActor private final class MeterFixture {
+        @Published var live = false
+        @Published var working = false
+        @Published var handoff: Task<Void, Never>?
+        let reviewing = ObservableObjectPublisher()
+        var allowed = true
+        var current = true
+        var device = 42
+        var releases = 0
+        var starts = 0
+
+        func makeLease() -> MicrophoneTestLease {
+            MicrophoneTestLease(live: $live, working: $working, reviewing: reviewing, handoff: $handoff,
+                                valid: { self.allowed && self.current && self.device == 42 }) {
+                self.releases += 1
+            }
         }
-        for mask in 0..<8 {
-            #expect(MicrophoneTestLease.available(live: mask & 1 != 0, reviewing: mask & 2 != 0,
-                                                  working: mask & 4 != 0) == (mask == 0))
+    }
+
+    @MainActor @Test func micTestRejectsAndReleasesForCompetingActivity() throws {
+        for mask in 0..<32 {
+            let ready = MicrophoneTestLease.available(live: mask & 1 != 0, reviewing: mask & 2 != 0,
+                                                      working: mask & 4 != 0, handoff: mask & 8 != 0,
+                                                      allowed: mask & 16 == 0)
+            #expect(ready == (mask == 0))
         }
-        for event in 0..<3 {
-            let activity = Activity()
-            var releases = 0
-            let lease = MicrophoneTestLease(live: activity.$live, working: activity.$working,
-                                            reviewing: activity.reviewing) { releases += 1 }
-            #expect(releases == 0)
+        for event in 0..<4 {
+            let activity = MeterFixture()
+            let lease = activity.makeLease()
+            let started = try lease.start { activity.starts += 1 }
+            #expect(started && activity.releases == 0)
             switch event {
             case 0: activity.live = true
             case 1: activity.working = true
+            case 2: activity.handoff = Task {}
             default: activity.reviewing.send()
             }
-            #expect(releases == 1)
+            #expect(activity.releases == 1)
             lease.stop()
-            #expect(releases == 1)
+            #expect(activity.releases == 1)
+        }
+    }
+
+    @MainActor @Test func meterDismissalRevocationAndChangedInputPreventLateCapture() throws {
+        for event in 0..<3 {
+            for transition in 0..<3 {
+                let fixture = MeterFixture()
+                let lease = fixture.makeLease()
+                let interrupt = {
+                    switch event {
+                    case 0: fixture.allowed = false
+                    case 1: fixture.device = 100
+                    default:
+                        fixture.current = false
+                        lease.stop()
+                    }
+                }
+                if transition == 0 { interrupt() }
+                let started = try lease.start {
+                    fixture.starts += 1
+                    if transition == 1 { interrupt() }
+                }
+                if transition == 2 { interrupt() }
+                #expect(started == (transition == 2))
+                #expect(fixture.starts == (transition == 0 ? 0 : 1))
+                #expect(!lease.check())
+                #expect(fixture.releases == 1)
+            }
         }
     }
 }

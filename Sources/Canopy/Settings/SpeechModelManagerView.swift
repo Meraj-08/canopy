@@ -96,17 +96,42 @@ final class MicrophoneTestLease {
     private var subscriptions = Set<AnyCancellable>()
     private var release: (() -> Void)?
 
-    static func available(live: Bool, reviewing: Bool, working: Bool) -> Bool {
-        !live && !reviewing && !working
+    private let valid: () -> Bool
+
+    static func available(live: Bool, reviewing: Bool, working: Bool, handoff: Bool, allowed: Bool) -> Bool {
+        allowed && !live && !reviewing && !working && !handoff
     }
 
     init(live: Published<Bool>.Publisher, working: Published<Bool>.Publisher,
-         reviewing: ObservableObjectPublisher, release: @escaping () -> Void) {
+         reviewing: ObservableObjectPublisher, handoff: Published<Task<Void, Never>?>.Publisher,
+         valid: @escaping () -> Bool, release: @escaping () -> Void) {
+        self.valid = valid
         self.release = release
+        handoff.sink { [weak self] task in
+            if task != nil { self?.stop() }
+        }.store(in: &subscriptions)
         live.merge(with: working).filter { $0 }.sink { [weak self] _ in
             self?.stop()
         }.store(in: &subscriptions)
         reviewing.sink { [weak self] _ in self?.stop() }.store(in: &subscriptions)
+    }
+
+    func observeConfiguration(of engine: AVAudioEngine) {
+        NotificationCenter.default.publisher(for: .AVAudioEngineConfigurationChange, object: engine)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.stop() }
+            .store(in: &subscriptions)
+    }
+
+    func check() -> Bool {
+        guard release != nil, valid() else { stop(); return false }
+        return true
+    }
+
+    func start(_ begin: () throws -> Void) throws -> Bool {
+        guard check() else { return false }
+        do { try begin() } catch { stop(); throw error }
+        return check()
     }
 
     func stop() {
@@ -118,19 +143,24 @@ final class MicrophoneTestLease {
 
 /// Measures peak amplitude only. No audio leaves the tap or reaches a recognizer.
 struct MicrophoneTestView: View {
+    @Environment(\.controlActiveState) private var windowState
     @ObservedObject private var session: LiveSessionController
     @ObservedObject private var reviewed: VoiceSession
     @ObservedObject private var choice: VoiceChoice
     @KitState private var lease: MicrophoneTestLease?
 
-    init(session: LiveSessionController) {
+    private let allowed: Bool
+
+    init(session: LiveSessionController, allowed: Bool) {
+        self.allowed = allowed
         self.session = session
         reviewed = session.reviewedVoice
         choice = session.voiceChoice
     }
 
     private var available: Bool {
-        MicrophoneTestLease.available(live: session.micEnabled, reviewing: reviewed.isActive, working: session.isRunning)
+        MicrophoneTestLease.available(live: session.micEnabled, reviewing: reviewed.isActive, working: session.isRunning,
+                                      handoff: session.voiceHandoff != nil, allowed: allowed)
     }
 
     @KitState private var running = false
@@ -139,7 +169,8 @@ struct MicrophoneTestView: View {
     @KitState private var token = UUID()
 
     var body: some View {
-        let detail = available ? result : "Finish your task, live listening or dictation before testing."
+        let detail = !allowed ? "Allow microphone access before testing."
+            : available ? result : "Finish your task, live listening or dictation before testing."
         SettingRow("Input test", detail: running ? "Speak now · Stops after 4 seconds" : detail) {
             if running { ProgressView(value: min(1, peak * 5)).frame(width: 70) }
             Button(running ? "Stop" : "Test microphone") {
@@ -151,9 +182,10 @@ struct MicrophoneTestView: View {
                 }
             }.disabled(!running && !available)
         }
-        .task(id: running) { if running { await measure(token) } }
+        .task(id: token) { [token] in if running { await measure(token) } }
         .onChange(of: available) { if !available { stop() } }
         .onChange(of: choice.selectedMicrophoneUID) { stop() }
+        .onChange(of: windowState) { if windowState == .inactive { stop() } }
         .onDisappear { stop() }
     }
 
@@ -167,17 +199,24 @@ struct MicrophoneTestView: View {
 
     private func measure(_ id: UUID) async {
         defer { if token == id { running = false } }
-        guard available, running, id == token, !Task.isCancelled else { return }
+        guard windowState != .inactive, available, running, id == token, !Task.isCancelled else { return }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             result = "Allow microphone access before testing."
             return
         }
         let engine = AVAudioEngine()
         result = "Input unavailable. Check the selected microphone."
-        if let uid = choice.selectedMicrophoneUID {
-            guard let device = VoiceInputDeviceMonitor.inputDevice(forUID: uid),
-                  VoiceInputDeviceMonitor.bindInputDevice(device, to: engine) else { return }
+        let uid = choice.selectedMicrophoneUID
+        let device: AudioDeviceID
+        if let uid {
+            guard let selected = VoiceInputDeviceMonitor.inputDevice(forUID: uid),
+                  VoiceInputDeviceMonitor.bindInputDevice(selected, to: engine) else { return }
+            device = selected
+        } else {
+            guard let current = VoiceInputDeviceMonitor.defaultInput() else { return }
+            device = current
         }
+        guard VoiceInputDeviceMonitor.boundInput(of: engine) == device else { return }
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.channelCount > 0, format.sampleRate > 0 else { return }
@@ -185,16 +224,25 @@ struct MicrophoneTestView: View {
             guard let samples = buffer.floatChannelData?[0] else { return }
             let value = Self.amplitude(UnsafeBufferPointer(start: samples, count: Int(buffer.frameLength)))
             Task { @MainActor in
-                if token == id && running { peak = max(peak, value) }
+                if token == id && running && lease?.check() == true { peak = max(peak, value) }
             }
         }
         input.installTap(onBus: 0, bufferSize: 2048, format: format, block: tap)
         let capture = MicrophoneTestLease(live: session.$micEnabled, working: session.$isRunning,
-                                          reviewing: reviewed.objectWillChange) {
+                                          reviewing: reviewed.objectWillChange, handoff: session.$voiceHandoff,
+                                          valid: {
+            guard available, running, token == id, !Task.isCancelled,
+                  AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+                  choice.selectedMicrophoneUID == uid, VoiceInputDeviceMonitor.boundInput(of: engine) == device
+            else { return false }
+            if let uid { return VoiceInputDeviceMonitor.inputDevice(forUID: uid) == device }
+            return VoiceInputDeviceMonitor.defaultInput() == device
+        }) {
             engine.stop()
             input.removeTap(onBus: 0)
             if token == id { running = false }
         }
+        capture.observeConfiguration(of: engine)
         lease = capture
         defer {
             capture.stop()
@@ -202,9 +250,9 @@ struct MicrophoneTestView: View {
         }
         guard available, running, !Task.isCancelled else { return }
         do {
-            try engine.start()
+            guard try capture.start({ try engine.start() }) else { return }
             try await Task.sleep(for: .seconds(4))
-            if token == id { result = peak > 0.01 ? "Input detected." : "No clear input detected." }
+            if capture.check() { result = peak > 0.01 ? "Input detected." : "No clear input detected." }
         } catch {}
     }
 

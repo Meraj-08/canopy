@@ -93,7 +93,7 @@ final class LiveSessionController: ObservableObject {
     var localVoicePause = LocalVoicePause()
     // While replacing a stopped task's socket, keep the device open but discard every sample.
     var captureID: UUID?
-    var voiceHandoff: Task<Void, Never>?
+    @Published var voiceHandoff: Task<Void, Never>?
     var handoffConnect: @MainActor (LiveSessionController) async throws -> Void = {
         try await $0.ensureConnected(mode: $0.activeMode)
     }

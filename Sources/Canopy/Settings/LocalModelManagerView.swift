@@ -89,6 +89,11 @@ private struct LocalLibraryView: View {
                     Button("Cancel") { job?.cancel() }
                 }
             }
+            if sizes != nil && loaded == nil {
+                SettingRow("Remove unavailable", detail: "Ollama couldn’t list loaded models.") {
+                    Button("Retry") { refresh() }.disabled(job != nil || connections.isChecking)
+                }
+            }
             if !message.isEmpty { Text(message) }
             DisclosureGroup("Manage runtime") {
                 Text(sizes == nil ? "Start Ollama on this Mac, then refresh." : "Ollama is running. Quit or restart it from its menu bar app.")
@@ -137,7 +142,7 @@ private struct LocalLibraryView: View {
                     if loaded?.contains(name) == true {
                         Button("Unload") { unload(name) }.disabled(job != nil)
                     }
-                    Button("Remove", role: .destructive) { removing = name }.disabled(job != nil)
+                    Button("Remove", role: .destructive) { removing = name }.disabled(job != nil || loaded == nil)
                 }
             }
         }
@@ -146,9 +151,6 @@ private struct LocalLibraryView: View {
     private func inspect() async {
         sizes = try? await library.inventory()
         loaded = try? await Set(library.inventory("ps").keys)
-        if sizes != nil && loaded == nil {
-            message = "Ollama couldn’t list loaded models. Remove will retry this check before deleting."
-        }
     }
 
     private func unload(_ name: String) {
@@ -194,7 +196,7 @@ private struct LocalLibraryView: View {
     }
 
     private func remove(_ name: String) {
-        guard job == nil else { return }
+        guard job == nil, loaded != nil else { return }
         job = Task {
             do {
                 try await library.remove(name, unloadIfNeeded: true) { management.mayChange(name) }
