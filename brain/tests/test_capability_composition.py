@@ -283,10 +283,11 @@ class VerifiedCrossAppCompositionTests(unittest.TestCase):
         bad_undo = bindings[:5] + [(6, "c6", parse_command("move_window TextEdit undo"))]
         self.assertIsNone(plan.project(bad_undo))
 
-        # Projectable routed _EFFECTS rose from 9/15 to 11/15 (Window: 1/3 -> 3/3).
+        # All 14 registered capabilities now route cleanly through TaskPlan._EFFECTS
+        # (including display_focus, everyday, and cross_drag aligned with W13.5/W13.6).
         routed = set().union(*_EFFECTS.values()) - {"ax_read"}
         registered = {d.capability.value for d in discover()}
-        self.assertEqual(len(registered & routed), 11)
+        self.assertEqual(len(registered & routed), len(registered))
         self.assertTrue(_EFFECTS[ResultKind.WINDOW].issubset(registered))
 
 

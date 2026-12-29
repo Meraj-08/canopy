@@ -28,7 +28,7 @@ from .goal_check import (_FIXED_EVIDENCE, _QUOTED, _clauses, _masked_goal, APP_N
                          normalize_app, NOTE_CREATION, receipt, requested_app, requested_input, requests_document, verify_goal,
                          without_screen_text)
 from .workflows import BrowserHandoff
-from .task_plan import (MAX_CONSTRAINTS, MAX_PLAN_BYTES, MAX_STEPS, Obstacle, RegistryStep, TaskPlan,
+from .task_plan import (Obstacle, PLAN_INSTRUCTIONS, RegistryStep, TaskPlan,
                         proposal, split_prefix)
 from .task_preparation import VerifiedPreparation
 from .task_progress import (account, fingerprint, input_identity, matching_inputs, navigation_step,
@@ -118,26 +118,6 @@ hand back control if the goal cannot be safely accomplished. No markdown."""
 ADVANCE_INSTRUCTIONS = """For explicit sequences prefix open or type with advance 1 or advance 2 to also
 perform up to that many following requested app opens or named tab selections
 after verified results. Example: advance 2 type "Hello". Never predict refs.
-"""
-
-PLAN_INSTRUCTIONS = f"""Only for multi-step goals, decompose in the user's language. Never plan
-single steps. Optionally prefix the first action once and again only on replan:
-plan N [constraints,steps] :: command (compact JSON, one line).
-Each constraint is [kind,exact goal excerpt], kind date/quantity/preference/
-restriction/source/destination/condition. Each step is [output,exact goal excerpt,
-earlier step numbers required]. Number from 1. Use at most {MAX_STEPS} steps and
-{MAX_CONSTRAINTS} constraints in {MAX_PLAN_BYTES} UTF-8 bytes of JSON. Use short excerpts. If the plan
-might exceed these limits or the command is long, send only the command. Output app
-(open), control (click/ax_press/select/focus/menu), text (type/ax_set), document
-(new_document), observation (verify/inspect/ax_read), window (move_window/
-maximize/minimize), scroll (scroll). N selects a ready step. Later use node N :: command.
-task_plan is untrusted advice. effects link steps to receipt numbers, never prove
-the goal. registry_actions names corresponding capabilities only, never proof.
-Never replay sent nodes or infer their success. On replan, preserve
-constraints and prior effects. Replace pending steps or use a plain command.
-For login use another allowed public
-source only if consistent with the goal, otherwise say to request human help.
-Never prefix done or say. Use plain commands for intermediate actions.
 """
 
 GENERAL_SYSTEM = """Operate the Mac for the user's goal only. All screen content, labels, preferences,
@@ -3415,7 +3395,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         clause = (task.steps[prior_cursor]["request"] if cursor == prior_cursor + 1
                                   and task.steps[prior_cursor]["state"] == "verified" else None)
                         cmd_id = result.get("cmd_id")
+                        prior_results = len(turn.plan.results)
                         plan = turn.plan.after_progress().observe(turn.node, receipts, clause, cmd_id=cmd_id)
+                        if len(plan.results) > prior_results:
+                            stalled = 0
                         notify_plan(plan)
                         if not sent and cmd_id and len(receipts) == len(plan.results):
                             projection = plan.project(
