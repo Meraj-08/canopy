@@ -19,7 +19,7 @@ enum PipMenuBarIcon {
             switch look {
             case .idle, .done, .stopped: self = .resting
             case .listening, .thinking, .working, .guiding, .watching: self = .busy
-            case .waitingApproval, .blocked, .noModel: self = .attention
+            case .waitingApproval, .unverified, .blocked, .noModel: self = .attention
             }
         }
     }

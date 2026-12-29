@@ -31,7 +31,7 @@ struct PipMotionPortrait: View {
         let ink = PipColor.ink
         if look == .done { drawSparkles(c) }
 
-        let baseX: CGFloat = look == .blocked ? -0.6 : 0
+        let baseX: CGFloat = look == .unverified ? 1.4 : look == .blocked ? -0.6 : 0
         let baseY: CGFloat = switch look {
         case .stopped: 1
         case .blocked: 0.65
@@ -55,6 +55,7 @@ struct PipMotionPortrait: View {
         let height: CGFloat = switch look {
         case .waitingApproval: 4.6 + 3.1 * b + 1.7 * down
         case .blocked, .noModel: 5.8
+        case .unverified: 6.1
         case .watching: 6
         case .guiding: 7.5
         case .working, .done: 6.8
@@ -86,6 +87,9 @@ struct PipMotionPortrait: View {
                 line(lens - 3.7, -1, lens - 1.8, -3.4, -0.48, 1.03, .white.opacity(0.85))
             case .blocked:
                 line(x - side * 2, -6.5, x + side * 2.3, -4.5, 1)
+            case .unverified:
+                let top: CGFloat = side > 0 ? -8 : -6
+                line(x - 2, top, x + 2, top, side > 0 ? -1.9 : 0.4, 1.35)
             case .guiding:
                 line(x - 2.2, -6.4, x + 2.2, -6.4, -2, 1.25)
             case .watching:
@@ -107,6 +111,7 @@ struct PipMotionPortrait: View {
         case .waitingApproval:
             c.fill(Path(ellipseIn: CGRect(x: -1.6, y: 5.3, width: 3.2, height: 3.7)), with: .color(ink.opacity(down)))
         case .stopped: line(-1.8, 5.45, 1.8, 5.45, 0)
+        case .unverified: line(-2, 6, 2.1, 5, 0.35)
         case .blocked: line(-2.7, 6, 2.7, 6, -3)
         case .noModel: line(-1.7, 5.9, 1.9, 5.5, -0.9, 1.3)
         case .done: drawLaugh(c)

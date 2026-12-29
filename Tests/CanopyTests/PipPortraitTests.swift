@@ -160,17 +160,24 @@ struct PipPortraitTests {
     }
 
     @Test func activitiesNeverLookBetterThanTheyAre() {
-        #expect(HUDActivity.unverified.look == .blocked)
+        #expect(HUDActivity.unverified.look == .unverified)
+        #expect(HUDActivity.unverified.look != .blocked)
+        #expect(HUDActivity.unverified.look != .done)
+        #expect(HUDActivity.reply.look == .idle)
+        #expect(HUDActivity.reply.look != .done)
         #expect(HUDActivity.preparing.look != .listening)
         #expect(HUDActivity.requesting.look != .watching)
+        #expect(HUDActivity.requesting.look != .listening)
+        #expect(HUDActivity.watching.look == .watching)
+        #expect(HUDActivity.noModel.look == .noModel)
         let finished = HUDActivity.allCases.filter { $0.look == .done }
-        #expect(finished == [.finished, .reply])
+        #expect(finished == [.finished])
     }
 
-    /// The eleven looks differ in ink, not only in colour, and stay different
+    /// The twelve looks differ in ink, not only in colour, and stay different
     /// at the smallest size the app uses.
     @Test(arguments: [28, 56, 120])
-    func elevenLooksAreDistinct(width: Int) throws {
+    func twelveLooksAreDistinct(width: Int) throws {
         func ink(_ look: MascotExpression) throws -> Set<Int> {
             let image = try RenderSupport.image(of: Pip(look, width: CGFloat(width)), settle: 0)
             var dark = Set<Int>()
@@ -185,7 +192,7 @@ struct PipPortraitTests {
             return dark
         }
         let inks = try MascotExpression.allCases.map { ($0, try ink($0)) }
-        #expect(inks.count == 11)
+        #expect(inks.count == 12)
         for (index, first) in inks.enumerated() {
             #expect(!first.1.isEmpty, "No face for \(first.0)")
             for second in inks[(index + 1)...] {

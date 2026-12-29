@@ -302,47 +302,9 @@ extension TaskView {
 }
 
 extension PanelState {
-    /// Pip's look always stands for a real state.
+    /// Pip's look always stands for a real state, via the shared presentation mapping.
     func look(in mode: PipMode) -> MascotExpression {
-        if isListening { return .listening }
-        // Still working until the session confirms the stop.
-        if stopPending, task.isRunning { return .thinking }
-        if liveVoiceAsked, task.blocker == nil, !task.isRunning { return .blocked }
-        if let blocker = task.blocker {
-            switch blocker {
-            case .noModel: return .noModel
-            case .slow: return .thinking
-            case .busy: return .working
-            case .noWindow, .needsNamesAndText, .needsPointer: return .waitingApproval
-            case .modelRetired, .signedOut, .planUsedUp, .badKey, .chargesUnclear,
-                 .offline, .localServerOff, .spendingLimit, .priceUnknown,
-                 .noAccessibility, .permissionLost, .noScreenRecording, .noInputMonitoring,
-                 .unreadableWindow, .windowTooBig, .passwordOnScreen,
-                 .secretOnScreen, .secretInRequest, .humanCheck, .helperRestarted:
-                return .blocked
-            }
-        }
-        if ambiguousApp != nil, !task.isRunning { return .waitingApproval }
-        switch task.state {
-        case .idle: return model == nil ? .noModel : .idle
-        case .looking: return .thinking
-        case .asking: return .waitingApproval
-        case .working:
-            switch mode {
-            case .act: return .working
-            case .guide: return .guiding
-            case .watch: return .watching
-            }
-        case .ended(let end):
-            switch end {
-            case .reply: return .idle
-            case .checked: return .done
-            // Never the finished face for something nobody checked.
-            case .sentNotChecked, .question, .paused: return .waitingApproval
-            case .stopped, .takenOver: return .stopped
-            case .partly, .mayHaveChanged, .notPossible, .needsWholeRequest: return .blocked
-            }
-        }
+        PipPresentation.panelLook(state: self, mode: mode)
     }
 
     var modelPlace: ModelTag.Place {
