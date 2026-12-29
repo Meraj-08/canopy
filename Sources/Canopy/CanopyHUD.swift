@@ -333,8 +333,7 @@ struct CanopyHUD: View {
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Stop")
-                    .help("Stop the current activity")
+                    .accessibilityLabel(liveSession.pipNeedsTaskStop ? "Stop task" : liveSession.micEnabled ? "Turn off microphone" : "Stop recording")
                 }
                 .padding(.leading, 10)
                 .padding(.trailing, 1)
@@ -502,11 +501,12 @@ struct CanopyHUD: View {
 
     private func stop() {
         if voice.isActive { voice.stop() }
-        if liveSession.pipNeedsSessionStop {
-            liveSession.emergencyStop(
-                reason: "Stopped",
+        if liveSession.pipNeedsTaskStop {
+            liveSession.stopTask(
                 stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .assistantPanel)
             )
+        } else if liveSession.micEnabled {
+            liveSession.setMicrophoneEnabled(false)
         }
     }
 
@@ -691,8 +691,10 @@ extension LiveSessionController {
         pipWatch.cancelPicker()
     }
 
-    var pipNeedsSessionStop: Bool {
-        isRunning || liveEnabled || nativeActionPending || pendingApproval != nil || correctionPhase != .idle
+    var pipNeedsSessionStop: Bool { pipNeedsTaskStop || liveEnabled }
+
+    var pipNeedsTaskStop: Bool {
+        isRunning || nativeActionPending || pendingApproval != nil || correctionPhase != .idle || pausedTask != nil
     }
 }
 

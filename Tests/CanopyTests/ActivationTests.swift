@@ -94,7 +94,7 @@ struct ActivationTests {
         #expect(!CanopyInstallLocation.requiresMove(external, readOnly: { _ in nil }))
     }
 
-    @Test func delegateBindingStartsCloudOnceWithMicrophoneDenied() throws {
+    @Test func delegateBindingStartsCloudOnceWithMicrophoneDenied() async throws {
         let mac = TestMac()
         defer { mac.erase() }
         let run = mac.launch()
@@ -108,6 +108,9 @@ struct ActivationTests {
             run.session.listenOnDeliberateOpen(optedIn: run.choices.listenOnOpen)
         }
         host.send(.next)
+        host.send(.next)
+        #expect(host.screen.step == .model)
+        try await run.checkSetupModel()
         host.send(.next)
         host.send(.next)
         host.send(.listenOnOpen(true))

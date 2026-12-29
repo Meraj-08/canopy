@@ -477,8 +477,7 @@ private struct ConversationWorkspace: View {
         return {
             if capturing { voice.stop() }
             if session.isRunning || session.liveEnabled {
-                session.emergencyStop(
-                    reason: "Stopped",
+                session.stopTask(
                     stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .workspace)
                 )
             }
@@ -618,8 +617,7 @@ private struct WorkspaceComposer: View {
                             .font(.caption)
                     }
                     Button("Stop task") {
-                        session.emergencyStop(
-                            reason: "Stopped",
+                        session.stopTask(
                             stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .workspace)
                         )
                     }
@@ -818,8 +816,7 @@ private struct WorkspaceComposer: View {
             Button(role: .destructive) {
                 if capturing { voice.stop() }
                 if session.isRunning || session.liveEnabled {
-                    session.emergencyStop(
-                        reason: "Stopped",
+                    session.stopTask(
                         stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .workspace)
                     )
                 }

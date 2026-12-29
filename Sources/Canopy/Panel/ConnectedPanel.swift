@@ -81,8 +81,7 @@ struct PanelConnection {
         case .stop:
             let inputMs = ResponseTiming.currentUserInputEventMs()
             pending = true
-            session.emergencyStop(
-                reason: "Stopped",
+            session.stopTask(
                 stopTiming: .init(inputMs: inputMs, surface: presentationSurface)
             )
         case .continueTask:
@@ -98,8 +97,7 @@ struct PanelConnection {
         case .endTask:
             if session.isRunning || session.correctionPhase != .idle {
                 let inputMs = ResponseTiming.currentUserInputEventMs()
-                session.emergencyStop(
-                    reason: "Stopped",
+                session.stopTask(
                     stopTiming: .init(inputMs: inputMs, surface: presentationSurface)
                 )
             } else {

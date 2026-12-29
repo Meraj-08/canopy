@@ -327,8 +327,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             telemetryWindow = makeWindow("Activity details", content: TelemetryDashboardView(model: telemetry) {
                 [weak self] in
                 let inputMs = ResponseTiming.currentUserInputEventMs()
-                self?.liveSession.emergencyStop(
-                    reason: "Stopped",
+                self?.liveSession.stopTask(
                     stopTiming: .init(inputMs: inputMs, surface: .telemetryDashboard)
                 )
             })
