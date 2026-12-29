@@ -441,9 +441,9 @@ extension VoiceControlActivity {
 
 extension LiveSessionController {
     /// Confirmed live microphone capture (matches `canopy-203` `confirmedVoice != nil` signal).
-    var hudLiveMic: Bool { micEnabled && confirmedVoice != nil }
+    var hudLiveMic: Bool { micEnabled && confirmedVoice != nil && voiceHandoff == nil }
     /// Live microphone was requested and is awaiting route/capture confirmation.
-    var hudMicRequested: Bool { micEnabled && confirmedVoice == nil }
+    var hudMicRequested: Bool { micEnabled && !hudLiveMic }
     /// The authorized stream published a local frame. This does not grant input or prove remote delivery.
     var hudSharingConfirmed: Bool { pipHasWindowFrame }
     /// Capture has been requested, but the stream is not publishing frames.

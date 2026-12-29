@@ -405,7 +405,8 @@ private struct ConversationWorkspace: View {
 
     private var composerArea: some View {
         WorkspaceComposer(session: session, store: store, draft: draft, voice: voice, presentation: presentation,
-                          focused: $composerFocused, openSettings: showSettings, submitGoal: submitGoal, openPip: { openAssistant?() })
+                          focused: $composerFocused, openSettings: showSettings, submitGoal: submitGoal,
+                          openPip: { openAssistant?() }, stopActivity: stopActivity)
             .id(session.contextRevision)
             .frame(maxWidth: WorkspaceColors.columnWidth)
             .padding(.horizontal, 22)
@@ -546,6 +547,7 @@ private struct WorkspaceComposer: View {
     var openSettings: () -> Void
     var submitGoal: (UUID?) -> Void
     var openPip: () -> Void
+    var stopActivity: (() -> Void)?
 
     @AppStorage("canopy.integrationMode") private var integrationMode = BrainIntegrationMode.canopyUsesPlanner.rawValue
     @Environment(\.colorScheme) private var scheme

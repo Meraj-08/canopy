@@ -2,7 +2,7 @@ enum LiveVoiceCopy {
     static let start = "Start live voice"
     static let setup = "Set up live voice…"
     static let verified = "Choose \(start) in Canopy or Live microphone in the leaf menu. The panel mic dictates a draft."
-    static let instructions = "Set up Whisper and allow the microphone below. Say “Canopy” before each request and “Stop” to finish. \(verified)"
+    static let instructions = "Set up Whisper and allow the microphone below. Say “Canopy” before each request and “Stop” to stop the task. \(verified)"
 }
 
 /// Separate from the current task's status and draft. A failed attempt to join a task

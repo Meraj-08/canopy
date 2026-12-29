@@ -215,9 +215,6 @@ struct CanopyHUD: View {
                         if liveSession.pipNeedsTaskStop && !panelHasStop {
                             Button("Stop task", role: .destructive, action: stop)
                         }
-                        if liveSession.micEnabled {
-                            Button("Turn off microphone") { liveSession.setMicrophoneEnabled(false) }
-                        }
                     }.pipRegion()
                 }
                 HUDConnectionIndicator(health: liveSession.connectionHealth)
