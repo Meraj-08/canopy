@@ -180,7 +180,8 @@ extension LiveSessionController {
             saved.localOnly == effective.localOnly && saved.driveConsent == effective.driveConsent &&
             saved.confirmations == effective.confirmations && saved.subscriptionAllowCloud == effective.subscriptionAllowCloud &&
             saved.providerManagedPlannerModel == effective.providerManagedPlannerModel &&
-            saved.providerChain == effective.providerChain && saved.preferredPlannerModel == effective.preferredPlannerModel
+            saved.providerChain == effective.providerChain && saved.plannerFallback == effective.plannerFallback &&
+            saved.preferredPlannerModel == effective.preferredPlannerModel
     }
 
     /// Media is enabled synchronously, before its startup task is scheduled.

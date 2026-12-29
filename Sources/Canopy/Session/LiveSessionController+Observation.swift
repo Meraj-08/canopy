@@ -58,6 +58,7 @@ extension LiveSessionController {
         if !replacingExpired { observationGeneration &+= 1 }
         let observationID = observationGeneration
         let mediaID = mediaGeneration
+        let sharing = sharingScope
         overlayController.clearGuidance()
         guard backgroundStepIsCurrent(target) else { throw CancellationError() }
         let scoped = routed || backgroundSchedule.running
@@ -90,7 +91,7 @@ extension LiveSessionController {
             }
             guard !Task.isCancelled, connection === conn, gate.activeRevision == turn,
                   windowStream === stream, observationID == observationGeneration,
-                  mediaID == mediaGeneration else { throw CancellationError() }
+                  sharing == sharingScope, mediaID == mediaGeneration else { throw CancellationError() }
         }
         if let recovering {
             guard let stream, recovering.matches(stream), executor.currentCaptureBinding == recovering.binding, let selected,
@@ -188,7 +189,7 @@ extension LiveSessionController {
         }
 
         func captureIsCurrent() -> Bool {
-            connection === conn && !stopIfLocalPlannerWithdrawn() && screenCaptureEnabled && !Task.isCancelled &&
+            sharing == sharingScope && connection === conn && !stopIfLocalPlannerWithdrawn() && screenCaptureEnabled && !Task.isCancelled &&
                 (mediaRequirement == .imageRequired ? picturesAllowed : textAllowed) &&
                 gate.activeRevision == turn && mediaID == mediaGeneration &&
                 observationID == observationGeneration && (pinnedBackground || foreground() == observed)
@@ -511,12 +512,13 @@ extension LiveSessionController {
               visionPump == nil, frameProbe != nil, picturesAllowed, screenCaptureEnabled,
               let stream = windowStream, let executor, let scopeID = executor.visualScopeID else { return }
         let observation = observationGeneration
+        let sharing = sharingScope
         let media = mediaGeneration
         let turn = conn.authority?.activeRevision
         let isCurrent: @MainActor @Sendable () -> Bool = { [weak self] in
             guard let self, let probe = self.frameProbe else { return false }
             return self.connection === conn && self.taskStarted && !self.nativeActionPending &&
-                self.windowStream === stream && observation == self.observationGeneration &&
+                self.sharingScope == sharing && self.windowStream === stream && observation == self.observationGeneration &&
                 media == self.mediaGeneration && self.screenCaptureEnabled && self.picturesAllowed &&
                 turn != nil && conn.authority?.activeRevision == turn && !executor.captureHeld && stream.owns(probe)
         }

@@ -29,12 +29,13 @@ extension LiveSessionController {
               let gate = authority, let revision = gate.activeRevision else { return nil }
         let watch = ActionVisionWatch()
         let actionGeneration = generation
+        let sharing = sharingScope
         let media = mediaGeneration
         let valid: @MainActor @Sendable () -> Bool = { [weak self] in
             guard let self else { return false }
             return self.connection === conn && self.authority === gate && gate.activeRevision == revision &&
                 self.generation == actionGeneration && self.mediaGeneration == media &&
-                self.windowStream === stream && self.taskStarted && self.nativeActionPending &&
+                self.sharingScope == sharing && self.windowStream === stream && self.taskStarted && self.nativeActionPending &&
                 self.pendingApproval == nil && self.picturesAllowed && self.screenCaptureEnabled &&
                 self.preferences.effective.driveConsent && !executor.captureHeld &&
                 stream.owns(actionProbe) && stream.consentIsCurrent && !self.stopIfSharingWithdrawn()

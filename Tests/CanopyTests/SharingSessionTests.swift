@@ -81,6 +81,62 @@ struct SharingSessionTests {
         #expect(session.screenCaptureEnabled && session.picturesAllowed)
     }
 
+    @Test func stagedChoicesOnlyIncludeConfiguredRecipientsAndPrimaryImages() {
+        defer { clean() }
+        let session = session()
+        session.recordConnectedProviders(["openai:gpt-6.2-sol", "claude-code:second"])
+        for kind in SharingKind.allCases {
+            for company in ["Google", "OpenAI", "Anthropic"] {
+                session.setSharing(kind, company: company, enabled: true)
+            }
+        }
+        session.beginSharingForTask()
+        let staged = session.sharingForBrain()
+        #expect(staged.companies == [.openai, .anthropic])
+        #expect(staged.allows(.pictures, .openai))
+        #expect(!staged.allows(.pictures, .anthropic))
+        #expect(staged.allows(.text, .anthropic))
+        let scope = session.sharingScope
+        session.recordActiveProvider("claude-code:second")
+        #expect(scope == session.sharingScope)
+        #expect(!session.picturesAllowed)
+        session.checkerCompany = .google
+        #expect(scope != session.sharingScope)
+        let checked = session.sharingForBrain()
+        #expect(checked.allows(.text, .google))
+        #expect(!checked.allows(.notes, .google) && !checked.allows(.pictures, .google))
+    }
+
+    @Test(arguments: ["recipient", "window", "checker"])
+    func changedScopeStopsBeforeCostConfirmation(_ change: String) async {
+        defer { clean() }
+        let session = session()
+        for company in ["OpenAI", "Google"] { session.setSharing(.text, company: company, enabled: true) }
+        session.beginSharingForTask()
+        session.taskStarted = true
+        session.isRunning = true
+        #expect(session.sharingForBrain().allows(.text, .openai))
+        switch change {
+        case "recipient": session.recordConnectedProviders(["gemini:gemini-3.5-flash-lite"])
+        case "checker": session.checkerCompany = .google
+        default: session.endSharing()
+        }
+        await session.handleServerEvent(.budgetReservation(UUID(), committedUSD: 0.01))
+        #expect(!session.isRunning && !session.unreportedReservation && session.committedUSD == 0)
+    }
+
+    @Test func restoringPermissionDoesNotReviveTheCurrentTask() {
+        var saved = SharingChoices()
+        saved.set(.text, .openai, true)
+        var gate = SharingGate()
+        gate.beginTask(saved: saved)
+        gate.turn(.text, .openai, on: false)
+        gate.turn(.text, .openai, on: true)
+        #expect(!gate.duringTask(saved: saved).allows(.text, .openai))
+        gate.beginTask(saved: saved)
+        #expect(gate.duringTask(saved: saved).allows(.text, .openai))
+    }
+
     @Test func turningOnWaitsForTheNextTask() {
         defer { clean() }
         let session = session()
@@ -195,7 +251,7 @@ struct SharingSessionTests {
 
     nonisolated private static let python = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"]
 
-    @Test(.enabled(if: python != nil), arguments: ["external", "primaryOnly", "unchanged"])
+    @Test(.enabled(if: python != nil), arguments: ["external", "primaryOnly", "recipient", "unchanged"])
     func voiceConfirmationChecksEachStagedCompany(_ change: String) async throws {
         defer { clean() }
         try await withRecordedBrain(voice: true) { url, token, requests in
@@ -241,6 +297,8 @@ struct SharingSessionTests {
                         let writer = Preferences(defaults: settings)
                         try #require(writer.update { $0.sharing?.set(.text, .openai, false) })
                         #expect(writer.effective.sharing?.allows(.text, .google) == true)
+                    } else if change == "recipient" {
+                        session.recordConnectedProviders(Array(providers.reversed()))
                     } else if change == "primaryOnly" {
                         // An external write currently invalidates the whole cached record.
                         // Also exercise partial loss without the settings observer stopping us first.

@@ -8,22 +8,39 @@ struct SharingGate {
     private var withdrawn = SharingChoices()
     private var reported = SharingChoices()
     private var given = SharingChoices()
+    private(set) var revision: UInt64 = 0
+    private(set) var staged: SharingScope?
 
     mutating func beginTask(saved: SharingChoices) {
+        revision &+= 1
+        staged = nil
         atTaskStart = choices(saved: saved)
         reported = SharingChoices()
         given = SharingChoices()
     }
 
     /// The brain uses these choices until it gets another observation.
-    mutating func give(saved: SharingChoices) -> SharingChoices {
+    mutating func give(saved: SharingChoices, scope: SharingScope) -> SharingChoices {
+        staged = scope
         given = duringTask(saved: saved)
+        // A saved choice for a different model is never a capability for this connection.
+        let recipients = Set(scope.providers.compactMap(SharingCompany.init(providerSpec:)))
+        for company in given.companies {
+            if !recipients.contains(company) {
+                if company != scope.checker { given.set(.text, company, false) }
+                given.set(.notes, company, false)
+            }
+            if scope.primary.flatMap(SharingCompany.init(providerSpec:)) != company {
+                given.set(.pictures, company, false)
+            }
+        }
         return given
     }
     func withdrawnSinceGiven(saved: SharingChoices) -> SharingChoices { given.subtracting(duringTask(saved: saved)) }
 
     mutating func turn(_ kind: SharingKind, _ company: SharingCompany, on: Bool) {
         withdrawn.set(kind, company, !on)
+        if !on { atTaskStart.set(kind, company, false) }
     }
 
     func choices(saved: SharingChoices) -> SharingChoices { saved.subtracting(withdrawn) }
@@ -36,7 +53,27 @@ struct SharingGate {
     }
 }
 
+/// Captured before any suspension. A fallback may reorder the configured chain,
+/// but cannot change its membership or inherit another route's image permission.
+struct SharingScope: Equatable {
+    let session: Int
+    let task: UInt64
+    let screen: Int
+    let stream: ObjectIdentifier?
+    let consent: UInt64?
+    let providers: Set<String>
+    let primary: String?
+    let checker: SharingCompany?
+}
+
 extension LiveSessionController {
+    var sharingScope: SharingScope {
+        SharingScope(session: generation, task: sharingGate.revision, screen: screenGeneration,
+                     stream: screenCaptureEnabled ? windowStream.map(ObjectIdentifier.init) : nil,
+                     consent: screenCaptureEnabled ? windowStream?.consentRevision : nil,
+                     providers: Set(connectedProviders), primary: imageProvider, checker: checkerCompany)
+    }
+
     /// Read again each time. Settings that are damaged, or changed by something else, count as off.
     private var savedSharing: SharingChoices { preferences.effective.sharing ?? SharingChoices() }
 
@@ -127,7 +164,7 @@ extension LiveSessionController {
 
     func sharingForBrain() -> SharingChoices {
         // A local planner has no company recipients, even if other models have saved grants.
-        localPlannerConnected ? SharingChoices() : sharingGate.give(saved: savedSharing)
+        localPlannerConnected ? SharingChoices() : sharingGate.give(saved: savedSharing, scope: sharingScope)
     }
 
     /// Keep this observation's exact permissions across the socket suspension.
@@ -135,12 +172,17 @@ extension LiveSessionController {
     func sendSharedVoiceText(on conn: BrainConnection, query: String,
                              stage: @MainActor (SharingChoices) async throws -> Void,
                              stillCurrent: @MainActor () -> Bool) async throws -> Bool {
+        let scope = sharingScope
         let staged = sharingForBrain()
         let generation = observationGeneration
         return try await WindowFrameStream.sendVoiceText(
             stage: { try await stage(staged) },
             stillCurrent: {
                 guard connection === conn, generation == observationGeneration else { return false }
+                guard scope == sharingScope else {
+                    emergencyStop(reason: "The shared window or recipient changed. Share again to continue.", interrupted: true)
+                    return false
+                }
                 let validWindow = stillCurrent()
                 let withdrawn = staged.subtracting(taskSharing).companies
                 if let company = SharingCompany.allCases.first(where: withdrawn.contains) {
@@ -156,6 +198,12 @@ extension LiveSessionController {
     /// A paid request may be waiting for this Mac's confirmation. The brain prepared it with the choices
     /// it was last given, for any company, including one that only checks steps. All must still be on.
     func stopIfBrainHasWithdrawnSharing() -> Bool {
+        if let staged = sharingGate.staged,
+           staged != sharingScope ||
+            (staged.stream != nil && (picturesAllowed || textAllowed) && windowStream?.consentIsCurrent != true) {
+            emergencyStop(reason: "The shared window or recipient changed. Share again to continue.", interrupted: true)
+            return true
+        }
         let companies = sharingGate.withdrawnSinceGiven(saved: savedSharing).companies
         guard let company = SharingCompany.allCases.first(where: companies.contains) else { return false }
         emergencyStop(reason: "Pip stopped because sharing with \(company.name) was turned off", interrupted: true)
