@@ -193,6 +193,22 @@ class SwitchedRequests(SharingFixture):
 
 
 class RecordedRequests(SharingFixture):
+    async def test_control_context_requires_current_window_and_recipient(self):
+        for state in ("before_consent", "authorized", "hold_capture", "revoke_capture_scope", "other_company"):
+            with self.subTest(state=state):
+                self.requests.clear()
+                grants = choices(google="text") if state == "other_company" else choices(openai="text")
+                session = self.session("openai", window=state != "before_consent", sharing=grants)
+                if state in ("hold_capture", "revoke_capture_scope"):
+                    self.assertTrue(session.shares_control_context())
+                    getattr(session, state)()
+                self.assertEqual(session.shares_control_context(), state == "authorized")
+                await session.run_task("Describe this layout")
+                self.assertEqual(len(self.requests), 1)
+                # Basic button names are always eligible. File names and row details are protected.
+                self.assert_received(0, "openai", text=state == "authorized")
+
+
     async def test_every_combination(self):
         for vendor, window, text, pictures, picture in itertools.product(
                 ("openai", "anthropic", "gemini", "openrouter"), *[(False, True)] * 4):

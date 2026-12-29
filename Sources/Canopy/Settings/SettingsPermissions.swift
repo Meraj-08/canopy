@@ -21,14 +21,15 @@ extension LiveSessionController {
         }
         // The matching AX send completed. This is not proof of provider receipt.
         guard text, !sharingGate.stagedIncludesPictures else { return "Off" }
-        return sharingGate.confirmedObservation == observationGeneration ? "Text only" : "Paused"
+        guard sharingGate.confirmedObservation == observationGeneration else { return "Paused" }
+        return screenCaptureEnabled && sharingGate.confirmedWindowText ? "Text only" : "Control names only"
     }
 }
 
 extension SettingsScreen {
     @ViewBuilder var taskPermissions: some View {
         CardSection("During a task") {
-            SettingRow("Window sharing", detail: "Only the window you choose can be shared with the permitted providers below.") {
+            SettingRow("Window sharing", detail: "Basic control names may go online. Sharing file names and row details requires a chosen window and provider permission.") {
                 Text(content.windowSharingStatus)
             }
             RowDivider()

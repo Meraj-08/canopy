@@ -193,6 +193,7 @@ extension LiveSessionController {
             guard observationID == observationGeneration, connection === conn,
                   sharingGate.staged == sharingScope, sharing == sharingScope else { return }
             sharingGate.confirmedObservation = observationID
+            sharingGate.confirmedWindowText = sharesText
             objectWillChange.send()
         }
 

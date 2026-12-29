@@ -247,7 +247,7 @@ struct ContinuousVisionSessionTests {
     }
 
     @Test(.enabled(if: python != nil), arguments: [
-        "local", "provider", "window", "staged", "retired", "sensitive", "held", "revoked", "withdrawn", "stop", "picture"
+        "local", "provider", "window", "staged", "retired", "sensitive", "held", "revoked", "withdrawn", "stop", "picture", "skipCapture"
     ])
     func settingsReflectOnlyTheCurrentSharedObservation(_ change: String) async throws {
         try await withFixture { f in
@@ -257,21 +257,22 @@ struct ContinuousVisionSessionTests {
             try #require(session.preferences.update { $0.localOnly = false })
             if change == "picture" {
                 try await f.show(20)
-            } else {
+            } else if change != "skipCapture" {
                 session.endSharing()
             }
             session.isRunning = true
             session.taskStarted = true
             #expect(session.windowSharingStatus == "Off")
-            try await session.observeTarget(on: connection, target: f.target)
+            try await session.observeTarget(on: connection, target: f.target, capture: change != "skipCapture")
             if change == "picture" {
                 #expect(session.windowSharingStatus == "On")
                 f.executor.holdCapture()
                 #expect(session.windowSharingStatus == "Paused")
                 return
             }
-            #expect(!session.screenCaptureEnabled)
-            #expect(session.windowSharingStatus == "Text only")
+            #expect(session.screenCaptureEnabled == (change == "skipCapture"))
+            #expect(session.windowSharingStatus == "Control names only")
+            if change == "skipCapture" { return }
             switch change {
             case "local": try #require(session.preferences.update { $0.localOnly = true })
             case "provider": session.recordConnectedProviders(["anthropic:replacement"])

@@ -11,7 +11,10 @@ struct SharingGate {
     private(set) var revision: UInt64 = 0
     private(set) var staged: SharingScope?
     // Display only. Staging a grant does not mean the send completed.
-    var confirmedObservation: Int?
+    var confirmedObservation: Int? {
+        didSet { if confirmedObservation == nil { confirmedWindowText = false } }
+    }
+    var confirmedWindowText = false
 
     mutating func beginTask(saved: SharingChoices) {
         revision &+= 1
