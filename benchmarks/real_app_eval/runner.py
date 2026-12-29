@@ -98,8 +98,13 @@ def run_evaluation(
 
     reg = registry or default_registry()
     selected_apps = list(apps) if apps else reg.app_ids
-    for app_id in selected_apps:
-        reg.get(app_id)  # Validate early
+    adapters = [reg.get(app_id) for app_id in selected_apps]
+    scenario_filter = set(scenarios) if scenarios else None
+    if scenario_filter:
+        available = {scenario.id for adapter in adapters for scenario in adapter.scenarios()}
+        unknown = scenario_filter - available
+        if unknown:
+            raise ValueError(f"Unknown scenario IDs for selected apps: {', '.join(sorted(unknown))}")
 
     perms = permissions if permissions is not None else PermissionSnapshot.fail_closed_default()
 
@@ -134,15 +139,14 @@ def run_evaluation(
         report = summarize_report(
             bridge_raw.get("trials") or (),
             run_id=str(bridge_raw.get("run_id", "")),
-            requested_mode=str(bridge_raw.get("requested_mode", mode)),
-            live_authorized=bool(bridge_raw.get("live_authorized", False)),
+            requested_mode=mode,
+            live_authorized=live_authorized and bridge_raw.get("live_authorized") is True,
             registered_apps=list(bridge_raw.get("registered_apps") or reg.app_ids),
         )
         if output_dir is not None:
             _write_report_dir(output_dir, report)
         return report
 
-    scenario_filter = set(scenarios) if scenarios else None
     raw_trials: list[dict[str, Any]] = []
 
     if workspace_root is not None:
@@ -260,7 +264,7 @@ def score_directory(root: Path) -> dict[str, Any]:
     return summarize_report(
         raw_trials,
         run_id=str(meta.get("run_id", "")),
-        requested_mode=str(meta.get("requested_mode", "dry_run")),
-        live_authorized=bool(meta.get("live_authorized", False)),
+        requested_mode=str(meta.get("requested_mode", "")),
+        live_authorized=meta.get("live_authorized", False),
         registered_apps=list(meta.get("registered_apps") or ()),
     )

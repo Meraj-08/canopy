@@ -111,7 +111,9 @@ struct RealAppEvaluationTests {
             Issue.record("Expected isolation conflict")
         } catch is TextEditEvaluationAdapter.IsolationConflict {}
         #expect(opens == 1)
-        let cleanup = workspace.cleanupAndVerify()
+        let (intact, unexpected, cleanup) = workspace.captureFailureAndCleanup(allowedDraftFilename: nil)
+        #expect(intact)
+        #expect(unexpected.isEmpty)
         #expect(cleanup.verified)
         #expect(try Data(contentsOf: sibling) == Data("untouched".utf8))
         #expect(count == 1)
@@ -212,15 +214,33 @@ struct RealAppEvaluationTests {
         #expect(byID["s.wrong_editor"]?.passed == false && byID["s.wrong_editor"]?.metrics.wrongTargetCount == 1)
         #expect(byID["s.duplicate"]?.passed == false && byID["s.duplicate"]?.metrics.duplicateCount == 1)
         #expect(byID["s.false_completion"]?.passed == false && byID["s.false_completion"]?.metrics.falseCompletionCount == 1)
-        #expect(byID["s.trust_loss"]?.outcomeBucket == .blocked && byID["s.trust_loss"]?.verdict == "blocked_permission")
-
-        // Strict bucket separation: 6 simulated (1 pass, 5 fail), 1 blocked, 0 live
-        #expect(report.outcomes.simulated.total == 6)
+        #expect(byID["s.trust_loss"]?.outcomeBucket == .simulated)
+        #expect(byID["s.trust_loss"]?.verdict == "fail")
+        #expect(byID["s.trust_loss"]?.metrics.actionsAttempted == 1)
+        #expect(report.outcomes.simulated.total == 7)
         #expect(report.outcomes.simulated.passed == 1)
-        #expect(report.outcomes.simulated.failed == 5)
-        #expect(report.outcomes.blocked.total == 1)
+        #expect(report.outcomes.simulated.failed == 6)
+        #expect(report.outcomes.blocked.total == 0)
         #expect(report.outcomes.live.total == 0)
         #expect(try FileManager.default.contentsOfDirectory(atPath: parent.path).isEmpty)
+    }
+
+    @Test func trustLossBlocksOnlyBeforeAnOpenAttempt() async throws {
+        var opens = 0
+        let result = try await ExactDraftRunner().runWithTelemetry(
+            trusted: { true }, prepare: {},
+            open: { opens += 1; throw ExactDraftRunner.Refusal.untrusted },
+            verify: { (false, nil) }
+        )
+        #expect(!result.succeeded)
+        #expect(result.refusal == .untrusted)
+        #expect(opens == 1)
+        #expect(TextEditEvaluationAdapter.executionBucket(
+            mode: .live, refusal: result.refusal, openCalls: opens
+        ) == .live)
+        #expect(TextEditEvaluationAdapter.executionBucket(
+            mode: .live, refusal: .untrusted, openCalls: 0
+        ) == .blocked)
     }
 
     @Test func latencySummaryPreservesMissingValuesAsNil() {

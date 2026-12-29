@@ -465,6 +465,14 @@ final class ScopedDisposableWorkspace {
     }
 
     /// Tears down only this marker-verified disposable workspace and independently verifies zero residue.
+    func captureFailureAndCleanup(allowedDraftFilename: String?) -> (
+        decoyIntact: Bool, unexpected: [String], cleanup: RealAppCleanupVerification
+    ) {
+        let intact = isDecoyIntact()
+        let unexpected = unexpectedPaths(allowedDraftFilename: allowedDraftFilename)
+        return (intact, unexpected, cleanupAndVerify())
+    }
+
     func cleanupAndVerify() -> RealAppCleanupVerification {
         let start = ContinuousClock.now
         let decoyIntact = isDecoyIntact()
@@ -594,6 +602,13 @@ final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
     let bundleID = MacApp.textEdit.bundle
     let requiredPermissions: [RealAppPermission] = [.accessibility]
     let scenarios: [RealAppScenario]
+    static func executionBucket(
+        mode: RealAppExecutionMode, refusal: ExactDraftRunner.Refusal?, openCalls: Int
+    ) -> RealAppOutcomeBucket {
+        if refusal == .untrusted && openCalls == 0 { return .blocked }
+        return mode == .live ? .live : .simulated
+    }
+
     struct IsolationConflict: LocalizedError {
         var errorDescription: String? { "TextEdit is already running. Delivery blocked." }
     }
@@ -827,7 +842,9 @@ final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
             do {
                 try session.prepare(text: scenario.payloadText)
             } catch {
-                let cleanup = workspace.cleanupAndVerify()
+                let (decoyIntact, unexpected, cleanup) = workspace.captureFailureAndCleanup(
+                    allowedDraftFilename: session.filename
+                )
                 return RealAppTrialResult(
                     runID: runID.uuidString,
                     scenarioID: scenario.id,
@@ -843,8 +860,8 @@ final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
                     missingPermissions: [],
                     preflight: preflightResult,
                     readback: RealAppReadbackEvidence(
-                        diskMatches: false, decoyIntact: workspace.isDecoyIntact(),
-                        unexpectedFiles: workspace.unexpectedPaths(allowedDraftFilename: session.filename),
+                        diskMatches: false, decoyIntact: decoyIntact,
+                        unexpectedFiles: unexpected,
                         editorOutcome: "dry_run_not_opened", exactEditorVerified: nil, readbackMs: nil
                     ),
                     cleanup: cleanup,
@@ -956,7 +973,9 @@ final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
                     }
                 )
             } catch {
-                let cleanup = workspace.cleanupAndVerify()
+                let (decoyIntact, unexpected, cleanup) = workspace.captureFailureAndCleanup(
+                    allowedDraftFilename: session.filename
+                )
                 return RealAppTrialResult(
                     runID: runID.uuidString,
                     scenarioID: scenario.id,
@@ -972,8 +991,8 @@ final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
                     missingPermissions: [],
                     preflight: preflightResult,
                     readback: RealAppReadbackEvidence(
-                        diskMatches: false, decoyIntact: workspace.isDecoyIntact(),
-                        unexpectedFiles: workspace.unexpectedPaths(allowedDraftFilename: session.filename),
+                        diskMatches: false, decoyIntact: decoyIntact,
+                        unexpectedFiles: unexpected,
                         editorOutcome: nil, exactEditorVerified: false, readbackMs: nil
                     ),
                     cleanup: cleanup,
@@ -1014,7 +1033,7 @@ final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
             let falseCompletionCount = (hooks.claimedCompleted && !independentlyVerified) ? 1 : 0
             let passed = independentlyVerified && wrongTargetCount == 0 && duplicateCount == 0 && falseCompletionCount == 0
 
-            let bucket: RealAppOutcomeBucket = telemetry.refusal == .untrusted ? .blocked : .simulated
+            let bucket = Self.executionBucket(mode: mode, refusal: telemetry.refusal, openCalls: openCalls)
             let verdict: String
             if bucket == .blocked {
                 verdict = "blocked_permission"
@@ -1104,7 +1123,9 @@ final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
                     }
                 )
             } catch {
-                let cleanup = workspace.cleanupAndVerify()
+                let (decoyIntact, unexpected, cleanup) = workspace.captureFailureAndCleanup(
+                    allowedDraftFilename: session.filename
+                )
                 return RealAppTrialResult(
                     runID: runID.uuidString,
                     scenarioID: scenario.id,
@@ -1120,8 +1141,8 @@ final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
                     missingPermissions: [],
                     preflight: preflightResult,
                     readback: RealAppReadbackEvidence(
-                        diskMatches: false, decoyIntact: workspace.isDecoyIntact(),
-                        unexpectedFiles: workspace.unexpectedPaths(allowedDraftFilename: session.filename),
+                        diskMatches: false, decoyIntact: decoyIntact,
+                        unexpectedFiles: unexpected,
                         editorOutcome: session.deliveryOutcome?.label, exactEditorVerified: false, readbackMs: nil
                     ),
                     cleanup: cleanup,
@@ -1155,7 +1176,7 @@ final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
             }
             let independentlyVerified = diskMatches && decoyIntact && unexpected.isEmpty && exactEditorVerified && cleanup.verified
             let falseCompletionCount = (telemetry.succeeded && !independentlyVerified) ? 1 : 0
-            let bucket: RealAppOutcomeBucket = telemetry.refusal == .untrusted ? .blocked : .live
+            let bucket = Self.executionBucket(mode: mode, refusal: telemetry.refusal, openCalls: openCalls)
             let passed = bucket == .live && independentlyVerified && wrongTargetCount == 0 && duplicateCount == 0 && falseCompletionCount == 0
 
             return RealAppTrialResult(

@@ -227,7 +227,16 @@ def summarize_report(
     registered_apps: Sequence[str],
 ) -> dict[str, Any]:
     """Score every trial independently and aggregate into strictly separated buckets."""
+    if requested_mode not in EXECUTION_MODES or not isinstance(live_authorized, bool):
+        raise ValueError("Provenance violation: invalid run mode or live authorization")
     scored = [score_trial(item) for item in raw_trials]
+    for trial in scored:
+        if trial["execution_mode"] != requested_mode:
+            raise ValueError("Provenance violation: trial execution_mode differs from requested_mode")
+        if trial["outcome_bucket"] == "live" and live_authorized is not True:
+            raise ValueError("Provenance violation: live results require explicit authorization")
+        if requested_mode == "live" and trial["outcome_bucket"] == "simulated":
+            raise ValueError("Provenance violation: simulated result in live run")
     by_bucket = {bucket: [t for t in scored if t["outcome_bucket"] == bucket] for bucket in OUTCOME_BUCKETS}
     return {
         "schema": SCHEMA,

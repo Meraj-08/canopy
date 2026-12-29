@@ -457,6 +457,53 @@ class ReleaseBenchmarkCLITests(unittest.TestCase):
             self.assertIn("environment:CANOPY_DOCUMENT_TEST", report["trials"][0]["fixture_signals"])
             self.assertFalse(report["live_authorized"])
 
+    def test_unknown_scenarios_rejected_before_either_backend(self):
+        from unittest import mock
+
+        for native in (False, True):
+            with self.subTest(native=native), mock.patch(
+                "benchmarks.mail_journey.run.run_native", side_effect=AssertionError("delegated")
+            ):
+                with self.assertRaisesRegex(ValueError, "textedit.exact_draf"):
+                    run_evaluation(native_bridge=native, installed_override=set(), running_override={},
+                                   scenarios=["textedit.duplicate_guard", "textedit.exact_draf"])
+        result = self._run_cli("real-app-run", "--scenario", "textedit.exact_draf")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Unknown scenario", result.stderr)
+
+    def test_saved_trials_require_matching_mode_and_explicit_authorization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_evaluation(mode="simulated", output_dir=root, installed_override={"com.apple.TextEdit"},
+                           running_override={}, permissions=PermissionSnapshot(accessibility=True),
+                           scenarios=["textedit.duplicate_guard"])
+            path = root / "trials/textedit.duplicate_guard.json"
+            trial = json.loads(path.read_text())
+            trial.update(execution_mode="live", outcome_bucket="live", fixture_signals=[])
+            path.write_text(json.dumps(trial))
+            meta_path = root / "run_meta.json"
+            meta = json.loads(meta_path.read_text())
+            for mode, authorization in [("simulated", False), ("live", False), ("live", "false")]:
+                meta.update(requested_mode=mode, live_authorized=authorization)
+                meta_path.write_text(json.dumps(meta))
+                with self.subTest(mode=mode, authorization=authorization), self.assertRaisesRegex(
+                    ValueError, "Provenance violation"
+                ):
+                    score_directory(root)
+
+    def test_native_failure_and_isolation_refusal_rescore_together(self):
+        common = dict(run_id="offline", execution_mode="live", fixture_signals=[],
+                      readback={"decoy_intact": True, "unexpected_files": [], "exact_editor_verified": False},
+                      cleanup={"verified": True})
+        report = summarize_report([
+            dict(common, scenario_id="trust", outcome_bucket="live", metrics={"actions_attempted": 1}),
+            dict(common, scenario_id="isolation", outcome_bucket="blocked", verdict="blocked_environment",
+                 metrics={"actions_attempted": 0}),
+        ], run_id="offline", requested_mode="live", live_authorized=True, registered_apps=["textedit"])
+        self.assertEqual(report["outcomes"]["live"]["failed"], 1)
+        self.assertEqual(report["outcomes"]["live"]["actions_attempted"], 1)
+        self.assertEqual(report["outcomes"]["blocked"]["total"], 1)
+
     def test_filtered_run_ignores_old_trials_and_rejects_foreign_run_id(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
