@@ -263,17 +263,6 @@ final class OnboardingHost: ObservableObject {
     }
 }
 
-extension Preferences.Step {
-    init(_ step: OnboardingStep) {
-        self = switch step {
-        case .welcome: .meet
-        case .model: .model
-        case .permissions: .permissions
-        case .firstTask: .firstTask
-        }
-    }
-}
-
 enum ModelHelp {
     static let ollama = URL(string: "https://ollama.com/download")!
 
