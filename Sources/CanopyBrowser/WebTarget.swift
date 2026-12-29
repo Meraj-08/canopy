@@ -386,15 +386,19 @@ public enum BrowserTargetResolver {
                 return .blocked(.noMatchingTab)
             }
         }
-        if let expectedTitle = request.expectedTitle {
-            let targetTitle = normalizeTitle(expectedTitle)
-            matches = matches.filter { normalizeTitle($0.title) == targetTitle }
-            if matches.isEmpty { return .blocked(.noMatchingTab) }
-        }
         if request.requireActiveTab {
             let activeMatches = matches.filter(\.isActiveTab)
             if activeMatches.isEmpty { return .blocked(.noMatchingTab) }
             matches = activeMatches
+        }
+
+        if let expectedTitle = request.expectedTitle {
+            let targetTitle = normalizeTitle(expectedTitle)
+            // WebKit can finish navigation before publishing its title. A blank
+            // title in the remaining scope cannot establish another tab's uniqueness.
+            let hasUnknownTitle = matches.contains { normalizeTitle($0.title).isEmpty }
+            matches = matches.filter { normalizeTitle($0.title) == targetTitle }
+            if matches.count == 1 && hasUnknownTitle { return .blocked(.noMatchingTab) }
         }
 
         // If matching tabs span multiple distinct profiles and the caller did NOT specify a profile,
