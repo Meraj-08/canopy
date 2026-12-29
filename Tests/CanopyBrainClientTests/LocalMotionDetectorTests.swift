@@ -769,6 +769,32 @@ struct LocalMotionDetectorTests {
         return changed
     }
 
+    /// Raises only the top-left cell of the first `count` 2x2 tiles. The 16x16 average rounds up,
+    /// so it can move further than the native mean does.
+    private func raisingTiles(_ grid: [UInt8], first count: Int, by delta: Int) -> [UInt8] {
+        var changed = grid
+        for tile in 0..<count {
+            let cell = (tile / 16) * 64 + (tile % 16) * 2
+            changed[cell] = UInt8(clamping: Int(changed[cell]) + delta)
+        }
+        return changed
+    }
+
+    private func legacyAdmits(_ after: [UInt8], after before: [UInt8]) -> Bool {
+        let legacy = productionCache()
+        func sample(_ grid: [UInt8]) -> [UInt8] { LocalMotionGridExtractor.downsample16x16(from: grid, width: 32, height: 32) }
+        _ = legacy.admit(timestamp: 10, sample: sample(before), now: 10)
+        return legacy.admit(timestamp: 10.03, sample: sample(after), now: 10.03)
+    }
+
+    @Test(arguments: [15, 30, 60], [(180, 10), (28, 74)])
+    func changeVisibleOnlyInTheRoundedSampleRetiresThePreviousFrame(fps: Int, tiles: (count: Int, delta: Int)) {
+        let before = flatGrid(40)
+        let after = raisingTiles(before, first: tiles.count, by: tiles.delta)
+        #expect(legacyAdmits(after, after: before))
+        expectRetired(before, by: after, step: 1.0 / Double(fps))
+    }
+
     /// The first frame is published or still compressing when `after` arrives.
     private func expectRetired(_ before: [UInt8], by after: [UInt8], step: Double) {
         let published = productionCache()
@@ -814,6 +840,13 @@ struct LocalMotionDetectorTests {
         var rng = DeterministicRNG(seed: 312)
         var compared = 0
         var lost = 0
+        func check(_ before: [UInt8], _ after: [UInt8]) {
+            guard legacyAdmits(after, after: before) else { return }
+            compared += 1
+            let cache = productionCache()
+            _ = admit(before, to: cache, at: 10)
+            if !admit(after, to: cache, at: 10.03) { lost += 1 }
+        }
         for _ in 0..<1_500 {
             let before = flatGrid(120)
             var after = before
@@ -822,24 +855,45 @@ struct LocalMotionDetectorTests {
                 let delta = Int(rng.nextUInt64() % UInt64(2 * limit + 1)) - limit
                 after[Int(rng.nextUInt64() % 1024)] = UInt8(120 + delta)
             }
-            let legacy = productionCache()
-            let sample = LocalMotionGridExtractor.downsample16x16(from: before, width: 32, height: 32)
-            let changed = LocalMotionGridExtractor.downsample16x16(from: after, width: 32, height: 32)
-            #expect(legacy.admit(timestamp: 10, sample: sample, now: 10))
-            guard legacy.admit(timestamp: 10.03, sample: changed, now: 10.03) else { continue }
-            compared += 1
-            let cache = productionCache()
-            _ = admit(before, to: cache, at: 10)
-            if !admit(after, to: cache, at: 10.03) { lost += 1 }
+            check(before, after)
+        }
+        // Every tile count and step: this walks along the limit, where rounding decides.
+        for count in stride(from: 4, through: 256, by: 4) {
+            for delta in 2...82 { check(flatGrid(120), raisingTiles(flatGrid(120), first: count, by: delta)) }
+        }
+        // The same with a different step in every tile, so most sample cells vary.
+        for count in stride(from: 100, through: 256, by: 4) {
+            for limit in 8...40 {
+                var after = flatGrid(120)
+                for tile in 0..<count {
+                    after[(tile / 16) * 64 + (tile % 16) * 2] = UInt8(120 + Int(rng.nextUInt64() % UInt64(limit)))
+                }
+                check(flatGrid(120), after)
+            }
         }
         print("W13.7 quiet window: previousGateAdmitted=\(compared) lost=\(lost)")
         #expect(compared > 500)
         #expect(lost == 0)
     }
 
-    /// After a still there is no native grid to compare with, only its 16x16 sample.
     @Test func aggregateChangeAfterAStillRetiresIt() {
         let before = flatGrid(40)
+        for after in [raisingTiles(before, first: 180, by: 10), raisingTiles(before, first: 28, by: 74)] {
+            let cache = productionCache()
+            #expect(admit(before, to: cache, at: 10))
+            #expect(cache.publishStill(capturedFrame(before, seq: 1, at: 10.01)))
+            #expect(admit(after, to: cache, at: 10.04))
+            #expect(cache.latest(now: 10.04) == nil)
+            #expect(cache.latestMotionSignal?.motionDetected == true)
+        }
+        // A still is reduced differently from a stream frame. That difference may retire the
+        // still, but the window did not move; and a window that went back must retire it too.
+        let other = productionCache()
+        #expect(admit(before, to: other, at: 10))
+        #expect(other.publishStill(capturedFrame(raisingRows(before), seq: 1, at: 10.01)))
+        #expect(admit(before, to: other, at: 10.04))
+        #expect(other.latest(now: 10.04) == nil)
+        #expect(other.latestMotionSignal?.motionDetected == false)
         let cache = productionCache()
         #expect(admit(before, to: cache, at: 10))
         #expect(cache.publishStill(capturedFrame(before, seq: 1, at: 10.01)))

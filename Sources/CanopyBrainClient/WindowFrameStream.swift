@@ -159,14 +159,23 @@ final class WindowFrameCache: Sendable {
         let timeout: Task<Void, Never>
     }
 
+    /// One stream frame, reduced twice the same way every time so two of them can be compared.
+    private struct StreamPicture {
+        let grid: [UInt8]
+        let sample: [UInt8]
+    }
+
     private struct State {
         var stopped = false
         var newest = -Double.infinity
         var lastSeen = -Double.infinity
         var observedSample: [UInt8] = []
         var sample: [UInt8] = []
-        /// The 32x32 grid `sample` was reduced from. Empty when `sample` came from a still.
-        var sampleGrid: [UInt8] = []
+        var observedPicture: StreamPicture?
+        /// The stream frame that `sample` stands for. A still is reduced differently, so after one
+        /// this is the last stream frame seen before it and `sampleIsStill` is set.
+        var referencePicture: StreamPicture?
+        var sampleIsStill = false
         var latest: CapturedObservationFrame?
         var motionDetector: LocalMotionDetector
         var latestMotion: LocalMotionSignal?
@@ -235,7 +244,8 @@ final class WindowFrameCache: Sendable {
         let pendingWaiters = state.withLock { state -> [Waiter] in
             state.stopped = true
             state.sample = []
-            state.sampleGrid = []
+            state.observedPicture = nil
+            state.referencePicture = nil
             state.observedSample = []
             state.latest = nil
             state.latestMotion = nil
@@ -271,7 +281,8 @@ final class WindowFrameCache: Sendable {
             guard now - timestamp <= Self.maxAge else {
                 $0.newest = timestamp
                 $0.sample = []
-                $0.sampleGrid = []
+                $0.observedPicture = nil
+                $0.referencePicture = nil
                 $0.observedSample = []
                 $0.latest = nil
                 $0.latestMotion = nil
@@ -279,6 +290,8 @@ final class WindowFrameCache: Sendable {
                 return (false, nil)
             }
             $0.observedSample = sample
+            let picture = StreamPicture(grid: motionGrid, sample: sample)
+            $0.observedPicture = picture
             var signal = $0.motionDetector.process(
                 luma: motionGrid,
                 gridWidth: gridWidth,
@@ -291,9 +304,8 @@ final class WindowFrameCache: Sendable {
             // Noise suppression needs neighbouring cells to agree, so it calls separated
             // changes static. It may not decide alone that the retained picture is still true.
             if signal.kind == .staticScene {
-                if let change = materialChange(
-                    previous: $0.sample, current: sample,
-                    previousGrid: $0.sampleGrid, currentGrid: motionGrid,
+                if let reference = $0.referencePicture, let change = materialChange(
+                    from: reference, to: picture,
                     maxFlicker: Int($0.motionDetector.config.maxGlobalFlickerLuma)) {
                     signal = signal.reportingMaterialChange(cells: change.cells, fraction: change.fraction)
                 }
@@ -305,7 +317,10 @@ final class WindowFrameCache: Sendable {
                 if dedupThreshold == 0 {
                     duplicate = $0.sample == sample
                 } else {
+                    // The still itself is compared by the older rule. A difference retires it,
+                    // but is no evidence that anything moved.
                     duplicate = !signal.shouldAdmitFrame
+                        && (!$0.sampleIsStill || isDuplicateSample(previous: $0.sample, current: sample))
                 }
                 if duplicate {
                     $0.deduplicatedCount += 1
@@ -317,7 +332,8 @@ final class WindowFrameCache: Sendable {
             }
             $0.newest = timestamp
             $0.sample = sample
-            $0.sampleGrid = motionGrid
+            $0.referencePicture = picture
+            $0.sampleIsStill = false
             $0.latest = nil
             $0.admittedCount += 1
             return (true, signal)
@@ -337,7 +353,8 @@ final class WindowFrameCache: Sendable {
             guard now - timestamp <= Self.maxAge else {
                 $0.newest = timestamp
                 $0.sample = []
-                $0.sampleGrid = []
+                $0.observedPicture = nil
+                $0.referencePicture = nil
                 $0.observedSample = []
                 $0.latest = nil
                 return false
@@ -355,33 +372,35 @@ final class WindowFrameCache: Sendable {
             }
             $0.newest = timestamp
             $0.sample = sample
-            $0.sampleGrid = []
+            $0.observedPicture = nil
+            $0.referencePicture = nil
+            $0.sampleIsStill = false
             $0.latest = nil
             $0.admittedCount += 1
             return true
         }
     }
 
-    /// How much of the last admitted picture has materially changed, or nil when it still holds.
-    /// Uses the same two limits as `isDuplicateSample`, after removing a uniform brightness
-    /// shift small enough to be flicker:
+    /// How much of the reference picture has materially changed, or nil when it still holds.
+    /// Uses the limits of `isDuplicateSample`, after removing flicker and noise:
     /// - a few cells that each changed a lot. A 2x2 average moves by the threshold when one of
     ///   its cells moves by four times that, so the native cell counts where noise blurs the average.
-    /// - many cells that each changed a little. Only cells beyond this frame's own noise add to
-    ///   the mean, so noise cannot reach the limit and cannot hide separated changes either.
+    /// - many cells that each changed a little, by the mean of either grid. Averages are rounded,
+    ///   so a change can pass the limit in the sample and not in the native grid.
+    ///
+    /// On a quiet window without flicker nothing is removed, so whatever `isDuplicateSample`
+    /// finds changed is found here too.
     private func materialChange(
-        previous: [UInt8], current: [UInt8],
-        previousGrid: [UInt8], currentGrid: [UInt8],
-        maxFlicker: Int
+        from old: StreamPicture, to new: StreamPicture, maxFlicker: Int
     ) -> (cells: Int, fraction: Double)? {
-        guard previous.count == 256, current.count == 256 else { return nil }
-        let hasGrids = previousGrid.count == 1024 && currentGrid.count == 1024
-        return previous.withUnsafeBufferPointer { old in
-            current.withUnsafeBufferPointer { new in
-                (hasGrids ? previousGrid : previous).withUnsafeBufferPointer { before in
-                    (hasGrids ? currentGrid : current).withUnsafeBufferPointer { after in
-                        materialChange(old: old, new: new, before: before, after: after,
-                                       hasGrids: hasGrids, maxFlicker: maxFlicker)
+        guard old.sample.count == 256, new.sample.count == 256,
+              old.grid.count == 1024, new.grid.count == 1024 else { return nil }
+        return old.sample.withUnsafeBufferPointer { oldSample in
+            new.sample.withUnsafeBufferPointer { newSample in
+                old.grid.withUnsafeBufferPointer { oldGrid in
+                    new.grid.withUnsafeBufferPointer { newGrid in
+                        materialChange(oldSample: oldSample, newSample: newSample,
+                                       oldGrid: oldGrid, newGrid: newGrid, maxFlicker: maxFlicker)
                     }
                 }
             }
@@ -390,20 +409,20 @@ final class WindowFrameCache: Sendable {
 
     /// Runs for every noisy frame under the cache lock, so it visits only the occupied bins.
     private func materialChange(
-        old: UnsafeBufferPointer<UInt8>, new: UnsafeBufferPointer<UInt8>,
-        before: UnsafeBufferPointer<UInt8>, after: UnsafeBufferPointer<UInt8>,
-        hasGrids: Bool, maxFlicker: Int
+        oldSample: UnsafeBufferPointer<UInt8>, newSample: UnsafeBufferPointer<UInt8>,
+        oldGrid: UnsafeBufferPointer<UInt8>, newGrid: UnsafeBufferPointer<UInt8>,
+        maxFlicker: Int
     ) -> (cells: Int, fraction: Double)? {
-        let total = before.count
-        let nativeThreshold = hasGrids ? 4 * localizedCellDeltaThreshold : localizedCellDeltaThreshold
+        let cellThreshold = localizedCellDeltaThreshold
+        let nativeThreshold = 4 * localizedCellDeltaThreshold
         return withUnsafeTemporaryAllocation(of: Int32.self, capacity: 1022) { bins in
             bins.initialize(repeating: 0)
-            // Bins 0...510 hold signed deltas, 511...1021 distances from the median.
+            // Bins 0...510 hold signed native deltas, 511...1021 distances from their median.
             var low = 510
             var high = 0
             var i = 0
-            while i < total {
-                let bin = Int(after[i]) &- Int(before[i]) &+ 255
+            while i < 1024 {
+                let bin = Int(newGrid[i]) &- Int(oldGrid[i]) &+ 255
                 bins[bin] &+= 1
                 if bin < low { low = bin }
                 if bin > high { high = bin }
@@ -413,23 +432,52 @@ final class WindowFrameCache: Sendable {
             var middle = low
             while true {
                 seen &+= Int(bins[middle])
-                if seen &* 2 >= total { break }
+                if seen >= 512 { break }
                 middle &+= 1
             }
-            let flicker = abs(middle - 255) <= maxFlicker ? middle - 255 : 0
+            var bin = low
+            while bin <= high {
+                bins[511 &+ abs(bin &- middle)] &+= bins[bin]
+                bin &+= 1
+            }
+            // Median deviation from the median: zero unless most cells vary, so separated
+            // changes never count as noise.
+            seen = 0
+            var deviation = 0
+            while true {
+                seen &+= Int(bins[511 &+ deviation])
+                if seen >= 512 { break }
+                deviation &+= 1
+            }
+
+            // Without noise, flicker moves nearly every cell alike. A shift shared by a mere
+            // majority is a change.
+            let sharesShift = deviation > 0 || Int(bins[511] &+ bins[512]) >= 922
+            let flicker = abs(middle - 255) <= maxFlicker && sharesShift ? middle - 255 : 0
+            // Three standard deviations of the noise. Averaging four cells halves it.
+            let noise = 3 * 1.4826 * Double(deviation)
+            let smallestNative = max(1, Int(min(noise, Double(nativeThreshold)).rounded(.up)))
+            let smallestSample = max(1, Int(min(noise / 2, Double(cellThreshold)).rounded(.up)))
 
             var localized = 0
+            var sampleSum = 0
+            var sampleCells = 0
             i = 0
             while i < 256 {
-                let delta = Int(new[i]) &- Int(old[i]) &- flicker
-                if delta >= localizedCellDeltaThreshold || delta <= -localizedCellDeltaThreshold {
+                let signed = Int(newSample[i]) &- Int(oldSample[i]) &- flicker
+                let change = signed < 0 ? 0 &- signed : signed
+                if change >= smallestSample {
+                    sampleSum &+= change
+                    sampleCells &+= 1
+                }
+                if change >= cellThreshold {
                     localized &+= 1
-                } else if hasGrids {
+                } else {
                     let corner = (i >> 4) &* 64 &+ (i & 15) &* 2
-                    let a = Int(after[corner]) &- Int(before[corner]) &- flicker
-                    let b = Int(after[corner &+ 1]) &- Int(before[corner &+ 1]) &- flicker
-                    let c = Int(after[corner &+ 32]) &- Int(before[corner &+ 32]) &- flicker
-                    let d = Int(after[corner &+ 33]) &- Int(before[corner &+ 33]) &- flicker
+                    let a = Int(newGrid[corner]) &- Int(oldGrid[corner]) &- flicker
+                    let b = Int(newGrid[corner &+ 1]) &- Int(oldGrid[corner &+ 1]) &- flicker
+                    let c = Int(newGrid[corner &+ 32]) &- Int(oldGrid[corner &+ 32]) &- flicker
+                    let d = Int(newGrid[corner &+ 33]) &- Int(oldGrid[corner &+ 33]) &- flicker
                     if a >= nativeThreshold || a <= -nativeThreshold || b >= nativeThreshold || b <= -nativeThreshold
                         || c >= nativeThreshold || c <= -nativeThreshold || d >= nativeThreshold || d <= -nativeThreshold {
                         localized &+= 1
@@ -439,37 +487,24 @@ final class WindowFrameCache: Sendable {
             }
             if localized >= minLocalizedChangedCells { return (localized, Double(localized) / 256) }
             guard dedupThreshold > 0 else { return nil }
+            if Double(sampleSum) / Double(256 * 255) >= dedupThreshold {
+                return (sampleCells, Double(sampleCells) / 256)
+            }
 
-            // Median deviation from the median: zero unless most cells vary, so separated changes
-            // never count as noise. Three standard deviations cover nearly all of real noise.
-            var bin = low
-            while bin <= high {
-                bins[511 &+ abs(bin &- middle)] &+= bins[bin]
-                bin &+= 1
-            }
-            seen = 0
-            var deviation = 0
-            while true {
-                seen &+= Int(bins[511 &+ deviation])
-                if seen &* 2 >= total { break }
-                deviation &+= 1
-            }
-            let noiseLimit = min(3 * 1.4826 * Double(deviation), Double(nativeThreshold))
-            let smallest = max(1, Int(noiseLimit.rounded(.up)))
-            var sum = 0
-            var cells = 0
+            var nativeSum = 0
+            var nativeCells = 0
             bin = low
             while bin <= high {
                 let change = abs(bin &- 255 &- flicker)
-                if change >= smallest {
+                if change >= smallestNative {
                     let count = Int(bins[bin])
-                    sum &+= change &* count
-                    cells &+= count
+                    nativeSum &+= change &* count
+                    nativeCells &+= count
                 }
                 bin &+= 1
             }
-            guard Double(sum) / Double(total * 255) >= dedupThreshold else { return nil }
-            return (cells, Double(cells) / Double(total))
+            guard Double(nativeSum) / Double(1024 * 255) >= dedupThreshold else { return nil }
+            return (nativeCells, Double(nativeCells) / 1024)
         }
     }
 
@@ -533,7 +568,8 @@ final class WindowFrameCache: Sendable {
             }
             state.newest = frame.timestamp
             state.sample = frame.sample
-            state.sampleGrid = []
+            state.referencePicture = state.observedPicture
+            state.sampleIsStill = true
             state.latest = frame
             state.publishedCount += 1
             return drainMatchingWaiters(state: &state, frame: frame)
