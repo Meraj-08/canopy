@@ -133,7 +133,13 @@ private struct MenuBarHost: View {
     }
 
     var body: some View {
+        let status = liveSession.hudPresentation()
         VStack(spacing: 0) {
+            Label(status.accessibilityValue, systemImage: status.icon)
+                .font(.callout.weight(.medium))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
             ConnectedMenuBar(
                 session: liveSession,
                 openPip: { assistant.showExpanded() },
@@ -158,14 +164,6 @@ private struct MenuBarHost: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 14)
-            } else if !liveSession.statusLine.isEmpty {
-                Text(liveSession.statusLine)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 6)
             }
             Divider()
             HStack {
