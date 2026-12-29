@@ -58,7 +58,7 @@ extension LiveSessionController {
         if !replacingExpired { observationGeneration &+= 1 }
         let observationID = observationGeneration
         let mediaID = mediaGeneration
-        let sharing = sharingScope
+        let beforeScan = sharingScope
         overlayController.clearGuidance()
         guard backgroundStepIsCurrent(target) else { throw CancellationError() }
         let scoped = routed || backgroundSchedule.running
@@ -91,7 +91,7 @@ extension LiveSessionController {
             }
             guard !Task.isCancelled, connection === conn, gate.activeRevision == turn,
                   windowStream === stream, observationID == observationGeneration,
-                  sharing == sharingScope, mediaID == mediaGeneration else { throw CancellationError() }
+                  beforeScan.matches(sharingScope, includingPictures: mediaRequirement == .imageRequired), mediaID == mediaGeneration else { throw CancellationError() }
         }
         if let recovering {
             guard let stream, recovering.matches(stream), executor.currentCaptureBinding == recovering.binding, let selected,
@@ -145,6 +145,7 @@ extension LiveSessionController {
             }
         }
         boundTarget = observed
+        var sharing = sharingScope
         try checkContinuityObservation(continuity, target: observed,
             complete: rawObservation.scanStatus == "complete" && rawObservation.layer == nil,
             safe: observed == target && !executor.hasSensitiveContent && !executor.captureHeld && !executor.scopeRevoked,
@@ -189,8 +190,10 @@ extension LiveSessionController {
         }
 
         func captureIsCurrent() -> Bool {
-            sharing == sharingScope && connection === conn && !stopIfLocalPlannerWithdrawn() && screenCaptureEnabled && !Task.isCancelled &&
-                (mediaRequirement == .imageRequired ? picturesAllowed : textAllowed) &&
+            let image = mediaRequirement == .imageRequired
+            return sharing.matches(sharingScope, includingPictures: image) &&
+                connection === conn && !stopIfLocalPlannerWithdrawn() && !Task.isCancelled &&
+                (!sharesWindow || screenCaptureEnabled) && (!image || picturesAllowed) && (!sharesText || textAllowed) &&
                 gate.activeRevision == turn && mediaID == mediaGeneration &&
                 observationID == observationGeneration && (pinnedBackground || foreground() == observed)
         }
@@ -285,7 +288,7 @@ extension LiveSessionController {
                         captureIsCurrent() && windowAllowsText()
                     }
                 } else {
-                    try await reply(sharingForBrain())
+                    verifiedAfterSend = try await sendVoiceAXReply(scope: sharing, stillCurrent: captureIsCurrent, reply: reply)
                 }
             } else {
                 var hints: [AppOperationHint] = []
@@ -293,6 +296,7 @@ extension LiveSessionController {
                    let scope = hintScope(for: observed, executor: executor) {
                     hints = appExperience.hints.matching(scope)
                 }
+                guard captureIsCurrent() else { throw CancellationError() }
                 try await conn.sendAXElements(
                     sent.elements,
                     activeApp: sent.bundleID,
@@ -300,11 +304,11 @@ extension LiveSessionController {
                     guidanceRevision: revision,
                     binding: axBinding,
                     micAuthorized: micEnabled,
-                    screenAuthorized: sharesText, windowShared: sharesWindow, sharing: sharingForBrain(),
+                    screenAuthorized: sharesText, windowShared: sharesWindow, sharing: sharingForBrain(includePictures: false),
                     observation: sent, appHints: hints, lesson: try evidence(), windowText: releasedWindowText
                 )
             }
-            guard verifiedAfterSend, !sharesText || (captureIsCurrent() && windowAllowsText()) else {
+            guard verifiedAfterSend, captureIsCurrent(), !sharesText || windowAllowsText() else {
                 if connection === conn, observationID == observationGeneration {
                     emergencyStop(reason: "Window changed while sharing the observation", interrupted: true)
                 }
@@ -417,6 +421,9 @@ extension LiveSessionController {
                 executor.bindVisualFrame(frame, stream: stream)
                 frameProbe = WindowPlanProbe(frame, layoutRevision: layout)
             }
+            // Binding this exact frame establishes the visual identity for dispatch.
+            sharing = sharingScope
+            guard captureIsCurrent() else { throw CancellationError() }
             let binding = executor.currentCaptureBinding
             let identity = identityFor(frame, stream: stream)
             let sent = releasingSelections()

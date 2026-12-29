@@ -1,4 +1,5 @@
 @testable import CanopyBrainClient
+import ApplicationServices
 import Foundation
 import Testing
 @testable import Canopy
@@ -98,7 +99,9 @@ struct SharingSessionTests {
         #expect(staged.allows(.text, .anthropic))
         let scope = session.sharingScope
         session.recordActiveProvider("claude-code:second")
-        #expect(scope == session.sharingScope)
+        #expect(scope != session.sharingScope)
+        #expect(scope.matches(session.sharingScope, includingPictures: false))
+        #expect(!session.sharingForBrain().allows(.pictures, .openai))
         #expect(!session.picturesAllowed)
         session.checkerCompany = .google
         #expect(scope != session.sharingScope)
@@ -107,7 +110,74 @@ struct SharingSessionTests {
         #expect(!checked.allows(.notes, .google) && !checked.allows(.pictures, .google))
     }
 
-    @Test(arguments: ["recipient", "window", "checker"])
+    @Test(arguments: ["openai:fallback", "claude-code:second"])
+    func activeFallbackCannotInheritOrReleaseAnImage(_ backup: String) async {
+        defer { clean() }
+        let session = session()
+        session.recordConnectedProviders(["openai:primary", backup])
+        session.setSharing(.pictures, company: "OpenAI", enabled: true)
+        session.beginSharingForTask()
+        session.taskStarted = true
+        session.isRunning = true
+        #expect(session.sharingForBrain().allows(.pictures, .openai))
+        session.recordActiveProvider(backup)
+        #expect(!session.picturesAllowed)
+        await session.handleServerEvent(.budgetReservation(UUID(), committedUSD: 0.01))
+        #expect(!session.isRunning && !session.unreportedReservation && session.committedUSD == 0)
+
+        session.recordConnectedProviders(["openai:primary", backup])
+        session.beginSharingForTask()
+        session.recordActiveProvider(backup)
+        #expect(!session.sharingForBrain().allows(.pictures, .openai))
+    }
+
+    @Test func newVisualIdentityInvalidatesEvenAnAXOnlyScope() {
+        defer { clean() }
+        let initial = session().sharingScope
+        let replacement = SharingScope(session: initial.session, task: initial.task, screen: initial.screen,
+            stream: initial.stream, consent: initial.consent, providers: initial.providers, target: initial.target,
+            visual: UUID(), active: initial.active, primary: initial.primary, checker: initial.checker)
+        #expect(!initial.matches(replacement, includingPictures: false))
+        #expect(initial.matches(initial, includingPictures: false))
+    }
+
+    @Test func textOnlyTurnKeepsExplicitBackupAccessWithoutImagePermission() {
+        defer { clean() }
+        let session = session()
+        session.recordConnectedProviders(["openai:primary", "claude-code:second"])
+        session.setSharing(.text, company: "Anthropic", enabled: true)
+        session.setSharing(.pictures, company: "OpenAI", enabled: true)
+        session.beginSharingForTask()
+        let staged = session.sharingForBrain(includePictures: false)
+        #expect(staged.allows(.text, .anthropic) && !staged.allows(.pictures, .openai))
+        session.recordActiveProvider("claude-code:second")
+        #expect(!session.stopIfBrainHasWithdrawnSharing())
+    }
+
+    @Test(arguments: ["before", "window", "recipient", "unchanged"])
+    func voiceAXReplyChecksWindowAndRecipientAcrossSuspension(_ change: String) async throws {
+        defer { clean() }
+        let session = session()
+        session.beginSharingForTask()
+        let first = try #require(DesktopTarget(pid: 100001, bundle: "example.editor",
+                                              window: AXUIElementCreateApplication(100001)))
+        let other = try #require(DesktopTarget(pid: 100001, bundle: "example.editor",
+                                              window: AXUIElementCreateApplication(100002)))
+        session.boundTarget = first
+        let scope = session.sharingScope
+        if change == "before" { session.boundTarget = other }
+        var sent = 0
+        let valid = try await session.sendVoiceAXReply(scope: scope, stillCurrent: { true }) { _ in
+            sent += 1
+            await Task.yield()
+            if change == "window" { session.boundTarget = other }
+            if change == "recipient" { session.recordConnectedProviders(["gemini:replacement"]) }
+        }
+        #expect(sent == (change == "before" ? 0 : 1))
+        #expect(valid == (change == "unchanged"))
+    }
+
+    @Test(arguments: ["recipient", "window", "checker", "axTarget"])
     func changedScopeStopsBeforeCostConfirmation(_ change: String) async {
         defer { clean() }
         let session = session()
@@ -119,6 +189,7 @@ struct SharingSessionTests {
         switch change {
         case "recipient": session.recordConnectedProviders(["gemini:gemini-3.5-flash-lite"])
         case "checker": session.checkerCompany = .google
+        case "axTarget": session.boundTarget = DesktopTarget(pid: 100001, bundle: "example.editor", window: nil)
         default: session.endSharing()
         }
         await session.handleServerEvent(.budgetReservation(UUID(), committedUSD: 0.01))
@@ -251,7 +322,7 @@ struct SharingSessionTests {
 
     nonisolated private static let python = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"]
 
-    @Test(.enabled(if: python != nil), arguments: ["external", "primaryOnly", "recipient", "unchanged"])
+    @Test(.enabled(if: python != nil), arguments: ["external", "primaryOnly", "recipient", "window", "unchanged"])
     func voiceConfirmationChecksEachStagedCompany(_ change: String) async throws {
         defer { clean() }
         try await withRecordedBrain(voice: true) { url, token, requests in
@@ -297,6 +368,8 @@ struct SharingSessionTests {
                         let writer = Preferences(defaults: settings)
                         try #require(writer.update { $0.sharing?.set(.text, .openai, false) })
                         #expect(writer.effective.sharing?.allows(.text, .google) == true)
+                    } else if change == "window" {
+                        session.boundTarget = DesktopTarget(pid: 100001, bundle: "example.editor", window: nil)
                     } else if change == "recipient" {
                         session.recordConnectedProviders(Array(providers.reversed()))
                     } else if change == "primaryOnly" {

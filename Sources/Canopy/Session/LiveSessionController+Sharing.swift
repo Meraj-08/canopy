@@ -20,7 +20,7 @@ struct SharingGate {
     }
 
     /// The brain uses these choices until it gets another observation.
-    mutating func give(saved: SharingChoices, scope: SharingScope) -> SharingChoices {
+    mutating func give(saved: SharingChoices, scope: SharingScope, includePictures: Bool) -> SharingChoices {
         staged = scope
         given = duringTask(saved: saved)
         // A saved choice for a different model is never a capability for this connection.
@@ -30,12 +30,14 @@ struct SharingGate {
                 if company != scope.checker { given.set(.text, company, false) }
                 given.set(.notes, company, false)
             }
-            if scope.primary.flatMap(SharingCompany.init(providerSpec:)) != company {
+            if !includePictures || scope.active != scope.primary || scope.primary.flatMap(SharingCompany.init(providerSpec:)) != company {
                 given.set(.pictures, company, false)
             }
         }
         return given
     }
+    var stagedIncludesPictures: Bool { given.companies.contains { given.allows(.pictures, $0) } }
+
     func withdrawnSinceGiven(saved: SharingChoices) -> SharingChoices { given.subtracting(duringTask(saved: saved)) }
 
     mutating func turn(_ kind: SharingKind, _ company: SharingCompany, on: Bool) {
@@ -62,8 +64,18 @@ struct SharingScope: Equatable {
     let stream: ObjectIdentifier?
     let consent: UInt64?
     let providers: Set<String>
+    let target: DesktopTarget?
+    let visual: UUID?
+    var active: String?
     let primary: String?
     let checker: SharingCompany?
+
+    func matches(_ current: Self, includingPictures: Bool) -> Bool {
+        // Only text may follow a fallback within the same approved provider chain.
+        var expected = self
+        if !includingPictures { expected.active = current.active }
+        return expected == current
+    }
 }
 
 extension LiveSessionController {
@@ -71,7 +83,8 @@ extension LiveSessionController {
         SharingScope(session: generation, task: sharingGate.revision, screen: screenGeneration,
                      stream: screenCaptureEnabled ? windowStream.map(ObjectIdentifier.init) : nil,
                      consent: screenCaptureEnabled ? windowStream?.consentRevision : nil,
-                     providers: Set(connectedProviders), primary: imageProvider, checker: checkerCompany)
+                     providers: Set(connectedProviders), target: boundTarget, visual: executor?.visualScopeID,
+                     active: connectedProviders.first, primary: imageProvider, checker: checkerCompany)
     }
 
     /// Read again each time. Settings that are damaged, or changed by something else, count as off.
@@ -89,8 +102,8 @@ extension LiveSessionController {
             return true
         }
         guard disclosedChecker != checker else { return true }
-        let reason = "Pip stopped before sending. \(checker.name) can check steps using text on screen. "
-            + "Turn this off in Settings under Privacy, or try again to continue."
+        let reason = "Canopy stopped before sending. \(checker.name) can check steps using text on screen. "
+            + "Turn this off in Settings under Permissions, or try again to continue."
         emergencyStop(reason: reason)
         // The panel's generic stopped state shows a step count instead of the reason.
         guard taskView.state != .ended(.mayHaveChanged) else { return false }
@@ -162,9 +175,21 @@ extension LiveSessionController {
         stopIfLocalPlannerWithdrawn() || sharingTurnedOff(sharingGate.newlyLost(saved: savedSharing).companies, refresh: refresh)
     }
 
-    func sharingForBrain() -> SharingChoices {
+    func sharingForBrain(includePictures: Bool = true) -> SharingChoices {
         // A local planner has no company recipients, even if other models have saved grants.
-        localPlannerConnected ? SharingChoices() : sharingGate.give(saved: savedSharing, scope: sharingScope)
+        localPlannerConnected ? SharingChoices() : sharingGate.give(saved: savedSharing, scope: sharingScope, includePictures: includePictures)
+    }
+
+    /// AX-only replies use ax.result directly. No ax.text.confirm is expected.
+    func sendVoiceAXReply(scope: SharingScope, stillCurrent: @MainActor () -> Bool,
+                          reply: @MainActor (SharingChoices) async throws -> Void) async throws -> Bool {
+        func valid() -> Bool {
+            !Task.isCancelled && scope.matches(sharingScope, includingPictures: false) &&
+                stillCurrent() && !stopIfSharingWithdrawn()
+        }
+        guard valid() else { return false }
+        try await reply(sharingForBrain(includePictures: false))
+        return valid()
     }
 
     /// Keep this observation's exact permissions across the socket suspension.
@@ -172,21 +197,22 @@ extension LiveSessionController {
     func sendSharedVoiceText(on conn: BrainConnection, query: String,
                              stage: @MainActor (SharingChoices) async throws -> Void,
                              stillCurrent: @MainActor () -> Bool) async throws -> Bool {
+        guard !Task.isCancelled, connection === conn, stillCurrent(), !stopIfSharingWithdrawn() else { return false }
         let scope = sharingScope
-        let staged = sharingForBrain()
+        let staged = sharingForBrain(includePictures: false)
         let generation = observationGeneration
         return try await WindowFrameStream.sendVoiceText(
             stage: { try await stage(staged) },
             stillCurrent: {
                 guard connection === conn, generation == observationGeneration else { return false }
-                guard scope == sharingScope else {
+                guard scope.matches(sharingScope, includingPictures: false) else {
                     emergencyStop(reason: "The shared window or recipient changed. Share again to continue.", interrupted: true)
                     return false
                 }
                 let validWindow = stillCurrent()
                 let withdrawn = staged.subtracting(taskSharing).companies
                 if let company = SharingCompany.allCases.first(where: withdrawn.contains) {
-                    emergencyStop(reason: "Pip stopped because sharing with \(company.name) was turned off", interrupted: true)
+                    emergencyStop(reason: "Canopy stopped because sharing with \(company.name) was turned off", interrupted: true)
                     return false
                 }
                 return validWindow
@@ -199,14 +225,14 @@ extension LiveSessionController {
     /// it was last given, for any company, including one that only checks steps. All must still be on.
     func stopIfBrainHasWithdrawnSharing() -> Bool {
         if let staged = sharingGate.staged,
-           staged != sharingScope ||
-            (staged.stream != nil && (picturesAllowed || textAllowed) && windowStream?.consentIsCurrent != true) {
+           !staged.matches(sharingScope, includingPictures: sharingGate.stagedIncludesPictures) ||
+            (staged.stream != nil && (sharingGate.stagedIncludesPictures || textAllowed) && windowStream?.consentIsCurrent != true) {
             emergencyStop(reason: "The shared window or recipient changed. Share again to continue.", interrupted: true)
             return true
         }
         let companies = sharingGate.withdrawnSinceGiven(saved: savedSharing).companies
         guard let company = SharingCompany.allCases.first(where: companies.contains) else { return false }
-        emergencyStop(reason: "Pip stopped because sharing with \(company.name) was turned off", interrupted: true)
+        emergencyStop(reason: "Canopy stopped because sharing with \(company.name) was turned off", interrupted: true)
         return true
     }
 
@@ -224,7 +250,7 @@ extension LiveSessionController {
             return false
         }
         if pausedTask != nil || isRunning || liveEnabled || connectionAttempt != nil {
-            emergencyStop(reason: "Pip stopped because you turned off sharing with \(company.name)")
+            emergencyStop(reason: "Canopy stopped because you turned off sharing with \(company.name)")
         } else if connection != nil {
             detachSession()
         } else {
@@ -239,7 +265,7 @@ extension LiveSessionController {
         Task {
             do { try await connection.invalidateAXObservation() } catch {
                 guard self.connection === connection else { return }
-                emergencyStop(reason: "Pip stopped because it could not turn off sharing")
+                emergencyStop(reason: "Canopy stopped because it could not turn off sharing")
             }
         }
     }
