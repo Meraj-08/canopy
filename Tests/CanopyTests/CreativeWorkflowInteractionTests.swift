@@ -509,4 +509,213 @@ struct CreativeWorkflowInteractionTests {
         #expect(session.correctionPhase == .idle)
         #expect(session.isRunning)
     }
+
+    @Test func actSubmissionWhileActionableHistoryCheckIsLiveKeepsSingleReviewAndProtectsTypedDraft() throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writer = try ExecutionBroker(directory: directory)
+        let target = try #require(DesktopTarget(pid: 99_994, bundle: "com.apple.freeform", window: nil))
+        let (session, cleanup) = try makeSession(writer: writer, foreground: { target })
+        defer { session.emergencyStop(); cleanup() }
+        try #require(session.preferences.update {
+            $0.driveConsent = true
+            $0.confirmations = true
+            $0.localOnly = true
+        })
+
+        let (gate, socket, grant) = try startActiveStroke(on: session, writer: writer, commandID: "stroke-live-check")
+        try #require(gate.commitWrite())
+        session.emergencyStop(reason: "Stopped")
+        writer.returned(grant, verified: false)
+
+        let token = UUID()
+        let notice = HistoryCheck.check(token, "Pip may have drawn part of a stroke on the canvas in com.apple.freeform.",
+                                        command: "stroke-live-check")
+        session.receiveHistoryCheck(notice)
+        try #require(session.canCheckHistory(token, on: socket))
+
+        // User types a new Act request before clicking "I checked. Allow new requests".
+        // Must keep the single live review actionable, never tear down the history socket
+        // or open a redundant UnresolvedIntentPanel, and protect the typed draft.
+        let panel = PanelConnection(session: session, stopPending: false, mode: .act,
+                                    openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+        session.draft.editorText.wrappedValue = "Draw a star"
+        try #require(session.draft.isTypedSubmission("Draw a star"))
+        _ = panel.perform(.submit("Draw a star"))
+
+        #expect(!session.isRunning)
+        #expect(!session.unresolvedIntentPanel.isPresenting)
+        #expect(session.connection === socket)
+        #expect(session.historyCheck == notice)
+        #expect(session.draft.text == "Draw a star")
+        #expect(session.draft.isTypedSubmission("Draw a star"))
+        #expect(session.draft.notice == LiveSessionController.pendingHistoryCheckDraftNotice)
+
+        // Confirming the single pending check releases broker + clears uncertainty without
+        // falsely claiming the interrupted stroke succeeded or auto-dispatching "Draw a star".
+        session.checkingHistory = token
+        session.receiveHistoryCheck(.result(true, token: token))
+        #expect(!session.isRunning)
+        #expect(session.historyCheck == nil && session.connection == nil)
+        #expect(!writer.hasBlockingReceipts)
+        #expect(session.taskState == .idle && session.hudActivity() == .idle)
+        #expect(session.draft.text == "Draw a star")
+        #expect(session.draft.isTypedSubmission("Draw a star"))
+        #expect(session.draft.notice.isEmpty)
+
+        // Next explicit submission proceeds cleanly.
+        _ = panel.perform(.submit(session.draft.text))
+        #expect(session.isRunning)
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"] != nil),
+          arguments: ["stopped", "normalUnverified"])
+    func loopbackNormalUnverifiedAndStoppedStrokesRecoverWithSingleReview(_ scenario: String) async throws {
+        try await SharingSessionTests().withRecordedBrain(localOnly: true, canvas: true) { url, owner, log in
+            let broker = try ExecutionBroker(directory: log.deletingLastPathComponent().appending(path: "Writer"))
+            let target = try #require(DesktopTarget(pid: 100, bundle: "com.figma.Desktop", window: nil))
+            let (session, cleanup) = try makeSession(writer: broker, foreground: { target })
+            defer { session.emergencyStop(); cleanup() }
+            try #require(session.preferences.update {
+                $0.driveConsent = true
+                $0.confirmations = true
+                $0.localOnly = true
+            })
+
+            let transport = RecordingEventTransport()
+            let driver = LiveCGEventDriver(transport: transport, stepSleepMs: 0, approachTarget: false)
+            let bounds = CGRect(x: 0, y: 0, width: 600, height: 400)
+            let identity = InputTargetIdentity(bundleID: "com.figma.Desktop", pid: 100, windowID: 700,
+                                               windowBounds: bounds, displayID: 102, captureGeneration: 4)
+            var permits = LocalPermitGuard()
+            var observedNonStoppedWithoutCommandID = false
+
+            for first in [true, false] {
+                guard case .accepted(let grant) = try broker.admit(caller: "local", request: UUID().uuidString,
+                                                                  body: "Draw") else {
+                    throw ExecutionBroker.Failure.unavailable
+                }
+                let gate = LiveExecutionAuthority(mode: .drive)
+                gate.inputDriver = driver
+                try #require(gate.admit { { true } })
+                let socket = BrainConnection(url: url, ownerToken: owner, authority: gate)
+                try await socket.connect(mode: .drive, driveConsent: true, historyControls: true)
+                session.grant = grant
+                session.authority = gate
+                session.connection = socket
+                session.isRunning = true
+                session.taskStarted = true
+                try #require(session.beginTurn(goal: "Draw a stroke", target: target, mode: .drive))
+
+                let events = await socket.eventStream(onHistory: { notice in
+                    if session.connection === socket {
+                        if case .check(_, _, command: nil) = notice {
+                            observedNonStoppedWithoutCommandID = true
+                        }
+                        session.receiveHistoryCheck(notice)
+                    }
+                })
+                try await socket.sendTextRequest("Draw a short stroke on the canvas")
+                var iterator = events.makeAsyncIterator()
+                _ = await iterator.next() // session.created
+                guard case .execute(let action) = await iterator.next() else {
+                    Issue.record("Expected a canvas command")
+                    return
+                }
+                let sid = try #require(await socket.sessionID)
+                let permit = try #require(action.permit)
+                let revision = try #require(gate.activeRevision)
+                try #require(gate.beginCommand(revision: revision, expiresAt: permit.expiresAt, commandID: action.id))
+                let authorized = permits.authorize(action, ownerToken: owner, sessionID: sid, bundleID: identity.bundleID,
+                                                   now: Date().timeIntervalSince1970, authority: gate)
+                try #require(authorized)
+                try broker.consumeDesktopAction(grant, action: action, sessionID: sid, sourceBundle: identity.bundleID)
+                let points = try #require(action.args.points).split(separator: ";").map { pair in
+                    let xy = pair.split(separator: ",").compactMap { Int($0) }
+                    try #require(xy.count == 2)
+                    return CGPoint(x: xy[0], y: xy[1])
+                }
+                let request = CanvasRequest(surface: CanvasSurface(target: identity, canvasBounds: bounds),
+                                            operation: .dragDraw(points: points))
+                session.nativeActionPending = true
+                if first && scenario == "stopped" {
+                    transport.onPost = { event, _ in
+                        if case .mouseDragged = event { session.emergencyStop(reason: "Stopped") }
+                    }
+                }
+                let result = await driver.performCanvas(request, commandID: action.id, authority: gate,
+                                                        verifyTarget: { identity }, confirm: { _ in true })
+                transport.onPost = nil
+
+                if first && scenario == "stopped" {
+                    let receipt = gate.endCommand(.failure("Interrupted"))
+                    broker.returned(grant, result: receipt)
+                    session.nativeActionPending = false
+                    #expect(!result.ok && !gate.isActive && gate.hasUnresolvedWrite)
+                    #expect(session.taskState == .ended(.mayHaveChanged) && session.companion.state == .stopped)
+                } else if first && scenario == "normalUnverified" {
+                    // Stroke completed on fake canvas, but canvas verification failed (possiblySent).
+                    #expect(result.ok)
+                    let unverified = DesktopResult.failure("I sent the gesture but couldn’t verify the change on the canvas.")
+                    let receipt = gate.endCommand(unverified)
+                    broker.returned(grant, result: receipt)
+                    try await socket.sendActionResult(id: action.id, result: receipt)
+                    // Wait for Brain's non-stopped history.check (without cmd_id) to prove server.py contract intact.
+                    try await waitUntil { observedNonStoppedWithoutCommandID }
+                    // Production executeServerAction stops with result.message, capturing stoppedWrite + sending task.dismiss.
+                    session.emergencyStop(reason: receipt.message)
+                    session.nativeActionPending = false
+                    #expect(session.statusLine.contains("couldn’t verify the change on the canvas"))
+                    #expect(session.taskState == .ended(.mayHaveChanged) && session.companion.state == .stopped)
+                } else {
+                    #expect(result.ok)
+                    let receipt = gate.endCommand(.success("I saw the drawing along the sent path."))
+                    broker.returned(grant, result: receipt)
+                    session.nativeActionPending = false
+                    try await socket.sendActionResult(id: action.id, result: receipt)
+                    await socket.stopAndDisconnect()
+                    continue
+                }
+
+                // Wait for Brain's session.stopped history.check WITH matching cmd_id on the retained socket.
+                try await waitUntil {
+                    if case .check(let token, _, let cmd?) = session.historyCheck, cmd == action.id {
+                        return session.canCheckHistory(token, on: socket)
+                    }
+                    return false
+                }
+                guard case .check(let token, let message, let cmd) = session.historyCheck else {
+                    Issue.record("Missing history check notice")
+                    return
+                }
+                #expect(cmd == action.id && message.contains("com.figma.Desktop"))
+
+                // Typing a new Act request before confirming keeps this single live review and protects the draft.
+                session.draft.editorText.wrappedValue = "Draw the corrected curve"
+                #expect(!session.submitDraft())
+                #expect(!session.unresolvedIntentPanel.isPresenting)
+                #expect(session.draft.text == "Draw the corrected curve")
+                #expect(session.draft.isTypedSubmission("Draw the corrected curve"))
+                #expect(session.draft.notice == LiveSessionController.pendingHistoryCheckDraftNotice)
+
+                // One explicit check click releases BOTH Brain's SQLite journal and Swift's ExecutionBroker.
+                session.checkHistory(token, on: socket)
+                try await waitUntil { session.connection == nil }
+                #expect(session.historyCheck == nil)
+                #expect(!broker.hasBlockingReceipts)
+                #expect(session.taskState == .idle && session.hudActivity() == .idle)
+                #expect(session.statusLine == "Checked. You can make a new request.")
+                #expect(session.draft.text == "Draw the corrected curve")
+                #expect(session.draft.notice.isEmpty)
+                #expect(!session.isRunning)
+                transport.clear()
+            }
+        }
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !condition() && .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(condition())
+    }
 }

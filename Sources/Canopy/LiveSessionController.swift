@@ -219,7 +219,15 @@ final class LiveSessionController: ObservableObject {
         let localReply = destination == nil && voiceDraftReview.stage != .editing && requiresLocalMemoryReply(draft.text)
         if !localReply, reviewedWatchSubmission == nil, !correctionControlAvailable(draft.text), !asksLiveView(draft.text) {
             guard canBeginTyped() else { return false }
-            if activeMode == .drive, reviewUnresolvedDriveIntent() { return false }
+            if activeMode == .drive {
+                if case .check(let token, _, _) = historyCheck, let conn = connection,
+                   canCheckHistory(token, on: conn) {
+                    draft.notice = Self.pendingHistoryCheckDraftNotice
+                    statusLine = "Check the app and confirm above before sending a new request."
+                    return false
+                }
+                if reviewUnresolvedDriveIntent() { return false }
+            }
         }
         if pointing?.route == .paragraphSource {
             // This cue identifies text to read. Never submit it as a gesture.
@@ -321,11 +329,16 @@ final class LiveSessionController: ObservableObject {
         }
     }
 
+    static let pendingHistoryCheckDraftNotice = "Confirm the pending check above before sending a new request."
+
     /// Only called after explicit user acknowledgement confirms no blocking receipts remain.
     /// Clears stale uncertainty without ever claiming the interrupted work succeeded.
     func clearAcknowledgedUncertainty(status: String) {
         if taskState == .ended(.mayHaveChanged) {
             taskView = TaskView()
+        }
+        if draft.notice == Self.pendingHistoryCheckDraftNotice {
+            draft.notice = ""
         }
         statusLine = status
         companion.transition(to: .idle, text: status)
