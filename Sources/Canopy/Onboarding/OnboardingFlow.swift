@@ -193,8 +193,8 @@ struct OnboardingFooter: View {
         case .model:
             primary(screen.replay ? "Review access" : "Continue", .next)
                 .disabled(!screen.replay && !screen.models.canContinue)
-        case .permissions: primary("Continue", .next)
-        case .firstTask where screen.showsActivation: primary(screen.replay ? "Done" : "Start Canopy", .activate)
+        case .permissions: advance("Continue", .next)
+        case .firstTask where screen.showsActivation: advance(screen.replay ? "Done" : "Start Canopy", .activate)
         case .firstTask: task
         }
     }
@@ -219,6 +219,14 @@ struct OnboardingFooter: View {
                     .keyboardShortcut(.defaultAction)
                     .disabled(request == nil)
             }
+        }
+    }
+
+    @ViewBuilder private func advance(_ title: String, _ action: OnboardingAction) -> some View {
+        switch screen.savedModelState {
+        case .checking: primary("Checking model…", action).disabled(true)
+        case .unavailable: primary("Review model", .fixModel)
+        case .ready: primary(title, action)
         }
     }
 

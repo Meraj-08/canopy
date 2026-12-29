@@ -10,6 +10,10 @@ import Testing
 final class ScriptedChecks: ModelChecking, @unchecked Sendable {
     private let lock = NSLock()
     private var _findings: ModelFindings
+    private var _lookups = 0
+    private var _failLookup = false
+    var lookups: Int { lock.withLock { _lookups } }
+    func failLookup() { lock.withLock { _failLookup = true } }
     private var _answer: Result<Double, any Error> = .success(0)
     private var _asked: [String] = []
     private var _localOnly: [Bool] = []
@@ -35,8 +39,12 @@ final class ScriptedChecks: ModelChecking, @unchecked Sendable {
     var budgets: [Double] { lock.withLock { _budgets } }
 
     func look(askAbout plan: ModelAccountCheck?, saved: PlannerModelSelection?) async throws -> ModelFindings {
-        if let plan { lock.withLock { _asked.append("account " + plan.rawValue) } }
-        return findings
+        try lock.withLock {
+            _lookups += 1
+            if let plan { _asked.append("account " + plan.rawValue) }
+            if _failLookup { throw ModelConnectionError.helperUnavailable }
+            return _findings
+        }
     }
     func testKey(_ key: String, candidate: APIKeyCandidate, limit: Double) async throws -> Double {
         try await reply(from: candidate.model, localOnly: false, remainingUSD: limit)
@@ -235,9 +243,15 @@ struct StartupTests {
                 if step == .permissions { try await current.checkSetupModel() }
                 host.send(.next)
                 #expect(host.screen.step == step)
+                let lookups = mac.checks.lookups
                 current = mac.launch()
                 host = try #require(current.introduction)
                 #expect(host.screen.step == step)
+                if step != .model {
+                    try #require(await until { host.screen.savedModelState == .ready })
+                    #expect(mac.checks.lookups == lookups + 1)
+                    #expect(mac.checks.asked == ["ollama:qwen3-vl:8b"])
+                }
             }
             var closed = 0
             host.close = { closed += 1 }
@@ -245,6 +259,99 @@ struct StartupTests {
             #expect(closed == 1)
             #expect(mac.launch().introduction == nil)
             #expect(mac.launch().introduction == nil)
+        }
+    }
+
+    @Test(arguments: [OnboardingStep.permissions, .firstTask], [false, true])
+    func resumeRejectsMissingOrUnconfirmedModel(step: OnboardingStep, empty: Bool) async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+            host.send(.next)
+            try await run.checkSetupModel()
+            host.send(.next)
+            if step == .firstTask { host.send(.next) }
+            mac.checks.findings = empty ? ModelFindings() : ModelFindings(connections: [ScriptedChecks.ollama])
+            let resumed = mac.launch()
+            let intro = try #require(resumed.introduction)
+            let action: OnboardingAction = step == .firstTask ? .activate : .next
+            #expect(intro.screen.savedModelState == .checking)
+            intro.send(action)
+            #expect(intro.screen.step == step)
+            try #require(await until { intro.screen.savedModelState != .checking })
+            #expect(intro.screen.savedModelState == .unavailable)
+            #expect(resumed.connections.search == .found && resumed.connections.entries.isEmpty == empty)
+            intro.send(action)
+            #expect(intro.screen.step == .model && intro.problem != nil)
+            #expect(resumed.session.preferences.value.step == .model)
+            #expect(mac.checks.asked == ["ollama:qwen3-vl:8b"] && mac.asked.isEmpty)
+        }
+    }
+
+    @Test func failedResumeOffersModelReviewAndReplayNeverDiscovers() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+            host.send(.next)
+            try await run.checkSetupModel()
+            host.send(.next)
+            mac.checks.failLookup()
+            let resumed = mac.launch()
+            let intro = try #require(resumed.introduction)
+            try #require(await until { intro.screen.savedModelState == .unavailable })
+            #expect(resumed.connections.search == .failed)
+            intro.send(.fixModel)
+            #expect(intro.screen.step == .model)
+            #expect(mac.checks.asked == ["ollama:qwen3-vl:8b"] && mac.asked.isEmpty)
+        }
+        await mac { mac in
+            mac.defaults.set(true, forKey: "canopy.setup.completed")
+            let run = mac.launch()
+            let host = OnboardingHost(session: run.session, connections: run.connections, permissions: run.permissions,
+                                      store: OnboardingStore(defaults: mac.defaults), runner: run.runner, startingAt: .permissions)
+            host.send(.next)
+            #expect(host.screen.showsActivation && host.screen.savedModelState == .ready)
+            host.send(.activate)
+            await settle()
+            #expect(mac.checks.lookups == 0 && mac.checks.asked.isEmpty && mac.asked.isEmpty)
+        }
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func resumeChecksExactKeyOnRelaunchAndAtStart(hosted: Bool, removedBeforeLaunch: Bool) async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+            let candidate = try #require(APIKeyCandidate(company: hosted ? "DeepSeek" : "OpenAI",
+                                                         model: hosted ? "deepseek-flash" : "gpt-6-luna"))
+            host.send(.next)
+            host.send(.addKey(nil))
+            let failure = await host.testAndUseKey(candidate, "fixture")
+            try #require(failure == nil)
+            await run.connections.look().value
+            host.keyRequest = nil
+            host.send(.next)
+            try #require(host.screen.step == .permissions)
+            let before = mac.checks.asked
+            if hosted { mac.checks.findings = ModelFindings() }
+            let resumed = mac.launch()
+            let intro = try #require(resumed.introduction)
+            // Each TestMac launch has a fresh in-memory store.
+            if !removedBeforeLaunch { try resumed.session.keychain.setSecret("fixture", for: candidate.account) }
+            try #require(await until { intro.screen.savedModelState != .checking })
+            if removedBeforeLaunch {
+                #expect(intro.screen.savedModelState == .unavailable)
+                intro.send(.next)
+            } else {
+                #expect(intro.screen.savedModelState == .ready)
+                intro.send(.next)
+                try #require(intro.screen.showsActivation)
+                try resumed.session.keychain.deleteSecret(for: candidate.account)
+                intro.send(.activate)
+            }
+            #expect(intro.screen.step == .model && intro.problem != nil)
+            #expect(resumed.session.preferences.value.step == .model)
+            #expect(mac.checks.asked == before && mac.asked.isEmpty)
         }
     }
 

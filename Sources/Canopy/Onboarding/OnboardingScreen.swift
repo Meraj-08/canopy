@@ -14,6 +14,8 @@ struct OnboardingScreen: Equatable {
     var listenOnOpen = false
     var whisperReady = false
     var replay = false
+    enum SavedModelState: Equatable { case checking, ready, unavailable }
+    var savedModelState: SavedModelState = .ready
     var savedModelName: String?
 
     var showsActivation: Bool { step == .firstTask && task.phase == .choosing }

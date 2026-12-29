@@ -76,6 +76,9 @@ final class OnboardingHost: ObservableObject {
             // The new value is readable only after this turn.
             change.sink { [weak self] _ in Task { @MainActor in self?.refresh() } }.store(in: &changes)
         }
+        if !again && (step == .permissions || step == .firstTask) {
+            connections.look()
+        }
         refresh()
     }
 
@@ -87,6 +90,7 @@ final class OnboardingHost: ObservableObject {
     func refresh() {
         var next = OnboardingScreen(step: step)
         next.models = models
+        if step == .permissions || step == .firstTask { next.savedModelState = savedModelState }
         next.permissions = .init(accessibility: permissions.state(.accessibility), screenRecording: permissions.state(.screenRecording))
         if !next.permissions.accessibility.isAllowed, pending != nil {
             pending = nil
@@ -150,11 +154,11 @@ final class OnboardingHost: ObservableObject {
         case .next:
             guard step != .firstTask else { return }
             if step == .model && !again && !models.canContinue { return }
-            if step == .permissions && !again && !hasSelection { go(.model); return }
+            if step == .permissions && !canAdvance() { return }
             go(OnboardingStep(rawValue: step.rawValue + 1) ?? step)
         case .activate:
             guard screen.showsActivation else { return }
-            if !again && !hasSelection { go(.model); return }
+            guard canAdvance() else { return }
             end(start: !again)
         case .selectShortcut(let choice):
             guard screen.showsActivation else { return }
@@ -245,17 +249,27 @@ final class OnboardingHost: ObservableObject {
         }
     }
 
-    private var hasSelection: Bool {
-        guard let selected = session.preferredPlannerModel, !session.needsOnlineConfirmation else { return false }
-        // A resumed setup has already saved the checked selection. Do not silently
-        // run a new paid test on launch, or ignore a newer failed check.
-        guard !connections.isChecking, connections.failed == nil, connections.search != .failed,
-              session.preferences.value.setupCheckedModel == selected.providerSpec else { return false }
-        if let entry = connections.entries.first(where: { $0.selection == selected || $0.id == selected.providerSpec }) {
-            if case .blocked = entry.row.state { return false }
-            return !entry.toolsUnverified && entry.row.state != .checking
+    private var savedModelState: OnboardingScreen.SavedModelState {
+        if again { return .ready }
+        if connections.discovering { return .checking }
+        guard let selected = session.preferredPlannerModel, !session.needsOnlineConfirmation,
+              session.preferences.value.setupCheckedModel == selected.providerSpec,
+              connections.hasSetupModel(selected) else { return .unavailable }
+        return .ready
+    }
+
+    // Recheck at dispatch because a key can disappear after the view was drawn.
+    private func canAdvance() -> Bool {
+        switch savedModelState {
+        case .checking: return false
+        case .ready: return true
+        case .unavailable:
+            go(.model)
+            if problem == nil {
+                problem = "Canopy couldn’t confirm your saved model. Check the connection or choose another model."
+            }
+            return false
         }
-        return connections.entries.isEmpty
     }
 
     private func go(_ next: OnboardingStep) {
@@ -264,7 +278,7 @@ final class OnboardingHost: ObservableObject {
         asking = nil
         guard !again else { return }
         connections.failed = nil
-        if next == .model, connections.entries.isEmpty { connections.look() }
+        if next == .model, !connections.discovering { connections.look() }
         let checked = session.preferredPlannerModel?.providerSpec
         if !session.preferences.update({
             if stepBeforeMove == .model && next == .permissions { $0.setupCheckedModel = checked }
@@ -419,7 +433,7 @@ struct OnboardingHostView: View {
         OnboardingFlow(screen: host.screen, send: host.send)
             .environment(\.modelManagement, ModelManagement(connections: host.connections))
             .sheet(item: $host.keyRequest) { KeySheet(company: $0.company, save: host.testAndUseKey) }
-            .alert("Something wasn’t saved", isPresented: Binding(get: { host.problem != nil }, set: { if !$0 { host.problem = nil } })) {
+            .alert("Setup needs attention", isPresented: Binding(get: { host.problem != nil }, set: { if !$0 { host.problem = nil } })) {
                 Button("OK") {}
             } message: { Text(host.problem ?? "") }
             .task { await host.permissions.watch() }
