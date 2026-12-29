@@ -204,6 +204,49 @@ struct InterruptRedirectTests {
         }
     }
 
+    @Test(arguments: ["fresh", "review", "expired", "conversation", "privacy", "noWindow"])
+    func typedResumeAfterTakeoverWithoutVisibleSteps(_ scenario: String) async throws {
+        let target = try #require(DesktopTarget(pid: 100001, bundle: "test.editor", window: nil))
+        try await running(foreground: { scenario == "noWindow" ? nil : target }) { session, gate, id in
+            session.boundTarget = target
+            session.taskSteps = []
+            session.pendingApproval = "Old approval"
+            session.handleTakeover(.init(kind: .keyPress, timestampMs: 1000), gate: gate)
+            try #require(session.pausedTask == id && !session.showsTaskSteps)
+            try #require(session.statusLine.contains("Type Resume"))
+            if scenario == "conversation" { session.progressConversation = UUID() }
+            if scenario == "privacy" { session.progressPrivate.toggle() }
+            if scenario == "review" || scenario == "expired" {
+                var aged = DrivePause()
+                aged.hold(id, now: .now - .seconds(scenario == "review" ? 301 : 1801))
+                session.drivePause = aged
+            }
+            session.draft.editorText.wrappedValue = "Resume"
+            try #require(session.draft.isTypedSubmission("Resume"))
+            // Cancel synchronously before the queued MainActor connection can start.
+            defer { session.emergencyStop() }
+            let accepted = session.sendCommand("Resume", mode: .drive)
+            switch scenario {
+            case "fresh":
+                #expect(accepted && session.drivePause.isResuming && session.isRunning)
+                #expect(!session.drivePause.revoked.contains(id))
+            case "review":
+                #expect(accepted && session.drivePause.reviewing && session.pausedTask == id)
+                #expect(!session.isRunning)
+                session.confirmPausedTask()
+                #expect(session.drivePause.isResuming && session.isRunning)
+            case "expired":
+                #expect(session.pausedTask == nil && session.drivePause.revoked.contains(id))
+                #expect(!session.isRunning && !session.drivePause.isResuming)
+            default:
+                #expect(!accepted && !session.isRunning && !session.drivePause.isResuming)
+                #expect(session.pausedTask == id)
+            }
+            #expect(session.connection == nil && session.pendingApproval == nil && !gate.commitWrite())
+            #expect(!session.screenCaptureEnabled && !session.micEnabled && !session.isLiveStreaming)
+        }
+    }
+
     @Test(arguments: [true, false])
     func takeoverKeepsCheckpointWhenCaptureIsUnavailable(inTarget: Bool) async throws {
         let target = try #require(DesktopTarget(pid: 100001, bundle: "test.editor", window: nil))

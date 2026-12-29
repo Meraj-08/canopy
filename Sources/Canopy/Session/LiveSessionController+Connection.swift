@@ -274,9 +274,9 @@ extension LiveSessionController {
         if listeningWhileTakenOver { return setMicrophoneEnabled(false) }
         let takeover = event.kind != .monitorUnavailable
         emergencyStop(reason: event.kind == .monitorUnavailable
-            ? "Pip stopped because it could no longer notice your own clicks and keys."
-            : event.inTargetApp ? "Pip stopped because you used the app it was working in."
-            : "Pip stopped because you took over.",
+            ? "Canopy stopped because it could no longer notice your own clicks and keys."
+            : event.inTargetApp ? "Canopy stopped because you used the app it was working in."
+            : "Canopy stopped because you took over.",
             takeover: takeover,
             stopTiming: takeover ? .init(inputMs: Double(event.timestampMs)) : nil, keepListening: takeover)
     }

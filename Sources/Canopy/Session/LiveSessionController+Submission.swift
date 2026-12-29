@@ -141,7 +141,9 @@ extension LiveSessionController {
             guard admitRequest(assembled) else { return false }
         }
         let correcting = Self.isMidTaskCorrection(trimmed)
-        let resumeID = showsTaskSteps ? pausedTask : nil
+        // Takeover can precede the first visible step. Resume still requires the
+        // original conversation, privacy scope and a live Drive checkpoint.
+        let resumeID = (continuation ? progressInCurrentConversation : showsTaskSteps) ? pausedTask : nil
         if continuation || correcting {
             guard resumeID != nil, mode == .drive, notes == nil, requiredReviewTarget == nil else {
                 statusLine = "No paused task in this conversation."

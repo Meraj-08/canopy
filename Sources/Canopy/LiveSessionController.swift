@@ -580,9 +580,11 @@ final class LiveSessionController: ObservableObject {
     var progressID: UUID?
     var progressConversation: UUID?
     var progressPrivate = false
+    var progressInCurrentConversation: Bool {
+        progressConversation == conversations.selectedID && progressPrivate == conversations.isPrivate
+    }
     var showsTaskSteps: Bool {
-        !taskSteps.isEmpty && progressConversation == conversations.selectedID &&
-            progressPrivate == conversations.isPrivate && (isRunning || pausedTask != nil)
+        !taskSteps.isEmpty && progressInCurrentConversation && (isRunning || pausedTask != nil)
     }
 
     @Published var historyCheck: HistoryCheck?
