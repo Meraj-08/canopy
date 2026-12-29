@@ -81,7 +81,7 @@ extension SettingsScreen {
         if !content.keyCompanies.isEmpty {
             CardSection("API keys", note: "You pay per use") {
                 SettingRow("Use an API key", detail: "Claude requires an Anthropic API key. Claude Code plan sign-in is unavailable.") {
-                    Button("Choose provider…") { keyCompany = "" }
+                    Button("Connect an API key…") { keyCompany = "" }
                 }
                 ForEach(content.keyCompanies.filter { content.savedKeys.contains($0) }, id: \.self) { company in
                     RowDivider()

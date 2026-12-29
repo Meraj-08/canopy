@@ -103,7 +103,7 @@ extension SettingsScreen {
                 }
             }
             RowDivider()
-            SettingRow("Check current access", detail: "Granting macOS access does not enable provider sharing.") {
+            SettingRow("Check current access", detail: "macOS access and sharing with model companies are separate.") {
                 Button("Recheck") { send(.recheckAccess) }
             }
         }
