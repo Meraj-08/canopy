@@ -131,12 +131,13 @@ struct SharingSessionTests {
         #expect(!session.sharingForBrain().allows(.pictures, .openai))
     }
 
-    @Test func newVisualIdentityInvalidatesEvenAnAXOnlyScope() {
+    @Test func newObservationIdentityInvalidatesEvenAnAXOnlyScope() {
         defer { clean() }
         let initial = session().sharingScope
         let replacement = SharingScope(session: initial.session, task: initial.task, screen: initial.screen,
             stream: initial.stream, consent: initial.consent, providers: initial.providers, target: initial.target,
-            visual: UUID(), active: initial.active, primary: initial.primary, checker: initial.checker)
+            observation: UUID(), capture: initial.capture, active: initial.active, primary: initial.primary,
+            checker: initial.checker)
         #expect(!initial.matches(replacement, includingPictures: false))
         #expect(initial.matches(initial, includingPictures: false))
     }

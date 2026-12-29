@@ -65,7 +65,8 @@ struct SharingScope: Equatable {
     let consent: UInt64?
     let providers: Set<String>
     let target: DesktopTarget?
-    let visual: UUID?
+    let observation: UUID?
+    let capture: CaptureGrantBinding?
     var active: String?
     let primary: String?
     let checker: SharingCompany?
@@ -83,8 +84,8 @@ extension LiveSessionController {
         SharingScope(session: generation, task: sharingGate.revision, screen: screenGeneration,
                      stream: screenCaptureEnabled ? windowStream.map(ObjectIdentifier.init) : nil,
                      consent: screenCaptureEnabled ? windowStream?.consentRevision : nil,
-                     providers: Set(connectedProviders), target: boundTarget, visual: executor?.visualScopeID,
-                     active: connectedProviders.first, primary: imageProvider, checker: checkerCompany)
+                     providers: Set(connectedProviders), target: boundTarget, observation: executor?.sharingObservationID,
+                     capture: executor?.currentCaptureBinding, active: connectedProviders.first, primary: imageProvider, checker: checkerCompany)
     }
 
     /// Read again each time. Settings that are damaged, or changed by something else, count as off.

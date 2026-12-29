@@ -751,6 +751,13 @@ public final class DesktopActionExecutor {
     /// Identifies the observation that a later picture belongs to.
     package var visualScopeID: UUID? { visualFrame?.1 == captureGeneration ? lastObservation?.scopeID : nil }
 
+    /// A verified button press consumes its input frame. Sharing remains bound to the
+    /// observed window and capture generation while that press is being verified.
+    package var sharingObservationID: UUID? {
+        guard !invalidated, !captureHeld, !scopeRevoked, !hasSensitiveContent else { return nil }
+        return lastObservation?.scopeID
+    }
+
     /// A later picture may stand in for the bound one only while the window still has the same
     /// controls and nothing private. Looks at Accessibility again without changing any reference.
     package func canReplaceVisualFrame(with frame: CapturedObservationFrame, stream: WindowFrameStream) -> Bool {
