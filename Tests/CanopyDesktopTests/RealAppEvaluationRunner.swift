@@ -594,12 +594,27 @@ final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
     let bundleID = MacApp.textEdit.bundle
     let requiredPermissions: [RealAppPermission] = [.accessibility]
     let scenarios: [RealAppScenario]
+    struct IsolationConflict: LocalizedError {
+        var errorDescription: String? { "TextEdit is already running. Delivery blocked." }
+    }
+
+    private let runningCountNow: () -> Int
+
+    func openIfIsolated(_ open: () async throws -> Void) async throws {
+        guard runningCountNow() == 0 else { throw IsolationConflict() }
+        try await open()
+    }
+
     var simulationHooksByScenario: [String: TextEditSimulationHooks]
 
     init(
         scenarios: [RealAppScenario] = TextEditEvaluationAdapter.defaultScenarios,
-        simulationHooksByScenario: [String: TextEditSimulationHooks] = [:]
+        simulationHooksByScenario: [String: TextEditSimulationHooks] = [:],
+        runningCountNow: @escaping () -> Int = {
+            NSRunningApplication.runningApplications(withBundleIdentifier: MacApp.textEdit.bundle).count
+        }
     ) {
+        self.runningCountNow = runningCountNow
         self.scenarios = scenarios
         self.simulationHooksByScenario = simulationHooksByScenario
     }
@@ -639,7 +654,10 @@ final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
         let start = ContinuousClock.now
         let missing = environment.permissions.missing(from: scenario.requiredPermissions)
         let installed = environment.installedBundles.contains(scenario.bundleID)
-        let runningCount = environment.runningInstanceCounts[scenario.bundleID, default: 0]
+        let initialCount = environment.runningInstanceCounts[scenario.bundleID, default: 0]
+        // A clean initial snapshot expires as soon as another trial opens TextEdit.
+        let runningCount = mode == .live && initialCount == 0 && environment.liveOptIn &&
+            environment.fixtureSignals.isEmpty && missing.isEmpty ? runningCountNow() : initialCount
         var blockers: [String] = []
 
         // Reuse CanopyDesktop.Preflight for read-only step validation.
@@ -1058,8 +1076,10 @@ final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
                     prepare: { try session.prepare(text: scenario.payloadText) },
                     open: {
                         previous = NSWorkspace.shared.frontmostApplication
-                        openCalls += 1
-                        try await session.open()
+                        try await self.openIfIsolated {
+                            openCalls += 1
+                            try await session.open()
+                        }
                         try Task.checkCancellation()
                         guard AXIsProcessTrusted() else { throw ExactDraftRunner.Refusal.untrusted }
                         try await Task.sleep(for: .milliseconds(1500))
@@ -1091,8 +1111,8 @@ final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
                     appID: appID,
                     bundleID: scenario.bundleID,
                     executionMode: .live,
-                    outcomeBucket: .live,
-                    verdict: "fail",
+                    outcomeBucket: error is IsolationConflict ? .blocked : .live,
+                    verdict: error is IsolationConflict ? "blocked_environment" : "fail",
                     passed: false,
                     claimedCompleted: false,
                     independentlyVerified: false,

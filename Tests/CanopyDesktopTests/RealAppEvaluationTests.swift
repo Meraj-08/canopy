@@ -78,6 +78,45 @@ struct RealAppEvaluationTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: parent.path).isEmpty)
     }
 
+    @Test func isolationRefreshesBetweenTrialsAndImmediatelyBeforeOpen() async throws {
+        var count = 0
+        var opens = 0
+        let adapter = TextEditEvaluationAdapter(runningCountNow: { count })
+        let env = RealAppEnvironment(
+            permissions: .init(accessibility: true), liveOptIn: true, liveAuthorizationToken: "offline"
+        )
+        let scenarios = adapter.scenarios
+        let first = adapter.preflight(scenario: scenarios[0], mode: .live, environment: env)
+        #expect(first.ready)
+        try await adapter.openIfIsolated { opens += 1; count = 1 }
+        let next = adapter.preflight(scenario: scenarios[1], mode: .live, environment: env)
+        #expect(!next.ready)
+        #expect(next.conflictingInstances == 1)
+
+        // An unrelated launch can also occur after a clean trial preflight.
+        count = 0
+        let clean = adapter.preflight(scenario: scenarios[1], mode: .live, environment: env)
+        #expect(clean.ready)
+        let parent = try temporaryParent()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let sibling = parent.appendingPathComponent("unrelated.txt")
+        try Data("untouched".utf8).write(to: sibling)
+        let workspace = try ScopedDisposableWorkspace(
+            parent: parent, runID: UUID(), scenarioID: scenarios[1].id,
+            appID: adapter.appID, decoyText: scenarios[1].decoyText
+        )
+        count = 1
+        do {
+            try await adapter.openIfIsolated { opens += 1 }
+            Issue.record("Expected isolation conflict")
+        } catch is TextEditEvaluationAdapter.IsolationConflict {}
+        #expect(opens == 1)
+        let cleanup = workspace.cleanupAndVerify()
+        #expect(cleanup.verified)
+        #expect(try Data(contentsOf: sibling) == Data("untouched".utf8))
+        #expect(count == 1)
+    }
+
     @Test func dryRunVerifiesScopedFixturesIndependentDiskReadbackAndZeroLeftoverCleanup() async throws {
         let parent = try temporaryParent()
         defer { try? FileManager.default.removeItem(at: parent) }
