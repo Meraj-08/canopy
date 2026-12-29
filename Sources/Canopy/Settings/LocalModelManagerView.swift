@@ -4,7 +4,7 @@ import SwiftUI
 @MainActor
 struct ModelManagement {
     let connections: ModelConnections
-    let session: LiveSessionController
+    var session: LiveSessionController { connections.modelManagementSession }
 
     func mayChange(_ name: String) -> Bool {
         guard !session.isRunning, !connections.isChecking else { return false }

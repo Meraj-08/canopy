@@ -27,7 +27,8 @@ struct LocalModelRestartTests {
         #expect(mac.checks.asked.last == "ollama:qwen3:4b")
         let restarted = launch()
         #expect(restarted.session.preferredPlannerModel?.providerSpec == initial)
-        let manager = ModelManagement(connections: restarted.connections, session: restarted.session)
+        let manager = ModelManagement(connections: restarted.connections)
+        #expect(manager.session === restarted.session)
         #expect(!manager.mayChange("qwen3-vl:8b"))
     }
 }

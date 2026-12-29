@@ -89,6 +89,8 @@ final class ModelConnections: ObservableObject {
     @Published var droppedBackup: String?
 
     private let session: LiveSessionController
+    /// Library protections must read the same session that receives checked model selections.
+    var modelManagementSession: LiveSessionController { session }
     private let checks: any ModelChecking
     private let hasKey: @MainActor (String) -> Bool
     private var states: [String: ModelState] = [:]
