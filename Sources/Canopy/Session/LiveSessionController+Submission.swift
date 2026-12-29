@@ -234,8 +234,13 @@ extension LiveSessionController {
         // idle, before reserving this request or capturing its generation.
         prepareForTeaching(goal: request)
         prepareForLiveView()
+        let groundedGuide = draft.followUpReview?.groundedGuide
+        let groundedDeadline = draft.followUpReview?.expires
         guard beginTurn(goal: request, target: target, mode: requestMode, transientReply: notes != nil,
                         arrivedMs: arrived, deferFeedbackAck: true) else { return false }
+        activeGroundedGuide = groundedGuide.flatMap { control in
+            groundedDeadline.map { (control, $0, generation) }
+        }
         if continuation { taskView.steps = Self.visibleSteps(taskSteps, running: false) }
         tracingTextEdit = textEditEntry
         guard reserve(request, mode: requestMode) else {
@@ -383,6 +388,7 @@ extension LiveSessionController {
                           executor?.hasSensitiveContent == false, notesSurfaceIsCurrent(target) else {
                         return emergencyStop(reason: "The reviewed window changed or is sensitive. Check it and ask again.")
                     }
+                    guard validateActiveGroundedGuide(target: target) else { return }
                 }
                 if localReview && (!voiceDraftPrivacyAllowed || executor?.hasSensitiveContent != false) {
                     throw BrainProtocolError.invalidEnvelope("Voice suggestion context changed")

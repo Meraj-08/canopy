@@ -12,8 +12,11 @@ struct TaskFollowUpReview {
     let revision: Data
     let mode: BrainExecutionMode
     let expires: ContinuousClock.Instant
-    /// Verified reviewable goal staged from a single live, grounded Guide annotation.
+    /// Live control identity staged from a single grounded Guide annotation.
+    var groundedGuide: GroundedGuideControl? = nil
     var groundedGuideGoal: String? = nil
+    var groundedGeneration: Int? = nil
+    var invalidated = false
 }
 
 extension LiveSessionController {
@@ -121,8 +124,9 @@ extension LiveSessionController {
               refs.count == 1, let ref = refs.first else {
             return declineFollowUp("More than one target or an ungrounded area is highlighted. Tell me which control to press.")
         }
-        guard let label = guidanceTargetLabel(ref),
-              let cleanLabel = ApprovalText.line(label) else {
+        guard let control = guidanceControl(ref),
+              control.isCurrent(in: target),
+              let cleanLabel = ApprovalText.line(control.label) else {
             invalidateGuidance()
             return declineFollowUp("The highlighted control moved, changed, or is unavailable. Focus the window and guide again.")
         }
@@ -137,8 +141,11 @@ extension LiveSessionController {
             latestEntryID: latestEntryID,
             revision: revision,
             mode: .drive,
-            expires: .now.advanced(by: .seconds(120)),
-            groundedGuideGoal: goal
+            expires: followUpNow().advanced(by: .seconds(120)),
+            groundedGuide: control,
+            groundedGuideGoal: goal,
+            groundedGeneration: generation,
+            invalidated: false
         )
         let stepHint = preferences.effective.driveConsent
             ? "Switch to Act before pressing Start."
@@ -159,13 +166,18 @@ extension LiveSessionController {
     }
 
     private func reviewedGoal(_ review: TaskFollowUpReview, target: DesktopTarget?, mode: BrainExecutionMode) -> String? {
-        guard canReviewFollowUp, mode == review.mode, mode == activeMode,
-              target == review.target, ContinuousClock.now < review.expires,
+        guard !review.invalidated,
+              canReviewFollowUp, mode == review.mode, mode == activeMode,
+              let target, target == review.target, followUpNow() < review.expires,
               let chat = conversations.selectedConversation, chat.id == review.conversationID,
               chat.entries.last?.id == review.latestEntryID, (try? conversations.taskRevision()) == review.revision else {
             return nil
         }
-        if let grounded = review.groundedGuideGoal { return grounded }
+        if let groundedControl = review.groundedGuide, let groundedGoal = review.groundedGuideGoal {
+            guard review.groundedGeneration == generation,
+                  groundedControl.isCurrent(in: target) else { return nil }
+            return groundedGoal
+        }
         guard case .review(let goal, _) = review.request.resolve(in: chat.entries, now: historyQueryNow(),
                                                                  calendar: historyQueryCalendar ?? .current) else {
             return nil
@@ -173,11 +185,58 @@ extension LiveSessionController {
         return goal
     }
 
+    /// Fast O(1) validity check for continuous consent polling while an approval dialog is open.
+    var groundedGuideStillValid: Bool {
+        guard let active = activeGroundedGuide else { return true }
+        return active.generation == generation && followUpNow() < active.deadline
+    }
+
+    /// Re-verifies the live grounded Guide control right before sending a task or executing native input.
+    func validateActiveGroundedGuide(target: DesktopTarget?, action: DesktopAction? = nil) -> Bool {
+        guard let active = activeGroundedGuide else { return true }
+        guard active.generation == generation,
+              let target,
+              followUpNow() < active.deadline,
+              active.control.isCurrent(in: target) else {
+            activeGroundedGuide = nil
+            emergencyStop(reason: "The highlighted control changed or expired before starting. Focus the window and guide again.")
+            return false
+        }
+        if let action {
+            guard ["ax_press", "click"].contains(action.kind),
+                  let ref = action.element,
+                  groundedControlMatches(ref, active.control) else {
+                activeGroundedGuide = nil
+                emergencyStop(reason: "The action target did not match the highlighted control. Focus the window and guide again.")
+                return false
+            }
+        }
+        return true
+    }
+
     /// Check against the exact target about to enter normal admission and
     /// observation. Even a retry must still be anchored to this draft and chat.
     func acceptsFollowUp(_ text: String, target: DesktopTarget?, mode: BrainExecutionMode,
                          ordinarySubmission: Bool) -> Bool {
         guard let review = draft.followUpReview else { return true }
+        if review.groundedGuide != nil {
+            if !review.invalidated, mode != review.mode, mode == activeMode,
+               review.groundedGeneration == generation,
+               let target, target == review.target, followUpNow() < review.expires,
+               review.groundedGuide?.isCurrent(in: target) == true {
+                if mode == .background {
+                    return declineFollowUp("Turn on pointer and keyboard in Settings > Safety to run this step, or clear the draft and guide again.")
+                }
+                return declineFollowUp("Switch to Act to run this step, or clear the draft and guide again.")
+            }
+            guard ordinarySubmission, let goal = reviewedGoal(review, target: target, mode: mode),
+                  draft.text.trimmingCharacters(in: .whitespacesAndNewlines) == text,
+                  text == goal else {
+                draft.followUpReview?.invalidated = true
+                return declineFollowUp("The highlighted control changed, expired, or stopped. Clear the draft, focus the window, and guide again.")
+            }
+            return true
+        }
         guard ordinarySubmission, let goal = reviewedGoal(review, target: target, mode: mode),
               draft.text.trimmingCharacters(in: .whitespacesAndNewlines) == text,
               review.request.accepts(text, proposed: goal) else {

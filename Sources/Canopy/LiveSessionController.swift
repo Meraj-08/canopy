@@ -739,7 +739,12 @@ final class LiveSessionController: ObservableObject {
     }
     var executor: DesktopActionExecutor?
     lazy var guidanceFrame: (Int) -> CGRect? = { [weak self] in self?.executor?.guidanceFrame(ref: $0) }
-    lazy var guidanceTargetLabel: (Int) -> String? = { [weak self] in self?.executor?.guidanceTargetLabel(ref: $0) }
+    lazy var guidanceControl: (Int) -> GroundedGuideControl? = { [weak self] in self?.executor?.guidanceControl(ref: $0) }
+    lazy var groundedControlMatches: (Int, GroundedGuideControl) -> Bool = { [weak self] ref, control in
+        self?.executor?.matchesGroundedControl(ref: ref, control: control) == true
+    }
+    var followUpNow: () -> ContinuousClock.Instant = { .now }
+    var activeGroundedGuide: (control: GroundedGuideControl, deadline: ContinuousClock.Instant, generation: Int)?
     /// Lightweight click-through agent cursor shown only during Drive actions.
     let agentCursor = CursorOverlay()
     /// Outlives every executor and connection. See ReadContentGate.
@@ -848,6 +853,7 @@ final class LiveSessionController: ObservableObject {
     var connectionAttempt: Task<Void, Error>?
     var generation = 0 {
         didSet {
+            activeGroundedGuide = nil
             if let preview = memoryMutationPreview {
                 memoryMutationPreview = nil
                 clearLocalMemoryReply(matching: preview.message)
@@ -1056,7 +1062,20 @@ final class LiveSessionController: ObservableObject {
     func selectMode(_ mode: BrainExecutionMode) {
         // A request that only planned can leave its own connection behind.
         guard mode != activeMode || (connectedMode != nil && connectedMode != mode) else { return }
+        let previousMode = activeMode
+        let priorGeneration = generation
+        let carryGroundedGuide =
+            draft.followUpReview?.groundedGuide != nil
+            && draft.followUpReview?.invalidated == false
+            && draft.followUpReview?.groundedGeneration == priorGeneration
+            && ((previousMode == .guide && (mode == .drive || mode == .background))
+                || (previousMode == .background && mode == .drive))
         emergencyStop(reason: "Changing mode")
+        if carryGroundedGuide {
+            draft.followUpReview?.groundedGeneration = generation
+        } else if draft.followUpReview?.groundedGuide != nil {
+            draft.followUpReview?.invalidated = true
+        }
         if mode == .dryRun { enterPlanOnly() } else { activeMode = mode }
         if taskView.blocker == .needsPointer { taskView.blocker = nil }
     }
@@ -1066,6 +1085,9 @@ final class LiveSessionController: ObservableObject {
         if mode == .watch {
             if isRunning || liveEnabled || nativeActionPending || grant != nil {
                 emergencyStop(reason: "Stopped to switch to Watch")
+            }
+            if draft.followUpReview?.groundedGuide != nil {
+                draft.followUpReview?.invalidated = true
             }
             if taskView.blocker == .needsPointer {
                 taskView.blocker = nil
