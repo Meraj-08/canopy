@@ -31,8 +31,8 @@ final class OnboardingHost: ObservableObject {
     var openVoice: () -> Void = {}
     var openURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
 
-    private let session: LiveSessionController
-    let connections: ModelConnections
+    fileprivate let session: LiveSessionController
+    fileprivate let connections: ModelConnections
     let permissions: PermissionWatcher
     private let store: OnboardingStore
     private let runner: any FirstTaskRunning
@@ -415,6 +415,7 @@ struct OnboardingHostView: View {
 
     var body: some View {
         OnboardingFlow(screen: host.screen, send: host.send)
+            .environment(\.modelManagement, ModelManagement(connections: host.connections, session: host.session))
             .sheet(item: $host.keyRequest) { KeySheet(company: $0.company, save: host.testAndUseKey) }
             .alert("Something wasn’t saved", isPresented: Binding(get: { host.problem != nil }, set: { if !$0 { host.problem = nil } })) {
                 Button("OK") {}

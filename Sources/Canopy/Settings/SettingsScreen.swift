@@ -279,6 +279,7 @@ struct SettingsScreen: View {
     @Binding var requestedPage: Page?
     let send: (SettingsRequest) -> Void
     let saveKey: KeySheet.Test
+    @Environment(\.modelManagement) var modelManagement
     @KitState var page: Page? = .general
     @KitState var keyCompany: String?
     @KitState var backupDecision: ModelRow?

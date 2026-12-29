@@ -588,6 +588,7 @@ struct SettingsHostView: View {
         } else {
             SettingsScreen(content: host.binding, requestedPage: $session.requestedSettingsPage,
                            send: host.send, saveKey: host.connections.testAndUse)
+                .environment(\.modelManagement, ModelManagement(connections: host.connections, session: session))
                 .sheet(item: $host.sheet) { sheet in
                     switch sheet {
                     case .notes: AppNotesSettings(notes: host.session.appNotes, conversations: host.session.conversations)

@@ -3,6 +3,7 @@ import SwiftUI
 
 extension SettingsScreen {
     @ViewBuilder var models: some View {
+        LocalModelManagerView()
         if let name = content.retired {
             MessageCard("\(name) is no longer available", message: "Its company has retired it, so Canopy can’t use it. Choose a new model.",
                         tone: .caution)

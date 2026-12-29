@@ -19,6 +19,7 @@ struct OnboardingModelPage: View {
                     }
                 }
             }
+            LocalModelManagerView()
             search
         }
         .announces(status)

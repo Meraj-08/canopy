@@ -202,6 +202,9 @@ extension SettingsScreen {
         if content.canDownloadWhisper { whisperSetup }
         if let note = content.voiceNote { MessageCard(message: note, symbol: "info.circle") }
         CardSection("Microphone") {
+            if !content.canDownloadWhisper, let choice = modelManagement?.session.voiceChoice {
+                SpeechModelManagerView(choice: choice)
+            }
             if !content.microphones.isEmpty {
                 SettingRow("Input device") {
                     Picker("Input device", selection: $content.microphone) {
@@ -218,6 +221,9 @@ extension SettingsScreen {
                 RowDivider()
             }
             permission(.microphone, "For live listening and reviewed voice typing")
+            if let choice = modelManagement?.session.voiceChoice {
+                MicrophoneTestView(choice: choice)
+            }
         }
         if content.needsVoicePlanner {
             MessageCard("Choose a model for answers", message: "Whisper turns speech into text. Canopy needs a separate model for answers and planned tasks.", symbol: "cpu") {
@@ -251,7 +257,15 @@ extension SettingsScreen {
         }
     }
 
-    private var whisperSetup: some View {
+    @ViewBuilder private var whisperSetup: some View {
+        if let choice = modelManagement?.session.voiceChoice {
+            DisclosureGroup("Manage speech models") {
+                SpeechModelManagerView(choice: choice, importBase: { send(.importWhisperBase) })
+            }
+        } else { whisperPreview }
+    }
+
+    private var whisperPreview: some View {
         CardSection("Speech recognition", footer: "Whisper runs on this Mac. Setup never starts listening.") {
             if content.whisperBusy {
                 SettingRow("Preparing Whisper") {
