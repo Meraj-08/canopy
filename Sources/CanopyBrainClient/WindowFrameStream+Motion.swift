@@ -1,0 +1,62 @@
+import Foundation
+
+/// Read-only local motion surface on `WindowFrameStream` for authorized on-device consumers
+/// (including W13.4 continuous steering and reacquisition).
+///
+/// Invariants:
+/// - Never creates captures, transfers frames externally, or grants dispatch authority.
+/// - All emitted `LocalMotionSignal` values carry `authorizesWrite == false` and are fenced
+///   to the active generation, layout revision, and consent revision.
+extension WindowFrameStream {
+    /// Latest local motion signal computed on the currently active authorized stream, if any.
+    package var latestLocalMotionSignal: LocalMotionSignal? {
+        guard !isStreamClosed else { return nil }
+        return activeMotionCache?.latestMotionSignal
+    }
+
+    /// Cumulative local motion processing metrics for the currently active stream lifetime.
+    package var localMotionMetrics: LocalMotionMetrics? {
+        activeMotionCache?.motionMetrics
+    }
+
+    /// Subscribes to read-only local motion signals emitted directly at the authorized frame source.
+    /// Bounded (`bufferingNewest(8)`) so slow consumers never create backpressure on frame capture.
+    package func localMotionUpdates() -> AsyncStream<LocalMotionSignal> {
+        let id = UUID()
+        return AsyncStream(bufferingPolicy: .bufferingNewest(8)) { continuation in
+            if isStreamClosed {
+                continuation.finish()
+                return
+            }
+            motionContinuations[id] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.motionContinuations.removeValue(forKey: id)
+                }
+            }
+        }
+    }
+
+    func emitLocalMotion(
+        _ signal: LocalMotionSignal,
+        expectedGeneration: UInt64,
+        expectedConsent: UInt64,
+        expectedLayout: UInt64
+    ) {
+        guard !isStreamClosed,
+              expectedGeneration == currentGeneration,
+              expectedConsent == consentRevision,
+              expectedLayout == currentLayoutRevision,
+              !motionContinuations.isEmpty else { return }
+        for continuation in motionContinuations.values {
+            continuation.yield(signal)
+        }
+    }
+
+    func finishMotionSubscribers() {
+        for continuation in motionContinuations.values {
+            continuation.finish()
+        }
+        motionContinuations.removeAll()
+    }
+}

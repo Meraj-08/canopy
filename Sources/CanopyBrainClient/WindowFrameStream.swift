@@ -166,6 +166,8 @@ final class WindowFrameCache: Sendable {
         var observedSample: [UInt8] = []
         var sample: [UInt8] = []
         var latest: CapturedObservationFrame?
+        var motionDetector: LocalMotionDetector
+        var latestMotion: LocalMotionSignal?
         var waiters: [UUID: Waiter] = [:]
         var admittedCount = 0
         var deduplicatedCount = 0
@@ -175,7 +177,8 @@ final class WindowFrameCache: Sendable {
         var wakeupCount = 0
     }
 
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let state: OSAllocatedUnfairLock<State>
+    private let onMotion: (@Sendable (LocalMotionSignal) -> Void)?
     let scope: WindowCaptureScope
     let generation: UInt64
     let layoutRevision: UInt64
@@ -190,8 +193,14 @@ final class WindowFrameCache: Sendable {
         layoutRevision: UInt64 = 0,
         dedupThreshold: Double = 0,
         localizedCellDeltaThreshold: Int = 20,
-        minLocalizedChangedCells: Int = 4
+        minLocalizedChangedCells: Int = 4,
+        motionConfig: LocalMotionConfig = LocalMotionConfig(),
+        onMotion: (@Sendable (LocalMotionSignal) -> Void)? = nil
     ) {
+        var detector = LocalMotionDetector(config: motionConfig)
+        detector.bind(scope: scope, captureGeneration: generation, layoutRevision: layoutRevision)
+        self.state = OSAllocatedUnfairLock(initialState: State(motionDetector: detector))
+        self.onMotion = onMotion
         self.scope = scope
         self.generation = generation
         self.layoutRevision = layoutRevision
@@ -201,6 +210,8 @@ final class WindowFrameCache: Sendable {
     }
 
     var stopped: Bool { state.withLock { $0.stopped } }
+    var latestMotionSignal: LocalMotionSignal? { state.withLock { $0.stopped ? nil : $0.latestMotion } }
+    var motionMetrics: LocalMotionMetrics { state.withLock { $0.motionDetector.metrics } }
 
     var metrics: FreshObservationMetrics {
         state.withLock {
@@ -224,6 +235,8 @@ final class WindowFrameCache: Sendable {
             state.sample = []
             state.observedSample = []
             state.latest = nil
+            state.latestMotion = nil
+            state.motionDetector.stop()
             let drained = Array(state.waiters.values)
             state.waiters.removeAll(keepingCapacity: false)
             return drained
@@ -232,6 +245,72 @@ final class WindowFrameCache: Sendable {
             waiter.timeout.cancel()
             waiter.continuation.resume(returning: nil)
         }
+    }
+
+    /// Low-latency local motion evaluation + admission directly at the authorized frame source.
+    /// Runs before `VTCreateCGImageFromCVPixelBuffer` and JPEG encoding so static/noisy frames
+    /// never allocate CoreGraphics images or trigger downstream work.
+    func admit(
+        timestamp: Double,
+        sample: [UInt8],
+        motionGrid: [UInt8],
+        gridWidth: Int,
+        gridHeight: Int,
+        now: Double
+    ) -> Bool {
+        let outcome: (admitted: Bool, signal: LocalMotionSignal?) = state.withLock {
+            guard !$0.stopped, timestamp.isFinite, now.isFinite, timestamp > $0.lastSeen,
+                  timestamp <= now, sample.count == 256,
+                  gridWidth >= 4, gridHeight >= 4, motionGrid.count == gridWidth * gridHeight else {
+                return (false, nil)
+            }
+            $0.lastSeen = timestamp
+            guard now - timestamp <= Self.maxAge else {
+                $0.newest = timestamp
+                $0.sample = []
+                $0.observedSample = []
+                $0.latest = nil
+                $0.latestMotion = nil
+                $0.motionDetector.reset()
+                return (false, nil)
+            }
+            $0.observedSample = sample
+            let signal = $0.motionDetector.process(
+                luma: motionGrid,
+                gridWidth: gridWidth,
+                gridHeight: gridHeight,
+                timestamp: timestamp,
+                scope: scope,
+                captureGeneration: generation,
+                layoutRevision: layoutRevision
+            )
+            $0.latestMotion = signal
+
+            if !$0.sample.isEmpty, now - $0.newest <= Self.maxAge {
+                let duplicate: Bool
+                if dedupThreshold == 0 {
+                    duplicate = $0.sample == sample
+                } else {
+                    duplicate = !signal.shouldAdmitFrame
+                }
+                if duplicate {
+                    $0.deduplicatedCount += 1
+                    return (false, signal)
+                }
+            }
+            if $0.latest == nil && $0.admittedCount > $0.publishedCount {
+                $0.supersededCount += 1
+            }
+            $0.newest = timestamp
+            $0.sample = sample
+            $0.latest = nil
+            $0.admittedCount += 1
+            return (true, signal)
+        }
+        if let signal = outcome.signal {
+            onMotion?(signal)
+        }
+        return outcome.admitted
     }
 
     /// Retire old pixels at admission, before asynchronous compression.
@@ -509,13 +588,38 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, Send
             interrupt()
             return
         }
+        let timestamp = now - age
+        // Fast path: extract 32x32 motion grid + 16x16 sample directly from 32BGRA CVPixelBuffer.
+        // Static and noisy frames are dropped here without allocating a CGImage or JPEG buffer.
+        if let grids = LocalMotionGridExtractor.extract(from: pixels) {
+            guard cache.admit(
+                timestamp: timestamp,
+                sample: grids.sample16x16,
+                motionGrid: grids.motionLuma,
+                gridWidth: grids.gridWidth,
+                gridHeight: grids.gridHeight,
+                now: now
+            ) else { return }
+            var converted: CGImage?
+            guard VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &converted) == noErr,
+                  let image = converted else { interrupt(); return }
+            channel.continuation.yield(WindowSample(image: image, hostTimestamp: sourceTime, timestamp: timestamp, sample: grids.sample16x16))
+            return
+        }
+        // Fallback for non-32BGRA pixel formats.
         var converted: CGImage?
         guard VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &converted) == noErr,
               let image = converted else { interrupt(); return }
-        let sample = ScreenFramePipeline.lumaSample16x16(image)
-        let timestamp = now - age
-        guard cache.admit(timestamp: timestamp, sample: sample, now: now) else { return }
-        channel.continuation.yield(WindowSample(image: image, hostTimestamp: sourceTime, timestamp: timestamp, sample: sample))
+        let grids = LocalMotionGridExtractor.extract(from: image)
+        guard cache.admit(
+            timestamp: timestamp,
+            sample: grids.sample16x16,
+            motionGrid: grids.motionLuma,
+            gridWidth: grids.gridWidth,
+            gridHeight: grids.gridHeight,
+            now: now
+        ) else { return }
+        channel.continuation.yield(WindowSample(image: image, hostTimestamp: sourceTime, timestamp: timestamp, sample: grids.sample16x16))
     }
 }
 
@@ -778,6 +882,9 @@ package final class WindowFrameStream {
     private var layoutRecoveryCount = 0
     private var externalWakeupCount = 0
     private var wakeupContinuations: [UUID: AsyncStream<ObservationWakeup>.Continuation] = [:]
+    var motionContinuations: [UUID: AsyncStream<LocalMotionSignal>.Continuation] = [:]
+    var isStreamClosed: Bool { closed }
+    var activeMotionCache: WindowFrameCache? { output?.cache }
     package var isStreaming: Bool { output?.cache.stopped == false }
     package var currentScope: WindowCaptureScope? { pinned }
     package var currentTargetBounds: CGRect? { pinned?.bounds }
@@ -885,6 +992,7 @@ package final class WindowFrameStream {
             continuation.finish()
         }
         wakeupContinuations.removeAll()
+        finishMotionSubscribers()
     }
 
     package func pause() {
@@ -1102,16 +1210,27 @@ package final class WindowFrameStream {
 
     /// Receives samples for the current generation, whatever produces them.
     func makeOutput(for scope: WindowCaptureScope) -> WindowStreamOutput {
-        let cache = WindowFrameCache(
-            scope: scope,
-            generation: generation,
-            layoutRevision: layoutRevision,
-            dedupThreshold: 0.008,
-            localizedCellDeltaThreshold: 20,
-            minLocalizedChangedCells: 4
-        )
         let sourceGeneration = generation
         let sourceConsent = consentRevision
+        let sourceLayout = layoutRevision
+        let cache = WindowFrameCache(
+            scope: scope,
+            generation: sourceGeneration,
+            layoutRevision: sourceLayout,
+            dedupThreshold: 0.008,
+            localizedCellDeltaThreshold: 20,
+            minLocalizedChangedCells: 4,
+            onMotion: { [weak self] signal in
+                Task { @MainActor [weak self] in
+                    self?.emitLocalMotion(
+                        signal,
+                        expectedGeneration: sourceGeneration,
+                        expectedConsent: sourceConsent,
+                        expectedLayout: sourceLayout
+                    )
+                }
+            }
+        )
         return WindowStreamOutput(cache: cache) { [weak self] in
             Task { @MainActor [weak self] in
                 self?.handleStreamInterruption(generation: sourceGeneration, consent: sourceConsent)
