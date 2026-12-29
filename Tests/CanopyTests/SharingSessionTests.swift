@@ -572,6 +572,7 @@ struct SharingSessionTests {
         let keyError = await host.testAndUseKey(key, "fixture-key")
         try #require(keyError == nil)
         host.keyRequest = nil
+        await run.connections.look().value
         host.refresh()
         try #require(host.screen.models.canContinue)
         host.send(.next)
