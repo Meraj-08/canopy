@@ -354,8 +354,7 @@ struct PanelTaskRunner: FirstTaskRunning {
     }
 
     func stop() {
-        session.emergencyStop(
-            reason: "Stopped",
+        session.stopTask(
             stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .onboarding)
         )
     }
