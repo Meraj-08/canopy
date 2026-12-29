@@ -153,6 +153,39 @@ struct CanopyHUDTests {
         #expect(constrained.height <= 480, "constrained \(constrained.width)x\(constrained.height)")
     }
 
+    @Test func voiceSetupDraftAndApprovalFitTheProductionPip() throws {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let voice = VoiceChoice(defaults: mac.defaults, environment: [:], helper: nil, listMicrophones: { [] })
+        let session = mac.launch(voiceChoice: voice).session
+        session.draft.load("Move this block down.")
+        let setup = try render(session, expanded: true, name: "voice-setup-with-draft")
+        #expect(setup.width <= 892 && setup.height <= 1200)
+        #expect(!session.micEnabled && session.confirmedVoice == nil)
+        #expect(session.draft.text == "Move this block down.")
+
+        // Request-only fixture. Rendering never starts or confirms capture.
+        session.micEnabled = true
+        session.correctionPhase = .parked
+        let warmup = try render(session, expanded: true, name: "voice-warmup-with-stop")
+        #expect(warmup.width <= 892 && warmup.height <= 1200)
+        #expect(session.hudPresentation().microphone == .requested)
+        #expect(session.pipHideStopsWork)
+        #expect(session.confirmedVoice == nil)
+
+        session.correctionPhase = .idle
+        session.isRunning = true
+        session.taskView.state = .asking
+        session.pendingApproval = "Review this step"
+        let compact = try render(session, expanded: false, name: "voice-approval-compact")
+        #expect(compact.width < setup.width)
+        let expanded = try render(session, expanded: true, name: "voice-approval-expanded",
+                                  maximumSize: CGSize(width: 320, height: 240))
+        #expect(expanded.width <= 640 && expanded.height <= 480)
+        #expect(session.hudPresentation().accessibilityValue == "Waiting for review · Mic starting")
+        #expect(session.pendingApproval != nil && session.draft.text == "Move this block down.")
+    }
+
     private func render(_ session: LiveSessionController, expanded: Bool, name: String,
                         scheme: ColorScheme = .dark,
                         maximumSize: CGSize = CGSize(width: 446, height: 600)) throws -> CGImage {
