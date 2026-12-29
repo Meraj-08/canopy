@@ -52,12 +52,15 @@ struct PipCaptureDisclosureTests {
             session.hudPresentation().accessibilityValue
         }
         #expect(disclosure() == "Starting screen share")
+        #expect(session.hudPresentation().screen == .requested)
         let frame = try await publish(first, level: 64)
         #expect(disclosure() == "Sharing screen")
+        #expect(session.hudPresentation().screen == .live)
         session.isRunning = true
         session.frameProbe = WindowPlanProbe(frame)
         session.frameProbe = nil
         #expect(disclosure().hasSuffix("Screen shared"))
+        #expect(session.hudPresentation().screen == .live)
         session.isRunning = false
         session.taskView.state = .ended(.sentNotChecked)
         #expect(disclosure() == "Sharing screen")
@@ -67,6 +70,8 @@ struct PipCaptureDisclosureTests {
 
         stream.pause()
         #expect(session.hudActivity() == .requestingScreen)
+        #expect(session.hudPresentation().screen == .requested)
+        #expect(disclosure() == "Starting screen share")
         let next = stream.makeOutput(for: pinned)
         stream.deliver(from: next, scope: pinned)
         _ = try await publish(next, level: 96)
@@ -80,11 +85,14 @@ struct PipCaptureDisclosureTests {
         stream.deliver(from: replacement, scope: pinned)
         _ = try await publish(replacement, level: 128)
         current = false
+        #expect(session.pipCaptureConfirmed)
+        #expect(session.hudPresentation().screen == .requested)
         _ = await stream.recoverLayoutIfSameWindow()
         #expect(!session.pipHasWindowFrame)
         #expect(changes == [false, true, false, true, false, true, false])
         session.endSharing()
         #expect(!session.screenCaptureEnabled)
+        #expect(session.hudPresentation().screen == .off)
         #expect(session.hudActivity() != .sharing)
         #expect(changes.count == 7)
     }

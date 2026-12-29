@@ -613,7 +613,9 @@ struct PipButton: View {
 
 extension LiveSessionController {
     var pipHasWindowFrame: Bool {
-        screenCaptureEnabled && pipCaptureConfirmed
+        screenCaptureEnabled && pipCaptureConfirmed && windowStream?.consentIsCurrent == true &&
+            executor?.captureHeld != true && executor?.scopeRevoked != true &&
+            executor?.hasSensitiveContent != true
     }
 
     var pipHideStopsWork: Bool { pipNeedsSessionStop || reviewedVoice.isActive }
