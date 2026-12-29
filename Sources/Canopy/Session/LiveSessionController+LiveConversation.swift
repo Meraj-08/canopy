@@ -25,7 +25,7 @@ extension LiveSessionController {
     /// The recording and restrictive read gate span tasks. Each query still
     /// needs its own conversation entry, writer grant and fresh observation.
     func beginLiveVoiceTurn(requestID: String, on conn: BrainConnection) -> Bool {
-        guard connection === conn, connectedMode == activeMode, let gate = conn.authority,
+        guard voiceHandoff == nil, connection === conn, connectedMode == activeMode, let gate = conn.authority,
               canInstallConnection(gate), !gate.hasUnresolvedWrite, liveAudioIsCurrent(),
               !isRunning, !taskStarted, currentTurn == nil, pendingApproval == nil,
               !external, !reviewedVoice.isActive, correctionPhase == .idle, pausedTask == nil,
@@ -34,6 +34,11 @@ extension LiveSessionController {
               !stopIfSharingWithdrawn(), liveVoiceQueries.insert(requestID).inserted,
               reserve(requestID, mode: activeMode) else { return false }
 
+        if activeMode == .drive, let detector = takeoverDetector, detector.scope == .nothing,
+           !detector.claimInput(quietMs: 0) {
+            release(stopped: true)
+            return false
+        }
         discardVoiceDraft()
         guard beginTurn(goal: "", target: target, mode: activeMode, liveVoice: true) else {
             release(stopped: true)

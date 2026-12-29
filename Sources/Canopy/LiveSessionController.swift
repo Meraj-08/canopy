@@ -91,6 +91,10 @@ final class LiveSessionController: ObservableObject {
     var interruptedEdit: InterruptedEdit?
     var voiceWatch: Task<Void, Never>?
     var localVoicePause = LocalVoicePause()
+    // While replacing a stopped task's socket, keep the device open but discard every sample.
+    var captureID: UUID?
+    var voiceHandoff: Task<Void, Never>?
+    var acceptAudioAfter: ContinuousClock.Instant?
     var lastAudio = ContinuousClock.now
     var confirmedVoice: VoiceRoute? { isLiveStreaming ? requestedVoice : nil }
     var workspaceRecording = false
@@ -507,6 +511,7 @@ final class LiveSessionController: ObservableObject {
     @Published var micEnabled = false {
         didSet {
             if !micEnabled {
+                captureID = nil
                 liveVoiceQueries.removeAll()
                 voiceStartupTarget = nil
             }

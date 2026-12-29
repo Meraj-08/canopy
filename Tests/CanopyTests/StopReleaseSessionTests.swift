@@ -8,7 +8,7 @@ import Testing
 @MainActor
 @Suite("Session stop releases held input", .serialized)
 struct StopReleaseSessionTests {
-    @Test(arguments: ["stop", "pause", "voice", "disconnect"])
+    @Test(arguments: ["stop", "emergency", "pause", "voice", "disconnect"])
     func controlReleasesTheRunningGestureBeforeItReturns(_ control: String) async throws {
         let domain = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))
@@ -60,7 +60,8 @@ struct StopReleaseSessionTests {
                 session.observeVoiceLevel(0.18, samples: 960, seq: UInt32(i), now: start + .milliseconds(i * 40))
             }
             #expect(session.correctionPhase == .draining)
-        case "stop": session.emergencyStop()
+        case "stop": session.stopTask()
+        case "emergency": session.emergencyStop()
         case "pause": session.beginLiveCorrection(on: connection)
         default: session.detachSession()
         }

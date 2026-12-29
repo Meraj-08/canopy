@@ -21,6 +21,20 @@ struct VoiceRouteTests {
         }
     }
 
+    @Test func onlyAuthenticatedListeningCanPreserveAudioOnSpokenStop() {
+        let raw = #"{"type":"task.updated","session":"s","data":{"task":{"status":"stopped"},"control":"stop_task"}}"#
+        #expect(BrainServerEvent.parse(jsonString: raw, expectedSession: "s") == .spokenTaskStop)
+        #expect(BrainServerEvent.parse(jsonString: raw, expectedSession: "old") == nil)
+        #expect(BrainServerEvent.parse(jsonString: raw) != .spokenTaskStop)
+        let route = VoiceRoute(selection: UUID(), language: "en")
+        var gate = VoiceGate.pending(route)
+        #expect(gate.receive(.spokenTaskStop) != .spokenTaskStop)
+        gate = .listening(route)
+        #expect(gate.receive(.spokenTaskStop) == .spokenTaskStop)
+        _ = gate.receive(.voiceStopped(message: "Stopped."))
+        #expect(gate == .endingAtTaskStop)
+    }
+
     @Test func oneRecordingPerSocket() {
         let route = VoiceRoute(selection: UUID(), language: "en")
         let newer = VoiceRoute(selection: route.selection, language: "en")

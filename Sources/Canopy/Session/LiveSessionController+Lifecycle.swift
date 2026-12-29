@@ -45,11 +45,25 @@ extension LiveSessionController {
         emergencyStop(reason: "Undo confirmation timed out. Check the window.", unresolvedEffect: true)
     }
 
+    func stopTask(stopTiming: ResponseTiming.StopTimingContext? = nil) {
+        emergencyStop(reason: "Stopped", stopTiming: stopTiming, keepListening: true)
+    }
+
     func emergencyStop(reason: String = "Stopped (Esc×2)", interrupted: Bool = false, takeover: Bool = false,
                        preservingCorrection: Bool = false, unresolvedEffect: Bool = false,
-                       transportLost: Bool = false, stopTiming: ResponseTiming.StopTimingContext? = nil) {
-        if micEnabled { launchVoiceSuppressed = true }
+                       transportLost: Bool = false, stopTiming: ResponseTiming.StopTimingContext? = nil,
+                       keepListening: Bool = false) {
+        let retainAudio = keepListening && liveAudioIsCurrent() && hudVisible != false &&
+            !external && !conversations.isPrivate && !progressPrivate && !backgroundSchedule.running &&
+            !unresolvedEffect && authority?.hasUnresolvedWrite != true && currentTurn?.uncertain != true &&
+            historyCheck == nil && !unreportedReservation && connection != nil && voiceHandoff == nil
+        if micEnabled && !retainAudio { launchVoiceSuppressed = true }
         launchVoiceAttempted = false
+        let listeningTarget = boundTarget
+        voiceHandoff?.cancel()
+        voiceHandoff = nil
+        authority?.revoke()
+        inputDriver.releaseAllHeldInputs()
         clearParagraphAndPoints()
         executor?.finishWindowRestore(grant: grant, status: nil)
         executor?.clearReferences()
@@ -66,7 +80,6 @@ extension LiveSessionController {
         }
         nativeExecution?.cancel()
         nativeExecution = nil
-        authority?.revoke()
         if takeover, !external, !conversations.isPrivate, let boundTarget {
             appExperience.takeover(in: boundTarget.bundle)
         }
@@ -127,7 +140,7 @@ extension LiveSessionController {
         livePartialTranscript = ""
         preliminarySpeech.reset()
         responseTiming.finishSpeechUtterance()
-        inputMonitor.stop()
+        if !retainAudio { inputMonitor.stop() }
         authority = nil
         takeoverDetector?.disarm()
         takeoverDetector?.stopLiveMonitor()
@@ -136,10 +149,13 @@ extension LiveSessionController {
         stoppedWrite = checkWrite ? grant.flatMap { localWriter?.stoppedWrite($0) } : nil
         release(stopped: true)
         generation += 1
-        voiceWatch?.cancel()
         voiceStartFailure = nil
-        requestedVoice = nil
-        micEnabled = false
+        if !retainAudio {
+            voiceWatch?.cancel()
+            requestedVoice = nil
+            micEnabled = false
+            acceptAudioAfter = nil
+        }
         endSharing(revokeVoiceDraft: false)
         taskStarted = false
         observationWatch?.cancel()
@@ -160,15 +176,25 @@ extension LiveSessionController {
         localPlannerConnected = false
         liveViewUse.launched = false
         liveViewUse.connected = false
-        inputDriver.releaseAllHeldInputs()
-        audio.stop()
+        if !retainAudio { audio.stop() }
         revokeVoiceDraftRecovery()
-        inputDriver.removeEscapeMonitors()
+        if !retainAudio {
+            inputDriver.removeEscapeMonitors()
+        } else if activeMode == .drive && defaults === UserDefaults.standard {
+            // The retiring Drive detector owned Esc×2. Cover the handshake gap.
+            inputDriver.installDoubleEscapeMonitor { [weak self] inputMs in
+                self?.emergencyStop(stopTiming: .init(inputMs: inputMs))
+            }
+        }
+        // Only transient guidance belongs to this overlay. Never undo ink
+        // already committed by the released gesture in the user's document.
         annotationStore.clearAll()
         companion.transition(to: .stopped, text: reason)
         overlayController.update(annotations: [], companion: companion)
-        overlayController.hide()
-        isLiveStreaming = false
+        if !retainAudio {
+            overlayController.hide()
+            isLiveStreaming = false
+        }
         isRunning = false
         statusLine = reason
         if let stoppedWrite {
@@ -188,6 +214,7 @@ extension LiveSessionController {
             closeSessionSocket(preservingTask: pausedTask != nil)
         }
         connectionState = .stopped
+        if retainAudio { handoffListening(to: listeningTarget) }
         if let stopTiming {
             responseTiming.recordStop(
                 inputMs: stopTiming.inputMs,

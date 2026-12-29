@@ -66,6 +66,25 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
         self.assertIsNone(self.session.desktop.pending)
         self.assertTrue(self.socket.sent.empty())
 
+    async def test_only_spoken_task_stop_carries_control_on_first_terminal_event(self):
+        await self.start_motion()
+        self.stt.canned_text = "Stop"
+        self.feed(1)
+        await self.read("live.stroke")
+        self.assertEqual((await self.read("task.updated")).data["control"], "stop_task")
+        self.assertNotIn("control", (await self.read("live.state")).data)
+        await self.late_receipt()
+
+    async def test_mic_off_does_not_carry_task_stop_or_submit_text(self):
+        await self.listen_for_motion()
+        self.stt.canned_text = "Mic off."
+        self.feed(1)
+        state = (await self.read("live.state")).data
+        self.assertNotIn("control", state)
+        self.assertEqual(state["state"], "stopped")
+        self.assertFalse(self.session.mic_authorized)
+        self.assertTrue(self.socket.sent.empty())
+
     async def test_repeated_stop_and_late_success(self):
         await self.start_motion()
         self.stt.canned_text = "Stop"

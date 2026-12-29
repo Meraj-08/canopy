@@ -321,15 +321,20 @@ extension LiveSessionController {
             guard let gate else { return }
             Task { @MainActor in
                 guard let self, self.authority === gate else { return }
+                let takeover = event.kind != .monitorUnavailable && event.kind != .doubleEscape
                 self.emergencyStop(reason: event.kind == .monitorUnavailable
                     ? "Pip stopped because it could no longer notice your own clicks and keys."
                     : event.inTargetApp ? "Pip stopped because you used the app it was working in."
                     : event.kind == .doubleEscape ? "Stopped (Esc×2)" : "Pip stopped because you took over.",
-                    takeover: event.kind != .monitorUnavailable,
-                    stopTiming: event.kind != .monitorUnavailable ? .init(inputMs: Double(event.timestampMs)) : nil)
+                    takeover: takeover,
+                    stopTiming: event.kind != .monitorUnavailable ? .init(inputMs: Double(event.timestampMs)) : nil,
+                    keepListening: takeover)
             }
         } : nil
         detector?.arm(initialCursor: CGEvent(source: nil)?.location)
+        // No task owns input while replacing a stopped recording's socket.
+        // Keep Esc×2 and monitor health live. Admission must reclaim full scope.
+        if mode == .drive && voiceHandoff != nil { detector?.watch(.nothing) }
         if mode == .background { detector?.watch(backgroundSchedule.scope ?? .nothing) }
         guard gate.admit(detector: detector), !backgroundSchedule.running || detector?.isMonitoring == true else {
             gate.revoke()

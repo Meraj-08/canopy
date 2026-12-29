@@ -75,7 +75,7 @@ extension LiveSessionController {
         guard let final else { return plan.beginSpeech(sequence) }
         guard let addressed = SpokenInterrupt.addressedText(final) else { return }
         if SpokenInterrupt.matches(final) {
-            emergencyStop(reason: "Stopped", stopTiming: .init(inputMs: nil))
+            stopTask(stopTiming: .init(inputMs: nil))
             return
         }
         guard plan.consumeSpeech(sequence) else { return }

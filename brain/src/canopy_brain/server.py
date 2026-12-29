@@ -4483,7 +4483,8 @@ class CanopyBrainServer:
                 on_interrupt=speech_interrupt,
                 on_error=voice_feedback,
                 on_draft_offer=draft_offer if can_offer_draft else None,
-                on_stop=spoken_stop,
+                on_task_stop=spoken_stop,
+                on_stop=voice_ended,
                 on_dictation=voice_dictation,
                 on_partial=voice_partial,
                 on_partial_clear=voice_partial_clear,
@@ -4521,7 +4522,8 @@ class CanopyBrainServer:
             # A terminal task update would make the client forget its pending resume ID.
             await emit("error", {"code": "bad_revocations", "message": "Reconnect to retry revoking paused tasks."})
 
-        async def shutdown(reason: str, *, written_reply: str | None = None, revoke: str | None = None) -> None:
+        async def shutdown(reason: str, *, written_reply: str | None = None, revoke: str | None = None,
+                           task_stop: bool = False) -> None:
             nonlocal voice, current_lesson, checkpoint_on_disconnect
             checkpoint_on_disconnect = reason == "disconnect" and not correction_paused and not session.scoped_background
             if reason != "disconnect" or session.scoped_background:
@@ -4580,15 +4582,22 @@ class CanopyBrainServer:
                     await revocation_error()
                     return
                 if live_stop:
+                    # Only the first terminal envelope carries the user control. Older
+                    # clients still see a normal stop, including on recognition failure.
+                    control = {"control": "stop_task"} if task_stop else {}
                     if interrupted_task:
-                        await emit("task.updated", {"task": {"status": "stopped", "summary": "Interrupted"}})
-                    await emit("live.state", {**state.data, **({"message": written_reply} if written_reply else {})})
+                        await emit("task.updated", {"task": {"status": "stopped", "summary": "Interrupted"}, **control})
+                        control = {}
+                    await emit("live.state", {**state.data, **control, **({"message": written_reply} if written_reply else {})})
                 elif reason == "task.dismiss":
                     await emit("task.updated", {"task": {"status": "stopped", "summary": "Stopped"}})
             finally:
                 await asyncio.gather(*jobs, return_exceptions=True)
 
         async def spoken_stop(message: str) -> None:
+            await shutdown("voice_stop", written_reply=message, task_stop=True)
+
+        async def voice_ended(message: str) -> None:
             await shutdown("voice_stop", written_reply=message)
 
         try:

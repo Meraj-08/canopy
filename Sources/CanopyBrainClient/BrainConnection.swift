@@ -78,6 +78,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case privacyRedacted(count: Int)
     case liveState(String)
     case voiceReady(VoiceRoute)
+    case spokenTaskStop
     case voiceStopped(message: String)
     case voiceUnavailable(String)
     case voiceFeedback(String)
@@ -282,6 +283,8 @@ public enum BrainServerEvent: Sendable, Equatable {
             if task["lesson_id"] != nil || data["route"] as? String == "lesson" {
                 return LessonEvent.parse(type, data: task)
             }
+            if expectedSession != nil, task["status"] as? String == "stopped",
+               data["control"] as? String == "stop_task" { return .spokenTaskStop }
             return taskResult(task, data: data)
 
         case "budget.reserve":
@@ -307,6 +310,9 @@ public enum BrainServerEvent: Sendable, Equatable {
 
         case "live.state":
             guard let state = data["state"] as? String else { return nil }
+            if expectedSession != nil, state == "stopped", data["control"] as? String == "stop_task" {
+                return .spokenTaskStop
+            }
             if state == "stopped",
                let message = (data["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                !message.isEmpty {
@@ -1198,7 +1204,7 @@ public actor BrainConnection {
     public func sendAudioPCM16(_ pcm: Data, seq: UInt32, timestamp: Double = Date().timeIntervalSince1970) async throws {
         // The queued result owns teardown. A late callback must neither send PCM
         // nor report a connection failure that would cancel result delivery.
-        guard voiceGate != .endingAtBudgetLimit else { return }
+        guard voiceGate != .endingAtBudgetLimit, voiceGate != .endingAtTaskStop else { return }
         guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
         guard case .listening = voiceGate, state == .connected, !Task.isCancelled,
               authority?.allowsLiveAudio == true else { throw CancellationError() }

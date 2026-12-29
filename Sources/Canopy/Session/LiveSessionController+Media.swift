@@ -82,6 +82,36 @@ extension LiveSessionController {
         }
     }
 
+    // A task socket has one authenticated recording. Retire it completely, including
+    // pending transcription, before forwarding new audio. Do not observe the window
+    // here: only a subsequent, admitted request may ask for a fresh observation.
+    func handoffListening(to target: DesktopTarget?) {
+        let epoch = generation
+        liveVoiceQueries.removeAll()
+        statusLine = pausedTask == nil ? "Stopped · Reconnecting microphone…" : "Paused · Reconnecting microphone…"
+        voiceHandoff = Task { [weak self] in
+            guard let self, generation == epoch, !Task.isCancelled else { return }
+            guard captureID != nil, let old = confirmedVoice, let route = voiceChoice.liveRoute(),
+                  voiceChoice.liveRoute(recording: old.recording) == old,
+                  voiceAccessBlocker() == nil, foreground() == target, canStart(activeMode, target: target)
+            else { return emergencyStop(reason: "Listening ended. Check the window and microphone.") }
+            requestedVoice = route
+            do {
+                try await ensureConnected(mode: activeMode)
+                guard generation == epoch, !Task.isCancelled else { return }
+                guard let conn = connection, foreground() == target, hudVisible != false,
+                      micEnabled, !isRunning, !taskStarted else { throw CancellationError() }
+                boundTarget = target
+                voiceStartupTarget = target
+                try await conn.setLive(true, route: route, liveCorrections: true, strokeRevisions: activeMode == .drive)
+                try await Task.sleep(for: .seconds(30))
+                if generation == epoch { stopVoiceStart(.confirmation) }
+            } catch {
+                if generation == epoch && !Task.isCancelled { stopVoiceStart(.connection) }
+            }
+        }
+    }
+
     func endSharing(revokeVoiceDraft: Bool = true) {
         if screenCaptureEnabled && revokeVoiceDraft { revokeVoiceDraftRecovery() }
         writtenHints.cancel()
@@ -97,14 +127,16 @@ extension LiveSessionController {
 
     /// `windows` is replaced only in tests, which never capture the screen.
     func makeWindowStream(for target: DesktopTarget, windows: WindowFacts = .live) -> WindowFrameStream {
-        WindowFrameStream(target: target, authorized: { [weak self] in
-            guard let self, self.screenCaptureEnabled, self.hudVisible != false,
+        let epoch = screenGeneration
+        return WindowFrameStream(target: target, authorized: { [weak self] in
+            guard let self, self.screenGeneration == epoch, self.screenCaptureEnabled, self.hudVisible != false,
                   self.authority?.isActive == true else { return false }
             if let required = self.productionE2ETargetDocument,
                !target.matchesDocument(required) { return false }
             return self.worksBehind || self.foreground() == target
         }, lostConsent: { [weak self] in
-            self?.emergencyStop(reason: "Shared window changed or became unavailable", interrupted: true)
+            guard let self, self.screenGeneration == epoch, self.screenCaptureEnabled else { return }
+            self.emergencyStop(reason: "Shared window changed or became unavailable", interrupted: true)
         }, windows: windows)
     }
 
@@ -132,7 +164,7 @@ extension LiveSessionController {
             }
             return
         }
-        guard hudVisible != false, !isRunning, !reviewedVoice.isActive, correctionPhase == .idle else { return }
+        guard voiceHandoff == nil, hudVisible != false, !isRunning, !reviewedVoice.isActive, correctionPhase == .idle else { return }
         followPointerChoice()
         let target = foreground()
         guard canStart(activeMode, target: target) else { return }
@@ -199,7 +231,7 @@ extension LiveSessionController {
     }
 
     func activeVoiceGeneration(on conn: BrainConnection) -> Int? {
-        connection === conn && isLiveStreaming ? mediaGeneration : nil
+        connection === conn && isLiveStreaming && voiceHandoff == nil ? mediaGeneration : nil
     }
 
     func forwardCapturedAudio(_ pcm: Data, seq: UInt32, generation: Int, on conn: BrainConnection) async {
@@ -237,6 +269,22 @@ extension LiveSessionController {
 
     // A missing speech provider must never leave the microphone running.
     func beginCapture(_ route: VoiceRoute) async throws {
+        if voiceHandoff != nil {
+            guard requestedVoice?.recording == route.recording else { return }
+            guard isLiveStreaming, liveAudioIsCurrent(), voiceStartupTargetIsCurrent,
+                  requestedVoice == route, voiceChoice.liveRoute(recording: route.recording) == route,
+                  authority?.isActive == true, inputMonitor.isCurrent, voiceAccessBlocker() == nil,
+                  hudVisible != false else { return stopVoiceStart(.confirmation) }
+            voiceHandoff?.cancel()
+            voiceHandoff = nil
+            if activeMode == .drive { inputDriver.removeEscapeMonitors() }
+            acceptAudioAfter = .now
+            localVoicePause.startRecording()
+            voiceStartupTarget = nil
+            statusLine = pausedTask == nil ? "Stopped · Listening" : "Paused · Listening"
+            companion.transition(to: .listening, text: statusLine)
+            return
+        }
         guard let conn = connectionForVoiceConfirmation(route) else { return }
         let current = mediaGeneration
         do {
@@ -253,6 +301,8 @@ extension LiveSessionController {
             }
             guard voiceStartupTargetIsCurrent else { return stopVoiceStart(.target) }
             guard microphoneAllowed() else { return stopVoiceStart(.microphone) }
+            let deviceSession = UUID()
+            captureID = deviceSession
             let selectedUID = voiceChoice.selectedMicrophoneUID
             let selectedDeviceID: AudioDeviceID?
             if let selectedUID {
@@ -263,7 +313,7 @@ extension LiveSessionController {
                 guard inputMonitor.start(targetDevice: {
                     VoiceInputDeviceMonitor.inputDevice(forUID: selectedUID)
                 }, onInterruption: { [weak self] in
-                    guard let self, self.connection === conn, current == self.mediaGeneration else { return }
+                    guard let self, self.captureID == deviceSession else { return }
                     self.emergencyStop(reason: VoiceInputDeviceMonitor.interruptionMessage)
                 }) else {
                     return stopVoiceStart(.device)
@@ -271,7 +321,7 @@ extension LiveSessionController {
             } else {
                 selectedDeviceID = nil
                 guard inputMonitor.start(onInterruption: { [weak self] in
-                    guard let self, self.connection === conn, current == self.mediaGeneration else { return }
+                    guard let self, self.captureID == deviceSession else { return }
                     self.emergencyStop(reason: VoiceInputDeviceMonitor.interruptionMessage)
                 }) else {
                     return stopVoiceStart(.device)
@@ -284,9 +334,9 @@ extension LiveSessionController {
             overlayController.update(annotations: [], companion: companion)
             try overlayController.startWhileListening {
                 try audio.startMicrophone(preferredDeviceID: selectedDeviceID) { [weak self] pcm, seq, rms in
+                    let captured = ContinuousClock.now
                     Task { @MainActor [weak self] in
-                        guard let self, self.connection === conn, self.isLiveStreaming,
-                              current == self.mediaGeneration else { return }
+                        guard let self, self.captureID == deviceSession, self.isLiveStreaming else { return }
                         guard self.inputMonitor.isCurrent else {
                             self.emergencyStop(reason: VoiceInputDeviceMonitor.interruptionMessage)
                             return
@@ -298,9 +348,12 @@ extension LiveSessionController {
                             return
                         }
                         let now = ContinuousClock.now
+                        self.lastAudio = now
+                        guard self.voiceHandoff == nil, let conn = self.connection,
+                              self.acceptAudioAfter.map({ captured > $0 }) ?? true else { return }
+                        let current = self.mediaGeneration
                         self.observeVoiceLevel(rms, samples: pcm.count / 2, seq: seq, now: now)
                         guard self.connection === conn, current == self.mediaGeneration else { return }
-                        self.lastAudio = now
                         if self.correctionPhase == .idle,
                            VoiceMeter.detectsSound(rms: Float(rms), previouslyActive: false) {
                             self.responseTiming.speechStarted()
@@ -323,7 +376,7 @@ extension LiveSessionController {
             voiceWatch = Task { [weak self] in
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-                    guard let self, self.requestedVoice == route, current == self.mediaGeneration else { return }
+                    guard let self, self.captureID == deviceSession, let route = self.requestedVoice else { return }
                     if self.voiceDraftBinding != nil && !self.voiceDraftPrivacyAllowed {
                         self.revokeVoiceDraftRecovery()
                     } else {

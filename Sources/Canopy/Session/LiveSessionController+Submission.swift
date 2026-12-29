@@ -44,7 +44,7 @@ extension LiveSessionController {
                 if !correctionControlAvailable(trimmed) { emergencyStop(reason: "Starting a new request.") }
             }
             if paragraph != nil || paragraphReceipt != nil || paragraphEdit != nil, CommandIntentParser.isBareStop(trimmed) {
-                emergencyStop(reason: "Stopped", stopTiming: .init(inputMs: typedStopInputMs))
+                stopTask(stopTiming: .init(inputMs: typedStopInputMs))
                 return true
             }
             if routedTarget == nil, spokenPoints == nil, mode == .drive, let intent = ParagraphIntent(trimmed),
@@ -82,7 +82,7 @@ extension LiveSessionController {
            let watch = WatchSubmission.classify(trimmed, mode: mode) {
             switch watch {
             case .stopAll:
-                emergencyStop(reason: "Stopped", stopTiming: .init(inputMs: typedStopInputMs))
+                stopTask(stopTiming: .init(inputMs: typedStopInputMs))
             case .stopWatch:
                 pipWatch.dismiss()
             case .explain(let message):
@@ -119,7 +119,7 @@ extension LiveSessionController {
         }
         // No fallback to observation, routing, a model or execution for a local request.
         guard !localReply else { return false }
-        if micEnabled && (!isLiveStreaming || mode != activeMode || continuation) {
+        if micEnabled && (voiceHandoff != nil || !isLiveStreaming || mode != activeMode || continuation) {
             emergencyStop(reason: "Switched to typed input")
         }
         let target = routedTarget ?? foreground()
@@ -332,6 +332,8 @@ extension LiveSessionController {
                 guard requestedGeneration == generation, currentTurn === requestedTurn, let conn = connection,
                       let turn = authority?.activeRevision else { return }
                 // A reused session still watches the last task's app.
+                if mode == .drive, let detector = takeoverDetector, detector.scope == .nothing,
+                   !detector.claimInput(quietMs: 0) { throw CancellationError() }
                 if worksBehind {
                     takeoverDetector?.watch(backgroundSchedule.scope ?? target.map { .app($0.pid) } ?? .nothing)
                 }

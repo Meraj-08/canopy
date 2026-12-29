@@ -85,6 +85,52 @@ struct LiveConversationTests {
         }
     }
 
+    @Test(arguments: ["button", "spoken", "takeover"])
+    func stopRetiresWorkBeforeVoiceCanReconnect(_ control: String) async throws {
+        try await withRecording { session, conn in
+            try #require(session.beginLiveVoiceTurn(requestID: "task", on: conn))
+            session.taskStarted = true
+            session.progressID = UUID()
+            session.pendingApproval = "Review"
+            session.draft.text = "Unsaved follow-up"
+            session.screenCaptureEnabled = true
+            session.livePartialTranscript = "unfinished"
+            let screen = session.screenGeneration
+            let observation = session.observationGeneration
+            let media = session.mediaGeneration
+            let gate = try #require(session.authority)
+            switch control {
+            case "spoken": await session.handleServerEvent(.spokenTaskStop)
+            case "takeover": session.emergencyStop(takeover: true, keepListening: true)
+            default: session.stopTask()
+            }
+            #expect(!gate.isActive && !session.taskStarted && !session.isRunning)
+            #expect(session.pendingApproval == nil && session.connection == nil)
+            #expect(session.screenGeneration != screen && session.observationGeneration != observation)
+            #expect(!session.screenCaptureEnabled && session.frameProbe == nil)
+            #expect(session.mediaGeneration != media && session.activeVoiceGeneration(on: conn) == nil)
+            #expect(session.livePartialTranscript.isEmpty && session.draft.text == "Unsaved follow-up")
+            #expect(session.micEnabled && session.isLiveStreaming && session.voiceHandoff != nil)
+            #expect((session.pausedTask != nil) == (control == "takeover"))
+            // Hide or mic-off during the handshake must permanently retire capture.
+            if control == "button" { session.setHUDVisible(false) }
+            else { session.setMicrophoneEnabled(false) }
+            await session.forwardCapturedAudio(Data([0, 0]), seq: 1, generation: media, on: conn)
+            #expect(!session.isLiveStreaming && !session.micEnabled && session.voiceHandoff == nil)
+            #expect(session.connection == nil && session.draft.text == "Unsaved follow-up")
+        }
+    }
+
+    @Test func stopNeverStartsAPendingMicrophone() async throws {
+        try await withRecording { session, _ in
+            session.isLiveStreaming = false
+            let old = try #require(session.requestedVoice)
+            session.stopTask()
+            await session.handleServerEvent(.voiceReady(old))
+            #expect(!session.micEnabled && session.voiceHandoff == nil && session.connection == nil)
+        }
+    }
+
     @Test func ordinaryVoiceStopDoesNotSuppressAudioFailure() async throws {
         try await withRecording { session, conn in
             _ = await conn.prepareForOrderedDelivery(.voiceStopped(message: "Stopped"))
