@@ -4,7 +4,7 @@ import Testing
 @testable import CanopyOverlay
 
 struct ConversationBubbleTests {
-    @Test func contextualAnswerReflowsBesideOrAboveTheMarkerAndFallsBackWithoutIt() throws {
+    @Test func contextualAnswerReflowsAndRespectsTheWindowAfterMarkerLoss() throws {
         for display in [CGRect(x: -800, y: 500, width: 800, height: 600),
                         CGRect(x: 200, y: -900, width: 310, height: 900)] {
             let visible = display.insetBy(dx: 20, dy: 10)
@@ -24,8 +24,11 @@ struct ConversationBubbleTests {
                 }
             }
             #expect(placement(display) == nil)
-            let fallback = try #require(placement(nil))
-            #expect(fallback == placement(display.offsetBy(dx: 2000, dy: 0)))
+            #expect(placement(nil) == nil)
+            #expect(placement(display.offsetBy(dx: 2000, dy: 0)) == nil)
+            let unbound = ConversationBubblePlacement.reply(display: display, visible: visible,
+                                                             safeTopInset: 44, window: nil, reference: nil)
+            #expect(unbound != nil)
         }
     }
 

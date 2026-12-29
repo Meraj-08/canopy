@@ -65,7 +65,6 @@ package struct ConversationBubblePlacement: Equatable {
         guard let object = reference, usable(object), display.contains(object),
               visible.intersects(object), let window, usable(window), window.contains(object) else {
             return resolve(display: display, visible: visible, safeTopInset: safeTopInset, target: window)
-                ?? resolve(display: display, visible: visible, safeTopInset: safeTopInset, target: nil)
         }
         guard let safe = resolve(display: display, visible: visible, safeTopInset: safeTopInset, target: nil) else { return nil }
         let bounds = display.intersection(visible)
