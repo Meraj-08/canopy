@@ -6,6 +6,8 @@ import SwiftUI
 
 @MainActor
 final class HUDEditor: ObservableObject {
+    var artwork: ((PipArtwork) -> Void)?
+    var hitRegions: [CGRect] = []
     @Published var voiceOpen = false
     @Published var showsRunDetails = false
     @Published var hovering = false
@@ -17,6 +19,8 @@ final class HUDEditor: ObservableObject {
     }
 
     func panelDidHide() {
+        hitRegions = []
+        artwork = nil
         hovering = false
         hoveringPanel = false
         voiceOpen = false
@@ -135,6 +139,7 @@ struct CanopyHUD: View {
 
     var body: some View {
         FittedPanel(maxSize: maximumExpandedSize) { hudLayout }
+        .pipInput(editor)
         .task(id: ComposerMotionRequest(expanded: expanded, reduceMotion: reduceMotion)) {
             let direction: HUDTransition.Direction = expanded ? .reveal : .dismiss
             guard composerPose != direction.end else { return }
@@ -210,6 +215,7 @@ struct CanopyHUD: View {
                     .frame(maxWidth: expandedColumnWidth, alignment: .leading)
                 }
                 .onGeometryChange(for: CGSize.self, of: { $0.size }) { composerSize = $0 }
+                .pipRegion()
                 .modifier(ComposerPresentation(pose: reduceMotion ? .rest : composerPose,
                                                height: composerSize.height))
             } else if (bubbleSize == nil && showsComposerExit) || showsCompactDetails {
@@ -230,7 +236,7 @@ struct CanopyHUD: View {
                             .padding(.top, 3)
                     }
                     if showsCompactDetails {
-                        compactDetails.frame(maxWidth: bubbleSize?.width)
+                        compactDetails.frame(maxWidth: bubbleSize?.width).pipRegion()
                     }
                 }
             }
@@ -239,12 +245,12 @@ struct CanopyHUD: View {
                 if let reply, let bubbleSize {
                     ConversationBubble(text: reply.text, maximumSize: bubbleSize, isStreaming: reply.isStreaming,
                                        open: { expanded = true }, dismiss: { editor.dismissedReply = reply.id })
-                        .id(reply.id)
+                        .id(reply.id).pipRegion()
                 } else if let reply, !reply.isStreaming {
                     detailPill("Reply ready", icon: "text.bubble")
                 }
                 watchPanel
-                    .frame(maxWidth: 340)
+                    .frame(maxWidth: 340).pipRegion()
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
             }
         }
@@ -320,45 +326,10 @@ struct CanopyHUD: View {
     }
 
     private var cloudButton: some View {
-        Button { expanded.toggle() } label: {
-            CanopyHUDCloud(activity: phase, animatesPoses: true,
-                           liveMicrophoneLevel: liveMic ? liveSession.companion.audioLevel : nil)
-                .scaleEffect(editor.hovering && !reduceMotion ? 1.035 : 1)
-                // Keep the overlapping lip decorative so Stop receives the entire press.
-                .contentShape(CloudOutline().intersection(Rectangle().offset(x: 0, y: compactActivity ? -8 : 0)))
-                .frame(width: 72, height: 57)
-        }
-        .buttonStyle(.plain)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: editor.hovering)
-        .accessibilityLabel(expanded ? "Collapse Canopy" : "Open Canopy")
-        .accessibilityValue(activity?.title ?? "Ready")
-        .help(expanded ? "Collapse Canopy" : "Open Canopy")
-        .accessibilityAction(named: "Open Setup") { openSetup() }
-        .accessibilityAction(named: "Hide Assistant", hide)
-        .overlay(alignment: .topLeading) {
-            if editor.showsHideButton(expanded: expanded) {
-                hideButton
-            }
-        }
-        .onHover { editor.hovering = $0 }
-    }
-
-    private var hideButton: some View {
-        Button(action: hide) {
-            Image(systemName: "xmark")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(.white.opacity(0.8))
-                .frame(width: 20, height: 20)
-                .background(Color(white: 0.18).opacity(0.84), in: Circle())
-                .overlay { Circle().strokeBorder(.white.opacity(0.23), lineWidth: 0.7) }
-                .frame(width: 22, height: 22)
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Hide Assistant")
-        .accessibilityHint("Stops current activity. Reopen Canopy with the shortcut or Dock icon.")
-        .help("Hide Assistant and stop current activity")
-        .padding(.leading, 5)
+        PipButton(editor: editor, expanded: expanded, compactActivity: compactActivity,
+                  artwork: PipArtwork(phase: phase, level: liveMic ? liveSession.companion.audioLevel : nil,
+                                      enlarged: editor.hovering && !reduceMotion),
+                  status: activity?.title, toggle: { expanded.toggle() }, openSetup: openSetup, hide: hide)
     }
 
     private func hide() {
@@ -518,5 +489,98 @@ private struct ComposerPresentation: ViewModifier {
         content.scaleEffect(scale, anchor: .top)
             .offset(y: min(max(0, pose.offset), 24, space * 0.9))
             .opacity(pose.opacity)
+    }
+}
+
+private struct PipRegions: PreferenceKey {
+    static let defaultValue: [CGRect] = []
+    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) { value += nextValue() }
+}
+
+extension View {
+    @MainActor func pipInput(_ editor: HUDEditor) -> some View {
+        self
+            .coordinateSpace(name: "assistant")
+            .onPreferenceChange(PipRegions.self) { [weak editor] regions in
+                MainActor.assumeIsolated { editor?.hitRegions = regions }
+            }
+    }
+
+    func pipRegion() -> some View {
+        background(GeometryReader { proxy in
+            Color.clear.preference(key: PipRegions.self, value: [proxy.frame(in: .named("assistant"))])
+        })
+    }
+}
+
+// Only this value can cross into the shareable artwork window.
+struct PipArtwork: View, Equatable {
+    let phase: HUDActivity
+    let level: Double?
+    let enlarged: Bool
+
+    var body: some View {
+        CanopyHUDCloud(activity: phase, animatesPoses: true, liveMicrophoneLevel: level)
+            .scaleEffect(enlarged ? 1.035 : 1)
+    }
+}
+
+struct PipButton: View {
+    @ObservedObject var editor: HUDEditor
+    let expanded: Bool
+    let compactActivity: Bool
+    let artwork: PipArtwork
+    let status: String?
+    let toggle: () -> Void
+    let openSetup: () -> Void
+    let hide: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button(action: toggle) {
+            Group {
+                if editor.artwork != nil {
+                    // Keep the input surface nontransparent to the window server.
+                    CloudOutline().fill(.black.opacity(0.01)).frame(width: 67.2, height: 50.4)
+                } else {
+                    artwork
+                }
+            }
+            .onChange(of: artwork, initial: true) { _, value in editor.artwork?(value) }
+            // Keep the overlapping lip decorative so Stop receives the entire press.
+            .contentShape(CloudOutline().intersection(Rectangle().offset(x: 0, y: compactActivity ? -8 : 0)))
+            .frame(width: 72, height: 57)
+        }
+        .buttonStyle(.plain)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: editor.hovering)
+        .accessibilityLabel(expanded ? "Collapse Canopy" : "Open Canopy")
+        .accessibilityValue(status ?? "Ready")
+        .help(expanded ? "Collapse Canopy" : "Open Canopy")
+        .accessibilityAction(named: "Open Setup") { openSetup() }
+        .accessibilityAction(named: "Hide Assistant", hide)
+        .overlay(alignment: .topLeading) {
+            if editor.showsHideButton(expanded: expanded) {
+                hideButton
+            }
+        }
+        .onHover { editor.hovering = $0 }
+    }
+
+    private var hideButton: some View {
+        Button(action: hide) {
+            Image(systemName: "xmark")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.white.opacity(0.8))
+                .frame(width: 20, height: 20)
+                .background(Color(white: 0.18).opacity(0.84), in: Circle())
+                .overlay { Circle().strokeBorder(.white.opacity(0.23), lineWidth: 0.7) }
+                .frame(width: 22, height: 22)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Hide Assistant")
+        .accessibilityHint("Stops current activity. Reopen Canopy with the shortcut or Dock icon.")
+        .help("Hide Assistant and stop current activity")
+        .padding(.leading, 5)
     }
 }
