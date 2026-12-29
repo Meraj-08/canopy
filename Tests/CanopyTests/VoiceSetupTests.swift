@@ -180,6 +180,8 @@ struct VoiceSetupTests {
             #expect(route.recording != original.recording && route.selection == original.selection)
             #expect(owner.audioDestination(captured: .now) == nil)
             #expect(!owner.beginLiveVoiceTurn(requestID: "too-early", on: conn))
+            #expect(!owner.hudControlsOnly)
+            #expect(!owner.hudPresentation().accessibilityValue.contains("Say Stop"))
             if !takeover { owner.stopTask() }
             #expect(owner.connection === conn && owner.micEnabled)
             await owner.handleServerEvent(.voiceReady(original))
@@ -250,7 +252,16 @@ struct VoiceSetupTests {
                 #expect(!authority.isActive && !authority.commitWrite())
                 #expect(session.statusLine.contains("Listening for Stop or Mic off"))
                 #expect(session.companion.expression == .reply)
+                #expect(session.hudControlsOnly)
+                let status = session.hudPresentation()
+                let pip = PipLiveVoiceControl(session: session, openSettings: {})
+                #expect(status.microphone == .live && status.canStop)
+                #expect(status.accessibilityValue == "Paused · Mic on · Say Stop or Mic off. Type Resume to continue.")
+                #expect(status.startupAwareTitle == status.accessibilityValue)
+                #expect(pip.detail == "Mic on · Say Stop or Mic off. Type Resume to continue.")
                 await session.handleServerEvent(.voiceFeedback("Ignored"))
+                #expect(session.hudPresentation().accessibilityValue == status.accessibilityValue)
+                #expect(!pip.detail.contains("Canopy"))
                 #expect(session.statusLine.contains("Type Resume"))
                 #expect(!session.beginLiveVoiceTurn(requestID: "resume", on: conn))
                 #expect(session.currentTurn == nil && session.pausedTask == checkpoint)
@@ -261,6 +272,7 @@ struct VoiceSetupTests {
                     #expect(session.isRunning && session.drivePause.isResuming)
                     #expect(!session.micEnabled && !session.isLiveStreaming && session.connection == nil)
                     #expect(!session.screenCaptureEnabled && !session.resumeLiveMicrophone)
+                    #expect(!session.hudControlsOnly && session.hudPresentation().microphone == .off)
                     #expect(!authority.allowsLiveAudio && !authority.commitWrite())
                     return
                 }
@@ -268,6 +280,8 @@ struct VoiceSetupTests {
             }
             #expect(!session.micEnabled && !session.isLiveStreaming && session.connection == nil)
             #expect(session.pausedTask == checkpoint && session.statusLine.contains("Type Resume"))
+            #expect(!session.hudControlsOnly && session.hudPresentation().microphone == .off)
+            #expect(!session.hudPresentation().accessibilityValue.contains("Say Stop"))
             session.stopTask()
             #expect(session.pausedTask == nil)
             return
@@ -285,6 +299,8 @@ struct VoiceSetupTests {
             return
         }
         let replacement = try #require(session.connection)
+        #expect(!session.hudControlsOnly)
+        #expect(PipLiveVoiceControl(session: session, openSettings: {}).detail.contains("Canopy"))
         #expect(session.captureID == device && session.micEnabled && session.isLiveStreaming)
         #expect(session.hudPresentation().microphone == .live)
         #expect(!session.hudPresentation().accessibilityValue.contains("Reconnecting"))
