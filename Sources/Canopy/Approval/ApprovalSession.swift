@@ -101,24 +101,28 @@ final class ApprovalSession: ObservableObject {
         }
     }
 
-    /// Issued once by the old command owner after completion and cleanup.
+    /// Keep one instance on the original command. Record the first accepted
+    /// decision before normalization and pass it to review only after cleanup.
     /// A normal refusal, even a notSent refusal, cannot stand in for deferral.
     @MainActor
     final class Settlement {
         enum Outcome { case deferred(DesktopResult), declined, unavailable }
         private var owner: Context?
-        private let outcome: Outcome
+        private var accepted: Outcome?
 
-        init(owner: Context, outcome: Outcome) {
-            self.owner = owner
-            self.outcome = outcome
+        init(owner: Context) { self.owner = owner }
+
+        @discardableResult
+        func accept(_ outcome: Outcome) -> Bool {
+            guard owner != nil, accepted == nil else { return false }
+            accepted = outcome
+            return true
         }
 
         fileprivate func consume(for question: Context) -> Bool {
-            defer { owner = nil }
-            guard owner == question, case .deferred(let receipt) = outcome else { return false }
-            return receipt.dispatchCertainty == .notSent && !receipt.partialChange &&
-                !receipt.ok && !receipt.verified && !receipt.changeObserved && !receipt.retryable
+            defer { owner = nil; accepted = nil }
+            guard owner == question, case .deferred(let receipt) = accepted else { return false }
+            return receipt.isCleanUnsentResult
         }
     }
 
@@ -126,6 +130,7 @@ final class ApprovalSession: ObservableObject {
     private let review: Review?
     private var stillCurrent: (() -> Bool)?
     private var requestFresh: ((UUID) -> Void)?
+    private var validating = false
     private var pending: UUID?
     private var requestedAt: Double = 0
     private var matches: ((Context) -> Bool)?
@@ -223,7 +228,11 @@ final class ApprovalSession: ObservableObject {
     /// signed action and broker grant. This question never issues either.
     func complete(_ request: UUID, action: Context, permit: DispatchPermitToken?,
                   validate: (Context, DispatchPermitToken) -> Bool) {
-        guard pending == request, tick() != nil, pending == request else { return }
+        // Claim before current(), clock or grant callbacks can reenter.
+        guard pending == request, !validating else { return }
+        validating = true
+        defer { validating = false }
+        guard tick() != nil, pending == request else { return }
         let time = wallTime()
         guard matches?(action) == true, !mustScroll, let permit,
               permit.sessionID == action.session, !permit.cmdID.isEmpty, permit.cmdID != action.command,

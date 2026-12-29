@@ -168,6 +168,10 @@ public struct DesktopResult: Sendable, Equatable {
               dispatchCertainty: .observedEffect)
     }
 
+    /// A separate, trusted deferred decision is required. Compare the complete
+    /// result before wire conversion so no approval or effect metadata survives.
+    package var isCleanUnsentResult: Bool { self == .refused(message) }
+
     /// Only after the native history retains a verified inverse of a partial placement.
     static func partialPlacement(_ message: String) -> Self {
         .init(ok: false, verified: false, message: message, evidence: "", retryable: false, partialChange: true)
