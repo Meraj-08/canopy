@@ -596,11 +596,11 @@ struct SharingSessionTests {
             let display = DisplayGeometry(id: 3, widthPt: 1440, heightPt: 900, scale: 2)
             let bounds = CGRect(x: 0, y: 0, width: 400, height: 300)
             let scope = WindowCaptureScope(pid: pid, bundle: target.bundle, windowID: 15, bounds: bounds, display: display)
-            let selection = AXSelection(container: "AXList", label: "Selected note", count: 1, items: [
-                .init(kind: "item", position: 1, text: ["Rehearsal is Friday at 4 PM."], withheld: false)
-            ])
+            var row = AXElementSnapshot(ref: 1, role: "AXRow", label: "Rehearsal is Friday at 4 PM.",
+                                        frame: [10, 15, 320, 30])
+            row.selected = true
             executor.syntheticWindow = .init(target: target, scope: scope, observation: DesktopObservation(
-                bundleID: target.bundle, elements: [], selections: [selection]))
+                bundleID: target.bundle, elements: [row]))
             try #require(chat.setSharing(.text, company: "Google", enabled: true))
             let stream = chat.makeWindowStream(for: target, windows: WindowFacts(
                 permitted: { true }, focused: { _, _ in scope },

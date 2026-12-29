@@ -77,6 +77,23 @@ struct VoiceSetupTests {
         return (choice, inputs, url, bytes)
     }
 
+    @Test func voiceSettingsSaveLaunchOptInWithoutStartingCapture() async throws {
+        let mac = TestMac()
+        defer { mac.erase() }
+        mac.granted = [.microphone]
+        let (choice, _, _, _) = try whisperFixture(defaults: mac.defaults, home: mac.folder)
+        choice.prepare(.base, download: false)
+        for _ in 0..<200 where choice.busy { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(choice.liveRoute() != nil)
+        let run = mac.launch(voiceChoice: choice)
+        #expect(!run.choices.listenOnOpen && !run.settings.content.listenOnOpen)
+        var content = run.settings.content
+        content.listenOnOpen = true
+        run.settings.apply(content)
+        #expect(run.choices.listenOnOpen && !run.session.liveEnabled)
+        #expect(mac.launch().settings.content.listenOnOpen)
+    }
+
     @Test(arguments: ["nextRequest", "escapeDuring", "escapeAcross", "escapeAfter"])
     func stopReconfirmsExistingCaptureOffline(_ ending: String) async throws {
         let id = UUID().uuidString

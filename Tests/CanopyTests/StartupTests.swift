@@ -201,19 +201,6 @@ struct StartupTests {
         #expect(!CanopyOpenEvent.allowsListening(reopen, active: true))
     }
 
-    @Test func voiceSettingsSaveLaunchOptInWithoutStartingCapture() {
-        let mac = TestMac()
-        defer { mac.erase() }
-        let run = mac.launch()
-        #expect(!run.choices.listenOnOpen && !run.settings.content.listenOnOpen)
-        #expect(OnboardingStep.welcome.title == "Hi, I’m Canopy.")
-        var content = run.settings.content
-        content.listenOnOpen = true
-        run.settings.apply(content)
-        #expect(run.choices.listenOnOpen && !run.session.liveEnabled)
-        #expect(mac.launch().settings.content.listenOnOpen)
-    }
-
     private func mac(_ body: (TestMac) async throws -> Void) async rethrows {
         let mac = TestMac()
         defer { mac.erase() }
