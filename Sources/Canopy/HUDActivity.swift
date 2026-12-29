@@ -60,6 +60,7 @@ struct HUDPresentation: Equatable, Sendable {
         pendingReview: Bool = false,
         stopPending: Bool = false,
         pausing: Bool = false,
+        wasStopped: Bool = false,
         watch: WatchPhase? = nil,
         retired: Bool = false
     ) -> Self {
@@ -80,6 +81,7 @@ struct HUDPresentation: Equatable, Sendable {
             mode: mode,
             pendingReview: pendingReview,
             stopPending: stopPending || pausing,
+            wasStopped: wasStopped,
             watch: watch,
             retired: retired
         )
@@ -99,15 +101,15 @@ struct HUDPresentation: Equatable, Sendable {
         case .live where activity != .listening && activity != .microphone:
             parts.append("Mic on")
         case .requested where activity != .requesting:
-            parts.append("Mic starting")
+            parts.append("Mic requested")
         default:
             break
         }
         switch screenStatus {
         case .live where activity != .sharing:
-            parts.append("Screen shared")
+            parts.append("Window capture active")
         case .requested where activity != .requestingScreen:
-            parts.append("Share starting")
+            parts.append("Window capture requested")
         default:
             break
         }
@@ -252,7 +254,7 @@ enum HUDActivity: CaseIterable {
                         requesting: Bool = false, sharingRequested: Bool = false,
                         reduceMotion: Bool = false, task: TaskView? = nil, mode: PipMode = .act,
                         pendingReview: Bool = false, stopPending: Bool = false,
-                        watch: WatchPhase? = nil, retired: Bool = false) -> Self {
+                        wasStopped: Bool = false, watch: WatchPhase? = nil, retired: Bool = false) -> Self {
         let isRunning = running || task?.isRunning == true
 
         // 1. Pending stop or pause drain: never show Stopped until confirmed.
@@ -324,15 +326,12 @@ enum HUDActivity: CaseIterable {
 
         // 13. Structured task outcome when present and not retired.
         if !retired, case .ended(let end) = task?.state {
+            let stopped = wasStopped || companion.state == .stopped || companion.outcome == .stopped
             switch end {
-            case .mayHaveChanged:
-                // Never mask an unresolved/uncertain desktop change as clean Stopped or Done.
-                if companion.state == .stopped || companion.outcome == .stopped {
-                    return .stoppedUnverified
-                }
-                return .unverified
-            case .sentNotChecked, .partly:
-                return companion.state == .stopped ? .stopped : .unverified
+            case .mayHaveChanged, .sentNotChecked, .partly:
+                // Never mask unverified, partial, or uncertain changes as clean Stopped or Done;
+                // when stopped/interrupted, preserve both facts visibly and match PanelState (.unverified).
+                return stopped ? .stoppedUnverified : .unverified
             case .checked:
                 if companion.state == .stopped { return .stopped }
                 if liveMic && companion.outcome == nil && companion.expression != .reply {
@@ -426,9 +425,9 @@ enum HUDActivity: CaseIterable {
         case .unverified: ("Unverified", "questionmark.circle.fill")
         case .finished: ("Finished", "checkmark.circle.fill")
         case .reply: ("Written reply", "text.bubble.fill")
-        case .requesting: ("Starting live microphone", "mic")
-        case .requestingScreen: ("Starting screen share", "rectangle.dashed")
-        case .sharing: ("Sharing screen", "rectangle.inset.filled")
+        case .requesting: ("Mic requested", "mic")
+        case .requestingScreen: ("Window capture requested", "rectangle.dashed")
+        case .sharing: ("Window capture active", "rectangle.inset.filled")
         case .noModel: ("No model connected", "cloud")
         }
     }
@@ -455,6 +454,11 @@ extension LiveSessionController {
         activeMode == .guide ? .guide : .act
     }
 
+    private var hudWasStopped: Bool {
+        companion.state == .stopped || companion.outcome == .stopped ||
+            connectionState == .stopped || stoppedWrite != nil
+    }
+
     private var hudTaskRetired: Bool {
         guard companion.state == .idle, companion.outcome == nil, companion.expression == .neutral else {
             return false
@@ -479,6 +483,7 @@ extension LiveSessionController {
             pendingReview: pendingApproval != nil || taskView.state == .asking || unresolvedIntentPanel.isPresenting,
             stopPending: stopPending,
             pausing: correctionPhase == .draining,
+            wasStopped: hudWasStopped,
             watch: pipWatch.screen?.phase,
             retired: hudTaskRetired
         )

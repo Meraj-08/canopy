@@ -182,7 +182,7 @@ struct CanopyHUDTests {
         let expanded = try render(session, expanded: true, name: "voice-approval-expanded",
                                   maximumSize: CGSize(width: 320, height: 240))
         #expect(expanded.width <= 640 && expanded.height <= 480)
-        #expect(session.hudPresentation().accessibilityValue == "Waiting for review · Mic starting")
+        #expect(session.hudPresentation().accessibilityValue == "Waiting for review · Mic requested")
         #expect(session.pendingApproval != nil && session.draft.text == "Move this block down.")
     }
 

@@ -61,11 +61,11 @@ struct PipInteractionTests {
         #expect(status.canStop == (mic || screen))
         #expect(status.accessibilityValue == (status.compactLabel?.title ?? "Ready"))
         if mic && screen {
-            #expect(status.accessibilityValue == "Starting live microphone · Share starting")
+            #expect(status.accessibilityValue == "Mic requested · Window capture requested")
         } else if screen {
-            #expect(status.accessibilityValue == "Starting screen share")
+            #expect(status.accessibilityValue == "Window capture requested")
         } else if mic {
-            #expect(status.accessibilityValue == "Starting live microphone")
+            #expect(status.accessibilityValue == "Mic requested")
         } else {
             #expect(status.accessibilityValue == "Ready")
         }

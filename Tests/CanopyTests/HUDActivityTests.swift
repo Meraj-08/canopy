@@ -142,19 +142,27 @@ struct HUDActivityTests {
     @Test func unverifiedIsDistinctFromBlockedAndSurvivesUnresolvedStop() {
         var model = CompanionModel()
         model.transition(to: .stopped, text: "Stopped. A desktop change may have occurred.")
-        let uncertainStop = HUDActivity.resolve(companion: model, task: TaskView(state: .ended(.mayHaveChanged)))
-        #expect(uncertainStop == .stoppedUnverified)
-        #expect(uncertainStop.look == .unverified)
-        #expect(uncertainStop.look != .blocked)
-        #expect(uncertainStop.look != .stopped)
-        #expect(uncertainStop.look != .done)
-        #expect(uncertainStop.label.title == "Stopped · Check window")
+        for end in [TaskEnd.mayHaveChanged, .sentNotChecked, .partly] {
+            let task = TaskView(state: .ended(end))
+            let uncertainStop = HUDActivity.resolve(companion: model, task: task)
+            #expect(uncertainStop == .stoppedUnverified)
+            #expect(uncertainStop.look == .unverified)
+            #expect(uncertainStop.look != .blocked)
+            #expect(uncertainStop.look != .stopped)
+            #expect(uncertainStop.look != .done)
+            #expect(uncertainStop.label.title == "Stopped · Check window")
+            #expect(PanelState(task: task).look(in: .act) == .unverified)
 
-        let presentation = HUDPresentation.resolve(companion: model, task: TaskView(state: .ended(.mayHaveChanged)))
-        #expect(presentation.stoppedNeedsCheck)
-        #expect(presentation.title == "Stopped · Check window")
-        #expect(presentation.accessibilityValue == "Stopped · Check window")
-        #expect(presentation.look == .unverified)
+            // Also matches canopy-331 (011d630e9): companion finished as unverified while session stopped.
+            var unverifiedCompanion = CompanionModel()
+            unverifiedCompanion.finishTask(status: "unverified", text: "Stopped. Check the window.", listening: false)
+            let presentation = HUDPresentation.resolve(companion: unverifiedCompanion, task: task, wasStopped: true)
+            #expect(presentation.activity == .stoppedUnverified)
+            #expect(presentation.stoppedNeedsCheck)
+            #expect(presentation.title == "Stopped · Check window")
+            #expect(presentation.accessibilityValue == "Stopped · Check window")
+            #expect(presentation.look == .unverified)
+        }
 
         let cleanStop = HUDActivity.resolve(companion: model, task: TaskView(state: .ended(.stopped)))
         #expect(cleanStop == .stopped && cleanStop.look == .stopped)
@@ -166,6 +174,12 @@ struct HUDActivityTests {
         #expect(failed == .blocked && failed.look == .blocked)
     }
 
+    private func listeningPanel(task: TaskView = TaskView()) -> PanelState {
+        var state = PanelState(task: task)
+        state.liveCapture = true
+        return state
+    }
+
     @Test func waitingStopMicAndCapturePrecedenceStayConsistentAcrossHUDAndPanel() {
         var model = CompanionModel()
         model.transition(to: .listening)
@@ -175,8 +189,7 @@ struct HUDActivityTests {
         let askingTask = TaskView(state: .asking)
         #expect(HUDActivity.resolve(companion: model, running: true, liveMic: true,
                                     task: askingTask, pendingReview: true, stopPending: true) == .thinking)
-        var panelStopping = PanelState(task: askingTask)
-        panelStopping.liveCapture = true
+        var panelStopping = listeningPanel(task: askingTask)
         panelStopping.stopPending = true
         #expect(panelStopping.look(in: .act) == .thinking)
 
@@ -184,8 +197,7 @@ struct HUDActivityTests {
         model.transition(to: .thinking, text: "Working…")
         #expect(HUDActivity.resolve(companion: model, running: true, liveMic: true,
                                     task: askingTask, pendingReview: true) == .waiting)
-        var panelAsking = PanelState(task: askingTask)
-        panelAsking.liveCapture = true
+        let panelAsking = listeningPanel(task: askingTask)
         #expect(panelAsking.look(in: .act) == .waitingApproval)
 
         // 3. Clearing pending review while task resumes .working clears stale companion .confirming.
@@ -197,8 +209,7 @@ struct HUDActivityTests {
         // 4. Live task beats stale reply and live mic on both HUD and PanelState.
         model.displayReply("Old reply", listening: true)
         #expect(HUDActivity.resolve(companion: model, running: true, liveMic: true, task: resumedWorking) == .working)
-        var panelRunning = PanelState(task: resumedWorking)
-        panelRunning.liveCapture = true
+        let panelRunning = listeningPanel(task: resumedWorking)
         #expect(panelRunning.look(in: .act) == .working)
         #expect(panelRunning.look(in: .guide) == .guiding)
         #expect(panelRunning.look(in: .watch) == .watching)
@@ -208,8 +219,7 @@ struct HUDActivityTests {
         #expect(requesting == .requesting && requesting.look == .thinking)
 
         // 6. Idle listening still shows listening when nothing higher is active.
-        var panelIdleListening = PanelState()
-        panelIdleListening.liveCapture = true
+        let panelIdleListening = listeningPanel()
         #expect(panelIdleListening.look(in: .act) == .listening)
     }
 
@@ -393,7 +403,7 @@ struct HUDActivityTests {
         let session = LiveSessionController(defaults: defaults, foreground: { nil })
         defer { session.emergencyStop() }
 
-        // Probe 1: configureScreenCapture before observeTarget must NOT show "Sharing screen".
+        // Probe 1: configureScreenCapture before stream publication must NOT show active capture or phantom mic.
         let pid: pid_t = 42_420
         let window = AXUIElementCreateApplication(pid)
         let target = try #require(DesktopTarget(pid: pid, bundle: "test.probe.window", window: window))
@@ -404,12 +414,14 @@ struct HUDActivityTests {
         let pendingShare = session.hudPresentation()
         #expect(pendingShare.activity == .requestingScreen)
         #expect(pendingShare.look == .thinking)
+        #expect(pendingShare.microphone == .off)
         #expect(pendingShare.screen == .requested)
-        #expect(pendingShare.title == "Starting screen share")
-        #expect(pendingShare.accessibilityValue == "Starting screen share")
+        #expect(pendingShare.title == "Window capture requested")
+        #expect(pendingShare.captureDisclosure == nil)
+        #expect(pendingShare.accessibilityValue == "Window capture requested")
         #expect(pendingShare.canStop)
 
-        // Probe 2: pending live microphone uses explicit mic-starting label (not "Live capture requested" or "Listening").
+        // Probe 2: pending live microphone uses mic-only label with zero phantom screen capture.
         session.endSharing()
         session.micEnabled = true
         session.isLiveStreaming = false
@@ -420,8 +432,10 @@ struct HUDActivityTests {
         #expect(pendingMic.activity == .requesting)
         #expect(pendingMic.look == .thinking)
         #expect(pendingMic.microphone == .requested)
-        #expect(pendingMic.title == "Starting live microphone")
-        #expect(pendingMic.accessibilityValue == "Starting live microphone")
+        #expect(pendingMic.screen == .off)
+        #expect(pendingMic.title == "Mic requested")
+        #expect(pendingMic.captureDisclosure == nil)
+        #expect(pendingMic.accessibilityValue == "Mic requested")
         #expect(pendingMic.canStop)
 
         // Confirmed live mic requires confirmedVoice != nil (matching canopy-203).
@@ -433,6 +447,7 @@ struct HUDActivityTests {
         let liveMic = session.hudPresentation()
         #expect(liveMic.activity == .listening)
         #expect(liveMic.microphone == .live)
+        #expect(liveMic.screen == .off)
         #expect(liveMic.accessibilityValue == "Listening")
 
         // Probe 3: current confirmed screen sharing remains visible over an older unverified/reply/finished outcome.
@@ -442,9 +457,25 @@ struct HUDActivityTests {
         let confirmedShare = HUDPresentation.resolve(companion: oldOutcome, sharing: true, task: oldTask)
         #expect(confirmedShare.activity == .sharing)
         #expect(confirmedShare.look == .watching)
+        #expect(confirmedShare.microphone == .off)
         #expect(confirmedShare.screen == .live)
-        #expect(confirmedShare.title == "Sharing screen")
-        #expect(confirmedShare.accessibilityValue == "Sharing screen")
+        #expect(confirmedShare.title == "Window capture active")
+        #expect(confirmedShare.accessibilityValue == "Window capture active")
+
+        // Capture matrix: both requested, mic live + screen requested, neither.
+        let bothPending = HUDPresentation.resolve(companion: CompanionModel(), requesting: true, sharingRequested: true)
+        #expect(bothPending.activity == .requesting && bothPending.look == .thinking)
+        #expect(bothPending.microphone == .requested && bothPending.screen == .requested)
+        #expect(bothPending.compactLabel?.title == "Mic requested · Window capture requested")
+        #expect(bothPending.canStop)
+
+        let micLiveScreenPending = HUDPresentation.resolve(companion: CompanionModel(), liveMic: true, sharingRequested: true)
+        #expect(micLiveScreenPending.activity == .listening)
+        #expect(micLiveScreenPending.compactLabel?.title == "Listening · Window capture requested")
+        #expect(micLiveScreenPending.canStop)
+
+        let neither = HUDPresentation.resolve(companion: CompanionModel())
+        #expect(neither.activity == .idle && neither.compactLabel == nil && neither.accessibilityValue == "Ready" && !neither.canStop)
     }
 
     @Test func projectedHUDStatusKeepsMicAndScreenPersistentAlongsideTaskApprovalAndStop() {
@@ -456,9 +487,9 @@ struct HUDActivityTests {
         )
         #expect(running.activity == .working && running.look == .working)
         #expect(running.microphone == .live && running.screen == .live)
-        #expect(running.captureDisclosure == "Mic on · Screen shared")
-        #expect(running.compactLabel?.title == "Working · Mic on · Screen shared")
-        #expect(running.accessibilityValue == "Working · Mic on · Screen shared")
+        #expect(running.captureDisclosure == "Mic on · Window capture active")
+        #expect(running.compactLabel?.title == "Working · Mic on · Window capture active")
+        #expect(running.accessibilityValue == "Working · Mic on · Window capture active")
         #expect(running.canStop)
 
         // Guide -> waiting for decision -> acting continuity preserves verified capture disclosure.
@@ -467,8 +498,8 @@ struct HUDActivityTests {
             task: TaskView(state: .asking), mode: .guide, pendingReview: true
         )
         #expect(waiting.activity == .waiting && waiting.look == .waitingApproval)
-        #expect(waiting.compactLabel?.title == "Waiting for review · Mic on · Share starting")
-        #expect(waiting.accessibilityValue == "Waiting for review · Mic on · Share starting")
+        #expect(waiting.compactLabel?.title == "Waiting for review · Mic on · Window capture requested")
+        #expect(waiting.accessibilityValue == "Waiting for review · Mic on · Window capture requested")
         #expect(waiting.canStop)
 
         // Mid-task pause drain distinguishes Pausing from Stopping and uncertainty.
@@ -489,12 +520,17 @@ struct HUDActivityTests {
         #expect(paused.compactLabel?.title == "Paused · Mic on")
         #expect(!paused.stoppedNeedsCheck)
 
-        // Permission/pointer blockers never show Ready.
+        // Permission/pointer blockers never show Ready, including canopy-330 companion.finishTask(blocked) + clear to idle.
+        var blockedCompanion = CompanionModel()
+        blockedCompanion.finishTask(status: "blocked", text: "Pip needs your OK.", listening: false)
         for blocker in [Blocker.needsPointer, .needsNamesAndText, .noWindow] {
-            let waitingBlocker = HUDPresentation.resolve(companion: CompanionModel(), task: TaskView(blocker: blocker))
+            let waitingBlocker = HUDPresentation.resolve(companion: blockedCompanion, task: TaskView(blocker: blocker))
             #expect(waitingBlocker.activity == .waiting && waitingBlocker.look == .waitingApproval)
             #expect(waitingBlocker.accessibilityValue != "Ready")
         }
+        blockedCompanion.transition(to: .idle, text: "Ready")
+        let clearedPointer = HUDPresentation.resolve(companion: blockedCompanion, task: TaskView())
+        #expect(clearedPointer.activity == .idle && clearedPointer.accessibilityValue == "Ready")
         for blocker in [Blocker.noAccessibility, .permissionLost, .noScreenRecording, .noInputMonitoring] {
             let permBlocker = HUDPresentation.resolve(companion: CompanionModel(), task: TaskView(blocker: blocker))
             #expect(permBlocker.activity == .blocked && permBlocker.look == .blocked)
