@@ -33,7 +33,15 @@ from .app_notes import (AppNotes, AppNotesRouter, AppNotesWindowChanged, WINDOW_
 from .audio import LocalWhisperSTT, WhisperCppServerSTT, route
 from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
-from .dispatch import DesktopDispatch, DispatchCertainty
+from .capability_registry import Fact as CapabilityFact, _normalize_window_position
+from .dispatch import (
+    CapabilityExecutionContext,
+    CapabilityPlanOutcome,
+    DesktopDispatch,
+    DispatchCertainty,
+    execute_capability_plan,
+    step_to_command,
+)
 from .document_blankness import BlanknessCheck, CreatedDocument
 from .action_vision import ACTION_VISION, ActionVision
 from .capture.vision import VISION_CAPABILITY, VisualMemory
@@ -2231,6 +2239,233 @@ class BrainSession:
             task.status = "response"
             task.summary = summary or "No desktop action executed"
         return results
+
+    def capability_execution_context(
+        self,
+        *,
+        reviewed_edit_lease: bool = False,
+        text_sharing: bool | None = None,
+        in_flight_cmd_id: str | None = None,
+    ) -> CapabilityExecutionContext:
+        """Build a live owner snapshot for registered capability validation and dispatch."""
+        sharing_ok = self.shares_control_context() if text_sharing is None else bool(text_sharing)
+        observed: set[CapabilityFact] = set()
+        if sharing_ok:
+            observed.add(CapabilityFact.TEXT_SHARING)
+        window_ok = bool(
+            self.active_app
+            and self.active_app in APP_NAMES
+            and not self.observation_invalidated.is_set()
+            and not self.capture_held
+            and not self.scope_revoked
+            and not self.transient_layer
+            and self.scan_status in (None, "complete")
+            and (
+                self.observed_window_id is not None
+                or self.scope_id is not None
+                or self.observation_id > 0
+            )
+        )
+        if window_ok:
+            observed.add(CapabilityFact.WINDOW)
+            focused = [
+                el for el in self.elements.values()
+                if el.focused and el.enabled and not el.secure and not el.ambiguous
+            ]
+            if len(focused) == 1:
+                observed.add(CapabilityFact.FOCUSED)
+
+        pending_other = (
+            self.pending_effect is not None
+            and self.pending_effect.command_id != in_flight_cmd_id
+        )
+        other_unresolved = bool(self.other_history and self.other_history.unresolved_count() > 0)
+        journal_unresolved = False
+        if self.journal:
+            if (
+                in_flight_cmd_id is not None
+                and self.pending_effect is not None
+                and self.pending_effect.command_id == in_flight_cmd_id
+                and self.pending_effect.journal_id
+            ):
+                journal_unresolved = self.journal.unresolved_count() > 1
+            else:
+                journal_unresolved = self.journal.unresolved_count() > 0
+        desktop_unresolved = (
+            isinstance(self.desktop, DesktopDispatch)
+            and self.desktop.unresolved_command is not None
+            and self.desktop.unresolved_command != in_flight_cmd_id
+        )
+        known_elements = (
+            frozenset(self.elements)
+            if (self.elements or self.scan_status == "complete")
+            else None
+        )
+        undoable_origins = {
+            entry.cmd_id: entry.bundle
+            for entry in self.undo_stack
+            if entry.bundle in APP_NAMES
+        }
+        return CapabilityExecutionContext(
+            mode=self.mode,
+            drive_consent=self.safety.drive_consent,
+            general_actions=self.general_act,
+            reviewed_edit_lease=bool(reviewed_edit_lease),
+            text_sharing=sharing_ok,
+            active_app=self.active_app,
+            observed_facts=frozenset(observed),
+            observation_id=self.observation_id,
+            scope_id=self.scope_id,
+            window_id=self.observed_window_id,
+            capture_generation=self.capture_generation,
+            stopped=self.stopped,
+            observation_invalidated=self.observation_invalidated.is_set(),
+            capture_held=self.capture_held,
+            scope_revoked=self.scope_revoked,
+            has_secure_control=self.has_secure_control(),
+            has_unresolved_effect=(
+                pending_other or other_unresolved or journal_unresolved or desktop_unresolved
+            ),
+            known_elements=known_elements,
+            undoable_origins=undoable_origins,
+        )
+
+    async def execute_capability_plan(
+        self,
+        steps: list[dict[str, Any]] | tuple[Any, ...],
+        *,
+        task: TaskRecord | None = None,
+        provider_name: str = "capability:registry",
+        reviewed_edit_lease: bool = False,
+        text_sharing: bool | None = None,
+        require_observation_advance: bool = True,
+    ) -> CapabilityPlanOutcome:
+        """Execute a registered capability plan through SafetyGate, PermitIssuer, and DesktopDispatch."""
+        plan_to_wire: dict[str, str] = {}
+
+        def _ctx() -> CapabilityExecutionContext:
+            return self.capability_execution_context(
+                reviewed_edit_lease=reviewed_edit_lease,
+                text_sharing=text_sharing,
+            )
+
+        async def _dispatch_step(
+            normalized_step: dict[str, Any],
+            descriptor: Any,
+            _ctx_snapshot: CapabilityExecutionContext,
+            verified_facts: frozenset[CapabilityFact],
+            _undo_origins: dict[str, str],
+        ) -> dict[str, Any]:
+            is_undo = (
+                descriptor.capability == CommandKind.MOVE_WINDOW
+                and _normalize_window_position(normalized_step["parameters"]["position"]) == "undo"
+            )
+            if is_undo:
+                origin_plan_id = normalized_step["parameters"]["value"]
+                wire_origin = plan_to_wire.get(origin_plan_id, origin_plan_id)
+                if (
+                    not self.undo_stack
+                    or self.undo_stack[-1].cmd_id != wire_origin
+                    or self.undo_stack[-1].bundle != self.active_app
+                ):
+                    return {
+                        "ok": False,
+                        "status": "stale",
+                        "reason": "No matching verified window move to undo",
+                        "dispatched": False,
+                        "dispatch_certainty": DispatchCertainty.NOT_SENT,
+                    }
+                cmd = Command(CommandKind.UNDO, "undo", {"steps": 1})
+            else:
+                cmd = step_to_command(normalized_step)
+
+            prior_pending = self.pending_effect
+            desktop = self.desktop if isinstance(self.desktop, DesktopDispatch) else None
+            if desktop is not None:
+                prev_provider = desktop._capability_context_provider
+                prev_require = desktop._require_registered_capabilities
+                prev_tags = desktop._allow_server_tags
+                prev_facts = desktop._active_verified_facts
+                prev_origins = desktop._active_undo_origins
+
+                def _in_flight_ctx() -> CapabilityExecutionContext:
+                    in_flight = (
+                        self.pending_effect.command_id
+                        if self.pending_effect is not None and self.pending_effect is not prior_pending
+                        else None
+                    )
+                    lease_active = bool(
+                        reviewed_edit_lease
+                        or (in_flight is not None and in_flight.startswith("review-"))
+                    )
+                    return self.capability_execution_context(
+                        reviewed_edit_lease=lease_active,
+                        text_sharing=text_sharing,
+                        in_flight_cmd_id=in_flight,
+                    )
+
+                desktop.bind_capability_context(
+                    _in_flight_ctx,
+                    require_registered=True,
+                    allow_server_tags=True,
+                )
+                desktop._active_verified_facts = verified_facts
+                desktop._active_undo_origins = {
+                    entry.cmd_id: APP_NAMES[entry.bundle].lower()
+                    for entry in self.undo_stack
+                    if entry.bundle in APP_NAMES
+                }
+                try:
+                    result = await self.process_command(cmd, provider_name=provider_name, task=task)
+                finally:
+                    desktop._active_verified_facts = prev_facts
+                    desktop._active_undo_origins = prev_origins
+                    desktop.bind_capability_context(
+                        prev_provider,
+                        require_registered=prev_require,
+                        allow_server_tags=prev_tags,
+                    )
+            else:
+                result = await self.process_command(cmd, provider_name=provider_name, task=task)
+
+            if result.get("ok") and result.get("status") == "verified" and isinstance(result.get("cmd_id"), str):
+                plan_to_wire[normalized_step["cmd_id"]] = result["cmd_id"]
+            return result
+
+        def _unresolved() -> str | None:
+            if self.pending_effect is not None:
+                return self.pending_effect.command_id
+            if isinstance(self.desktop, DesktopDispatch) and self.desktop.unresolved_command is not None:
+                return self.desktop.unresolved_command
+            if self.journal and self.journal.unresolved_count() > 0:
+                return "journal_unresolved"
+            if self.other_history and self.other_history.unresolved_count() > 0:
+                return "other_history_unresolved"
+            return None
+
+        def _mark_unresolved(cid: str) -> None:
+            if isinstance(self.desktop, DesktopDispatch):
+                self.desktop.unresolved_command = cid
+
+        outcome = await execute_capability_plan(
+            steps,
+            context_provider=_ctx,
+            dispatch_step=_dispatch_step,
+            unresolved_provider=_unresolved,
+            mark_unresolved=_mark_unresolved,
+            require_observation_advance=require_observation_advance,
+        )
+        if task is not None:
+            task.commands_dispatched += outcome.dispatched_count
+            task.commands_verified += outcome.verified_count
+            if not outcome.ok:
+                task.commands_blocked += 1
+                task.status = outcome.status
+                task.summary = outcome.reason or outcome.status
+            else:
+                task.status = "completed"
+                task.summary = f"Verified {outcome.verified_count} registered capability step(s)"
+        return outcome
 
     def checkpoint(self, task: TaskRecord) -> tuple:
         # Session limits follow the task across reconnects. Unknown usage
@@ -4637,6 +4872,8 @@ class CanopyBrainServer:
                     omission_str = str(omission) if isinstance(omission, str) and omission else None
                     held_flag = env.data.get("capture_held") is True
                     revoked_flag = env.data.get("scope_revoked") is True
+                    pending_now = session.desktop.pending if session.desktop else None
+                    in_flight = busy or bool(pending_now and not pending_now[1].done())
                     if speech and (voice_ready is None or voice_ready.done() or voice_frame is not None
                                    or env.data.get("request_id") != voice_query or cmd_id is not None):
                         await emit("error", {"code": "unexpected_observation",
@@ -4673,7 +4910,7 @@ class CanopyBrainServer:
                             continue
                         voice_frame = seq
                         voice_frame_gen = obs_gen
-                    elif bind_observation and (busy or cmd_id is not None):
+                    elif bind_observation and (in_flight or cmd_id is not None):
                         pending = session.desktop.pending if session.desktop else None
                         effect = session.pending_effect
                         # A busy worker rejects untagged refreshes without installing
@@ -4695,7 +4932,7 @@ class CanopyBrainServer:
                             session.pending_effect = replace(effect, snapshot_matched=True)
                             last_observed_command = cmd_id
                             continue
-                        if (not busy or not pending or pending[1].done() or env.session != session.session_id
+                        if (not in_flight or not pending or pending[1].done() or env.session != session.session_id
                                 or cmd_id != pending[0] or cmd_id == last_observed_command):
                             await emit("error", {"code": "unexpected_observation",
                                                  "message": "No matching desktop action"})
