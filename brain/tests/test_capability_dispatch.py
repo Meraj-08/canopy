@@ -1662,20 +1662,69 @@ class CanopyServerEntryPointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(certainty, DispatchCertainty.POSSIBLY_SENT)
         self.assertTrue(unresolved)
 
-        # 3. Invalid post-action context callback (returning None) fails verification and sets fence.
-        bad_after = await rig.desktop.execute_capability_step(
-            focus_step,
-            context=rig.context(),
-            permit=permit,
-            after_context=lambda: None,  # type: ignore[arg-type]
-        )
-        self.assertFalse(bad_after.ok)
-        self.assertEqual(bad_after.status, "stale")
-        self.assertTrue(bad_after.unresolved_effect)
-        self.assertEqual(bad_after.produced_facts, frozenset())
-        self.assertTrue(rig.desktop.reconcile_unresolved("f1"))
+        # 3. Invalid, stale (unadvanced observation_id), and unfocused post-action contexts
+        # all fail closed, produce no facts, and block downstream TYPE (zero TYPE sends).
+        for label, make_after in (
+            ("none_after", lambda _r: None),
+            (
+                "stale_unadvanced_obs",
+                lambda r: CapabilityExecutionContext(
+                    mode=RegistryMode.DRIVE, drive_consent=True, general_actions=True,
+                    active_app="com.apple.TextEdit",
+                    observed_facts=frozenset({Fact.WINDOW, Fact.FOCUSED}),
+                    observation_id=1, scope_id="scope-1", window_id=42,
+                    known_elements=frozenset({1}),
+                ),
+            ),
+            (
+                "unfocused_after",
+                lambda r: CapabilityExecutionContext(
+                    mode=RegistryMode.DRIVE, drive_consent=True, general_actions=True,
+                    active_app="com.apple.TextEdit",
+                    observed_facts=frozenset({Fact.WINDOW}),
+                    observation_id=2, scope_id="scope-1", window_id=42,
+                    known_elements=frozenset({1}),
+                ),
+            ),
+        ):
+            with self.subTest(post_context=label):
+                bad_rig = _OfflineDesktopRig(
+                    active_app="com.apple.TextEdit",
+                    observed_facts=frozenset({Fact.WINDOW}),
+                    known_elements=frozenset({1}),
+                )
+                bad_focus = await bad_rig.desktop.execute_capability_step(
+                    focus_step,
+                    context=bad_rig.context(),
+                    permit={"session_id": bad_rig.session_id, "cmd_id": "f1", "target_app": "com.apple.TextEdit"},
+                    after_context=lambda r=bad_rig: make_after(r),  # type: ignore[arg-type]
+                )
+                self.assertFalse(bad_focus.ok)
+                self.assertFalse(bad_focus.verified)
+                self.assertEqual(bad_focus.status, "stale")
+                self.assertTrue(bad_focus.unresolved_effect)
+                self.assertEqual(bad_focus.produced_facts, frozenset())
 
-        # 4. Providing a real after_context callback verifies observation advance + FOCUSED cleanly.
+                # Downstream TYPE must not send (blocked by unresolved fence AND missing FOCUSED).
+                type_step = step("t2", "type", "f1", text="Never sent")
+                downstream = await bad_rig.desktop.execute_capability_step(
+                    type_step,
+                    context=CapabilityExecutionContext(
+                        mode=RegistryMode.DRIVE, drive_consent=True, general_actions=True,
+                        active_app="com.apple.TextEdit",
+                        observed_facts=bad_focus.produced_facts,
+                        observation_id=2, scope_id="scope-1", window_id=42,
+                    ),
+                    permit={"session_id": bad_rig.session_id, "cmd_id": "t2", "target_app": "com.apple.TextEdit"},
+                    after_context=bad_rig.context,
+                )
+                self.assertFalse(downstream.ok)
+                self.assertFalse(downstream.dispatched)
+                self.assertEqual(downstream.dispatch_certainty, DispatchCertainty.NOT_SENT)
+                self.assertEqual([m["kind"] for m in bad_rig.sent], ["focus"])
+
+        # 4. Providing a real fresh after_context callback verifies observation advance + FOCUSED
+        # and allows a verified downstream TYPE step.
         rig2 = _OfflineDesktopRig(
             active_app="com.apple.TextEdit",
             observed_facts=frozenset({Fact.WINDOW}),
@@ -1690,6 +1739,16 @@ class CanopyServerEntryPointTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok_step.ok, ok_step)
         self.assertTrue(ok_step.verified)
         self.assertEqual(ok_step.produced_facts, frozenset({Fact.WINDOW, Fact.FOCUSED}))
+
+        ok_type = await rig2.desktop.execute_capability_step(
+            step("t2", "type", "f1", text="Verified downstream"),
+            context=rig2.context(),
+            permit={"session_id": rig2.session_id, "cmd_id": "t2", "target_app": "com.apple.TextEdit"},
+            after_context=rig2.context,
+        )
+        self.assertTrue(ok_type.ok, ok_type)
+        self.assertTrue(ok_type.verified)
+        self.assertEqual([m["kind"] for m in rig2.sent], ["focus", "type"])
 
 
 if __name__ == "__main__":
