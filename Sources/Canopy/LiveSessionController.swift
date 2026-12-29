@@ -287,12 +287,27 @@ final class LiveSessionController: ObservableObject {
             do {
                 try broker.acknowledgeUnresolvedIntent(review, manuallyInspected: inspected)
                 self.clearSubmittedDraft()
-                self.statusLine = "Thanks. You can type a new task."
+                if broker.hasBlockingReceipts {
+                    self.statusLine = "Changes are still blocked. Start a new review."
+                } else {
+                    self.clearAcknowledgedUncertainty(status: "Thanks. You can type a new task.")
+                }
             } catch {
                 self.statusLine = "Could not acknowledge these receipts. Start a new review."
             }
         }
         return true
+    }
+
+    /// Only called after explicit user acknowledgement confirms no blocking receipts remain.
+    /// Clears stale uncertainty without ever claiming the interrupted work succeeded.
+    func clearAcknowledgedUncertainty(status: String) {
+        if taskState == .ended(.mayHaveChanged) {
+            taskView = TaskView()
+        }
+        statusLine = status
+        companion.transition(to: .idle, text: status)
+        overlayController.update(annotations: annotationStore.items, companion: companion)
     }
 
     func reviewAppNotes() -> AppNotes.Review? {

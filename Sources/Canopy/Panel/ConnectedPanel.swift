@@ -406,6 +406,7 @@ struct ConnectedCommandPanel: View {
                      perform: apply) {
             VStack(alignment: .leading, spacing: 0) {
                 PauseReview(session: session)
+                HistoryCheckNotice(session: session)
                 ApprovalArea(session: session)
                 PairedWindowSharing(session: session, consent: session.pairedObservationConsent)
             }
@@ -494,7 +495,10 @@ struct ConnectedMenuBar: View {
             if action == .guideInWriting { session.selectMode(.guide) }
         }, notesLine: PanelNotesLine.sentence(session.appNotes.activeTaskAppName),
            notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice)) {
-            PauseReview(session: session)
+            VStack(alignment: .leading, spacing: 0) {
+                PauseReview(session: session)
+                HistoryCheckNotice(session: session)
+            }
         }
         }
         .onReceive(session.pipWatch.$phase) { phase in watchOpen = phase != .closed }

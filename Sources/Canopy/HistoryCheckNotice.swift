@@ -63,7 +63,7 @@ extension LiveSessionController {
                 statusLine = "Changes are still blocked. Type a request in Act to review the interrupted steps."
                 return
             }
-            statusLine = "Checked. You can make a new request."
+            clearAcknowledgedUncertainty(status: "Checked. You can make a new request.")
         }
     }
 }
@@ -73,20 +73,27 @@ struct HistoryCheckNotice: View {
 
     var body: some View {
         if case .check(let token, let message, _) = session.historyCheck, let connection = session.connection {
+            let canCheck = session.canCheckHistory(token, on: connection)
+            let checking = session.checkingHistory == token
             VStack(alignment: .leading, spacing: 8) {
-                Text(message)
-                Button("I checked. Allow new requests") {
+                Text(verbatim: message)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(checking ? "Checking…" : "I checked. Allow new requests") {
                     session.checkHistory(token, on: connection)
                 }
-                .disabled(!session.canCheckHistory(token, on: connection))
+                .disabled(!canCheck)
+                .accessibilityHint("Confirms you checked the target app and allows new requests without repeating the previous action.")
                 if session.stoppedWrite != nil, !session.nativeActionPending, session.checkingHistory == nil,
-                   !session.canCheckHistory(token, on: connection) {
+                   !canCheck {
                     Text("Changes are still blocked. Type a request in Act to review the interrupted step.")
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding()
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.orange.opacity(0.12))
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Check the app before continuing")
         }
     }
 }

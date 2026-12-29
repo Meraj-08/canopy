@@ -64,7 +64,8 @@ extension LiveSessionController {
                 emergencyStop(reason: "Stopped. Select the paragraph again.")
                 return true
             }
-            switch handleLiveCorrection(trimmed, mode: mode, stopInputMs: typedStopInputMs) {
+            switch handleLiveCorrection(trimmed, mode: mode, stopInputMs: typedStopInputMs,
+                                      confirmedResume: confirmedResume) {
             case .handled: return true
             case .reviewDraft: return false
             case .unrecognized: break
@@ -97,6 +98,12 @@ extension LiveSessionController {
                 showWatchMessage(message, goal: trimmed, mode: mode)
             }
             return true
+        }
+        if correctionPhase == .parked, pausedTask == nil, heldParagraph == nil,
+           !trimmed.isEmpty, !isRunning, !nativeActionPending, grant == nil, !reviewedVoice.isActive,
+           hudVisible != false, !requiresLocalMemoryReply(trimmed) {
+            if mode == .drive, reviewUnresolvedDriveIntent() { return false }
+            emergencyStop(reason: "Starting a new request.")
         }
         guard hudVisible != false, correctionPhase == .idle, !trimmed.isEmpty, !isRunning, !nativeActionPending,
               grant == nil, !reviewedVoice.isActive else { return false }

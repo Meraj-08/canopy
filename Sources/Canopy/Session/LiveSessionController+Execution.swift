@@ -499,7 +499,9 @@ extension LiveSessionController {
             visionPump?.noteActionCompleted()
             if ["reviewed_click", "reviewed_drag", "cross_drag", "visual_act", "canvas"].contains(action.kind),
                result.dispatchCertainty == .possiblySent, connection === conn {
-                emergencyStop(reason: "Visual effect uncertain. Check the window before continuing.", interrupted: true)
+                let detail = result.message.trimmingCharacters(in: .whitespacesAndNewlines)
+                let reason = detail.isEmpty ? "Visual effect uncertain. Check the window before continuing." : detail
+                emergencyStop(reason: reason)
             }
         } catch {
             guard correctionPhase == .idle else { return }

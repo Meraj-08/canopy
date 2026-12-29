@@ -163,15 +163,29 @@ extension LiveSessionController {
         revokeVoiceDraftRecovery()
         inputDriver.removeEscapeMonitors()
         annotationStore.clearAll()
-        companion.transition(to: .stopped, text: reason)
+        if unresolved || taskState == .ended(.mayHaveChanged) {
+            companion.finishTask(status: "unverified", text: reason, listening: false)
+        } else {
+            companion.transition(to: .stopped, text: reason)
+        }
         overlayController.update(annotations: [], companion: companion)
         overlayController.hide()
         isLiveStreaming = false
         isRunning = false
         statusLine = reason
-        if stoppedWrite != nil {
-            historyCheck = nil
-            retainHistorySocket(dismiss: true)
+        if let stoppedWrite {
+            let alreadyMatching: Bool
+            if case .check(_, _, let command?) = historyCheck {
+                alreadyMatching = localWriter?.matches(stoppedWrite, command: command) == true
+            } else {
+                alreadyMatching = false
+            }
+            if alreadyMatching {
+                retainHistorySocket(dismiss: false)
+            } else {
+                historyCheck = nil
+                retainHistorySocket(dismiss: true)
+            }
         } else {
             closeSessionSocket(preservingTask: pausedTask != nil)
         }
