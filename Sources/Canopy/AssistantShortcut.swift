@@ -197,7 +197,7 @@ final class AssistantShortcutController: NSObject, ObservableObject {
             cancelHold()
         }
         switch gesture.release() {
-        case .tap, .waiting: assistant.toggle()
+        case .tap, .waiting: assistant.activate()
         case .holding:
             if let token { session.reviewedVoice.endShortcut(token, review: true) }
         default: break

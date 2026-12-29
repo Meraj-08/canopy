@@ -160,7 +160,7 @@ private struct MenuBarHost: View {
             Divider()
             HStack {
                 Button("Command Panel") { assistant.showExpanded() }
-                Button("Show Canopy") { assistant.showCompact() }
+                Button("Show Canopy") { assistant.activate() }
                 if assistant.isVisible {
                     Button(liveSession.pipHideStopsWork ? "Hide and stop" : "Hide Canopy") { assistant.hide() }
                 }

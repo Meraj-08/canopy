@@ -48,7 +48,8 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         liveSession: liveSession,
         openWorkspace: { [weak self] in self?.openWorkspace() },
         openHistory: { [weak self] in self?.openHistory() },
-        openSettings: { [weak self] in self?.openSettings() }
+        openSettings: { [weak self] in self?.openSettings() },
+        requestLaunchListening: { [weak self] in self?.listenOnOpenIfReady(true) }
     )
     private(set) lazy var shortcut = AssistantShortcutController(
         assistant: assistant, session: liveSession
@@ -136,9 +137,11 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         assistant.rememberDockReopen(at: NSEvent.mouseLocation)
-        assistant.showCompact()
-        listenOnOpenIfReady(CanopyOpenEvent.allowsListening(NSAppleEventManager.shared().currentAppleEvent,
-                                                           active: sender.isActive))
+        if CanopyOpenEvent.allowsListening(NSAppleEventManager.shared().currentAppleEvent, active: sender.isActive) {
+            assistant.activate()
+        } else {
+            assistant.showCompact()
+        }
         return false
     }
 
@@ -166,7 +169,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     @objc func showAssistant() {
-        assistant.showCompact()
+        assistant.activate()
     }
 
     @objc func openCommandPanel() {

@@ -13,6 +13,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
     private let openWorkspace: () -> Void
     private let openHistory: () -> Void
     private let openSettings: () -> Void
+    private let requestLaunchListening: () -> Void
     private var panel: AssistantPanel?
     private var host: AssistantHostingView<AssistantHUDHost>?
     private var globalMouseMonitor: Any?
@@ -36,11 +37,12 @@ final class AssistantPanelController: NSObject, ObservableObject {
 
     init(liveSession: LiveSessionController, openWorkspace: @escaping () -> Void,
          openHistory: @escaping () -> Void,
-         openSettings: @escaping () -> Void) {
+         openSettings: @escaping () -> Void, requestLaunchListening: @escaping () -> Void = {}) {
         self.liveSession = liveSession
         self.openWorkspace = openWorkspace
         self.openHistory = openHistory
         self.openSettings = openSettings
+        self.requestLaunchListening = requestLaunchListening
     }
 
     func start() {
@@ -64,6 +66,11 @@ final class AssistantPanelController: NSObject, ObservableObject {
         setExpanded(false)
         followPointer()
         scheduleLayout()
+    }
+
+    func activate() {
+        showCompact()
+        requestLaunchListening()
     }
 
     func toggle() {
