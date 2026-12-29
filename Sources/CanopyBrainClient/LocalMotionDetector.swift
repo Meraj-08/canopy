@@ -1491,10 +1491,10 @@ public struct LocalMotionDetector: Sendable {
                     var r = r0
                     while r <= r1 {
                         let prevRow = prevPtr + r &* width
-                        let curRow = curPtr + ((r &+ dy) &* width &+ dx)
+                        let curRow = curPtr + (r &+ dy) &* width
                         var c = c0
                         while c <= c1 {
-                            let difference = Int(curRow[c]) &- Int(prevRow[c])
+                            let difference = Int(curRow[c &+ dx]) &- Int(prevRow[c])
                             total &+= difference < 0 ? 0 &- difference : difference
                             c &+= strideStep
                         }

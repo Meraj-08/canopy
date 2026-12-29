@@ -435,6 +435,30 @@ struct LocalMotionDetectorTests {
         #expect(totalP95 < 5.0)
     }
 
+    /// The search region touches the edge here, so its offsets reach the first and last cells.
+    @Test(arguments: [-1, 1], [-1, 1])
+    func motionIntoEachCornerKeepsItsDirection(dx: Int, dy: Int) throws {
+        var detector = LocalMotionDetector()
+        detector.bind(scope: scope, captureGeneration: 1, layoutRevision: 0)
+        var last: LocalMotionSignal?
+        for step in 0..<3 {
+            // Ends flush with the corner. The inner step gives the object some texture to follow.
+            let col = dx < 0 ? 2 - step : 24 + step
+            let row = dy < 0 ? 2 - step : 24 + step
+            var grid = flatGrid(40)
+            paintRect(in: &grid, cols: col...(col + 5), rows: row...(row + 5), luma: 150)
+            paintRect(in: &grid, cols: (col + 2)...(col + 3), rows: (row + 2)...(row + 3), luma: 230)
+            last = detector.process(luma: grid, timestamp: 10 + Double(step) / 30, scope: scope,
+                                    captureGeneration: 1, layoutRevision: 0)
+        }
+        let signal = try #require(last)
+        #expect(signal.normalizedBounds?.minX == (dx < 0 ? 0 : 25.0 / 32))
+        #expect(signal.normalizedBounds?.maxY == (dy < 0 ? 7.0 / 32 : 1))
+        let vector = try #require(signal.motionVector)
+        #expect(vector.dxGrid * Double(dx) > 0.5)
+        #expect(vector.dyGrid * Double(dy) > 0.5)
+    }
+
     @Test func movingObjectOverNoisyBackgroundIsStillDetected() {
         var rng = DeterministicRNG(seed: 4242)
         var detector = LocalMotionDetector()
