@@ -115,15 +115,19 @@ struct ContinuousVisionSessionTests {
             let pinned = try #require(stream.pin(scope))
             output = stream.makeOutput(for: pinned)
             stream.deliver(from: output, scope: pinned)
-            permission = { [unowned self] in permitted }
-            stream.syntheticStill = { [unowned self] in surface }
-            executor.syntheticWindow?.openApp = { [unowned self] bundle in
+            permission = { [weak self] in self?.permitted ?? false }
+            stream.syntheticStill = { [weak self] in self?.surface }
+            executor.syntheticWindow?.openApp = { [weak self] bundle in
+                guard let self else { return .refused("Fixture ended") }
                 opened.append(bundle)
                 front.target = DesktopTarget(pid: pid - 1, bundle: bundle, window: AXUIElementCreateApplication(pid - 1))
                 return .success("Verified synthetic application")
             }
-            executor.syntheticWindow?.press = { [unowned self] in
-                pressed.append($0)
+            executor.syntheticWindow?.press = { [weak self] action in
+                // A failed expectation can release the held press as the fixture
+                // tears down. Keep its owner alive until this callback returns.
+                guard let self else { return .refused("Fixture ended") }
+                pressed.append(action)
                 await duringPress()
                 pressReturned = true
                 return .success("Synthetic press")
@@ -896,6 +900,30 @@ struct ContinuousVisionSessionTests {
             #expect(log.first { $0.type == "media.frame.meta" }?.seq.map(Int.init) == action.permit?.frameSeq)
             #expect(fixture.session.isRunning)
         }
+    }
+
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
+          .timeLimit(.minutes(2)))
+    func suspendedSyntheticPressCanFinishAfterFixtureTeardown() async throws {
+        let (release, signal) = AsyncStream<Void>.makeStream()
+        defer { signal.finish() }
+        var pending: Task<DesktopResult, Never>?
+        try await withFixture { fixture in
+            let press = try #require(fixture.executor.syntheticWindow?.press)
+            let wire = #"{"cmd_id":"held","kind":"ax_press","args":{},"element":1}"#
+            let action = try JSONDecoder().decode(DesktopAction.self, from: Data(wire.utf8))
+            fixture.duringPress = {
+                var iterator = release.makeAsyncIterator()
+                _ = await iterator.next()
+            }
+            pending = Task { @MainActor in await press(action) }
+            try await fixture.until("the synthetic press suspends") { fixture.pressed.count == 1 }
+            #expect(!fixture.pressReturned)
+        }
+        signal.finish()
+        let task = try #require(pending)
+        let result = await task.value
+        #expect(result.ok)
     }
 
     @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
