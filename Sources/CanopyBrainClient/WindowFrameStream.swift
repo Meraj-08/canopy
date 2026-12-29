@@ -1251,18 +1251,29 @@ package final class WindowFrameStream {
         latestRead = nil
     }
 
+    package func takePreSettleRecovery(_ frame: CapturedObservationFrame) -> Bool {
+        guard !closed, !hasPendingLocalNotice, isCurrent(frame), latest()?.seq == frame.seq else { return false }
+        return localObservation.takePreSettleRecovery(sequence: frame.seq, consent: consentRevision)
+    }
+
     package func confirmedLocalChange(_ frame: CapturedObservationFrame) -> Bool {
         isCurrent(frame) && !hasPendingLocalNotice && localObservation.confirmedChange(sequence: frame.seq)
     }
 
     /// The replacement must be captured after retirement and paired with its own AX read.
     package func retirePendingComparison(sequence: UInt32) {
+        guard !closed, consentIsCurrent else { return }
         // An own-action notice predating the advisory read may still be pending.
         // Leave it pending until the replacement passes its own AX check.
         if hasPendingLocalNotice {
             guard let read = latestRead, hasPriorActionNotice(for: read.id) else { return }
         }
-        guard consentIsCurrent, localObservation.retirePendingComparison(sequence: sequence) else { return }
+        if let frame = latest(), frame.seq >= sequence, isCurrent(frame),
+           localObservation.takePreSettleRecovery(sequence: frame.seq, consent: consentRevision) {
+            localObservation.discardEvidence(through: LocalWindowObservation.now)
+        } else {
+            guard localObservation.retirePendingComparison(sequence: sequence) else { return }
+        }
         latestRead = nil
     }
 

@@ -548,7 +548,7 @@ extension LiveSessionController {
                 pendingLocal.clear()
                 return .unchanged
             }
-            guard let frame else {
+            guard var frame else {
                 pendingLocal.clear()
                 return .needsObservation
             }
@@ -556,6 +556,31 @@ extension LiveSessionController {
             guard executor.canReplaceVisualFrame(with: frame, stream: stream) else {
                 pendingLocal.clear()
                 return .needsObservation
+            }
+            if stream.takePreSettleRecovery(frame) {
+                let consent = stream.consentRevision
+                let successor = try? await stream.frame(since: Date().timeIntervalSince1970)
+                guard !Task.isCancelled, isCurrent(), self.frameProbe?.sequence == probe.sequence,
+                      stream.consentRevision == consent, stream.consentIsCurrent,
+                      !stream.hasPendingLocalNotice else {
+                    pendingLocal.clear()
+                    return .unchanged
+                }
+                guard let successor, successor.seq > frame.seq, successor.timestamp > frame.timestamp,
+                      successor.scope == frame.scope, successor.captureGeneration == frame.captureGeneration,
+                      stream.isCurrent(successor) else {
+                    pendingLocal.clear()
+                    return .needsObservation
+                }
+                guard probe.isReplaced(by: successor) else {
+                    pendingLocal.clear()
+                    return .unchanged
+                }
+                guard executor.canReplaceVisualFrame(with: successor, stream: stream) else {
+                    pendingLocal.clear()
+                    return .needsObservation
+                }
+                frame = successor
             }
             // The scan can outlast the picture.
             guard stream.isCurrent(frame) else {

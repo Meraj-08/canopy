@@ -18,6 +18,7 @@ final class LocalWindowObservation {
     private var published: (sequence: UInt32, time: Double)?
     private var pendingRead: (id: UUID, started: Double, consent: UInt64)?
     private var paired = false
+    private var settledAt: Double?
     private var cutoff = -Double.infinity
 
     /// Record the native source boundary before capture starts. The AX scope
@@ -42,6 +43,7 @@ final class LocalWindowObservation {
         // A sample captured before delivery may still be in the encoder.
         cutoff = now
         published = nil
+        settledAt = nil
         pendingRead = nil
         lastDecision = nil
         lastReportedTargetMovement = .untracked
@@ -93,6 +95,7 @@ final class LocalWindowObservation {
         tracker = LocalObservationTracker()
         cutoff = stamp
         published = nil
+        settledAt = nil
         pendingRead = nil
         lastDecision = nil
         lastReportedTargetMovement = .untracked
@@ -156,6 +159,9 @@ final class LocalWindowObservation {
         let isConfirmed: Bool
         switch change {
         case .localControlChange, .targetVisualShift, .unexpectedOverlayOrRegion, .largeSceneChange:
+            // Both a second picture and a timed confirmation advance the
+            // tracker's evidence floor while another picture may be encoding.
+            settledAt = now
             isConfirmed = true
         case .unchanged, .transientAnimation:
             isConfirmed = false
@@ -205,6 +211,17 @@ final class LocalWindowObservation {
                                   gridWidth: 16, gridHeight: 16, luma: frame.sample), now: now)
     }
 
+    /// A frame already in the encoder when the tracker advanced its floor
+    /// cannot be repaired by scanning AX again. Request one newer publication.
+    func takePreSettleRecovery(sequence: UInt32, consent: UInt64) -> Bool {
+        guard let settledAt, let published, published.sequence == sequence,
+              published.time <= settledAt, let prior = tracker.lastFrameIdentity?.frameSeq,
+              prior < sequence, !paired, pendingRead == nil, lastResetReason == nil,
+              policyConsent == consent else { return false }
+        self.settledAt = nil
+        return true
+    }
+
     func beginRead(consent: UInt64, consentIsCurrent: Bool = true, privacyAllowed: Bool = true) -> UUID {
         paired = false
         let now = Self.now
@@ -246,6 +263,7 @@ final class LocalWindowObservation {
             stopPolicy()
             lastReportedTargetMovement = .untracked
             deliveredUnsettled = nil
+            settledAt = nil
             tracker = LocalObservationTracker()
             tracker.bind(scopeID: ax.scopeID, scope: frame.scope, captureGeneration: frame.captureGeneration,
                          layoutRevision: revision, now: source.started)

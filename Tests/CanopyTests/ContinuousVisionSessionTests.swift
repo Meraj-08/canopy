@@ -42,7 +42,7 @@ struct ContinuousVisionSessionTests {
         private let output: WindowStreamOutput
         private(set) var permitted = true
         private let folder: URL
-        private var surface: CGImage?
+        private(set) var surface: CGImage?
         /// Presses that got past every native check, in order.
         private(set) var pressed: [DesktopAction] = []
         var duringPress: () async -> Void = {}
@@ -163,7 +163,8 @@ struct ContinuousVisionSessionTests {
         }
 
         /// A changed window reaches the production output, encoder and cache.
-        func show(_ level: UInt8, streamCallback: Bool = true, quarterOnly: Bool = false) async throws {
+        func show(_ level: UInt8, streamCallback: Bool = true, quarterOnly: Bool = false,
+                  hostTimestamp: Double? = nil) async throws {
             var made: CVPixelBuffer?
             CVPixelBufferCreate(nil, 64, 48, kCVPixelFormatType_32BGRA, nil, &made)
             let buffer = try #require(made)
@@ -180,7 +181,8 @@ struct ContinuousVisionSessionTests {
             surface = CIContext().createCGImage(CIImage(cvPixelBuffer: buffer), from: CGRect(x: 0, y: 0, width: 64, height: 48))
             guard streamCallback else { return }
             let previous = stream.latest()?.seq
-            output.receive(status: .complete, pixels: buffer, age: 0, now: Date().timeIntervalSince1970)
+            output.receive(status: .complete, pixels: buffer, age: 0, now: Date().timeIntervalSince1970,
+                           hostTimestamp: hostTimestamp)
             guard stream.isStreaming else { return }
             try await until("the picture is published") {
                 self.stream.latest().map { $0.seq != previous } == true || !self.stream.isStreaming
@@ -428,9 +430,13 @@ struct ContinuousVisionSessionTests {
         }
     }
 
-    @Test(.enabled(if: python != nil), arguments: ["stable", "full", "quarter", "confirmed", "intervening", "ownNotice"])
+    @Test(.enabled(if: python != nil), arguments: ["stable", "full", "quarter", "confirmed", "intervening",
+        "ownNotice", "o1Late", "naturalLate", "confirmedLate", "o1OwnConfirmedLate"])
     func postActionChangeDeliversVerificationWithoutReusingStaleInput(_ mode: String) async throws {
-        let followUp = ["full", "confirmed", "intervening", "ownNotice"].contains(mode)
+        let followUp = ["full", "confirmed", "intervening",
+                        "ownNotice", "o1Late", "naturalLate", "confirmedLate", "o1OwnConfirmedLate"].contains(mode)
+        let ownNotice = mode == "ownNotice" || mode == "o1OwnConfirmedLate"
+        let twoPicture = mode == "confirmedLate" || mode == "o1OwnConfirmedLate"
         let replies = followUp ? ["ax_press #1", "ax_press #2", "ax_press #2"] : ["ax_press #1"]
         try await withFixture(replies: replies) { f in
             let watch = PinnedWindowWatch(pinnedPID: f.target.pid, overlayPIDs: [], ownAction: { true })
@@ -446,9 +452,27 @@ struct ContinuousVisionSessionTests {
                     commands.append(action)
                     if commands.count == 2 {
                         #expect(f.session.inspectionOnly != nil && f.session.frameProbe == nil)
-                        if mode == "ownNotice" { #expect(f.stream.hasPendingLocalNotice) }
-                        if mode == "intervening" {
-                            try await f.show(100)
+                        if ownNotice { #expect(f.stream.hasPendingLocalNotice) }
+                        if mode == "intervening" || mode.hasSuffix("Late") {
+                            if mode == "intervening" {
+                                try await f.show(100)
+                            } else {
+                                // Control for the forced AX read. Elapsed time alone
+                                // should not settle a pending advisory observation.
+                                if !twoPicture { try await Task.sleep(for: .milliseconds(420)) }
+                                let captured = LocalWindowObservation.now
+                                if mode == "o1Late" {
+                                    let read = f.stream.beginLocalAXRead()
+                                    f.stream.discardLocalAXRead(read)
+                                } else if twoPicture {
+                                    try await f.show(200, quarterOnly: true, hostTimestamp: captured)
+                                    try #require(f.stream.latest().map { Int($0.seq) } != action.permit?.frameSeq)
+                                }
+                                let prior = try #require(f.stream.latest()?.seq)
+                                try await f.show(110, hostTimestamp: captured.nextUp)
+                                let tracked = f.stream.localObservationFreshness.frameIdentity?.frameSeq
+                                #expect(tracked == (mode == "naturalLate" ? f.stream.latest()?.seq : prior))
+                            }
                             let sequence = try #require(f.stream.latest()?.seq)
                             interveningSequence = Int(sequence)
                             let advisory = try #require(action.permit?.frameSeq)
@@ -468,13 +492,13 @@ struct ContinuousVisionSessionTests {
             f.duringPress = { [unowned f] in
                 guard f.pressed.count == 1 else { return }
                 do {
-                    if mode == "ownNotice" {
+                    if ownNotice {
                         f.stream.localPinnedWatch = watch
                         watch.endSettlingForTesting()
                         watch.note(.layout, sourcePID: f.target.pid)
                     }
                     try await f.show(mode == "stable" ? 20 : 200, streamCallback: false, quarterOnly: mode == "quarter")
-                    if mode == "ownNotice" {
+                    if ownNotice {
                         _ = try #require(try await f.stream.frame(since: Date().timeIntervalSince1970))
                         watch.rearm()
                     }
@@ -516,6 +540,75 @@ struct ContinuousVisionSessionTests {
             #expect(f.session.selectedLocalFrameCount == 1 && f.session.latestSelectedLocalFrame == nil)
             #expect(f.session.frameProbe == nil && f.executor.visualScopeID == nil)
             #expect(f.executor.captureScope() == nil)
+        }
+    }
+
+    @Test(.enabled(if: python != nil), arguments: ["fresh", "confirmed", "afterConfirmation", "unavailable", "stop"])
+    func latePreSettlePictureRequiresNewCapture(_ mode: String) async throws {
+        try await withFixture { f in
+            let connection = try #require(f.session.connection)
+            let events = await connection.eventStream()
+            let receiver = Task { @MainActor in
+                for await event in events {
+                    if case .visionFrame = event { await f.session.handleServerEvent(event) }
+                }
+            }
+            defer { receiver.cancel() }
+            try await f.show(20)
+            f.session.isRunning = true
+            try await f.session.observeTarget(on: connection, target: f.target)
+            let base = try #require(f.session.frameProbe?.sequence)
+            try await f.show(140)
+            let pending = try #require(f.stream.latest())
+            let twoFrames = mode == "confirmed" || mode == "afterConfirmation"
+            if !twoFrames { try await Task.sleep(for: .milliseconds(420)) }
+            // Capture both pictures before confirmation advances the evidence floor.
+            // Deliver the later one only after confirmation.
+            let captured = LocalWindowObservation.now
+            if twoFrames {
+                try await f.show(140, quarterOnly: true, hostTimestamp: captured)
+                try #require(f.stream.latest()?.seq != pending.seq)
+            } else {
+                try #require(f.executor.canReplaceVisualFrame(with: pending, stream: f.stream))
+            }
+            let prior = try #require(f.stream.latest()?.seq)
+            if mode == "afterConfirmation" {
+                try await f.show(230, hostTimestamp: LocalWindowObservation.now)
+                let current = try #require(f.stream.latest())
+                #expect(current.seq > prior)
+                #expect(f.stream.localObservationFreshness.frameIdentity?.frameSeq == current.seq)
+                #expect(!f.stream.takePreSettleRecovery(current))
+                return
+            }
+            try await f.show(230, hostTimestamp: captured.nextUp)
+            let rejected = try #require(f.stream.latest())
+            try #require(f.stream.localObservationFreshness.frameIdentity?.frameSeq == prior)
+            var requests = 0
+            f.stream.syntheticStill = { [unowned f] in
+                requests += 1
+                if mode == "stop" { f.session.emergencyStop() }
+                return mode == "unavailable" ? nil : f.surface
+            }
+            f.session.taskStarted = true
+            f.session.startContinuousVision(on: connection)
+            let pump = try #require(f.session.visionPump)
+            defer { pump.stop() }
+            pump.noteActionCompleted()
+            try await f.until("first offer resolves") {
+                pump.acceptedCount > 0 || pump.unchangedCount > 0 || !pump.isActive
+            }
+            #expect(requests == 1)
+            let wire = try f.log().filter { $0.picture != nil }.compactMap(\.seq)
+            if mode == "fresh" || mode == "confirmed" {
+                let fresh = try #require(f.session.frameProbe?.sequence)
+                #expect(fresh > rejected.seq)
+                #expect(wire == [base, fresh])
+                #expect(pump.acceptedCount == 1 && pump.sentCount == 1)
+            } else {
+                #expect(wire == [base])
+                #expect(pump.acceptedCount == 0 && pump.sentCount == 0)
+            }
+            #expect(f.pressed.isEmpty)
         }
     }
 
