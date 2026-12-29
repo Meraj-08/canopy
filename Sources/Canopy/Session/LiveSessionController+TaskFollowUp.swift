@@ -149,7 +149,7 @@ extension LiveSessionController {
         )
         let stepHint = preferences.effective.driveConsent
             ? "Switch to Act before pressing Start."
-            : "Switch to Act and turn on pointer and keyboard in Settings > Safety before pressing Start."
+            : "Switch to Act and turn on pointer and keyboard in Settings > Advanced before pressing Start."
         let notice = "Review this step for \(appName). \(stepHint) Nothing has been sent."
         statusLine = notice
         draft.notice = notice
@@ -225,7 +225,7 @@ extension LiveSessionController {
                let target, target == review.target, followUpNow() < review.expires,
                review.groundedGuide?.isCurrent(in: target) == true {
                 if mode == .background {
-                    return declineFollowUp("Turn on pointer and keyboard in Settings > Safety to run this step, or clear the draft and guide again.")
+                    return declineFollowUp("Turn on pointer and keyboard in Settings > Advanced to run this step, or clear the draft and guide again.")
                 }
                 return declineFollowUp("Switch to Act to run this step, or clear the draft and guide again.")
             }

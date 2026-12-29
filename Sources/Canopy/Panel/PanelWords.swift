@@ -179,7 +179,7 @@ extension PanelMessage {
                       tone: .accent, symbol: "macwindow.on.rectangle")
         case .needsPointer:
             self.init(title: "Turn on pointer and keyboard for Act?",
-                      line: "Saves this for future Act tasks until you turn it off in Settings > Safety. "
+                      line: "Saves this for future Act tasks until you turn it off in Settings > Advanced. "
                           + "Pip will switch apps, click and type, and still ask before sensitive steps. "
                           + "\(PanelCopy.takeover). Turning it on keeps your draft here without running it. "
                           + "Keep off remembers to leave it off in Act.",

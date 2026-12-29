@@ -53,7 +53,7 @@ struct PointerConsentPanelTests {
         #expect(blocker.choices == [.init("Turn on for Act", .allowPointer), .init("Keep off", .declinePointer)])
         let line = try #require(blocker.line)
         #expect(line.contains("future Act tasks"))
-        #expect(line.contains("Settings > Safety"))
+        #expect(line.contains("Settings > Advanced"))
         #expect(line.contains("still ask before sensitive steps"))
         #expect(line.contains(PanelCopy.takeover))
         #expect(line.contains("without running it"))

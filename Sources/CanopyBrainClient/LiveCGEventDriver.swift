@@ -15,6 +15,7 @@ public final class LiveCGEventDriver {
     private var canvasOperationInFlight = false
     private var globalKeyMonitor: Any?
     private var localKeyMonitor: Any?
+    public var escapeMonitorsInstalled: Bool { globalKeyMonitor != nil && localKeyMonitor != nil }
     private var lastEscTimeMs: Double = 0
     private let transport: any NativeEventTransport
     public let magicTag: Int64

@@ -21,7 +21,7 @@ struct OnboardingTaskPage: View {
                 case .choosing: choices
                 case .askingPointer:
                     MessageCard("Turn on pointer and keyboard for Act?",
-                                message: "Saves this for future Act tasks until you turn it off in Settings > Safety. "
+                                message: "Saves this for future Act tasks until you turn it off in Settings > Advanced. "
                                     + "Canopy will switch apps, click and type, and still ask before sensitive steps. "
                                     + "Click or type in the app it’s using to take over. "
                                     + "Turning it on returns to Start without running your task yet. "
@@ -32,7 +32,7 @@ struct OnboardingTaskPage: View {
                     }
                 case .needsPointer:
                     MessageCard("Pointer and keyboard are off",
-                                message: "To run it, turn on “Let Pip use my pointer and keyboard” in Settings > Safety. Or choose another task.",
+                                message: "To run it, turn on “Let Pip use my pointer and keyboard” in Settings > Advanced. Or choose another task.",
                                 symbol: "cursorarrow.motionlines") {
                         Button("Open Settings") { send(.openSettings) }.buttonStyle(.canopyPrimary)
                         Button("Choose another task") { send(.tryAnotherTask) }.buttonStyle(.canopySecondary)
@@ -127,7 +127,7 @@ struct OnboardingTaskPage: View {
         guard task.hasAccessibility || task.isRunning else { return (start.title, start.text, .blocked) }
         switch task.phase {
         case .choosing: return (start.title, start.text, .idle)
-        case .askingPointer: return ("One question first", "Saved for future Act tasks. You can change this anytime in Settings > Safety.", .waitingApproval)
+        case .askingPointer: return ("One question first", "Saved for future Act tasks. You can change this anytime in Settings > Advanced.", .waitingApproval)
         case .needsPointer: return ("This task needs your pointer and keyboard", "Canopy didn’t start it. Nothing was changed.", .blocked)
         case .inputMonitoring: return ("One more thing from macOS", "Canopy must notice your own mouse and keys, to stop when you take over.", .waitingApproval)
         case .task(let view):

@@ -113,6 +113,10 @@ public struct PermissionGrantHistory {
         if next != recorded { defaults.set(next, forKey: Self.defaultsKey) }
     }
 
+    public func wasGranted(_ permission: CanopyPermission) -> Bool {
+        recorded[permission.rawValue] != nil
+    }
+
     public func belongsToOlderBuild(_ permission: CanopyPermission, in snapshot: PermissionSnapshot) -> Bool {
         guard !snapshot.isGranted(permission), let signature, let old = recorded[permission.rawValue] else { return false }
         return old != signature

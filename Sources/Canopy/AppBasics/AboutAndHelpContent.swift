@@ -259,10 +259,10 @@ struct AboutAndHelpContent: Equatable, Sendable {
         HelpTopic(
             id: "remove",
             title: "Removing your data or Canopy",
-            summary: "Delete task history, app notes, and saved API keys separately in Settings > Privacy.",
+            summary: "Delete task history, app notes, and saved API keys separately in Settings > Memory & History.",
             details: [
                 "Deleting Canopy.app leaves your saved history, settings, and Keychain items in place until you remove them.",
-                "Use Settings > Privacy to delete saved history, notes, or API keys separately."
+                "Use Settings > Memory & History to delete saved history, notes, or API keys separately."
             ]
         )
     ]

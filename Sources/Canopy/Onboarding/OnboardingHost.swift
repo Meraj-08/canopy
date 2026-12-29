@@ -170,6 +170,7 @@ final class OnboardingHost: ObservableObject {
         case .keepWaiting: break
         case .stopCheck: connections.stopCheck()
         case .chooseAnother: connections.failed = nil
+        case .recheckAccess: permissions.refresh()
         case .allow(let permission): Task { await permissions.ask(permission) }
         case .openSystemSettings(let permission): openURL(permission.systemSettingsURL)
         case .reopenCanopy: comeBack()

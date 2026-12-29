@@ -14,7 +14,22 @@ struct WhisperSetupLabel {
 
 extension SettingsScreen {
     @ViewBuilder var general: some View {
-        CardSection("Canopy") {
+        CardSection("Setup status") {
+            SettingRow("Intelligence", detail: content.active.map { $0.name + " · " + content.status($0) } ?? "No model selected") {
+                Button("Manage") { page = .model }.accessibilityLabel("Manage intelligence")
+            }
+            RowDivider()
+            SettingRow("Screen and controls", detail: accessSummary) {
+                Button("Manage") { page = .privacy }.accessibilityLabel("Manage permissions")
+            }
+            RowDivider()
+            SettingRow("Microphone", detail: content.permissions[.microphone] == .allowed
+                       ? (content.listenOnOpen ? "Listening requested on open" : "Listening on open is off")
+                       : "Access off. Typing is available.") {
+                Button("Voice settings") { page = .voice }
+            }
+        }
+        CardSection("Open Canopy") {
             ToggleRow("Open Canopy when I log in", detail: content.loginNote, isOn: $content.login)
             RowDivider()
             SettingRow("Shortcut to open Canopy", detail: content.shortcutNote) {
@@ -25,17 +40,6 @@ extension SettingsScreen {
             }
             RowDivider()
             ToggleRow("Show Canopy on screen", isOn: $content.showPip)
-            RowDivider()
-            ToggleRow("Save my tasks in history", detail: historyNote, isOn: $content.saveHistory)
-        }
-        CardSection("Permissions") {
-            permission(.accessibility, "So Pip can find buttons, click and type")
-            RowDivider()
-            permission(.screenRecording, "So Pip can look at a window when names are not enough")
-            if content.needsInputMonitoring {
-                RowDivider()
-                permission(.inputMonitoring, "So Pip notices when you take over")
-            }
         }
         CardSection {
             SettingRow("Show the introduction again") { Button("Show introduction") { send(.introduction) } }
@@ -68,6 +72,39 @@ extension SettingsScreen {
         }
     }
 
+    private var accessSummary: String {
+        guard content.permissions[.accessibility] == .allowed else {
+            return content.permissions[.accessibility] == .limited ? "Only selected apps are allowed." : "Review Accessibility."
+        }
+        if content.needsInputMonitoring { return "Review Input Monitoring for pointer tasks." }
+        return content.permissions[.screenRecording] == .allowed
+            ? "Screen Recording and Accessibility allowed." : "Accessibility allowed. Screen Recording off."
+    }
+
+    @ViewBuilder var accessControls: some View {
+        CardSection("macOS permissions") {
+            permission(.screenRecording, "See the window you choose for a task.")
+            RowDivider()
+            permission(.accessibility, "Find controls, click and type at your request.")
+            RowDivider()
+            permission(.microphone, "Optional. Typing is available without access.")
+            if content.pointer {
+                RowDivider()
+                permission(.inputMonitoring, "Detect when you take over during pointer tasks.")
+            }
+            if let detail = content.speechAccess {
+                RowDivider()
+                SettingRow("Speech Recognition", detail: detail) {
+                    Button("Manage…") { send(.openSpeechPermission) }.accessibilityLabel("Manage Speech Recognition")
+                }
+            }
+            RowDivider()
+            SettingRow("Check current access", detail: "Granting macOS access does not enable provider sharing.") {
+                Button("Recheck") { send(.recheckAccess) }
+            }
+        }
+    }
+
     var historyNote: String {
         content.saveHistory ? "Private tasks are never saved."
             : "Tasks are forgotten when Canopy closes. Watch and notes about apps need this on."
@@ -82,10 +119,16 @@ extension SettingsScreen {
                     Button("Revoke…", role: .destructive) { send(.revokeScreenPermission) }
                         .buttonStyle(.canopyDanger)
                         .accessibilityLabel("Manage or revoke \(item.rawValue) in System Settings")
+                } else {
+                    manage(item)
                 }
             }
+        case .denied, .revoked:
+            SettingRow(item.rawValue, detail: (content.permissions[item] == .revoked ? "Access lost. " : "Access denied. ") + item.allowStep) {
+                manage(item)
+            }
         case .waiting(let step):
-            SettingRow(item.rawValue, detail: "Waiting for you in System Settings. \(step)") {
+            SettingRow(item.rawValue, detail: "Check access in System Settings. \(step)") {
                 Button("Open System Settings") { send(.openPermission(item)) }.accessibilityLabel("Open System Settings for \(item.rawValue)")
             }
         case .reopen:
@@ -94,14 +137,20 @@ extension SettingsScreen {
             }
         case .limited:
             SettingRow(item.rawValue, detail: "Pip can only use the apps you picked.") {
-                Button("Allow more apps") { send(.allow(item)) }
+                manage(item)
             }
         case .lost, .missing:
             let lost = "macOS needs you to allow Canopy again. Remove the old Canopy entry, then press Allow."
             SettingRow(item.rawValue, detail: content.permissions[item] == .lost ? lost : reason) {
+                if content.permissions[item] == .lost { manage(item) }
                 Button("Allow") { send(.allow(item)) }.accessibilityLabel("Allow \(item.rawValue)")
             }
         }
+    }
+
+    private func manage(_ item: CanopyPermission) -> some View {
+        Button("Manage…") { send(.openPermission(item)) }
+            .accessibilityLabel("Manage " + item.rawValue + " in System Settings")
     }
 
     @ViewBuilder var safety: some View {
@@ -122,17 +171,17 @@ extension SettingsScreen {
                       detail: "Shows a click-through cursor and action badge while Pip acts. Hidden while guiding and when you stop or take over.",
                       isOn: $content.showAgentCursor)
             RowDivider()
-            SettingRow("Taking over", detail: SettingsContent.takeoverText) {
+            SettingRow("Taking over", detail: SettingsContent.takeoverText + " Sensitivity changes apply to the next connection.") {
                 Picker("Taking over", selection: $content.steady) {
                     Text("Normal: a big pointer move takes over").tag(false)
                     Text("Steady hand: ignore small pointer shakes").tag(true)
                 }.labelsHidden().frame(maxWidth: 330)
             }
-            RowDivider()
-            permission(.screenRecording, "Status and quick access to revoke Screen Recording in System Settings")
         }
         CardSection {
-            SettingRow("Stop", detail: "Press Esc twice. Always on.", symbol: "stop.circle") {
+            SettingRow("Emergency stop", detail: content.escapeMonitorActive
+                       ? "Press Esc twice to end work and listening. Keyboard monitor active."
+                       : "Global Esc twice is unconfirmed. Use Stop and switch off the mic.", symbol: "stop.circle") {
                 Keycap("Esc")
                 Keycap("Esc")
             }
@@ -166,12 +215,12 @@ extension SettingsScreen {
         }
         if content.needsVoicePlanner {
             MessageCard("Choose a model for answers", message: "Whisper turns speech into text. Canopy needs a separate model for answers and planned tasks.", symbol: "cpu") {
-                Button("Model settings") { page = .model }
+                Button("Intelligence settings") { page = .model }
             }
         }
         if content.permissions[.accessibility] != .allowed || content.needsInputMonitoring {
             MessageCard("Using other apps", message: "Check Accessibility for the app you want to use. Act with pointer control also needs Input Monitoring.", symbol: "macwindow") {
-                Button("General settings") { page = .general }
+                Button("Permissions") { page = .privacy }
             }
         }
         CardSection("Review before sending", footer: "Use the panel mic or enable hold to talk to dictate a draft. Check the text and send it yourself. Apple Speech works only for drafts. Choosing Off or Apple also turns off live voice.") {
@@ -291,6 +340,9 @@ extension SettingsScreen {
                 }
             }
         }
+    }
+
+    @ViewBuilder var memory: some View {
         CardSection("App learning") {
             ToggleRow("Learn scrolling and window placement",
                       detail: "Only for local Act tasks in this conversation. Verified action names expire after 30 minutes. Turning this off clears them.",
@@ -380,7 +432,9 @@ extension SettingsScreen {
                 Button("View activity") { send(.activity) }
             }
             RowDivider()
-            SettingRow("Restart Canopy’s helper") { Button("Restart helper") { send(.restart) }.disabled(content.taskRunning) }
+            SettingRow("Restart Canopy’s helper", detail: "Available when Canopy is idle.") {
+                Button("Restart helper") { send(.restart) }.disabled(!content.canRestartHelper)
+            }
         }
     }
 

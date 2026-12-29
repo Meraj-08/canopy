@@ -4,6 +4,7 @@ import CanopyEngine
 import CanopySpeech
 import Combine
 import SwiftUI
+import Speech
 
 /// Connects the Settings screen to the real app. The screen never keeps a value of its
 /// own: every change is written first, and then the saved value is read back and shown.
@@ -73,6 +74,7 @@ final class SettingsHost: ObservableObject {
 
     /// The window opened, or came back.
     func open() {
+        permissions.refresh()
         login.refresh()
         session.voiceChoice.refreshMicrophones()
         content.hasActivity = hasActivity()
@@ -86,6 +88,15 @@ final class SettingsHost: ObservableObject {
     }
 
     // MARK: Reading
+
+    private var restarting = false
+
+    private var helperIdle: Bool {
+        session.canApplySetup && !session.reviewedVoice.isActive && session.pausedTask == nil
+            && session.pendingApproval == nil && session.lesson == nil && session.lessonResume == nil
+            && !session.backgroundSchedule.running && session.pipWatch.phase == .closed
+            && !session.micEnabled && !session.taskStarted && !session.voiceChoice.busy
+    }
 
     private var canChangeAppHints: Bool {
         !session.isRunning && !session.liveEnabled && !session.nativeActionPending && !session.conversations.isPrivate
@@ -104,6 +115,9 @@ final class SettingsHost: ObservableObject {
         next.listenOnOpen = choices.listenOnOpen
         next.saveHistory = choices.saveHistory
         next.taskRunning = session.isRunning
+        next.canRestartHelper = !restarting && helperIdle
+        next.escapeMonitorActive = (session.takeoverDetector?.isMonitoring == true && permissions.snapshot.inputMonitoring)
+            || (session.inputDriver.escapeMonitorsInstalled && permissions.snapshot.accessibility)
         next.shortcuts = AssistantShortcut.allCases.map(\.title)
         next.shortcut = shortcut?.preferred.title
         next.shortcutNote = shortcut.flatMap { $0.preferred != .disabled && $0.active != $0.preferred ? $0.status : nil }
@@ -115,6 +129,15 @@ final class SettingsHost: ObservableObject {
         next.language = SettingsContent.Language(voice.selection.language)
         next.speech = switch voice.selection.provider { case .typing: .off; case .apple: .apple; case .whisper: .whisper }
         next.appleAvailable = voice.selection.language.onDevice
+        next.speechAccess = nil
+        if next.speech == .apple {
+            next.speechAccess = switch SFSpeechRecognizer.authorizationStatus() {
+            case .authorized: "Allowed for Apple Speech drafts."
+            case .notDetermined: "Choose Record to request access for Apple Speech drafts."
+            case .restricted: "Restricted on this Mac. You can type instead."
+            default: "Access is off. Allow Speech Recognition in System Settings or keep typing."
+            }
+        }
         next.whisperCopies = voice.installed
         next.activeWhisper = voice.liveRoute() == nil ? nil : voice.selection.model
         next.permittedWhisper = Set(WhisperModel.allCases.filter { voice.permitted(.whisper, model: $0) })
@@ -248,6 +271,8 @@ final class SettingsHost: ObservableObject {
         case .chosenAppsOnly: .limited
         case .needsReopen: .reopen
         case .olderCopy: .lost
+        case .denied: .denied
+        case .revoked: .revoked
         }
     }
 
@@ -355,6 +380,11 @@ final class SettingsHost: ObservableObject {
         notice = nil
         defer { refresh() }
         switch request {
+        case .recheckAccess: permissions.refresh()
+        case .openSpeechPermission:
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition") {
+                actions.openURL(url)
+            }
         case .allow(let permission): Task { await permissions.ask(permission) }
         case .openPermission(let permission): actions.openURL(permission.systemSettingsURL)
         case .revokeScreenPermission:
@@ -438,7 +468,21 @@ final class SettingsHost: ObservableObject {
             session.setPairedObservationAllowed(false, for: id)
         case .previewReport: sheet = .report
         case .activity: actions.activity()
-        case .restart: Task { await session.restartHelper(); notice = "Canopy’s helper starts again with your next task."; refresh() }
+        case .restart:
+            guard !restarting, helperIdle else {
+                notice = "Restart is available when Canopy is idle."
+                return
+            }
+            restarting = true
+            Task {
+                defer { restarting = false; refresh() }
+                guard helperIdle else {
+                    notice = "Canopy became busy. The helper was left running."
+                    return
+                }
+                await session.restartHelper()
+                notice = "Canopy’s helper starts again with your next task."
+            }
         }
     }
 

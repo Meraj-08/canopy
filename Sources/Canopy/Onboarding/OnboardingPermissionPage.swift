@@ -30,6 +30,7 @@ struct OnboardingPermissionPage: View {
             ForEach(permissions.all, id: \.0) { permission, state in
                 OnboardingPermissionHelp(permission: permission, state: state, send: send)
             }
+            Button("Recheck access") { send(.recheckAccess) }.buttonStyle(.canopySecondary)
             if !permissions.accessibility.isAllowed {
                 Text("Guide, Act and Watch need Accessibility. You can allow it later.")
                     .font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
@@ -50,8 +51,9 @@ struct OnboardingPermissionPage: View {
 extension OnboardingPermission {
     var words: String {
         switch self {
-        case .missing, .olderCopy: "Not allowed"
-        case .waiting: "Waiting for you"
+        case .missing, .olderCopy, .denied: "Not allowed"
+        case .revoked: "Access lost"
+        case .waiting: "Check access"
         case .allowed: "Allowed"
         case .chosenAppsOnly: "Only some apps"
         case .needsReopen: "Reopen needed"
@@ -63,7 +65,7 @@ extension OnboardingPermission {
         case .missing: .neutral
         case .waiting: .accent
         case .allowed: .success
-        case .chosenAppsOnly, .needsReopen, .olderCopy: .caution
+        case .chosenAppsOnly, .needsReopen, .olderCopy, .denied, .revoked: .caution
         }
     }
 }
@@ -101,7 +103,9 @@ struct OnboardingPermissionHelp: View {
     var body: some View {
         switch state {
         case .waiting:
-            card("Waiting for you in System Settings", permission.allowStep, .accent)
+            card("Check access in System Settings", permission.allowStep, .accent)
+        case .denied, .revoked:
+            card("Review " + permission.rawValue, permission.allowStep, .caution)
         case .chosenAppsOnly:
             card("Allowed for some apps", "Canopy can only use the apps you picked. Allow all apps, or add more in System Settings.", .caution)
         case .olderCopy:

@@ -16,7 +16,7 @@ struct SettingsContent {
     /// When pointer movement takes over again: "Move the mouse or press a key to take over."
     static let takeoverText = "Click, scroll or type in the app Pip is using. You can keep working in other apps. "
         + "When a step needs the app in front, any click, key or big pointer move takes over."
-    enum Access: Equatable { case missing, waiting(String), allowed, limited, reopen, lost }
+    enum Access: Equatable { case missing, waiting(String), allowed, limited, reopen, lost, denied, revoked }
     enum Discovery { case looking, failed, results([ModelRow]) }
     enum Speed: String, CaseIterable {
         case quick = "Quick", standard = "Standard", calm = "Calm"
@@ -68,12 +68,15 @@ struct SettingsContent {
     var listenOnOpen = false
     var saveHistory = true
     var taskRunning = false
+    var canRestartHelper = false
+    var escapeMonitorActive = false
     var pointer = false
     var showAgentCursor = true
     var speed = Speed.standard
     var steady = false
     var speech = Speech.off
     var appleAvailable = false
+    var speechAccess: String?
     var whisperCopies: Set<WhisperModel> = []
     var whisperInstalled: Bool { !whisperCopies.isEmpty }
     var activeWhisper: WhisperModel?
@@ -245,6 +248,7 @@ struct SettingsContent {
 }
 
 enum SettingsRequest {
+    case recheckAccess, openSpeechPermission
     case allow(CanopyPermission), reopen, introduction, licences, source, history, clearHistory
     case forgetAppHints
     case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String), signOut(ModelAccountCheck)
@@ -262,8 +266,11 @@ struct SettingsScreen: View {
     }
 
     enum Page: String, CaseIterable {
-        case general = "General", model = "Model", privacy = "Privacy", safety = "Safety"
-        case voice = "Voice", history = "History", advanced = "Advanced"
+        case general = "General", voice = "Voice", model = "Intelligence"
+        case privacy = "Permissions", history = "Memory & History", advanced = "Advanced"
+
+        // Older deep links to pointer controls still land on those controls.
+        static let safety = Page.advanced
     }
 
     @Binding var content: SettingsContent
@@ -310,9 +317,9 @@ struct SettingsScreen: View {
     var body: some View {
         HStack(spacing: 0) {
             CanopySidebar(selection: $page, groups: [
-                [.init(.general, "General", symbol: "gearshape"), .init(.model, "Model", symbol: "cpu"),
-                 .init(.privacy, "Privacy", symbol: "hand.raised.fill"), .init(.safety, "Safety", symbol: "shield.lefthalf.filled"),
-                 .init(.voice, "Voice", symbol: "mic.fill"), .init(.history, "History", symbol: "clock.arrow.circlepath")],
+                [.init(.general, "General", symbol: "gearshape"), .init(.voice, "Voice", symbol: "mic.fill"),
+                 .init(.model, "Intelligence", symbol: "cpu"), .init(.privacy, "Permissions", symbol: "hand.raised.fill"),
+                 .init(.history, "Memory & History", symbol: "clock.arrow.circlepath")],
                 [.init(.advanced, "Advanced", symbol: "wrench.and.screwdriver")]
             ]) {
                 HStack {
@@ -357,11 +364,16 @@ struct SettingsScreen: View {
                         switch page ?? .general {
                         case .general: general
                         case .model: models
-                        case .privacy: privacy
-                        case .safety: safety
+                        case .privacy:
+                            accessControls
+                            privacy
                         case .voice: voice
-                        case .history: history
-                        case .advanced: advanced
+                        case .history:
+                            history
+                            memory
+                        case .advanced:
+                            safety
+                            advanced
                         }
                     }
                     .buttonStyle(.canopySecondary)

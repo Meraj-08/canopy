@@ -124,7 +124,7 @@ enum OnboardingPermission: Equatable {
     /// macOS keeps saying no until Canopy is opened again.
     case needsReopen
     /// macOS still lists the copy from before an update.
-    case olderCopy
+    case olderCopy, denied, revoked
 
     var isAllowed: Bool { self == .allowed || self == .chosenAppsOnly }
 }
@@ -210,6 +210,7 @@ enum OnboardingAction: Equatable {
     case cancelUse
     case showProblem(String), tryAgain(String), keepWaiting(String), stopCheck(String), chooseAnother
     // Permissions
+    case recheckAccess
     case allow(CanopyPermission), openSystemSettings(CanopyPermission), reopenCanopy
     // First task
     case start(OnboardingRequest), allowPointer, declinePointer, openSettings, stopTask, tryAnotherTask, fixAccessibility
