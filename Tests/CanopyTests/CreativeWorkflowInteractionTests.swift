@@ -718,4 +718,132 @@ struct CreativeWorkflowInteractionTests {
         while !condition() && .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try #require(condition())
     }
+
+    @Test(arguments: ["shorter", "a bit shorter", "make it shorter", "make the line shorter", "Actually, make the stroke shorter"])
+    func typedShorterDuringActiveDrawingClarifiesWithoutBlindScaleAndPreservesDraft(_ phrase: String) throws {
+        let (session, cleanup) = try makeSession()
+        defer { session.emergencyStop(); cleanup() }
+
+        let gate = LiveExecutionAuthority(mode: .drive)
+        try #require(gate.admit { { true } })
+        let bounds = CGRect(x: 100, y: 100, width: 900, height: 650)
+        let wave = [CGPoint(x: 220, y: 300), CGPoint(x: 500, y: 360), CGPoint(x: 780, y: 300)]
+        let plan = ActiveStrokePlan(strokes: [wave], safeRect: bounds, commandID: "stroke-shorter")
+        gate.strokePlan = plan
+        session.authority = gate
+        session.connection = BrainConnection(authority: gate)
+        session.isRunning = true
+        session.taskStarted = true
+        session.taskView = TaskView(request: "Draw a line", app: "com.apple.freeform",
+                                    started: Date(), state: .working)
+
+        // Typed via PanelConnection (.correct): must clarify without blind scaling, pausing, or overwriting the draft.
+        let panel = PanelConnection(session: session, stopPending: false, mode: .act,
+                                    openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+        session.draft.editorText.wrappedValue = phrase
+        try #require(session.draft.isTypedSubmission(phrase))
+        _ = panel.perform(.correct(phrase))
+
+        #expect(plan.revision == 0)
+        #expect(gate.isActive && session.isRunning && session.correctionPhase == .idle)
+        #expect(session.statusLine == LiveSessionController.unsupportedStrokeLengthClarification)
+        #expect(session.taskView.notice == LiveSessionController.unsupportedStrokeLengthClarification)
+        #expect(session.draft.notice == LiveSessionController.unsupportedStrokeLengthClarification)
+        #expect(session.draft.text == phrase)
+        #expect(session.draft.isTypedSubmission(phrase))
+
+        // Direct Workspace/submitDraft path also surfaces clarification instead of silently dropping.
+        #expect(session.canSubmitDraft)
+        #expect(!session.submitDraft())
+        #expect(plan.revision == 0 && session.draft.text == phrase)
+
+        // Subsequent supported in-flight edit still works cleanly and clears the clarification notice.
+        _ = panel.perform(.correct("stop there"))
+        #expect(plan.revision == 1)
+        #expect(session.taskView.notice == "Stopping the drawing here.")
+        #expect(session.draft.notice.isEmpty)
+    }
+
+    @Test func spokenShorterDuringActiveDrawingClarifiesAndKeepsUnrelatedDraftAndSafetyBoundariesIntact() throws {
+        let (session, cleanup) = try makeSession()
+        defer { session.emergencyStop(); cleanup() }
+
+        let gate = LiveExecutionAuthority(mode: .drive)
+        try #require(gate.admit { { true } })
+        let bounds = CGRect(x: 100, y: 100, width: 900, height: 650)
+        let wave = [CGPoint(x: 220, y: 300), CGPoint(x: 500, y: 360), CGPoint(x: 780, y: 300)]
+        let plan = ActiveStrokePlan(strokes: [wave], safeRect: bounds, commandID: "stroke-voice-shorter")
+        gate.strokePlan = plan
+        session.authority = gate
+        session.connection = BrainConnection(authority: gate)
+        session.isRunning = true
+        session.taskStarted = true
+        session.isLiveStreaming = true
+        session.micEnabled = true
+        session.requestedVoice = VoiceRoute(selection: UUID(), language: "en")
+        session.draft.editorText.wrappedValue = "Unrelated typed draft"
+
+        // Unaddressed ambient speech ("shorter") must be ignored.
+        session.receiveStrokeTranscript(command: "stroke-voice-shorter", sequence: 1, final: nil)
+        session.receiveStrokeTranscript(command: "stroke-voice-shorter", sequence: 1, final: "shorter", packets: 1...3)
+        #expect(plan.revision == 0 && session.correctionPhase == .idle && session.taskView.notice == nil)
+
+        // Addressed spoken "Canopy, make the line shorter" clarifies without scaling, pausing, or clobbering draft.
+        session.receiveStrokeTranscript(command: "stroke-voice-shorter", sequence: 2, final: nil)
+        session.receiveStrokeTranscript(command: "stroke-voice-shorter", sequence: 2,
+                                        final: "Canopy, make the line shorter", packets: 4...6)
+        #expect(plan.revision == 0)
+        #expect(gate.isActive && session.isRunning && session.correctionPhase == .idle)
+        #expect(session.statusLine == LiveSessionController.unsupportedStrokeLengthClarification)
+        #expect(session.taskView.notice == LiveSessionController.unsupportedStrokeLengthClarification)
+        #expect(session.draft.text == "Unrelated typed draft")
+
+        // Out-of-context, quoted, negated, ordinary writing, and Stop phrases never match the line-length matcher.
+        let nonMatches = [
+            "\"shorter\"",
+            "'make it shorter'",
+            "type shorter",
+            "write shorter",
+            "make the email shorter",
+            "make the paragraph shorter",
+            "make the summary shorter",
+            "make the text shorter",
+            "don't make it shorter",
+            "do not make the line shorter",
+            "not shorter",
+            "never shorter",
+            "Stop",
+            "stop, make it shorter",
+            "smaller",
+            "stop there",
+        ]
+        for text in nonMatches {
+            #expect(!LiveSessionController.isUnsupportedStrokeLengthRequest(text),
+                    "Unexpected line-length clarification match for: \(text)")
+        }
+
+        // Stop during active drawing still immediately stops and revokes authority.
+        session.receiveStrokeTranscript(command: "stroke-voice-shorter", sequence: 3, final: nil)
+        session.receiveStrokeTranscript(command: "stroke-voice-shorter", sequence: 3, final: "Canopy, Stop")
+        #expect(!session.isRunning && !gate.isActive && plan.revision == 0)
+    }
+
+    @Test func ordinaryWritingShorterRequestOutsideActiveDrawingIsUntouched() throws {
+        let target = try #require(DesktopTarget(pid: 99_995, bundle: "com.apple.TextEdit", window: nil))
+        let (session, cleanup) = try makeSession(foreground: { target })
+        defer { session.emergencyStop(); cleanup() }
+        try #require(session.preferences.update {
+            $0.driveConsent = true
+            $0.confirmations = true
+            $0.localOnly = true
+        })
+
+        // Idle ordinary writing request must submit normally, never showing drawing clarification.
+        #expect(!session.admitsInFlightStrokeRevision)
+        #expect(!session.correctionControlAvailable("Make it shorter"))
+        session.draft.editorText.wrappedValue = "Make it shorter"
+        #expect(session.submitDraft())
+        #expect(session.isRunning)
+        #expect(session.statusLine != LiveSessionController.unsupportedStrokeLengthClarification)
+    }
 }

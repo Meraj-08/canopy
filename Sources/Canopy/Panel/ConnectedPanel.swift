@@ -160,7 +160,8 @@ struct PanelConnection {
                 !(session.taskView.blocker == .needsPointer && session.draft.text == text) &&
                 !(runningWithoutConnection && !session.isRunning && session.pausedTask == nil && !session.draft.text.isEmpty) &&
                 !session.unresolvedIntentPanel.isPresenting &&
-                session.draft.notice != LiveSessionController.pendingHistoryCheckDraftNotice
+                session.draft.notice != LiveSessionController.pendingHistoryCheckDraftNotice &&
+                session.draft.notice != LiveSessionController.unsupportedStrokeLengthClarification
         }) {
             session.submitDraft()
         }

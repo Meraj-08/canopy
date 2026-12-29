@@ -77,7 +77,10 @@ extension LiveSessionController {
 
     func correctionControlAvailable(_ text: String) -> Bool {
         if paragraph != nil, ParagraphIntent(text) == .other || CommandIntentParser.isBareStop(text) { return true }
-        if admitsInFlightStrokeRevision, StrokeRevisionParser.parse(text) != nil { return true }
+        if admitsInFlightStrokeRevision,
+           StrokeRevisionParser.parse(text) != nil || Self.isUnsupportedStrokeLengthRequest(text) {
+            return true
+        }
         guard isRunning || pausedTask != nil || correctionPhase != .idle,
               let command = LiveCorrectionCommand(text, recognizesCorrection: Self.isMidTaskCorrection) else {
             return false
@@ -228,6 +231,9 @@ extension LiveSessionController {
         livePartialTranscript = ""
         clearStreamingReply()
         taskView.notice = nil
+        if draft.notice == Self.unsupportedStrokeLengthClarification {
+            draft.notice = ""
+        }
         correctionPhase = .draining
         correctionScreenTarget = screenCaptureEnabled ? boundTarget : nil
         nativeExecution?.cancel()
