@@ -169,7 +169,7 @@ struct HUDActivityTests {
         #expect(HUDActivity.resolve(companion: model, running: true, liveMic: true,
                                     task: askingTask, pendingReview: true, stopPending: true) == .thinking)
         var panelStopping = PanelState(task: askingTask)
-        panelStopping.isListening = true
+        panelStopping.liveCapture = true
         panelStopping.stopPending = true
         #expect(panelStopping.look(in: .act) == .thinking)
 
@@ -178,7 +178,7 @@ struct HUDActivityTests {
         #expect(HUDActivity.resolve(companion: model, running: true, liveMic: true,
                                     task: askingTask, pendingReview: true) == .waiting)
         var panelAsking = PanelState(task: askingTask)
-        panelAsking.isListening = true
+        panelAsking.liveCapture = true
         #expect(panelAsking.look(in: .act) == .waitingApproval)
 
         // 3. Clearing pending review while task resumes .working clears stale companion .confirming.
@@ -191,7 +191,7 @@ struct HUDActivityTests {
         model.displayReply("Old reply", listening: true)
         #expect(HUDActivity.resolve(companion: model, running: true, liveMic: true, task: resumedWorking) == .working)
         var panelRunning = PanelState(task: resumedWorking)
-        panelRunning.isListening = true
+        panelRunning.liveCapture = true
         #expect(panelRunning.look(in: .act) == .working)
         #expect(panelRunning.look(in: .guide) == .guiding)
         #expect(panelRunning.look(in: .watch) == .watching)
@@ -202,7 +202,7 @@ struct HUDActivityTests {
 
         // 6. Idle listening still shows listening when nothing higher is active.
         var panelIdleListening = PanelState()
-        panelIdleListening.isListening = true
+        panelIdleListening.liveCapture = true
         #expect(panelIdleListening.look(in: .act) == .listening)
     }
 
