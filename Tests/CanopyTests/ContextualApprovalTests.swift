@@ -327,6 +327,7 @@ struct ContextualApprovalTests {
         let request = try #require(f.requested)
         let binding = f.context, token = f.issue()
         s.complete(request, action: binding, permit: token) { _, _ in
+            f.validations += 1
             switch change {
             case "originalBytes": f.classification?.kind = .replace(before: Data("Thursday".utf8))
             case "newBytes": f.contents.append(0)
@@ -335,8 +336,9 @@ struct ContextualApprovalTests {
             }
             return true
         }
+        #expect(f.validations == 1 && f.commits == 0 && f.answers == [.withdrawn])
         s.complete(request, action: binding, permit: token, validate: f.validate)
-        #expect(f.commits == 0 && f.answers == [.withdrawn])
+        #expect(f.validations == 1 && f.commits == 0 && f.answers == [.withdrawn])
     }
 
     @Test func expirationDuringFinalValidationVetoesCommit() throws {
