@@ -609,7 +609,18 @@ final class LiveSessionController: ObservableObject {
     let pythonExecutable: String?
     let port: Int
     var connection: BrainConnection?
-    var windowStream: WindowFrameStream?
+    @Published private(set) var pipCaptureConfirmed = false
+    var windowStream: WindowFrameStream? {
+        didSet {
+            guard oldValue !== windowStream else { return }
+            oldValue?.publicationChanged = nil
+            let confirmed = windowStream?.hasPublishedFrame == true
+            if pipCaptureConfirmed != confirmed { pipCaptureConfirmed = confirmed }
+            windowStream?.publicationChanged = { [weak self] confirmed in
+                self?.pipCaptureConfirmed = confirmed
+            }
+        }
+    }
     let audio = AudioCaptureStreamer()
     lazy var overlayController = OverlayWindowController(
         target: { [weak self] in

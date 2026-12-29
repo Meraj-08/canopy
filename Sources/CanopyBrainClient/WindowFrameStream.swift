@@ -877,13 +877,28 @@ package final class WindowFrameStream {
         }
     }
 
+    // Presentation only. An action consumes its plan probe, not the stream.
+    // Never use this latch to authorize capture, planning or input.
+    package private(set) var hasPublishedFrame = false
+    package var publicationChanged: (@MainActor (Bool) -> Void)?
+
+    private func setPublishedFrame(_ value: Bool) {
+        guard value != hasPublishedFrame else { return }
+        hasPublishedFrame = value
+        publicationChanged?(value)
+    }
+
     private func observePublication(_ frame: CapturedObservationFrame, time: Double) {
         applyDiscardedNotice()
         guard !closed, !Task.isCancelled, authorized(), windows.permitted(),
               frame.scope == pinned, frame.captureGeneration == generation else {
+            if !Task.isCancelled, frame.captureGeneration == generation {
+                setPublishedFrame(false)
+            }
             localObservation.reset(.consentRevoked)
             return
         }
+        setPublishedFrame(true)
         localObservation.publish(frame, time: time, revision: layoutRevision,
                                  consent: consentRevision, consentIsCurrent: true, privacyAllowed: true)
     }
@@ -1160,7 +1175,10 @@ package final class WindowFrameStream {
     }
 
     private func emitWakeup(_ event: ObservationWakeup) {
-        if case .invalidated = event { localObservation.reset(.consentRevoked) }
+        if case .invalidated = event {
+            setPublishedFrame(false)
+            localObservation.reset(.consentRevoked)
+        }
         guard !wakeupContinuations.isEmpty else { return }
         externalWakeupCount += 1
         for continuation in wakeupContinuations.values {
@@ -1190,6 +1208,7 @@ package final class WindowFrameStream {
     }
 
     private func disconnect() {
+        setPublishedFrame(false)
         localObservation.reset(closed ? .stopRequested : .captureHeld(reason: .captureHeld))
         // A stopped cache must remain invalid even after its delegate is gone.
         generation &+= 1
@@ -1660,6 +1679,8 @@ package final class WindowFrameStream {
             scope = updated
             recoveredDuringCheck = true
         case .invalid(let reason):
+            // An individual cancelled read does not retire a healthy source.
+            if !Task.isCancelled { setPublishedFrame(false) }
             return FreshObservationOutcome(
                 status: .blocked(reason),
                 frame: nil,

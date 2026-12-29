@@ -613,8 +613,7 @@ struct PipButton: View {
 
 extension LiveSessionController {
     var pipHasWindowFrame: Bool {
-        guard screenCaptureEnabled, let frameProbe else { return false }
-        return windowStream?.owns(frameProbe) == true
+        screenCaptureEnabled && pipCaptureConfirmed
     }
 
     var pipHideStopsWork: Bool { pipNeedsSessionStop || reviewedVoice.isActive }
