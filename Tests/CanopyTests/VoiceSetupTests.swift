@@ -176,7 +176,9 @@ struct VoiceSetupTests {
             let owner = try #require(session)
             starts += 1
             #expect(controlsOnly == takeover)
-            #expect(drive == takeover && conn !== retired && owner.captureID == device)
+            #expect(drive == takeover)
+            #expect(conn !== retired)
+            #expect(owner.captureID == device)
             #expect(route.recording != original.recording && route.selection == original.selection)
             #expect(owner.audioDestination(captured: .now) == nil)
             #expect(!owner.beginLiveVoiceTurn(requestID: "too-early", on: conn))
