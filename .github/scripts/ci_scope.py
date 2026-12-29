@@ -65,6 +65,7 @@ RULES = (
     ("brain/src/canopy_brain/egress/catalog.py", ("python", "macos", *MACOS_STAGES)),
     ("brain/src/canopy_brain/installed_trial.py", ("python", "macos", *MACOS_STAGES)),
     ("brain/src/canopy_brain/screen_reading.py", ("python", "macos", *MACOS_STAGES)),
+    ("brain/tests/fixtures/native-reference.json", ("python", "macos")),
     ("brain/tests/fixtures/paragraph-executor.json", ("python", "macos")),
     ("brain/tests/fixtures/target-lookalikes.json", ("python", "macos")),
     ("brain/pyproject.toml", ("python", "macos", *MACOS_STAGES)),

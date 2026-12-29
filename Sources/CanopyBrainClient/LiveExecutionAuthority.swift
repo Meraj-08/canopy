@@ -57,6 +57,7 @@ public final class LiveExecutionAuthority: Sendable {
 
     private let state = OSAllocatedUnfairLock(initialState: State())
     @MainActor private var interruptedEditSettlement: (() -> Bool)?
+    @MainActor weak var taskReference: NativeTaskReference?
     @MainActor package internal(set) weak var strokePlan: ActiveStrokePlan?
     /// The driver posting this authority's current action. Each action has its own,
     /// so an older one that is still unwinding can never release newer input.
@@ -134,6 +135,7 @@ public final class LiveExecutionAuthority: Sendable {
         // An interruption may have been settled while a queued release waited.
         guard state.withLock({ !$0.active }) else { return }
         inputDriver?.releaseAllHeldInputs()
+        taskReference?.revoke()
     }
 
     /// Called by the socket reader before buffering for the main actor.

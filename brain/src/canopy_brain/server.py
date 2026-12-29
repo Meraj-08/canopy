@@ -97,6 +97,7 @@ from .storage.journal import ActionJournal, JournalStatus, UnresolvedWrite
 from .storage.checkpoints import CheckpointStore, PAUSE_SECONDS, REVIEW_AFTER_SECONDS
 from .task_plan import Result, TaskPlan
 from .task_correction import Correction, Intent
+from .native_references import CAPABILITY as REFERENCE_CAPABILITY, NativeReferences
 from .task_lifecycle import OwnerSnapshot, TaskLifecycle
 from .task_progress import fingerprint, target_context
 from .streaming_risk import escalate
@@ -598,6 +599,7 @@ class BrainSession:
 
         self.tasks: dict[str, TaskRecord] = {}
         self._plan_observation: _PlanObservation | None = None
+        self._native_refs: NativeReferences | None = None
         self._task_lifecycle: TaskLifecycle | None = None
         self._verified_command: tuple[str, str, tuple] | None = None
         self.on_progress = None
@@ -810,6 +812,8 @@ class BrainSession:
                 lifecycle.close()
 
     def _forget_task_plan(self, *, pause: bool = False) -> None:
+        if self._native_refs:
+            self._native_refs.clear()
         self._close_task_lifecycle(pause=pause)
         self._plan_observation = None
         self._verified_command = None
@@ -838,24 +842,27 @@ class BrainSession:
                 return None
             return OwnerSnapshot(plan, scope, self.observation_id, (), receipt_count)
 
-        # No approval or native handle is delegated to the advisory graph.
+        native = self._native_refs
         # pause_for_correction revokes session permits independently.
         self._task_lifecycle = TaskLifecycle(scope, plan, snapshot=snapshot,
                                              retire_approvals=lambda: None,
-                                             revalidate=lambda *_: None)
+                                             revalidate=native.validate if native else lambda *_: None)
+        if native:
+            native.attach(self._task_lifecycle, binding.result.cmd_id, scope)
 
     def observe_task_plan(self, task: TaskRecord, plan: TaskPlan | None, receipt_count: int) -> None:
         """Synchronous recovery notification before dispatch and after observe.
 
-        Accept only a contiguous verified checklist prefix. No native object
-        identity or stopped-write proof is available here: never issue a handle,
-        authorize a command or interpret a plan as goal completion.
+        Attach native evidence only to a contiguous verified checklist prefix.
+        A handle never authorizes a command or proves goal completion.
         """
         try:
             prior = self._plan_observation
             self._bind_task_plan(task, plan, receipt_count)
             if prior is not self._plan_observation:
                 self._close_task_lifecycle()
+                if self._native_refs and not (self._plan_observation and self._plan_observation.result):
+                    self._native_refs.clear()
             if self._task_lifecycle is None and self._plan_observation and self._plan_observation.result:
                 self._attach_task_lifecycle(self._plan_observation, receipt_count)
         except Exception:
@@ -1476,6 +1483,16 @@ class BrainSession:
             if self.background_change_requested or self.active_app != self.target_app:
                 return dict(ok=False, status="blocked", reason="Queue only one change per app.")
             self.background_change_requested = True
+        native, lifecycle = self._native_refs, self._task_lifecycle
+        prior = self._plan_observation
+        if native and (native.handle or native.expired) and lifecycle and prior and prior.task is task:
+            if (prior.observation != self._plan_target() or not await native.resolve(lifecycle)
+                    or self._task_lifecycle is not lifecycle or self._plan_observation is not prior):
+                if self._task_lifecycle is lifecycle:
+                    self._forget_task_plan()
+                return dict(ok=False, status="blocked", reason="The previous target changed. Check it again.")
+        if native:
+            native.clear()
         self._close_task_lifecycle()
         observed_plan = self._plan_observation
         if observed_plan and (observed_plan.task is not task or observed_plan.observation != self._plan_target()):
@@ -1920,7 +1937,11 @@ class BrainSession:
                 and self.mode == ExecutionMode.DRIVE):
             watch = self.action_vision = ActionVision(self, cmd_id, cmd.kind.value, task)
         try:
-            result = await self.desktop.execute(command, permit.to_dict())
+            wire_command = command
+            if native and task and observed_plan and self._plan_observation is observed_plan:
+                owner = native.start(task.task_id, cmd_id, self.route_digest())
+                wire_command = dict(command, reference_owner=owner)
+            result = await self.desktop.execute(wire_command, permit.to_dict())
             # Keep native equality proofs out of public results and planner receipts.
             for key in ("edit_stamp", "appended_to"):
                 value = result.pop(key, None)
@@ -3435,6 +3456,9 @@ class CanopyBrainServer:
                         and integration_mode == "canopy_uses_planner"):
                     if mode == ExecutionMode.DRIVE and "task.progress" in requested:
                         reply["capabilities"].append("task.progress")
+                        if REFERENCE_CAPABILITY in requested:
+                            session._native_refs = NativeReferences(session.desktop)
+                            reply["capabilities"].append(REFERENCE_CAPABILITY)
                     session.enable_general_act()
                     reply["capabilities"].append(GENERAL_CAPABILITY)
                     if REPEAT_CAPABILITY in requested:
@@ -4676,6 +4700,10 @@ class CanopyBrainServer:
                 if (session is None or env.session not in (None, session.session_id)
                         or (task_events and env.session is None)):
                     await emit("error", {"code": "no_session", "message": "Session mismatch"})
+                    continue
+                if env.type in ("reference.created", "reference.checked"):
+                    if session._native_refs:
+                        session._native_refs.receive(env)
                     continue
                 if env.type == "history.checked":
                     offer = session.history_offer

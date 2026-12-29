@@ -51,6 +51,7 @@ public struct DesktopAction: Decodable, Sendable, Equatable {
     public let element: Int?
     public let permit: DispatchPermitToken?
     public let actionProof: String?
+    var referenceOwner: ReferenceOwner? = nil
 
     // Match PermitIssuer.action_proof. Byte lengths distinguish nil, empty,
     // embedded separators and multi-byte Hindi text without JSON normalization.
@@ -88,6 +89,7 @@ public struct DesktopAction: Decodable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case id = "cmd_id"
+        case referenceOwner = "reference_owner"
         case actionProof = "action_proof"
         case kind, args, element, permit
     }

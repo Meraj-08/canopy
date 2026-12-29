@@ -20,7 +20,7 @@ from .task_plan import Result, TaskPlan
 
 @dataclass(frozen=True, slots=True, repr=False)
 class ReferenceEvidence:
-    """Synthetic Swift response for this use, after checking both scopes.
+    """Single-use Swift response, after checking both scopes.
 
     Matches must bind the command to its issued handle, never screen
     order, proximity or a list of all visible objects.
