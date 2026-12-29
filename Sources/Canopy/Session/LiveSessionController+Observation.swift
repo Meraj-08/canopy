@@ -296,7 +296,7 @@ extension LiveSessionController {
                         captureIsCurrent() && windowAllowsText()
                     }
                 } else {
-                    verifiedAfterSend = try await sendVoiceAXReply(scope: sharing, stillCurrent: captureIsCurrent, reply: reply)
+                    verifiedAfterSend = try await sendVoiceAXReply(scope: sharing, stillCurrent: { captureIsCurrent() }, reply: reply)
                 }
             } else {
                 var hints: [AppOperationHint] = []
