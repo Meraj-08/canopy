@@ -189,8 +189,15 @@ struct HUDConversationBubbleTests {
             return try #require(BrainServerEvent.parse(jsonString: #"{"type":"overlay.draw","data":\#(data)}"#))
         }
         if axInk {
+            // An unbound executor must reject the wire reference. Supply only
+            // the verified frame for the positive path, without reading live AX.
+            session.executor = DesktopActionExecutor(ownerToken: "fixture", authority: LiveExecutionAuthority(mode: .guide))
+            let event = try ink("route")
+            await session.handleServerEvent(event)
+            #expect(session.annotationStore.items.isEmpty)
             session.guidanceFrame = { $0 == 7 ? CGRect(x: 200, y: 150, width: 100, height: 150) : nil }
-            await session.handleServerEvent(try ink("route"))
+            await session.handleServerEvent(event)
+            #expect(session.annotationStore.items.first?.elementRef == 7)
         } else {
             await session.handleServerEvent(.drawAnnotation(revision: revision, id: "route", kind: "circle",
                                                            x: 0.25, y: 0.25, width: 0.125, height: 0.25, label: nil))
