@@ -223,6 +223,16 @@ assert_ok "verify-only passes on valid ad-hoc DMG" \
     env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc STUB_WHISPER_MODE=helper-only \
     "$DMG_SCRIPT" --verify-only --output "$DMG_ADHOC" --mode ad-hoc --require-whisper --json
 
+DMG_USER="$TMP_ROOT/Canopy-user-adhoc.dmg"
+assert_ok "user Applications image verifies without a system shortcut" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_WHISPER_MODE=helper-only \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_USER" --mode ad-hoc --user-applications --require-whisper
+assert_fail "user Applications mode rejects a system Applications image" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_WHISPER_MODE=helper-only \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_ADHOC" --mode ad-hoc --user-applications
+assert_fail "release mode rejects the ad-hoc user Applications layout" \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/Canopy-release.dmg" --mode release --user-applications --dry-run
+
 # Simulate two busy detach attempts, then let the exit trap retry.
 cat > "$TMP_ROOT/hdiutil" <<'STUB'
 #!/bin/bash
