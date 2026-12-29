@@ -714,17 +714,22 @@ struct LocalMotionDetectorTests {
         }
         print("W13.7 cache noisy \(fps)fps falseAdmissions=\(falseAdmissions)/\(frames.count - 1) falseSignals=\(falseSignals)")
         // One 15 FPS pass has 60 samples, where three stalls elsewhere on the Mac decide the p95.
+        var processorMs: [Double?] = []
         while latencies.count < 960 {
             let repeated = productionCache()
             for frame in frames {
+                let processorBegan = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
                 let began = clock.now
                 _ = admit(frame.grid32, to: repeated, at: frame.timestamp)
                 let elapsed = (clock.now - began).components
+                processorMs.append(Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - processorBegan) / 1e6)
                 latencies.append(Double(elapsed.seconds) * 1_000 + Double(elapsed.attoseconds) / 1e15)
             }
         }
         let p95 = try #require(TelemetrySpanMath.nearestRankPercentile(latencies, percentile: 95))
-        print(String(format: "W13.7 cache noisy %dfps admission p95=%.3fms", fps, p95))
+        let p50 = try #require(TelemetrySpanMath.nearestRankPercentile(latencies, percentile: 50))
+        let processorP95 = try #require(TelemetrySpanMath.nearestRankPercentile(processorMs, percentile: 95))
+        print(String(format: "W13.7 cache noisy %dfps admission p95=%.3fms p50=%.3fms processorP95=%.3fms", fps, p95, p50, processorP95))
         #expect(p95 < 2.0)
         #expect(falseAdmissions == 0)
         #expect(falseSignals == 0)

@@ -376,53 +376,101 @@ final class WindowFrameCache: Sendable {
     ) -> (cells: Int, fraction: Double)? {
         guard previous.count == 256, current.count == 256 else { return nil }
         let hasGrids = previousGrid.count == 1024 && currentGrid.count == 1024
-        let before = hasGrids ? previousGrid : previous
-        let after = hasGrids ? currentGrid : current
+        return previous.withUnsafeBufferPointer { old in
+            current.withUnsafeBufferPointer { new in
+                (hasGrids ? previousGrid : previous).withUnsafeBufferPointer { before in
+                    (hasGrids ? currentGrid : current).withUnsafeBufferPointer { after in
+                        materialChange(old: old, new: new, before: before, after: after,
+                                       hasGrids: hasGrids, maxFlicker: maxFlicker)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs for every noisy frame under the cache lock, so it visits only the occupied bins.
+    private func materialChange(
+        old: UnsafeBufferPointer<UInt8>, new: UnsafeBufferPointer<UInt8>,
+        before: UnsafeBufferPointer<UInt8>, after: UnsafeBufferPointer<UInt8>,
+        hasGrids: Bool, maxFlicker: Int
+    ) -> (cells: Int, fraction: Double)? {
         let total = before.count
         let nativeThreshold = hasGrids ? 4 * localizedCellDeltaThreshold : localizedCellDeltaThreshold
-
-        var deltas = [Int](repeating: 0, count: 511)
-        for i in 0..<total { deltas[Int(after[i]) - Int(before[i]) + 255] += 1 }
-        func median(_ histogram: [Int]) -> Int {
+        return withUnsafeTemporaryAllocation(of: Int32.self, capacity: 1022) { bins in
+            bins.initialize(repeating: 0)
+            // Bins 0...510 hold signed deltas, 511...1021 distances from the median.
+            var low = 510
+            var high = 0
+            var i = 0
+            while i < total {
+                let bin = Int(after[i]) &- Int(before[i]) &+ 255
+                bins[bin] &+= 1
+                if bin < low { low = bin }
+                if bin > high { high = bin }
+                i &+= 1
+            }
             var seen = 0
-            for (bin, count) in histogram.enumerated() {
-                seen += count
-                if seen * 2 >= total { return bin }
+            var middle = low
+            while true {
+                seen &+= Int(bins[middle])
+                if seen &* 2 >= total { break }
+                middle &+= 1
             }
-            return 0
-        }
-        let shift = median(deltas) - 255
-        let flicker = abs(shift) <= maxFlicker ? shift : 0
+            let flicker = abs(middle - 255) <= maxFlicker ? middle - 255 : 0
 
-        var localized = 0
-        for i in 0..<256 {
-            if abs(Int(current[i]) - Int(previous[i]) - flicker) >= localizedCellDeltaThreshold {
-                localized += 1
-            } else if hasGrids {
-                let corner = (i / 16) * 64 + (i % 16) * 2
-                func moved(_ cell: Int) -> Bool {
-                    abs(Int(currentGrid[cell]) - Int(previousGrid[cell]) - flicker) >= nativeThreshold
+            var localized = 0
+            i = 0
+            while i < 256 {
+                let delta = Int(new[i]) &- Int(old[i]) &- flicker
+                if delta >= localizedCellDeltaThreshold || delta <= -localizedCellDeltaThreshold {
+                    localized &+= 1
+                } else if hasGrids {
+                    let corner = (i >> 4) &* 64 &+ (i & 15) &* 2
+                    let a = Int(after[corner]) &- Int(before[corner]) &- flicker
+                    let b = Int(after[corner &+ 1]) &- Int(before[corner &+ 1]) &- flicker
+                    let c = Int(after[corner &+ 32]) &- Int(before[corner &+ 32]) &- flicker
+                    let d = Int(after[corner &+ 33]) &- Int(before[corner &+ 33]) &- flicker
+                    if a >= nativeThreshold || a <= -nativeThreshold || b >= nativeThreshold || b <= -nativeThreshold
+                        || c >= nativeThreshold || c <= -nativeThreshold || d >= nativeThreshold || d <= -nativeThreshold {
+                        localized &+= 1
+                    }
                 }
-                if moved(corner) || moved(corner + 1) || moved(corner + 32) || moved(corner + 33) { localized += 1 }
+                i &+= 1
             }
-        }
-        if localized >= minLocalizedChangedCells { return (localized, Double(localized) / 256) }
+            if localized >= minLocalizedChangedCells { return (localized, Double(localized) / 256) }
+            guard dedupThreshold > 0 else { return nil }
 
-        // Median deviation from the median: zero unless most cells vary, so separated changes
-        // never count as noise. Three standard deviations cover nearly all of real noise.
-        var deviations = [Int](repeating: 0, count: 511)
-        for (bin, count) in deltas.enumerated() { deviations[abs(bin - 255 - shift)] += count }
-        let noiseLimit = min(3 * 1.4826 * Double(median(deviations)), Double(nativeThreshold))
-        var sum = 0
-        var cells = 0
-        for (bin, count) in deltas.enumerated() where count > 0 {
-            let change = abs(bin - 255 - flicker)
-            guard change > 0, Double(change) >= noiseLimit else { continue }
-            sum += change * count
-            cells += count
+            // Median deviation from the median: zero unless most cells vary, so separated changes
+            // never count as noise. Three standard deviations cover nearly all of real noise.
+            var bin = low
+            while bin <= high {
+                bins[511 &+ abs(bin &- middle)] &+= bins[bin]
+                bin &+= 1
+            }
+            seen = 0
+            var deviation = 0
+            while true {
+                seen &+= Int(bins[511 &+ deviation])
+                if seen &* 2 >= total { break }
+                deviation &+= 1
+            }
+            let noiseLimit = min(3 * 1.4826 * Double(deviation), Double(nativeThreshold))
+            let smallest = max(1, Int(noiseLimit.rounded(.up)))
+            var sum = 0
+            var cells = 0
+            bin = low
+            while bin <= high {
+                let change = abs(bin &- 255 &- flicker)
+                if change >= smallest {
+                    let count = Int(bins[bin])
+                    sum &+= change &* count
+                    cells &+= count
+                }
+                bin &+= 1
+            }
+            guard Double(sum) / Double(total * 255) >= dedupThreshold else { return nil }
+            return (cells, Double(cells) / Double(total))
         }
-        guard dedupThreshold > 0, Double(sum) / Double(total * 255) >= dedupThreshold else { return nil }
-        return (cells, Double(cells) / Double(total))
     }
 
     private func isDuplicateSample(previous: [UInt8], current: [UInt8]) -> Bool {
