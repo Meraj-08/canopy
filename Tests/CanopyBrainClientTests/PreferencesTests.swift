@@ -4,9 +4,9 @@ import Testing
 
 private final class RecordingDefaults: UserDefaults, @unchecked Sendable {
     var writes: [[String: Any]] = []
-    var rejectRecordWrite = false
+    var rejectedKey: String?
     override func set(_ value: Any?, forKey key: String) {
-        if rejectRecordWrite && key == Preferences.key { return }
+        if key == rejectedKey { return }
         super.set(value, forKey: key)
         writes.append(dictionaryRepresentation())
     }
@@ -141,7 +141,7 @@ struct PreferencesTests {
         defaults.set(original, forKey: Preferences.key)
         let preferences = Preferences(defaults: defaults)
         #expect(preferences.unreadable && defaults.data(forKey: Preferences.key) == original)
-        defaults.rejectRecordWrite = true
+        defaults.rejectedKey = Preferences.key
         #expect(!preferences.startFresh())
         #expect(preferences.unreadable && defaults.data(forKey: Preferences.key) == original)
     }
