@@ -257,7 +257,10 @@ final class AssistantPanelController: NSObject, ObservableObject {
             if value { liveSession.bringPendingReviewForward() }
             return
         }
-        if value { display = pointerDisplay() }
+        if value {
+            liveSession.revalidatePipSuggestion()
+            display = pointerDisplay()
+        }
         // Establish key status before SwiftUI applies the composer's FocusState.
         panel.allowsKey = value
         if value, panel.isVisible && !revealing && liveSession.pendingApproval == nil {

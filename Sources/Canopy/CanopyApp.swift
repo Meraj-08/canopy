@@ -163,7 +163,7 @@ private struct MenuBarHost: View {
                 Button("Command Panel") { assistant.showExpanded() }
                 Button("Show Assistant") { assistant.showCompact() }
                 if assistant.isVisible {
-                    Button("Hide Assistant") { assistant.hide() }
+                    Button(liveSession.pipHideStopsWork ? "Hide and stop" : "Hide Assistant") { assistant.hide() }
                 }
                 Spacer()
                 Button("Settings…", action: openSettings)

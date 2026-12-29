@@ -99,7 +99,7 @@ struct CanopyHUD: View {
         }
     }
 
-    private var canStop: Bool { capturingVoice || liveSession.pipNeedsSessionStop }
+    private var canStop: Bool { liveSession.pipHideStopsWork }
     private var panelHasStop: Bool {
         PanelSessionFacts.task(liveSession.taskView, sessionRunning: liveSession.isRunning).isRunning
     }
@@ -129,8 +129,10 @@ struct CanopyHUD: View {
     private var activity: (title: String, icon: String)? {
         guard phase != .idle || canStop else { return nil }
         let label = phase.label
-        let title = PipDisclosure.title(phase: phase, mic: liveMic,
-                                         windowEnabled: liveSession.screenCaptureEnabled)
+        let title = PipDisclosure.title(
+            phase: phase, mic: liveMic, windowEnabled: liveSession.screenCaptureEnabled,
+            micRequested: liveSession.micEnabled, windowConfirmed: liveSession.pipHasWindowFrame
+        )
         return (title, label.icon)
     }
 
@@ -145,6 +147,8 @@ struct CanopyHUD: View {
     var body: some View {
         FittedPanel(maxSize: maximumExpandedSize) { hudLayout }
         .pipInput(editor)
+        .environment(\.pipHideStopsWork, canStop)
+        .environment(\.pipComposerFocus, $fieldFocused)
         .task(id: ComposerMotionRequest(expanded: expanded, reduceMotion: reduceMotion)) {
             let direction: HUDTransition.Direction = expanded ? .reveal : .dismiss
             guard composerPose != direction.end else { return }
@@ -382,7 +386,7 @@ struct CanopyHUD: View {
                 .buttonStyle(.link)
             }
             if liveSession.voiceDraftReview.stage == .editing {
-                Text("Check the suggested command before submitting.")
+                Text("Review before sending. This suggestion expires and clears if the target or access changes.")
                     .font(.caption)
                     .foregroundStyle(Color.commandDetail(scheme))
                 Button("Discard", action: liveSession.discardVoiceDraft)
@@ -452,7 +456,7 @@ struct CanopyHUD: View {
     }
 
     private func stop() {
-        if capturingVoice { voice.stop() }
+        if voice.isActive { voice.stop() }
         if liveSession.pipNeedsSessionStop {
             liveSession.emergencyStop(
                 reason: "Stopped",
@@ -462,7 +466,8 @@ struct CanopyHUD: View {
     }
 
     private func focusComposer() {
-        fieldFocused = expanded && !capturingVoice && (!liveSession.isRunning || liveSession.canHandoffLesson)
+        fieldFocused = expanded && !capturingVoice && liveSession.pendingApproval == nil &&
+            (!liveSession.isRunning || liveSession.canHandoffLesson)
     }
 }
 
@@ -607,8 +612,24 @@ struct PipButton: View {
 }
 
 extension LiveSessionController {
+    var pipHasWindowFrame: Bool {
+        guard screenCaptureEnabled, let frameProbe else { return false }
+        return windowStream?.owns(frameProbe) == true
+    }
+
+    var pipHideStopsWork: Bool { pipNeedsSessionStop || reviewedVoice.isActive }
+
+    func revalidatePipSuggestion(now: ContinuousClock.Instant = .now) {
+        guard voiceDraftReview.stage != .idle else { return }
+        expireVoiceDraft(now: now)
+        if voiceDraftReview.stage != .idle && currentVoiceDraftBinding(recheckPrivacy: true) == nil {
+            revokeVoiceDraftRecovery()
+        }
+    }
+
     // Only dismiss transient UI. Privacy and expiry still revoke voice drafts in the session.
     func pipDidCollapse(notes: AppNotesReviewEditor) {
+        revalidatePipSuggestion()
         notes.reset()
         pipWatch.cancelPicker()
     }
@@ -619,10 +640,37 @@ extension LiveSessionController {
 }
 
 enum PipDisclosure {
-    static func title(phase: HUDActivity, mic: Bool, windowEnabled: Bool) -> String {
-        var parts = [phase == .idle ? "In progress" : phase.label.title]
+    static func title(phase: HUDActivity, mic: Bool, windowEnabled: Bool,
+                      micRequested: Bool = false, windowConfirmed: Bool = false) -> String {
+        let window = windowConfirmed ? "Window capture active" : "Window capture requested"
+        var parts: [String] = []
+        if phase != .sharing && phase != .requesting {
+            parts.append(phase == .idle ? "In progress" : phase.label.title)
+        }
         if mic && phase != .listening && phase != .microphone { parts.append("Mic on") }
-        if windowEnabled && phase != .sharing { parts.append("Window capture enabled") }
+        if micRequested && !mic { parts.append("Mic requested") }
+        if windowEnabled { parts.append(window) }
+        if parts.isEmpty { return phase.label.title }
         return parts.joined(separator: " · ")
+    }
+}
+
+private enum PipHideKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+private enum PipFocusKey: EnvironmentKey {
+    static var defaultValue: FocusState<Bool>.Binding? { nil }
+}
+
+extension EnvironmentValues {
+    var pipHideStopsWork: Bool {
+        get { self[PipHideKey.self] }
+        set { self[PipHideKey.self] = newValue }
+    }
+
+    var pipComposerFocus: FocusState<Bool>.Binding? {
+        get { self[PipFocusKey.self] }
+        set { self[PipFocusKey.self] = newValue }
     }
 }

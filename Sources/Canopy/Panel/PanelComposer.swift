@@ -10,7 +10,9 @@ struct PanelComposer: View {
     /// Incrementing this moves keyboard focus into the field (for example, Edit request).
     var focusRequest = 0
     let perform: (PanelAction) -> Void
-    @FocusState private var focused: Bool
+    @Environment(\.pipComposerFocus) private var pipFocus
+    @FocusState private var localFocus: Bool
+    private var focus: FocusState<Bool>.Binding { pipFocus ?? $localFocus }
 
     private var state: PanelState { presentation.state }
     private var mode: PipMode { presentation.mode }
@@ -26,7 +28,7 @@ struct PanelComposer: View {
             TextField(fieldLabel, text: $text, prompt: Text(PanelCopy.placeholder(state, mode: mode)), axis: .vertical)
                 .lineLimit(1...5)
                 .labelsHidden()
-                .focused($focused)
+                .focused(focus)
                 .frame(minHeight: 28)
                 .accessibilityLabel(fieldLabel)
             if let speakLabel = presentation.composerSpeakLabel {
@@ -49,10 +51,12 @@ struct PanelComposer: View {
             .help(allowsDefault ? "\(sendLabel) (Return)" : sendLabel)
             .disabled(isEmpty || !presentation.composerCanSend)
         }
-        .canopyField(isFocused: focused)
-        .onAppear { focused = presentation.composerTakesFocus }
-        .onChange(of: focusRequest) { _, _ in focused = presentation.composerTakesFocus }
-        .onChange(of: presentation.composerTakesFocus) { _, takes in focused = takes }
+        .canopyField(isFocused: focus.wrappedValue)
+        .onChange(of: focusRequest) { _, _ in focus.wrappedValue = presentation.composerTakesFocus }
+        .onChange(of: presentation.composerTakesFocus, initial: true) { _, allowed in
+            if !allowed { focus.wrappedValue = false }
+        }
+        .onDisappear { focus.wrappedValue = false }
     }
 
     private func submit() {
