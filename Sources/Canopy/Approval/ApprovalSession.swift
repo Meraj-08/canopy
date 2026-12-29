@@ -1,3 +1,4 @@
+import CanopyBrainClient
 import SwiftUI
 
 enum ApprovalAnswer: Equatable, Sendable {
@@ -38,30 +39,128 @@ struct ApprovalReadGate: Equatable {
 @MainActor
 final class ApprovalSession: ObservableObject {
     let card: ApprovalCard
-    let deadline: ContinuousClock.Instant
+    private(set) var deadline: ContinuousClock.Instant?
     @Published private(set) var secondsLeft: Double
     @Published private(set) var gate = ApprovalReadGate()
     @Published private(set) var answer: ApprovalAnswer?
     private let now: () -> ContinuousClock.Instant
     private let reply: (ApprovalAnswer) -> Void
     private var clock: Task<Void, Never>?
+    private var finished = false
+
+    /// The owner supplies a fresh question ID and canonical action bytes
+    /// including the original value, without permits or credentials. The
+    /// object identifies the selection inside the window, even across renames.
+    struct Context: Equatable {
+        let question: UUID
+        let task: UUID
+        let revision: UInt64
+        let action: Data
+        let card: ApprovalCard
+        let target: InputTargetIdentity
+        let object: UUID
+        let contents: Data
+        let scope: CaptureGrantBinding
+
+        var isBound: Bool {
+            !action.isEmpty && !contents.isEmpty && target.pid > 0 && !target.bundleID.isEmpty &&
+                target.windowID != 0 && !target.windowBounds.isEmpty && scope.windowID == target.windowID &&
+                scope.captureGeneration == target.captureGeneration && scope.displayID == target.displayID &&
+                scope.isActionable
+        }
+    }
+
+    enum Review { case timed, untimed, handoff }
+    private let review: Review?
+    private var stillCurrent: (() -> Bool)?
+    private var paused: Duration?
+    private(set) var responseID: UUID?
+    var isWaiting: Bool { paused != nil }
+    var requiresHandoff: Bool { review == .handoff }
 
     /// - Parameter deadline: may be sooner than the card's own limit, never later.
     init(_ card: ApprovalCard, deadline: ContinuousClock.Instant? = nil,
          now: @escaping () -> ContinuousClock.Instant = { .now }, reply: @escaping (ApprovalAnswer) -> Void) {
+        review = nil
         let latest = now() + card.limit
         self.card = card
-        self.deadline = min(deadline ?? latest, latest)
+        let end = min(deadline ?? latest, latest)
+        self.deadline = end
         self.now = now
         self.reply = reply
-        secondsLeft = Self.seconds(self.deadline - now())
+        secondsLeft = Self.seconds(end - now())
+    }
+
+    /// Contextual review holds no live dispatch permission, even before Wait.
+    /// The owner must retire the original command first. A positive decision
+    /// can only accompany a separately checked, freshly permitted exact action.
+    init?(reviewing context: Context, mode: Review,
+          retireExecution: () -> Bool, current: @escaping () -> Context?,
+          now: @escaping () -> ContinuousClock.Instant = { .now },
+          decision: @escaping (Context, ApprovalAnswer) -> Void) {
+        guard retireExecution(), !Task.isCancelled, context.isBound, current() == context else { return nil }
+        card = context.card
+        self.now = now
+        reply = { decision(context, $0) }
+        stillCurrent = { current() == context }
+        // A label or a generic control is insufficient to establish a safe action.
+        switch card.situation {
+        case .replace(.some, let text), .type(let text, isPrivate: false):
+            review = !card.mayHaveWorked && card.press == nil && context.contents == Data(text.utf8)
+                ? mode : .handoff
+        default:
+            review = .handoff
+        }
+        secondsLeft = review == .timed ? 10 : 0
+    }
+
+    /// The panel calls start only after ordering the question on screen.
+    func becameVisible() {
+        guard let review, answer == nil, responseID == nil else { return }
+        if review == .timed { deadline = now() + .seconds(10) }
+        responseID = UUID()
+        tick()
+    }
+
+    /// For a trusted final only. Snapshot responseID at input onset. Old
+    /// callbacks cannot unpause, answer a replacement, or approve on Continue.
+    func respond(_ input: String, for id: UUID) {
+        guard responseID == id, tick() != nil, responseID == id else { return }
+        // Consume even an ambiguous or unread final. A duplicate cannot become
+        // valid later just because the user scrolled or another phase began.
+        responseID = UUID()
+        switch input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "stop", "cancel": withdraw()
+        case "no": finish(.declined)
+        case "wait":
+            guard let deadline else { return }
+            let remaining = deadline - now()
+            guard remaining > .zero else { return finish(.expired) }
+            paused = remaining
+            self.deadline = nil
+            secondsLeft = Self.seconds(remaining)
+        case "continue":
+            guard let paused else { return }
+            // tick has just revalidated the original binding, even while paused.
+            deadline = now() + paused
+            self.paused = nil
+        case "yes":
+            guard !requiresHandoff, !isWaiting, !mustScroll else { return }
+            if let deadline, now() >= deadline { return finish(.expired) }
+            finish(.allowed)
+        default: break
+        }
     }
 
     var mustScroll: Bool { !card.details.isEmpty && !gate.reachedEnd }
-    var canSayYes: Bool { answer == nil && !mustScroll && now() < deadline }
+    var canSayYes: Bool {
+        guard review == nil, let deadline else { return false }
+        return answer == nil && !mustScroll && now() < deadline
+    }
 
     func start() {
-        guard clock == nil else { return }
+        becameVisible()
+        guard clock == nil, answer == nil else { return }
         clock = Task { [weak self] in
             while !Task.isCancelled, let next = self?.tick() {
                 try? await Task.sleep(until: next, clock: .continuous)
@@ -73,7 +172,15 @@ final class ApprovalSession: ObservableObject {
     @discardableResult
     func tick() -> ContinuousClock.Instant? {
         guard answer == nil else { return nil }
+        if let stillCurrent {
+            guard responseID != nil else { return nil }
+            guard stillCurrent(), !Task.isCancelled, !finished else {
+                withdraw()
+                return nil
+            }
+        }
         let time = now()
+        guard let deadline else { return time + .seconds(1) }
         secondsLeft = Self.seconds(deadline - time)
         guard time < deadline else {
             finish(.expired)
@@ -108,7 +215,11 @@ final class ApprovalSession: ObservableObject {
     }
 
     private func finish(_ value: ApprovalAnswer) {
-        guard answer == nil else { return }
+        guard !finished else { return }
+        finished = true
+        responseID = nil
+        paused = nil
+        stillCurrent = nil
         answer = value
         clock?.cancel()
         clock = nil
