@@ -306,6 +306,8 @@ struct CreativeWorkflowInteractionTests {
 
         // Once stopped/ended, late status prose must not flip companion back to .thinking.
         session.isRunning = false
+        session.taskStarted = false
+        session.endTask(.uncertain, summary: "Check target", unresolved: true)
         session.companion.finishTask(status: "unverified", text: "Check target", listening: false)
         await session.handleServerEvent(.statusUpdate("Late status"))
         #expect(session.statusLine == "Late status")
@@ -448,6 +450,7 @@ struct CreativeWorkflowInteractionTests {
         session.connection = socket
         session.isRunning = true
         session.taskStarted = true
+        session.requestedVoice = VoiceRoute(selection: UUID(), recording: UUID(), language: "en", modelID: WhisperModel.base.id)
         session.micEnabled = true
         session.isLiveStreaming = true
         try #require(gate.commitWrite())
@@ -460,6 +463,7 @@ struct CreativeWorkflowInteractionTests {
         #expect(session.pausedTask == nil)
         #expect(session.taskState == .ended(.mayHaveChanged))
         #expect(session.hudActivity() == .unverified)
+        #expect(session.hudPresentation().accessibilityValue == "Unverified · Mic on")
 
         // Resume must still be refused (no silent resume/replay).
         _ = session.sendCommand("Resume", mode: .drive)

@@ -295,7 +295,8 @@ struct PointerConsentPanelTests {
         _ = connection.perform(.submit("Open Calculator"))
 
         #expect(session.taskView.blocker == .needsPointer)
-        #expect(session.hudActivity() == .blocked)
+        #expect(session.hudActivity() == .waiting)
+        #expect(session.hudPresentation().accessibilityValue == "Waiting for review")
         #expect(session.statusLine == "Pip needs your OK to use your pointer and keyboard.")
 
         // Switching to Watch clears the stale .needsPointer blocker and blocked companion state.
@@ -307,7 +308,7 @@ struct PointerConsentPanelTests {
         // Return to Act and verify allowPointer clears blocked status cleanly.
         session.chooseMode(.act, openPip: {})
         _ = connection.perform(.submit("Open Calculator"))
-        #expect(session.taskView.blocker == .needsPointer && session.hudActivity() == .blocked)
+        #expect(session.taskView.blocker == .needsPointer && session.hudActivity() == .waiting)
         _ = connection.perform(.allowPointer)
         #expect(session.taskView.blocker == nil && session.hudActivity() == .idle && session.statusLine == "Ready")
     }
@@ -326,7 +327,7 @@ struct PointerConsentPanelTests {
         _ = connection.perform(.allowPointer)
         #expect(session.taskView.blocker == .needsPointer)
         #expect(!session.preferences.effective.driveConsent)
-        #expect(session.hudActivity() == .blocked)
+        #expect(session.hudActivity() == .waiting)
         #expect(session.statusLine == "Canopy couldn’t save your choice. Nothing was changed.")
         #expect(session.draft.text == "Open Calculator" && nothingStarted(session))
 
@@ -334,7 +335,7 @@ struct PointerConsentPanelTests {
         #expect(session.taskView.blocker == .needsPointer)
         #expect(!session.preferences.effective.driveConsent)
         #expect(session.preferences.value.pointerAnswered == nil)
-        #expect(session.hudActivity() == .blocked)
+        #expect(session.hudActivity() == .waiting)
         #expect(session.statusLine == "Canopy couldn’t save your choice. Nothing was changed.")
         #expect(session.draft.text == "Open Calculator" && nothingStarted(session))
     }

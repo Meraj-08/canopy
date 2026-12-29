@@ -398,8 +398,11 @@ struct ConnectedCommandPanel: View {
 
     var body: some View {
         let link = connection
+        let panelWidth = min(link.state.task.state == .asking ? link.state.approvalWidth : Theme.Size.panelWidth,
+                             availableWidth)
         VStack(alignment: .leading, spacing: 4) {
             PipLiveVoiceControl(session: session, openSettings: openSettings)
+                .frame(width: panelWidth, alignment: .leading)
             LiveTranscriptLine(voice: session.reviewedVoice, continuousPartial: session.livePartialTranscript)
             if session.hudLocalVoiceAvailable {
                 VoiceFailureLine(voice: session.reviewedVoice, draft: session.draft) {
@@ -412,8 +415,7 @@ struct ConnectedCommandPanel: View {
             CommandPanel(state: link.state, mode: panelMode, text: link.draftText,
                      notesLine: PanelNotesLine.sentence(session.appNotes.activeTaskAppName),
                      notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice),
-                     width: min(link.state.task.state == .asking ? link.state.approvalWidth : Theme.Size.panelWidth,
-                                availableWidth),
+                     width: panelWidth,
                      perform: apply) {
             VStack(alignment: .leading, spacing: 0) {
                 PauseReview(session: session)
