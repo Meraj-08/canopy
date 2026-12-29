@@ -331,11 +331,19 @@ struct VoiceSetupTests {
         #expect(run.choices.listenOnOpen && !run.session.liveEnabled)
         mac.granted = []
         run.settings.refreshSystemAccess()
-        #expect(run.settings.content.canChangeLaunchListening)
+        #expect(run.settings.content.permissions[.microphone] == .revoked)
+        #expect(run.settings.content.listenOnOpen && run.settings.content.canChangeLaunchListening)
+        run.session.microphoneAllowed = { false }
+        run.session.setHUDVisible(true)
+        run.session.listenOnDeliberateOpen(optedIn: run.choices.listenOnOpen)
+        #expect(run.session.voiceStartIssue == .microphone)
+        #expect(!run.session.liveEnabled && run.session.requestedVoice == nil && run.session.connection == nil)
+        #expect(run.choices.listenOnOpen && mac.defaults.bool(forKey: AppChoices.listenOnOpenKey))
+        #expect(mac.asked.isEmpty)
         var off = run.settings.content
         off.listenOnOpen = false
         run.settings.apply(off)
-        #expect(!run.choices.listenOnOpen)
+        #expect(!run.choices.listenOnOpen && !mac.defaults.bool(forKey: AppChoices.listenOnOpenKey))
         mac.granted = [.microphone]
         run.settings.refreshSystemAccess()
         try FileManager.default.removeItem(at: url)
