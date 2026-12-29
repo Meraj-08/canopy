@@ -526,6 +526,10 @@ struct InterruptRedirectTests {
             case "expired":
                 #expect(session.pausedTask == nil && session.drivePause.revoked.contains(id))
                 #expect(!session.isRunning && !session.drivePause.isResuming)
+            case "privacy":
+                #expect(accepted && session.statusLine.contains("Private mode"))
+                #expect(session.pausedTask == nil && session.drivePause.revoked.contains(id))
+                #expect(!session.isRunning && !session.drivePause.isResuming)
             default:
                 #expect(!accepted && !session.isRunning && !session.drivePause.isResuming)
                 #expect(session.pausedTask == id)

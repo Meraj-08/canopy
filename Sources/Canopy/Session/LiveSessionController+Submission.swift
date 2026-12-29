@@ -156,8 +156,14 @@ extension LiveSessionController {
             }
             guard !reviewUnresolvedDriveIntent() else { return false }
             guard drivePause.allowsResume(confirmed: confirmedResume) else {
-                if pausedTask == nil { discardPausedTask() }
-                statusLine = pausedTask == nil ? "The paused task expired." : "Review the remaining steps before continuing."
+                if pausedTask == nil {
+                    discardPausedTask()
+                    statusLine = "The paused task expired."
+                } else {
+                    statusLine = taskSteps.contains { !$0.done }
+                        ? "Review the remaining steps before continuing."
+                        : "Confirm to continue the paused task."
+                }
                 return true
             }
         }

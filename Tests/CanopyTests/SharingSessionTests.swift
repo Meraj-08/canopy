@@ -568,7 +568,10 @@ struct SharingSessionTests {
         try #require(host.screen.step == .model)
         await run.connections.look().value
         let key = try #require(APIKeyCandidate(company: "Google", model: "gemini-3.5-flash-lite"))
-        try #require(await host.testAndUseKey(key, "fixture-key") == nil)
+        host.send(.addKey(nil))
+        let keyError = await host.testAndUseKey(key, "fixture-key")
+        try #require(keyError == nil)
+        host.keyRequest = nil
         host.refresh()
         try #require(host.screen.models.canContinue)
         host.send(.next)
