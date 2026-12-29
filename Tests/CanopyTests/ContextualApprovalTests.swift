@@ -1,4 +1,4 @@
-import CanopyBrainClient
+@testable import CanopyBrainClient
 import Foundation
 import Testing
 @testable import Canopy
@@ -9,6 +9,17 @@ struct ContextualApprovalTests {
     private final class Fixture {
         var now = ContinuousClock.now
         var question = UUID(), task = UUID(), object = UUID()
+        var turn = UUID(), authority = UUID(), epoch: UInt64 = 1
+        var command = "first", permit = "old-permit"
+        var requested: UUID?
+        var requests = 0, permits = 0, commits = 0
+        var valid = true
+        var duringValidation: (() -> Void)?
+        func validate(_ action: ApprovalSession.Context, _ permit: DispatchPermitToken) -> Bool {
+            duringValidation?()
+            return valid && action == context && permit.signature == "fixture"
+        }
+        var seconds: Double = 100
         var action = Data("replace-heading".utf8), contents = Data("Saturday".utf8)
         var situation = ApprovalCard.Situation.replace(before: "Friday", after: "Saturday")
         var revision: UInt64 = 1, generation: UInt64 = 2
@@ -18,7 +29,8 @@ struct ContextualApprovalTests {
         var duringCheck: (() -> Void)?
 
         var context: ApprovalSession.Context {
-            .init(question: question, task: task, revision: revision, action: action,
+            .init(question: question, task: task, session: "session", command: command, permit: permit,
+                  turn: turn, generation: epoch, authority: authority, revision: revision, action: action,
                   card: .init(situation: situation, app: "Notes"),
                   target: .init(bundleID: "test.notes", pid: 5, windowID: window,
                                 windowBounds: CGRect(x: 0, y: 0, width: 400, height: 300),
@@ -27,15 +39,26 @@ struct ContextualApprovalTests {
                   scope: .init(captureGeneration: generation, windowID: window, displayID: 9, isRevoked: revoked))
         }
 
+        func issue(command: String = "second", permit: String = "fresh", at: Double = 100) -> DispatchPermitToken {
+            permits += 1
+            return DispatchPermitToken(permitID: permit, sessionID: "session", cmdID: command,
+                targetApp: "test.notes", frameSeq: 2, issuedAt: at, expiresAt: at + 5,
+                signature: "fixture", captureGeneration: generation, windowID: window, displayID: 9)
+        }
+
         func open(_ mode: ApprovalSession.Review = .timed) throws -> ApprovalSession {
             let original = context
-            let session = ApprovalSession(reviewing: original, mode: mode, retireExecution: {
-                self.originalLive = false
-                return true
-            }, current: {
+            originalLive = false
+            let retirement = ApprovalSession.Settlement(owner: original, outcome: .deferred(.refused("unsent")))
+            let session = ApprovalSession(reviewing: original, mode: mode, settlement: retirement, current: {
                 self.duringCheck?()
                 return self.lost ? nil : self.context
-            }, now: { self.now }) { binding, answer in
+            }, requestFresh: { binding, id in
+                #expect(binding == original)
+                self.requests += 1
+                self.requested = id
+            }, wallTime: { self.seconds }, now: { self.now }) { binding, answer in
+                if answer == .allowed { self.commits += 1 }
                 #expect(binding == original)
                 #expect(!self.originalLive)
                 self.answers.append(answer)
@@ -68,6 +91,7 @@ struct ContextualApprovalTests {
         let waiting = try #require(session.responseID)
         #expect(session.secondsLeft == 6 && session.isWaiting && !f.originalLive)
         f.now += .seconds(90)
+        f.seconds += 90
         session.respond("Yes", for: waiting)
         session.respond("Continue", for: first)
         session.respond("Wait", for: try #require(session.responseID))
@@ -81,11 +105,17 @@ struct ContextualApprovalTests {
             session.respond(words, for: try #require(session.responseID))
         }
         #expect(f.answers.isEmpty)
+        #expect(f.requests == 0 && f.permits == 0 && f.commits == 0)
         let resumed = try #require(session.responseID)
         f.now += .milliseconds(5999)
         session.respond("Yes", for: resumed)
         session.respond("Yes", for: resumed)
+        let request = try #require(f.requested)
+        let permit = f.issue(at: f.seconds)
+        session.complete(request, action: f.context, permit: permit, validate: f.validate)
+        session.complete(request, action: f.context, permit: permit, validate: f.validate)
         session.withdraw()
+        #expect(f.requests == 1 && f.permits == 1 && f.commits == 1)
         #expect(f.answers == [.allowed])
     }
 
@@ -106,7 +136,7 @@ struct ContextualApprovalTests {
     }
 
     @Test(arguments: ["question", "task", "authority", "action", "object", "content", "card",
-                      "window", "scope", "revoked", "lost"], [false, true])
+                      "window", "scope", "revoked", "lost", "turn", "epoch", "command", "permit", "owner"], [false, true])
     func changed(_ field: String, afterContinue: Bool) throws {
         let f = Fixture(), s = try f.show()
         s.respond("wait", for: try #require(s.responseID))
@@ -116,6 +146,11 @@ struct ContextualApprovalTests {
         case "question": f.question = UUID()
         case "task": f.task = UUID()
         case "authority": f.revision += 1
+        case "owner": f.authority = UUID()
+        case "turn": f.turn = UUID()
+        case "epoch": f.epoch += 1
+        case "command": f.command = "replacement"
+        case "permit": f.permit = "other"
         case "action": f.action.append(0)
         case "object": f.object = UUID()
         case "content": f.contents.append(0)
@@ -157,18 +192,84 @@ struct ContextualApprovalTests {
         #expect(f.answers == [.expired])
     }
 
-    @Test func failedRetirementAndReplacement() throws {
+    @Test func staleCleanupCannotWithdrawReplacement() throws {
         let f = Fixture()
-        let refused = ApprovalSession(reviewing: f.context, mode: .timed, retireExecution: { false },
-            current: { f.context }, decision: { _, _ in Issue.record("Retirement failed") })
-        #expect(refused == nil)
+        let original = f.context
         let old = try f.show()
         let token = try #require(old.responseID)
         f.question = UUID()
         let new = try f.show()
+        new.withdraw(ifOwnedBy: original)
         new.respond("yes", for: token)
         old.respond("yes", for: token)
         #expect(new.answer == nil && f.answers == [.withdrawn])
+    }
+
+    @Test func onlyMatchingDeferredUnsentReceiptCanOpenOnce() throws {
+        let f = Fixture(), owner = f.context
+        func open(_ receipt: ApprovalSession.Settlement) -> ApprovalSession? {
+            ApprovalSession(reviewing: owner, mode: .timed, settlement: receipt,
+                current: { f.context }, requestFresh: nil, now: { f.now }) { _, answer in
+                    f.answers.append(answer)
+                }
+        }
+        for outcome in [ApprovalSession.Settlement.Outcome.declined, .unavailable,
+                        .deferred(.failure("unknown")), .deferred(.partialPlacement("partial")),
+                        .deferred(.inspection("verified")), .deferred(.refused("retry", refresh: true))] {
+            #expect(open(.init(owner: owner, outcome: outcome)) == nil)
+        }
+        let unsent = ApprovalSession.Settlement.Outcome.deferred(.refused("unsent"))
+        #expect(open(.init(owner: Fixture().context, outcome: unsent)) == nil)
+        let receipt = ApprovalSession.Settlement(owner: owner, outcome: unsent)
+        let session = try #require(open(receipt))
+        #expect(open(receipt) == nil)
+        session.becameVisible()
+        session.read(length: 100, seenTo: 100, visible: 100)
+        session.respond("yes", for: try #require(session.responseID))
+        #expect(f.answers == [.withdrawn] && f.commits == 0)
+    }
+
+    @Test(arguments: ["stop", "during", "oldCommand", "oldPermit", "missing", "expired",
+                      "invalid", "revokedDuringValidation", "stopDuringValidation", "early", "label", "selection", "owner", "staleReply", "differentAction"])
+    func vetoAfterYes(_ reason: String) throws {
+        let f = Fixture(), s = try f.show()
+        s.respond("yes", for: try #require(s.responseID))
+        let id = try #require(f.requested)
+        let original = f.context
+        #expect(f.requests == 1 && f.answers.isEmpty)
+        let permit = reason == "missing" ? nil : f.issue(
+            command: reason == "oldCommand" ? original.command : "second",
+            permit: reason == "oldPermit" ? original.permit : "fresh", at: reason == "early" ? 99 : 100)
+        switch reason {
+        case "stop": s.withdraw()
+        case "invalid": f.valid = false
+        case "revokedDuringValidation": f.duringValidation = { f.lost = true }
+        case "stopDuringValidation": f.duringValidation = { s.withdraw() }
+        case "during": f.duringCheck = { s.withdraw() }
+        case "expired": f.seconds += 5
+        case "label": f.situation = .replace(before: "Renamed", after: "Saturday")
+        case "selection": f.object = UUID()
+        case "owner": f.authority = UUID()
+        case "staleReply":
+            s.complete(UUID(), action: original, permit: permit, validate: f.validate)
+            #expect(f.answers.isEmpty)
+            s.withdraw()
+        default: break
+        }
+        s.complete(id, action: reason == "differentAction" ? Fixture().context : original, permit: permit, validate: f.validate)
+        f.duringCheck = nil
+        f.duringValidation = nil
+        s.complete(id, action: original, permit: permit, validate: f.validate)
+        #expect(f.commits == 0 && f.answers == [.withdrawn])
+    }
+
+    @Test func expirationDuringFinalValidationVetoesCommit() throws {
+        let f = Fixture(), session = try f.show()
+        session.respond("yes", for: try #require(session.responseID))
+        f.duringValidation = { f.now += .seconds(10) }
+        session.complete(try #require(f.requested), action: f.context, permit: f.issue(), validate: f.validate)
+        f.duringValidation = nil
+        #expect(f.answers == [.expired] && f.commits == 0)
     }
 
     @Test func cancellationAndLateRevalidation() async throws {
@@ -191,6 +292,7 @@ struct ContextualApprovalTests {
         f.now += .seconds(3600)
         #expect(s.deadline == nil && !f.originalLive)
         s.respond("yes", for: try #require(s.responseID))
+        s.complete(try #require(f.requested), action: f.context, permit: f.issue(), validate: f.validate)
         #expect(f.answers == [.allowed])
         for situation in [ApprovalCard.Situation.password, .pay(amount: "10", seller: "A"),
                           .type("Saturday", isPrivate: true), .delete(item: "Map"), .unclear] {

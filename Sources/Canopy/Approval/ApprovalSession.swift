@@ -54,6 +54,12 @@ final class ApprovalSession: ObservableObject {
     struct Context: Equatable {
         let question: UUID
         let task: UUID
+        let session: String
+        let command: String
+        let permit: String
+        let turn: UUID
+        let generation: UInt64
+        let authority: UUID
         let revision: UInt64
         let action: Data
         let card: ApprovalCard
@@ -63,16 +69,43 @@ final class ApprovalSession: ObservableObject {
         let scope: CaptureGrantBinding
 
         var isBound: Bool {
-            !action.isEmpty && !contents.isEmpty && target.pid > 0 && !target.bundleID.isEmpty &&
+            !session.isEmpty && !command.isEmpty && !permit.isEmpty &&
+                !action.isEmpty && !contents.isEmpty && target.pid > 0 && !target.bundleID.isEmpty &&
                 target.windowID != 0 && !target.windowBounds.isEmpty && scope.windowID == target.windowID &&
                 scope.captureGeneration == target.captureGeneration && scope.displayID == target.displayID &&
                 scope.isActionable
         }
     }
 
+    /// Issued once by the old command owner after completion and cleanup.
+    /// A normal refusal, even a notSent refusal, cannot stand in for deferral.
+    @MainActor
+    final class Settlement {
+        enum Outcome { case deferred(DesktopResult), declined, unavailable }
+        private var owner: Context?
+        private let outcome: Outcome
+
+        init(owner: Context, outcome: Outcome) {
+            self.owner = owner
+            self.outcome = outcome
+        }
+
+        fileprivate func consume(for question: Context) -> Bool {
+            defer { owner = nil }
+            guard owner == question, case .deferred(let receipt) = outcome else { return false }
+            return receipt.dispatchCertainty == .notSent && !receipt.partialChange &&
+                !receipt.ok && !receipt.verified && !receipt.changeObserved && !receipt.retryable
+        }
+    }
+
     enum Review { case timed, untimed, handoff }
     private let review: Review?
     private var stillCurrent: (() -> Bool)?
+    private var requestFresh: ((UUID) -> Void)?
+    private var pending: UUID?
+    private var requestedAt: Double = 0
+    private var matches: ((Context) -> Bool)?
+    private var wallTime: () -> Double = { Date().timeIntervalSince1970 }
     private var paused: Duration?
     private(set) var responseID: UUID?
     var isWaiting: Bool { paused != nil }
@@ -95,10 +128,16 @@ final class ApprovalSession: ObservableObject {
     /// The owner must retire the original command first. A positive decision
     /// can only accompany a separately checked, freshly permitted exact action.
     init?(reviewing context: Context, mode: Review,
-          retireExecution: () -> Bool, current: @escaping () -> Context?,
+          settlement: Settlement, current: @escaping () -> Context?,
+          requestFresh: ((Context, UUID) -> Void)?,
+          wallTime: @escaping () -> Double = { Date().timeIntervalSince1970 },
           now: @escaping () -> ContinuousClock.Instant = { .now },
           decision: @escaping (Context, ApprovalAnswer) -> Void) {
-        guard retireExecution(), !Task.isCancelled, context.isBound, current() == context else { return nil }
+        guard settlement.consume(for: context), context.isBound, current() == context,
+              !Task.isCancelled else { return nil }
+        self.wallTime = wallTime
+        if let requestFresh { self.requestFresh = { requestFresh(context, $0) } }
+        matches = { $0 == context }
         card = context.card
         self.now = now
         reply = { decision(context, $0) }
@@ -116,7 +155,7 @@ final class ApprovalSession: ObservableObject {
 
     /// The panel calls start only after ordering the question on screen.
     func becameVisible() {
-        guard let review, answer == nil, responseID == nil else { return }
+        guard let review, !finished, pending == nil, responseID == nil else { return }
         if review == .timed { deadline = now() + .seconds(10) }
         responseID = UUID()
         tick()
@@ -147,9 +186,35 @@ final class ApprovalSession: ObservableObject {
         case "yes":
             guard !requiresHandoff, !isWaiting, !mustScroll else { return }
             if let deadline, now() >= deadline { return finish(.expired) }
-            finish(.allowed)
+            guard let requestFresh else { return withdraw() }
+            let request = UUID()
+            requestedAt = wallTime()
+            pending = request
+            responseID = nil
+            self.requestFresh = nil
+            requestFresh(request)
         default: break
         }
+    }
+
+    /// Final veto after pacing. The owner must independently validate the
+    /// signed action and broker grant. This question never issues either.
+    func complete(_ request: UUID, action: Context, permit: DispatchPermitToken?,
+                  validate: (Context, DispatchPermitToken) -> Bool) {
+        guard pending == request, tick() != nil, pending == request else { return }
+        let time = wallTime()
+        guard matches?(action) == true, !mustScroll, let permit,
+              permit.sessionID == action.session, !permit.cmdID.isEmpty, permit.cmdID != action.command,
+              !permit.permitID.isEmpty, permit.permitID != action.permit,
+              permit.targetApp == action.target.bundleID, permit.windowID == action.target.windowID,
+              permit.captureGeneration == action.scope.captureGeneration,
+              permit.displayID == action.scope.displayID, permit.displayScale == action.scope.displayScale,
+              permit.issuedAt.isFinite, permit.expiresAt.isFinite,
+              requestedAt <= permit.issuedAt, permit.issuedAt <= time, time < permit.expiresAt else { return withdraw() }
+        guard validate(action, permit), pending == request, tick() != nil,
+              pending == request, !mustScroll, (permit.issuedAt..<permit.expiresAt).contains(wallTime())
+        else { return withdraw() }
+        finish(.allowed)
     }
 
     var mustScroll: Bool { !card.details.isEmpty && !gate.reachedEnd }
@@ -173,7 +238,7 @@ final class ApprovalSession: ObservableObject {
     func tick() -> ContinuousClock.Instant? {
         guard answer == nil else { return nil }
         if let stillCurrent {
-            guard responseID != nil else { return nil }
+            guard responseID != nil || pending != nil else { return nil }
             guard stillCurrent(), !Task.isCancelled, !finished else {
                 withdraw()
                 return nil
@@ -209,6 +274,11 @@ final class ApprovalSession: ObservableObject {
         finish(.declined)
     }
 
+    /// An owner-specific cleanup callback cannot dismiss a replacement.
+    func withdraw(ifOwnedBy owner: Context) {
+        if matches?(owner) == true { withdraw() }
+    }
+
     func withdraw() {
         guard answer == nil else { return }
         finish(.withdrawn)
@@ -219,6 +289,9 @@ final class ApprovalSession: ObservableObject {
         finished = true
         responseID = nil
         paused = nil
+        pending = nil
+        matches = nil
+        requestFresh = nil
         stillCurrent = nil
         answer = value
         clock?.cancel()
