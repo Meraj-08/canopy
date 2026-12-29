@@ -20,11 +20,15 @@ struct OnboardingTaskPage: View {
                 switch task.phase {
                 case .choosing: choices
                 case .askingPointer:
-                    MessageCard("Let Pip use your pointer and keyboard?",
-                                message: "Pip will switch apps, click and type. Click or type in the app it’s using to take over.",
+                    MessageCard("Turn on pointer and keyboard for Act?",
+                                message: "Saves this for future Act tasks until you turn it off in Settings > Safety. "
+                                    + "Pip will switch apps, click and type, and still ask before sensitive steps. "
+                                    + "Click or type in the app it’s using to take over. "
+                                    + "Turning it on returns to Start without running your task yet. "
+                                    + "Keep off remembers to leave it off in Act.",
                                 symbol: "cursorarrow.motionlines") {
-                        Button("Allow") { send(.allowPointer) }.buttonStyle(.canopyPrimary)
-                        Button("Not now") { send(.declinePointer) }.buttonStyle(.canopySecondary)
+                        Button("Turn on for Act") { send(.allowPointer) }.buttonStyle(.canopyPrimary)
+                        Button("Keep off") { send(.declinePointer) }.buttonStyle(.canopySecondary)
                     }
                 case .needsPointer:
                     MessageCard("Pointer and keyboard are off",
@@ -123,7 +127,7 @@ struct OnboardingTaskPage: View {
         guard task.hasAccessibility || task.isRunning else { return (start.title, start.text, .blocked) }
         switch task.phase {
         case .choosing: return (start.title, start.text, .idle)
-        case .askingPointer: return ("One question first", "You decide this once. You can change it in Settings.", .waitingApproval)
+        case .askingPointer: return ("One question first", "Saved for future Act tasks. You can change this anytime in Settings > Safety.", .waitingApproval)
         case .needsPointer: return ("This task needs your pointer and keyboard", "Pip didn’t start it. Nothing was changed.", .blocked)
         case .inputMonitoring: return ("One more thing from macOS", "Pip must notice your own mouse and keys, to stop when you take over.", .waitingApproval)
         case .task(let view):

@@ -146,15 +146,21 @@ final class OnboardingHost: ObservableObject {
             guard phase == .choosing, canStartFirstTask() else { return }
             begin(request)
         case .allowPointer:
-            guard phase == .askingPointer, let request = pending, canStartFirstTask() else { return }
+            guard phase == .askingPointer, pending != nil, canStartFirstTask() else { return }
             guard session.preferences.update({ $0.driveConsent = true; $0.pointerAnswered = true }) else {
                 problem = "Canopy couldn’t save your choice. Nothing was changed."
                 return
             }
-            begin(request)
+            // Return to explicit Start with the original draft selected; never auto-start on access choice.
+            pending = nil
+            phase = .choosing
         case .declinePointer:
+            guard phase == .askingPointer else { return }
             // Remembered, so the question comes once. It never turns the pointer on.
-            session.preferences.update { $0.pointerAnswered = true }
+            guard session.preferences.update({ $0.pointerAnswered = true }) else {
+                problem = "Canopy couldn’t save your choice. Nothing was changed."
+                return
+            }
             pending = nil
             phase = .choosing
         case .openSettings: openSettings()

@@ -494,6 +494,10 @@ struct StartupTests {
             #expect(!upgraded.session.preferences.value.driveConsent && upgraded.runner.started.isEmpty)
             resumed.send(.start(.act))
             resumed.send(.allowPointer)
+            // Allowing pointer access saves the preference and returns to explicit Start without auto-running.
+            #expect(upgraded.session.preferences.value.driveConsent && resumed.screen.task.phase == .choosing)
+            #expect(upgraded.runner.started.isEmpty)
+            resumed.send(.start(.act))
             #expect(await until { upgraded.runner.started == [.act] })
             let result = TaskView(request: OnboardingRequest.act.text, started: Date(), state: .ended(.checked("Hello from Pip")))
             upgraded.session.taskView = result
@@ -512,7 +516,10 @@ struct StartupTests {
             host.send(.start(.act))
             host.send(.allowPointer)
             #expect(run.session.preferences.value.driveConsent)
-            #expect(host.screen.task.phase == .inputMonitoring(.missing) && run.runner.started.isEmpty)
+            #expect(host.screen.task.phase == .choosing && run.runner.started.isEmpty && mac.asked.isEmpty)
+            // Explicit Start now checks macOS Input Monitoring without prompting macOS automatically.
+            host.send(.start(.act))
+            #expect(host.screen.task.phase == .inputMonitoring(.missing) && run.runner.started.isEmpty && mac.asked.isEmpty)
             mac.granted.insert(.inputMonitoring)
             run.permissions.refresh()
             #expect(await until { host.screen.task.phase == .choosing })
@@ -522,6 +529,34 @@ struct StartupTests {
             #expect(await until { run.runner.started == [.act] })
             host.send(.stopTask)
             #expect(run.runner.stops == 1)
+        }
+    }
+
+    @Test func onboardingPointerChoiceProtectsFailedSaveAndStaleDecline() async throws {
+        try await mac { mac in
+            mac.granted = [.accessibility, .inputMonitoring]
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+
+            // Outside .askingPointer, .declinePointer must not persist pointerAnswered.
+            host.send(.declinePointer)
+            #expect(run.session.preferences.value.pointerAnswered == nil && !run.session.preferences.value.driveConsent)
+
+            // Enter .askingPointer, then corrupt saved preferences before choosing.
+            host.send(.start(.act))
+            #expect(host.screen.task.phase == .askingPointer)
+            mac.defaults.set(Data("broken".utf8), forKey: Preferences.key)
+
+            host.send(.allowPointer)
+            #expect(host.screen.task.phase == .askingPointer)
+            #expect(host.problem == "Canopy couldn’t save your choice. Nothing was changed.")
+            #expect(!run.session.preferences.effective.driveConsent && run.runner.started.isEmpty && mac.asked.isEmpty)
+
+            host.problem = nil
+            host.send(.declinePointer)
+            #expect(host.screen.task.phase == .askingPointer)
+            #expect(host.problem == "Canopy couldn’t save your choice. Nothing was changed.")
+            #expect(!run.session.preferences.effective.driveConsent && run.runner.started.isEmpty && mac.asked.isEmpty)
         }
     }
 
