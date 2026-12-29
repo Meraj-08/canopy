@@ -6,6 +6,35 @@ import Testing
 
 @MainActor
 struct AssistantInputTests {
+    @Test func compactArtworkRendersInShareableWindow() throws {
+        _ = NSApplication.shared
+        var frames = Set<Data>()
+        for phase in [HUDActivity.idle, .working, .listening] {
+            let panel = AssistantPanel.makeHUDPanel()
+            panel.art.rootView = PipArtwork(phase: phase, level: nil, enlarged: false)
+            let child = panel.artworkWindow
+            child.setContentSize(CGSize(width: 72, height: 57))
+            let view = try #require(child.contentView)
+            view.layoutSubtreeIfNeeded()
+            let image = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: image)
+            frames.insert(try #require(image.representation(using: .png, properties: [:])))
+            var opaque = 0
+            for y in 0..<image.pixelsHigh {
+                for x in 0..<image.pixelsWide {
+                    if let color = image.colorAt(x: x, y: y), color.alphaComponent > 0.8 { opaque += 1 }
+                }
+            }
+            let total = image.pixelsWide * image.pixelsHigh
+            #expect(opaque > total / 4)
+            #expect(opaque < total * 9 / 10)
+            #expect(panel.sharingType == .none)
+            #expect(child.sharingType == .readOnly)
+            #expect(!child.isVisible)
+        }
+        #expect(frames.count == 3)
+    }
+
     @Test func buttonsReceiveHostHitsWithoutSwallowingTransparentMargins() throws {
         _ = NSApplication.shared
         for expanded in [false, true] {
