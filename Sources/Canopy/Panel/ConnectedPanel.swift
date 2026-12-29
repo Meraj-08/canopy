@@ -1,5 +1,6 @@
 import CanopyBrainClient
 import CanopySpeech
+import Combine
 import SwiftUI
 
 /// Facts and clicks for the panel and the menu bar. Both use the same session.
@@ -14,7 +15,7 @@ struct PanelConnection {
     var hidePip: () -> Void
     var closePanel: () -> Void
     var holdToTalk = true
-    var listening = false
+    var talk: PanelTalk?
     var presentationSurface: ResponseTiming.PresentationSurface? = nil
 
     var state: PanelState {
@@ -47,9 +48,13 @@ struct PanelConnection {
         state.supportsPrivateTasks = true
         state.isPrivate = session.conversations.isPrivate
         state.stopPending = stopPending && state.task.isRunning
+        let voice = session.reviewedVoice
+        state.dictation = voice.activity
+        state.hasPendingTranscript = session.draft.pendingTranscript != nil
+        state.liveCapture = session.micEnabled && session.confirmedVoice != nil && !session.isRunning && session.pendingApproval == nil
+        state.ownsDictation = talk?.owns(voice) == true
         state.canSpeak = PanelVoiceClick.offers(holdToTalk: holdToTalk, canRecord: session.canRecord,
-                                                running: session.isRunning, listening: listening)
-        state.isListening = listening
+                                                running: session.isRunning, listening: voice.isActive)
         return state
     }
 
@@ -139,6 +144,9 @@ struct PanelConnection {
 
     /// Runs the open-draft review, then submits. A refused review keeps its notice and draft.
     private func submitReviewed(_ text: String) {
+        // A late Return must not replace or reclassify the typed draft before
+        // the recording ends and any competing transcript has been resolved.
+        guard !session.reviewedVoice.isActive, session.draft.pendingTranscript == nil else { return }
         let reviewingVoice = session.voiceDraftReview.stage == .editing
         let interruptedWithoutCheckpoint = session.correctionPhase == .parked && session.pausedTask == nil
         PanelDraftGate.submit(text, draft: session.draft, isPrivate: session.conversations.isPrivate,
@@ -161,10 +169,14 @@ enum PanelVoiceClick {
 /// The click-to-talk take owned by one panel. Closing that panel cancels it.
 @MainActor
 final class PanelTalk: ObservableObject {
-    private(set) var token: UUID?
+    @Published private(set) var token: UUID?
     private let attached = PanelTalkAttachment()
 
-    var listening: Bool { token != nil }
+    private weak var recording: VoiceSession?
+    var listening: Bool {
+        guard let recording else { return false }
+        return owns(recording) && recording.activity == .listening
+    }
     /// False after this surface closes, until it is shown again.
     var acceptsTake: Bool { attached.value }
 
@@ -172,24 +184,31 @@ final class PanelTalk: ObservableObject {
     func attach() { attached.value = true }
 
     func begin(_ voice: VoiceSession, deliver: @escaping @MainActor (String) -> Void) -> Bool {
-        guard attached.value else { return false }
-        token = voice.beginClick(deliver)
-        return token != nil
+        guard attached.value, let started = voice.beginClick(deliver) else { return false }
+        recording = voice
+        token = started
+        return true
     }
 
-    /// Drops a token the session has already ended or replaced.
+    func owns(_ voice: VoiceSession) -> Bool {
+        guard let token else { return false }
+        return voice.ownsShortcut(token)
+    }
+
+    /// The panels observe this owner. Forward the session's change so SwiftUI
+    /// reads the new activity after the published value has been assigned.
     func sync(_ voice: VoiceSession) {
-        guard let token else { return }
-        if !voice.isActive || !voice.ownsShortcut(token) { self.token = nil }
+        objectWillChange.send()
+        if token != nil && !owns(voice) { token = nil }
     }
 
     /// Reviews the take this panel started. Any other active take is cancelled.
     func finish(_ voice: VoiceSession) {
-        if let token, voice.ownsShortcut(token) {
+        if let token, recording === voice, listening {
             voice.endShortcut(token, review: true)
-        } else if voice.isActive {
-            voice.stop()
+            return
         }
+        if voice.isActive { voice.stop() }
         token = nil
     }
 
@@ -258,22 +277,32 @@ struct LiveTranscriptLine: View {
 
 struct VoiceFailureLine: View {
     @ObservedObject var voice: VoiceSession
+    @ObservedObject var draft: GoalDraft
+    let openVoiceSettings: () -> Void
 
     var body: some View {
-        if let message = failure {
-            Text(verbatim: message)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        if let message {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: message)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if voice.activity == .blocked {
+                    Button("Voice settings…", action: openVoiceSettings).buttonStyle(.link)
+                }
+            }
+            .font(.caption)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    /// Progress and blocked states. A finished review and an ordinary stop stay quiet.
-    private var failure: String? {
-        if voice.status.isEmpty || voice.activity == .readyForReview { return nil }
-        if voice.activity == .cancelled, voice.status == "Stopped." { return nil }
-        return voice.status
+    var message: String? {
+        switch voice.activity {
+        case .idle: return nil
+        case .readyForReview:
+            guard draft.reviewingVoice, draft.pendingTranscript == nil, draft.notice.isEmpty, !draft.text.isEmpty else { return nil }
+            return "Review your draft, then use the send arrow."
+        default: return voice.status.isEmpty ? nil : voice.status
+        }
     }
 }
 
@@ -359,7 +388,12 @@ struct ConnectedCommandPanel: View {
         let link = connection
         VStack(alignment: .leading, spacing: 4) {
             LiveTranscriptLine(voice: session.reviewedVoice, continuousPartial: session.livePartialTranscript)
-            VoiceFailureLine(voice: session.reviewedVoice)
+            if session.hudLocalVoiceAvailable {
+                VoiceFailureLine(voice: session.reviewedVoice, draft: session.draft) {
+                    session.requestVoiceSettings()
+                    openSettings()
+                }
+            }
             LessonPanelControls(session: session)
             RestartRecoveryReview(session: session)
             CommandPanel(state: link.state, mode: panelMode, text: link.draftText,
@@ -383,6 +417,7 @@ struct ConnectedCommandPanel: View {
             watchOpen = session.pipWatch.phase != .closed
         }
         .onReceive(session.reviewedVoice.objectWillChange) { _ in talk.sync(session.reviewedVoice) }
+        .onReceive(session.draft.$pendingTranscript.dropFirst()) { _ in talk.objectWillChange.send() }
         .onDisappear { talk.cancel(session.reviewedVoice) }
     }
 
@@ -394,7 +429,7 @@ struct ConnectedCommandPanel: View {
     private var connection: PanelConnection {
         PanelConnection(session: session, stopPending: stopPending, mode: panelMode.wrappedValue, openPip: openPip,
                         openHistory: openHistory, openSettings: openSettings, hidePip: hidePip, closePanel: closePanel,
-                        holdToTalk: holdToTalk, listening: talk.listening || session.reviewedVoice.isActive,
+                        holdToTalk: holdToTalk, talk: talk,
                         presentationSurface: .assistantPanel)
     }
 
@@ -439,11 +474,16 @@ struct ConnectedMenuBar: View {
     var body: some View {
         let link = PanelConnection(session: session, stopPending: stopPending, mode: panelMode.wrappedValue, openPip: openPip,
                                    openHistory: openHistory, openSettings: openSettings, hidePip: {}, closePanel: {},
-                                   holdToTalk: holdToTalk, listening: talk.listening || session.reviewedVoice.isActive)
+                                   holdToTalk: holdToTalk, talk: talk)
         VStack(alignment: .leading, spacing: 0) {
             MenuBarTranscriptReview(draft: session.draft)
             LiveTranscriptLine(voice: session.reviewedVoice, continuousPartial: session.livePartialTranscript)
-            VoiceFailureLine(voice: session.reviewedVoice)
+            if session.hudLocalVoiceAvailable {
+                VoiceFailureLine(voice: session.reviewedVoice, draft: session.draft) {
+                    session.requestVoiceSettings()
+                    openSettings()
+                }
+            }
             RestartRecoveryReview(session: session)
             MenuBarPanel(state: link.state, mode: panelMode, text: link.draftText, perform: { action in
             if handleVoice(action) { return }
@@ -461,6 +501,7 @@ struct ConnectedMenuBar: View {
             watchOpen = session.pipWatch.phase != .closed
         }
         .onReceive(session.reviewedVoice.objectWillChange) { _ in talk.sync(session.reviewedVoice) }
+        .onReceive(session.draft.$pendingTranscript.dropFirst()) { _ in talk.objectWillChange.send() }
         .onDisappear { talk.cancel(session.reviewedVoice) }
         .onChange(of: session.taskView.state) { _, _ in
             if !session.isRunning, !session.taskView.isRunning { stopPending = false }

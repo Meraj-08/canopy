@@ -535,27 +535,40 @@ package final class VoiceSession: ObservableObject {
                _ deliver: @escaping @MainActor (String) -> Void) -> UUID? {
         guard let token = state.begin() else { return nil }
         route = resolve()
-        validContext = contextGuard()
-        contextWatch = Task { [weak self] in
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
-                guard let self, self.state.id == token else { return }
-                if self.validContext?() != true {
-                    self.cancel("The draft or target changed. Record again or keep typing.", activity: .cancelled)
-                    return
+        // With no usable route there is nothing to capture. Avoid starting
+        // the target watcher or installing the recording's Escape monitor.
+        if route != nil {
+            validContext = contextGuard()
+            contextWatch = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                    guard let self, self.state.id == token else { return }
+                    if self.validContext?() != true {
+                        self.cancel("The draft or target changed. Record again or keep typing.", activity: .cancelled)
+                        return
+                    }
                 }
             }
         }
-        status = "Checking permissions…"
+        status = route == nil ? "Checking voice setup…" : "Checking permissions…"
         self.deliver = deliver
         self.requiresWake = requiresWake
         Task { await prepareRecording(token, stillHeld: stillHeld) }
         return token
     }
 
+    static func recordingInstruction(requiresWake: Bool, held: Bool) -> String {
+        if requiresWake { return "Listening. Say “Canopy” followed by your request, then choose Review transcript." }
+        return held ? "Listening. Release to review the transcript."
+            : "Listening. Click the microphone again to review your draft."
+    }
+
     private func prepareRecording(_ token: UUID, stillHeld: (@MainActor () -> Bool)?) async {
         guard state.id == token else { return }
-        guard current, let route else { return fail("Choose a ready voice in Settings or keep typing.") }
+        guard let route else {
+            return fail("Voice typing needs Apple Speech or verified Whisper. Choose one in Voice settings or keep typing.")
+        }
+        guard current else { return fail("The draft, voice or target changed. Record again or keep typing.") }
         let language = route.selection.language
         guard Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil else {
             return fail("Use the bundled Canopy app for voice commands.")
@@ -565,17 +578,23 @@ package final class VoiceSession: ObservableObject {
                 return fail("Missing speech usage description.")
             }
             let authorized: Bool
-            if stillHeld == nil {
+            let speechAccess = SFSpeechRecognizer.authorizationStatus()
+            if stillHeld == nil, speechAccess == .notDetermined {
                 authorized = await withCheckedContinuation { continuation in
                     SFSpeechRecognizer.requestAuthorization { @Sendable result in
                         continuation.resume(returning: result == .authorized)
                     }
                 }
             } else {
-                authorized = SFSpeechRecognizer.authorizationStatus() == .authorized
+                authorized = speechAccess == .authorized
             }
             guard state.id == token else { return }
-            guard authorized else { return fail("Enable Speech Recognition in Privacy & Security.") }
+            guard current else { return stop() }
+            guard authorized else {
+                return fail(speechAccess == .notDetermined && stillHeld != nil
+                    ? "Choose Record with Apple Speech to allow Speech Recognition before using hold to talk."
+                    : "Allow Canopy in System Settings under Privacy & Security → Speech Recognition, then try again.")
+            }
             guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: language.rawValue)),
                   recognizer.isAvailable else { return fail("Apple speech recognition is unavailable.") }
             guard recognizer.supportsOnDeviceRecognition else {
@@ -587,14 +606,19 @@ package final class VoiceSession: ObservableObject {
         }
 
         let authorized: Bool
-        if stillHeld == nil {
+        let microphoneAccess = AVCaptureDevice.authorizationStatus(for: .audio)
+        if stillHeld == nil, microphoneAccess == .notDetermined {
             authorized = await AVCaptureDevice.requestAccess(for: .audio)
         } else {
-            authorized = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+            authorized = microphoneAccess == .authorized
         }
         guard state.id == token else { return }
         guard current else { return stop() }
-        guard authorized else { return fail("Enable Microphone in Privacy & Security.") }
+        guard authorized else {
+            return fail(microphoneAccess == .notDetermined && stillHeld != nil
+                ? "Allow Microphone in Voice settings before using hold to talk."
+                : "Allow Canopy in System Settings under Privacy & Security → Microphone, then try again.")
+        }
         if let stillHeld, !stillHeld() { return stop() }
         let selectedUID = selectedMicrophoneUID()
         let selectedDeviceID: AudioDeviceID?
@@ -641,9 +665,7 @@ package final class VoiceSession: ObservableObject {
                     audio: audio
                 )
             }
-            status = requiresWake
-                ? "Listening. Say “Canopy” followed by your request, then choose Review transcript."
-                : "Listening. Release to review the transcript."
+            status = Self.recordingInstruction(requiresWake: requiresWake, held: holdingToTalk)
             microphoneCheck = Task { [weak self] in
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .milliseconds(100)) } catch { return }

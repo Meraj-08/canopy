@@ -1,5 +1,6 @@
 import CanopyBrainClient
 import CanopyCore
+import CanopySpeech
 import SwiftUI
 
 /// Local-only choices when more than one installed app matches the name the user gave.
@@ -70,7 +71,11 @@ struct PanelState: Equatable {
     var ambiguousApp: PanelAppChoice?
     /// False hides the microphone.
     var canSpeak = false
-    var isListening = false
+    var dictation: VoiceControlActivity = .idle
+    var hasPendingTranscript = false
+    var ownsDictation = false
+    var liveCapture = false
+    var isListening: Bool { dictation == .listening || liveCapture }
     /// The user asked to stop. The task stays in its running state until the
     /// session reports that it stopped. A pending stop is not "Stopped".
     var stopPending = false
@@ -467,7 +472,9 @@ struct PanelPresentation: Equatable {
 
     /// False while an ambiguous app chooser is open, or the field is withheld,
     /// so Return never submits what the user is about to type elsewhere.
-    var composerAllowsDefaultAction: Bool { showsComposer && activeAmbiguousApp == nil }
+    var composerAllowsDefaultAction: Bool { showsComposer && activeAmbiguousApp == nil && composerCanSend }
+
+    var composerCanSend: Bool { !composerStopsDictation && !state.hasPendingTranscript }
 
     private var isPaused: Bool { if case .paused = task.end { true } else { false } }
 
@@ -485,9 +492,21 @@ struct PanelPresentation: Equatable {
         return "Start"
     }
 
+    var composerStopsDictation: Bool {
+        switch state.dictation {
+        case .preparing, .listening, .transcribing: true
+        default: false
+        }
+    }
+
     var composerSpeakLabel: String? {
         guard state.canSpeak else { return nil }
-        return state.isListening ? "Stop listening" : "Speak"
+        switch state.dictation {
+        case .preparing: return "Cancel microphone setup"
+        case .listening: return state.ownsDictation ? "Finish dictation and review" : "Cancel dictation"
+        case .transcribing: return "Cancel transcription"
+        default: return "Dictate a draft to review before sending"
+        }
     }
 
     /// VoiceOver labels of all controls currently shown in `PipWithPanel`.

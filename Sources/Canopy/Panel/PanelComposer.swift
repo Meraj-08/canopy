@@ -30,13 +30,15 @@ struct PanelComposer: View {
                 .frame(minHeight: 28)
                 .accessibilityLabel(fieldLabel)
             if let speakLabel = presentation.composerSpeakLabel {
-                Button { perform(state.isListening ? .stopSpeaking : .speak) } label: {
-                    Label(speakLabel, systemImage: state.isListening ? "mic.fill" : "mic")
-                        .foregroundStyle(state.isListening ? .canopyAccentText : .canopyTextSecondary)
+                let recording = state.dictation == .listening
+                let symbol = recording ? "mic.fill" : (presentation.composerStopsDictation ? "xmark.circle" : "mic")
+                Button { perform(presentation.composerStopsDictation ? .stopSpeaking : .speak) } label: {
+                    Label(speakLabel, systemImage: symbol)
+                        .foregroundStyle(recording ? .canopyAccentText : .canopyTextSecondary)
                 }
                 .buttonStyle(.canopyIcon)
                 .accessibilityLabel(speakLabel)
-                .help(state.isListening ? "Stop dictation and review the draft" : "Dictate a draft to review before sending")
+                .help(speakLabel)
             }
             Button(action: submit) {
                 Image(systemName: "arrow.up").font(.system(size: 12, weight: .bold))
@@ -45,7 +47,7 @@ struct PanelComposer: View {
             .defaultSubmitShortcut(allowsDefault)
             .accessibilityLabel(sendLabel)
             .help(allowsDefault ? "\(sendLabel) (Return)" : sendLabel)
-            .disabled(isEmpty)
+            .disabled(isEmpty || !presentation.composerCanSend)
         }
         .canopyField(isFocused: focused)
         .onAppear { focused = presentation.composerTakesFocus }
@@ -54,7 +56,7 @@ struct PanelComposer: View {
     }
 
     private func submit() {
-        guard !isEmpty else { return }
+        guard !isEmpty, presentation.composerCanSend else { return }
         perform(presentation.composerCorrects ? .correct(text) : .submit(text))
     }
 }

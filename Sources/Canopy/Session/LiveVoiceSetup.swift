@@ -1,7 +1,7 @@
 /// Separate from the current task's status and draft. A failed attempt to join a task
 /// must not hide an approval, an unresolved write warning or a pending transcript.
 enum VoiceStartIssue: Equatable {
-    case hidden, reviewing, pendingTranscript, busy, preparing, helper, whisper, microphone, device
+    case hidden, reviewing, pendingTranscript, busy, preparing, helper, whisper, reviewOnly, microphone, device
     case accessibility, pointer, monitoring, target, planner, connection, confirmation, capture
 
     var message: String {
@@ -12,6 +12,7 @@ enum VoiceStartIssue: Equatable {
         case .busy: "Wait for this task or correction to finish, then turn on Live microphone again."
         case .preparing: "Wait for Whisper to finish preparing, then turn on Live microphone again."
         case .helper: "Use a build of Canopy with the Whisper tool for live listening. You can still type or use Apple voice typing when available."
+        case .reviewOnly: "Apple Speech is for drafts. Use the panel mic to dictate, or choose Whisper in Voice settings for live requests."
         case .whisper: "Live listening needs Whisper. In Voice settings, verify, import or download Whisper Base."
         case .microphone: "In Voice settings, choose Allow next to Microphone. Then turn on Live microphone again."
         case .device: "Connect a microphone or choose another input device in Voice settings."
@@ -28,7 +29,7 @@ enum VoiceStartIssue: Equatable {
 
     var settings: SettingsScreen.Page? {
         switch self {
-        case .helper, .whisper, .microphone, .device, .confirmation, .capture: .voice
+        case .helper, .whisper, .reviewOnly, .microphone, .device, .confirmation, .capture: .voice
         case .accessibility, .monitoring: .general
         case .pointer: .safety
         case .planner, .connection: .model
@@ -40,6 +41,7 @@ enum VoiceStartIssue: Equatable {
 extension LiveSessionController {
     func requestVoiceSettings() {
         voiceStartFailure = nil
+        if reviewedVoice.activity == .blocked { reviewedVoice.reset() }
         requestedSettingsPage = .voice
     }
 
