@@ -21,7 +21,7 @@ struct LocalModelCheck: Sendable {
     }
     private struct Details: Decodable { let capabilities: [String]?; let remote_host: String?; let remote_model: String? }
 
-    private func ollamaModels() async -> [String] {
+    func ollamaModels() async -> [String] {
         let base = "http://127.0.0.1:11434/api/"
         guard let tags: Tags = await read(URLRequest(url: URL(string: base + "tags")!)) else { return [] }
         var found: [String] = []
@@ -66,7 +66,7 @@ struct LocalModelCheck: Sendable {
         return try? JSONDecoder().decode(Value.self, from: data)
     }
 
-    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+    final class NoRedirects: NSObject, URLSessionTaskDelegate {
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                         newRequest request: URLRequest) async -> URLRequest? { nil }
     }

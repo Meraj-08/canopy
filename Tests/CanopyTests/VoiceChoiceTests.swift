@@ -123,6 +123,13 @@ struct VoiceChoiceTests {
         try await finish(choice)
         #expect(choice.status.contains("offline speech test"))
         #expect(choice.selection == initial && choice.reviewed?.selection == initial)
+        let afterFailure = VoiceChoice(defaults: defaults, stores: stores, environment: [:],
+                                       helper: home, listMicrophones: { [] })
+        try await finish(afterFailure)
+        #expect(afterFailure.selection == initial)
+        #expect(afterFailure.liveRoute()?.modelID == initial.modelID)
+        await afterFailure.remove(.base)
+        #expect(afterFailure.liveRoute()?.modelID == initial.modelID)
         choice.prepare(.turbo, download: false)
         try await finish(choice)
         choice.choose(.whisper, language: .usEnglish)
