@@ -94,7 +94,8 @@ struct VoiceSetupTests {
         #expect(mac.launch().settings.content.listenOnOpen)
     }
 
-    @Test(arguments: ["nextRequest", "escapeDuring", "escapeAcross", "escapeAfter", "failedReconnect"])
+    @Test(arguments: ["nextRequest", "escapeDuring", "escapeAcross", "escapeAfter", "guideEscape",
+                      "takeover", "takeoverLost", "takeoverFailure", "takeoverLegacy", "failedReconnect"])
     func stopReconfirmsExistingCaptureOffline(_ ending: String) async throws {
         let id = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: id))
@@ -134,6 +135,19 @@ struct VoiceSetupTests {
             owner.connectedMode = .guide
             return conn
         }
+        var registrations = 0
+        var guideKey: LiveSessionController.EscapeHandler?
+        session.registerEscapeMonitor = { trigger in
+            registrations += 1
+            var first: Double?
+            guideKey = { now in
+                if let first, let now, now - first <= 600 { trigger(now) }
+                else { first = now }
+            }
+        }
+        session.configureSessionEscape(mode: .guide)
+        let takeover = ending.hasPrefix("takeover")
+        let checkpoint = UUID()
         let retired = try install(session)
         try #require(session.beginLiveVoiceTurn(requestID: "prior", on: retired))
         session.taskStarted = true
@@ -146,16 +160,19 @@ struct VoiceSetupTests {
         var starts = 0
         session.handoffConnect = { owner in
             connections += 1
+            if ending == "takeoverFailure" { throw CancellationError() }
             _ = try install(owner)
+            owner.configureSessionEscape(mode: .guide)
         }
-        session.handoffStart = { [weak session] conn, route, drive in
+        session.handoffStart = { [weak session] conn, route, drive, controlsOnly in
             let owner = try #require(session)
             starts += 1
+            #expect(controlsOnly == takeover)
             #expect(!drive && conn !== retired && owner.captureID == device)
             #expect(route.recording != original.recording && route.selection == original.selection)
             #expect(owner.audioDestination(captured: .now) == nil)
             #expect(!owner.beginLiveVoiceTurn(requestID: "too-early", on: conn))
-            owner.stopTask()
+            if !takeover { owner.stopTask() }
             #expect(owner.connection === conn && owner.micEnabled)
             await owner.handleServerEvent(.voiceReady(original))
             #expect(owner.voiceHandoff != nil && owner.audioDestination(captured: .now) == nil)
@@ -179,11 +196,12 @@ struct VoiceSetupTests {
             if ending == "escapeDuring" { escape(1100) }
             let payload: [String: Any] = ["type": "live.state", "session": "new", "data": [
                 "state": "listening", "provider": "whisper.cpp", "voice_route": route.wire,
+                "controls_only": controlsOnly && ending != "takeoverLegacy",
             ]]
             let data = try JSONSerialization.data(withJSONObject: payload)
             let event = try #require(BrainServerEvent.parse(jsonString: String(decoding: data, as: UTF8.self),
                                                            expectedSession: "new"))
-            var gate = VoiceGate.pending(route)
+            var gate = controlsOnly ? VoiceGate.pendingControls(route) : VoiceGate.pending(route)
             await owner.handleServerEvent(gate.receive(event))
             if ending == "escapeAfter" || ending == "escapeAcross" {
                 #expect(owner.voiceHandoff == nil && owner.isLiveStreaming && owner.captureID == device)
@@ -192,11 +210,44 @@ struct VoiceSetupTests {
             }
         }
 
-        session.stopTask()
+        if ending == "guideEscape" { guideKey?(1000) }
+        if takeover {
+            session.progressID = checkpoint
+            let priorGate = try #require(session.authority)
+            session.handleTakeover(.init(kind: .keyPress, timestampMs: 1000), gate: priorGate)
+            if ending == "takeoverLost" { inputs.target = nil }
+        } else {
+            session.stopTask()
+        }
         let pending = try #require(session.voiceHandoff)
-        session.stopTask()
+        if !takeover { session.stopTask() }
         await pending.value
-        #expect(starts == 1 && connections == 1 && session.voiceHandoff == nil)
+        #expect(registrations == 1)
+        if ending == "guideEscape" { guideKey?(1100) }
+        #expect(session.voiceHandoff == nil)
+        if takeover {
+            #expect(session.pausedTask == checkpoint && session.taskState == .ended(.takenOver))
+            #expect(!session.isRunning && !session.taskStarted && !session.screenCaptureEnabled)
+            if ending == "takeover" {
+                let conn = try #require(session.connection)
+                let authority = try #require(session.authority)
+                #expect(session.captureID == device && session.isLiveStreaming && authority.allowsLiveAudio)
+                #expect(!authority.isActive && !authority.commitWrite())
+                #expect(session.statusLine.contains("Listening for Stop or Mic off"))
+                #expect(session.companion.expression == .reply)
+                await session.handleServerEvent(.voiceFeedback("Ignored"))
+                #expect(session.statusLine.contains("Type Resume"))
+                #expect(!session.beginLiveVoiceTurn(requestID: "resume", on: conn))
+                #expect(session.currentTurn == nil && session.pausedTask == checkpoint)
+                await session.handleServerEvent(.spokenMicOff)
+            }
+            #expect(!session.micEnabled && !session.isLiveStreaming && session.connection == nil)
+            #expect(session.pausedTask == checkpoint && session.statusLine.contains("Type Resume"))
+            session.stopTask()
+            #expect(session.pausedTask == nil)
+            return
+        }
+        #expect(starts == 1 && connections == 1)
         #expect(!session.screenCaptureEnabled && session.windowStream == nil && session.pendingApproval == nil)
         #expect(session.currentTurn == nil && !session.isRunning && !session.taskStarted)
         #expect(session.livePartialTranscript.isEmpty && session.mediaGeneration != oldMedia)

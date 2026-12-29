@@ -96,7 +96,7 @@ extension LiveSessionController {
 
     func stopVoiceStart(_ issue: VoiceStartIssue) {
         let attemptedAtLaunch = launchVoiceAttempted
-        emergencyStop(reason: issue.message)
+        endFailedVoice(issue.message)
         voiceStartFailure = issue
         launchVoiceAttempted = attemptedAtLaunch
     }

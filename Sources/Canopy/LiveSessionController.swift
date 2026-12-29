@@ -97,8 +97,9 @@ final class LiveSessionController: ObservableObject {
     var handoffConnect: @MainActor (LiveSessionController) async throws -> Void = {
         try await $0.ensureConnected(mode: $0.activeMode)
     }
-    var handoffStart: @MainActor (BrainConnection, VoiceRoute, Bool) async throws -> Void = { conn, route, drive in
-        try await conn.setLive(true, route: route, liveCorrections: true, strokeRevisions: drive)
+    var handoffStart: @MainActor (BrainConnection, VoiceRoute, Bool, Bool) async throws -> Void = { conn, route, drive, controls in
+        try await conn.setLive(true, route: route, liveCorrections: !controls,
+                               strokeRevisions: drive && !controls, controlsOnly: controls)
     }
     lazy var captureDeviceCurrent: @MainActor () -> Bool = { [weak self] in self?.inputMonitor.isCurrent == true }
     var sendVoicePCM: @MainActor (BrainConnection, Data, UInt32) async throws -> Void = { conn, pcm, seq in
@@ -542,6 +543,7 @@ final class LiveSessionController: ObservableObject {
     var resumeLiveMicrophone = false
 
     func discardPausedTask() {
+        if listeningWhileTakenOver { setMicrophoneEnabled(false) }
         pauseExpiry?.cancel()
         if pausedTask != nil { taskView.state = .ended(.stopped) }
         drivePause.stop()

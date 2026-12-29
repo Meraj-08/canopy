@@ -48,9 +48,8 @@ extension LiveSessionController {
     func stopTask(stopTiming: ResponseTiming.StopTimingContext? = nil) {
         // The first Stop already retired the writer. A repeat while replacing
         // its socket must neither open another connection nor mute the device.
-        if voiceHandoff != nil, !isRunning, !taskStarted, pendingApproval == nil,
+        if voiceHandoff != nil, pausedTask == nil, !isRunning, !taskStarted, pendingApproval == nil,
            !screenCaptureEnabled, !nativeActionPending {
-            if pausedTask != nil { discardPausedTask() }
             return
         }
         emergencyStop(reason: "Stopped", stopTiming: stopTiming, keepListening: true)
@@ -64,12 +63,12 @@ extension LiveSessionController {
                        preservingCorrection: Bool = false, unresolvedEffect: Bool = false,
                        transportLost: Bool = false, stopTiming: ResponseTiming.StopTimingContext? = nil,
                        keepListening: Bool = false) {
-        // A takeover checkpoint has no parked speech consumer on a new socket.
-        // Keep it available for explicit typed Resume without opening a dead mic.
-        let retainAudio = keepListening && !takeover && liveAudioIsCurrent() && hudVisible != false &&
+        let canPark = taskStarted && progressID != nil && currentTurn?.usedAppNotes != true && boundTarget != nil
+        let retainAudio = keepListening && (!takeover || canPark) && liveAudioIsCurrent() && hudVisible != false &&
             !external && !conversations.isPrivate && !progressPrivate && !backgroundSchedule.running &&
             !unresolvedEffect && authority?.hasUnresolvedWrite != true && currentTurn?.uncertain != true &&
-            historyCheck == nil && !unreportedReservation && connection != nil && voiceHandoff == nil
+            historyCheck == nil && !unreportedReservation &&
+            ((connection != nil && voiceHandoff == nil) || listeningWhileTakenOver)
         if micEnabled && !retainAudio { launchVoiceSuppressed = true }
         launchVoiceAttempted = false
         let listeningTarget = boundTarget

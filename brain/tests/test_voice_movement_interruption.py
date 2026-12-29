@@ -85,6 +85,22 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
         self.assertFalse(self.session.mic_authorized)
         self.assertTrue(self.socket.sent.empty())
 
+    async def test_controls_only_rejects_speech_without_observation_or_task(self):
+        self.submit("live.start", **request(), controls_only=True)
+        self.assertTrue((await self.read("live.state")).data["controls_only"])
+        for seq, text in enumerate(("Canopy, resume", "Canopy, scroll down"), 1):
+            self.stt.canned_text = text
+            self.feed(seq)
+            feedback = (await self.read("error")).data
+            self.assertEqual(feedback["code"], "voice_feedback")
+            self.assertIn("Type Resume", feedback["message"])
+            self.assertTrue(self.session.mic_authorized)
+            self.assertFalse(self.session.tasks)
+            self.assertTrue(self.socket.sent.empty())
+        self.stt.canned_text = "Stop"
+        self.feed(3)
+        self.assertEqual((await self.read("live.state")).data["control"], "stop_task")
+
     async def test_repeated_stop_and_late_success(self):
         await self.start_motion()
         self.stt.canned_text = "Stop"

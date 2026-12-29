@@ -119,6 +119,7 @@ extension LiveSessionController {
         }
         // No fallback to observation, routing, a model or execution for a local request.
         guard !localReply else { return false }
+        if listeningWhileTakenOver { setMicrophoneEnabled(false) }
         if micEnabled && (voiceHandoff != nil || !isLiveStreaming || mode != activeMode || continuation) {
             emergencyStop(reason: "Switched to typed input")
         }

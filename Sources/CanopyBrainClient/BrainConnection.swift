@@ -77,7 +77,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     indirect case terminalBudget(BudgetReport, result: BrainServerEvent)
     case privacyRedacted(count: Int)
     case liveState(String)
-    case voiceReady(VoiceRoute)
+    case voiceReady(VoiceRoute), controlsReady(VoiceRoute)
     case spokenTaskStop, spokenMicOff
     case voiceStopped(message: String)
     case voiceUnavailable(String)
@@ -320,7 +320,7 @@ public enum BrainServerEvent: Sendable, Equatable {
                 return .voiceStopped(message: message)
             }
             if state == "listening", data["provider"] as? String == "whisper.cpp", let route = VoiceRoute(wire: data["voice_route"]) {
-                return .voiceReady(route)
+                return (data["controls_only"] as? Bool == true) ? .controlsReady(route) : .voiceReady(route)
             }
             return .liveState(state)
         case "voice.draft.offer":
@@ -1265,7 +1265,7 @@ public actor BrainConnection {
     }
 
     public func setLive(_ enabled: Bool, route: VoiceRoute? = nil, reviewDraft: Bool = false,
-                        liveCorrections: Bool = false, strokeRevisions: Bool = false) async throws {
+                        liveCorrections: Bool = false, strokeRevisions: Bool = false, controlsOnly: Bool = false) async throws {
         guard !enabled || !voiceRefreshUnavailable else {
             throw BrainProtocolError.invalidEnvelope("Update Canopy Brain to confirm the voice route before listening")
         }
@@ -1276,8 +1276,9 @@ public actor BrainConnection {
         guard let route, VoiceRoute.allowedModels.contains(route.modelID), voiceGate == .idle, authority?.isActive == true else {
             throw BrainProtocolError.invalidEnvelope("A new authenticated voice session is required")
         }
-        voiceGate = .pending(route)
+        voiceGate = controlsOnly ? .pendingControls(route) : .pending(route)
         var data: [String: Any] = ["language_hint": route.language, "voice_route": route.wire]
+        if controlsOnly { data["controls_only"] = true }
         if liveCorrections {
             data["live_corrections"] = true
             data["correction_sequences"] = true

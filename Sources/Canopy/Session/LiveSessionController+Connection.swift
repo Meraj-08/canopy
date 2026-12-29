@@ -262,16 +262,23 @@ extension LiveSessionController {
         authority === gate && gate.isActive && !Task.isCancelled && grantsStillCurrent
     }
 
+    func configureSessionEscape(mode: BrainExecutionMode) {
+        // Keep Guide's existing two-key sequence intact across a socket handoff.
+        guard mode != .drive, voiceHandoff == nil else { return }
+        registerEscapeMonitor { [weak self] inputMs in self?.doubleEscape(inputMs: inputMs) }
+    }
+
     func handleTakeover(_ event: TakeoverEvent, gate: LiveExecutionAuthority) {
         guard authority === gate else { return }
         if event.kind == .doubleEscape { return doubleEscape(inputMs: Double(event.timestampMs)) }
+        if listeningWhileTakenOver { return setMicrophoneEnabled(false) }
         let takeover = event.kind != .monitorUnavailable
         emergencyStop(reason: event.kind == .monitorUnavailable
             ? "Pip stopped because it could no longer notice your own clicks and keys."
             : event.inTargetApp ? "Pip stopped because you used the app it was working in."
             : "Pip stopped because you took over.",
             takeover: takeover,
-            stopTiming: takeover ? .init(inputMs: Double(event.timestampMs)) : nil)
+            stopTiming: takeover ? .init(inputMs: Double(event.timestampMs)) : nil, keepListening: takeover)
     }
 
     private func connect(mode: BrainExecutionMode, initial: GeneralActionNegotiation, healthAttempt: UUID) async throws {
@@ -520,11 +527,7 @@ extension LiveSessionController {
             break
         }
 
-        if mode != .drive && voiceHandoff == nil {
-            registerEscapeMonitor { [weak self] inputMs in
-                self?.doubleEscape(inputMs: inputMs)
-            }
-        }
+        configureSessionEscape(mode: mode)
 
         let ping = await conn.transportHealthPing { [weak connectionHealth] in
             connectionHealth?.end(healthAttempt)

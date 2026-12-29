@@ -205,7 +205,7 @@ struct InterruptRedirectTests {
     }
 
     @Test(arguments: [true, false])
-    func takeoverKeepsCheckpointWithoutReopeningAudio(inTarget: Bool) async throws {
+    func takeoverKeepsCheckpointWhenCaptureIsUnavailable(inTarget: Bool) async throws {
         let target = try #require(DesktopTarget(pid: 100001, bundle: "test.editor", window: nil))
         try await running(foreground: { inTarget ? target : nil }) { session, gate, id in
             session.boundTarget = target
@@ -214,7 +214,7 @@ struct InterruptRedirectTests {
             var event = TakeoverEvent(kind: .keyPress, timestampMs: 1000)
             event.inTargetApp = inTarget
             session.handleTakeover(event, gate: gate)
-            await Task.yield()
+            await session.voiceHandoff?.value
             #expect(session.pausedTask == id && session.taskState == .ended(.takenOver))
             #expect(!session.isRunning && !session.micEnabled && !session.isLiveStreaming)
             #expect(session.voiceHandoff == nil && session.connection == nil && !gate.commitWrite())

@@ -4459,12 +4459,20 @@ class CanopyBrainServer:
                 await emit("voice.draft.offer", {"recording_id": selected["recording_id"], "command": command})
                 return True
 
-            can_offer_draft = (selected is not None and selected["language_hint"] == "en"
+            controls_only = selected is not None and data.get("controls_only") is True
+
+            async def paused_feedback(text: str, context: VoiceContext, packets: tuple[int, int] | None) -> bool:
+                # Stop and Mic off have already been handled by VoiceInput.
+                await voice_feedback("Paused. Type Resume to continue, or say Stop or Mic off.")
+                return True
+
+            can_offer_draft = (not controls_only and selected is not None and selected["language_hint"] == "en"
                                and data.get("review_draft") is True and session.local_only
                                and session.mode != ExecutionMode.DRIVE)
-            can_preliminary = refresh_voice and isinstance(recognizer, (LocalWhisperSTT, WhisperCppServerSTT))
+            can_preliminary = (not controls_only and refresh_voice
+                               and isinstance(recognizer, (LocalWhisperSTT, WhisperCppServerSTT)))
             correction_sequences = data.get("correction_sequences") is True
-            stroke_changes = bool(selected and data.get("live_corrections") is True
+            stroke_changes = bool(not controls_only and selected and data.get("live_corrections") is True
                                   and data.get("stroke_revisions") is True)
             interrupt_task = correction_interrupt if selected and data.get("live_corrections") is True else interrupt
 
@@ -4488,7 +4496,8 @@ class CanopyBrainServer:
                 on_dictation=voice_dictation,
                 on_partial=voice_partial,
                 on_partial_clear=voice_partial_clear,
-                on_settled=(settled_correction if data.get("live_corrections") is True and selected else None),
+                on_settled=(paused_feedback if controls_only else
+                            settled_correction if data.get("live_corrections") is True and selected else None),
                 # Local recognition only, so a pause never costs money or sends more audio out.
                 on_early=voice_early if can_preliminary else None,
                 on_early_retract=voice_early_retract,
@@ -4516,6 +4525,8 @@ class CanopyBrainServer:
             if selected:
                 session.voice_v1 = True
                 state.data["voice_route"] = selected
+                if controls_only:
+                    state.data["controls_only"] = True
             await emit("live.state", state.data)
 
         async def revocation_error() -> None:

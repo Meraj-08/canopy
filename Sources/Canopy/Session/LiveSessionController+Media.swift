@@ -10,11 +10,20 @@ import os
 import SwiftUI
 
 extension LiveSessionController {
+    var listeningWhileTakenOver: Bool {
+        micEnabled && pausedTask != nil && correctionPhase == .idle
+    }
+
+    func endFailedVoice(_ reason: String) {
+        if listeningWhileTakenOver { setMicrophoneEnabled(false) }
+        else { emergencyStop(reason: reason) }
+    }
+
     func setMicrophoneEnabled(_ enabled: Bool) {
         guard enabled != micEnabled else { return }
         guard enabled else {
-            let parked = pausedTask != nil && !taskStarted && !isRunning && !nativeActionPending &&
-                authority?.hasUnresolvedWrite != true
+            let parked = pausedTask != nil && !taskStarted && !isRunning &&
+                (!nativeActionPending || listeningWhileTakenOver) && authority?.hasUnresolvedWrite != true
             // Keep the checkpoint, never its old media grants.
             resumeLiveMicrophone = false
             correctionScreenTarget = nil
@@ -102,7 +111,7 @@ extension LiveSessionController {
             guard captureID != nil, let old = confirmedVoice, let route = voiceChoice.liveRoute(),
                   voiceChoice.liveRoute(recording: old.recording) == old,
                   voiceAccessBlocker() == nil, foreground() == target, canStart(activeMode, target: target)
-            else { return emergencyStop(reason: "Listening ended. Check the window and microphone.") }
+            else { return endFailedVoice("Listening ended. Check the window and microphone.") }
             requestedVoice = route
             do {
                 try await handoffConnect(self)
@@ -111,7 +120,7 @@ extension LiveSessionController {
                       micEnabled, !isRunning, !taskStarted else { throw CancellationError() }
                 boundTarget = target
                 voiceStartupTarget = target
-                try await handoffStart(conn, route, activeMode == .drive)
+                try await handoffStart(conn, route, activeMode == .drive, listeningWhileTakenOver)
                 guard generation == epoch, !Task.isCancelled else { return }
                 try await Task.sleep(for: .seconds(30))
                 if generation == epoch { stopVoiceStart(.confirmation) }
@@ -173,7 +182,7 @@ extension LiveSessionController {
             }
             return
         }
-        guard voiceHandoff == nil, hudVisible != false, !isRunning, !reviewedVoice.isActive, correctionPhase == .idle else { return }
+        guard !listeningWhileTakenOver, voiceHandoff == nil, hudVisible != false, !isRunning, !reviewedVoice.isActive, correctionPhase == .idle else { return }
         followPointerChoice()
         let target = foreground()
         guard canStart(activeMode, target: target) else { return }
@@ -255,7 +264,7 @@ extension LiveSessionController {
         }, send: {
             try await self.sendVoicePCM(conn, pcm, seq)
         }, onFailure: {
-            self.emergencyStop(reason: "Voice connection lost.")
+            self.endFailedVoice("Voice connection lost.")
         })
     }
 
@@ -290,14 +299,20 @@ extension LiveSessionController {
                   requestedVoice == route, voiceChoice.liveRoute(recording: route.recording) == route,
                   authority?.isActive == true, captureDeviceCurrent(), voiceAccessBlocker() == nil,
                   hudVisible != false else { return stopVoiceStart(.confirmation) }
+            if listeningWhileTakenOver {
+                // This socket can carry audio but may never write or observe a window.
+                authority?.pauseForCorrection()
+            }
             voiceHandoff?.cancel()
             voiceHandoff = nil
             if activeMode == .drive { inputDriver.removeEscapeMonitors() }
             acceptAudioAfter = .now
             localVoicePause.startRecording()
             voiceStartupTarget = nil
-            statusLine = pausedTask == nil ? "Stopped · Listening" : "Paused · Listening"
+            statusLine = listeningWhileTakenOver ? "Paused. Listening for Stop or Mic off. Type Resume to continue."
+                : "Stopped · Listening"
             companion.transition(to: .listening, text: statusLine)
+            if listeningWhileTakenOver { presentVoiceFeedback(statusLine) }
             return
         }
         guard let conn = connectionForVoiceConfirmation(route) else { return }
@@ -329,7 +344,7 @@ extension LiveSessionController {
                     VoiceInputDeviceMonitor.inputDevice(forUID: selectedUID)
                 }, onInterruption: { [weak self] in
                     guard let self, self.captureID == deviceSession else { return }
-                    self.emergencyStop(reason: VoiceInputDeviceMonitor.interruptionMessage)
+                    self.endFailedVoice(VoiceInputDeviceMonitor.interruptionMessage)
                 }) else {
                     return stopVoiceStart(.device)
                 }
@@ -337,7 +352,7 @@ extension LiveSessionController {
                 selectedDeviceID = nil
                 guard inputMonitor.start(onInterruption: { [weak self] in
                     guard let self, self.captureID == deviceSession else { return }
-                    self.emergencyStop(reason: VoiceInputDeviceMonitor.interruptionMessage)
+                    self.endFailedVoice(VoiceInputDeviceMonitor.interruptionMessage)
                 }) else {
                     return stopVoiceStart(.device)
                 }
@@ -353,13 +368,13 @@ extension LiveSessionController {
                     Task { @MainActor [weak self] in
                         guard let self, self.captureID == deviceSession, self.isLiveStreaming else { return }
                         guard self.captureDeviceCurrent() else {
-                            self.emergencyStop(reason: VoiceInputDeviceMonitor.interruptionMessage)
+                            self.endFailedVoice(VoiceInputDeviceMonitor.interruptionMessage)
                             return
                         }
                         // An overdue callback must not renew an expired recording
                         // just because the main actor has not run the watchdog yet.
                         guard self.liveAudioIsCurrent() else {
-                            self.emergencyStop(reason: "Voice interrupted. Start again or keep typing.")
+                            self.endFailedVoice("Voice interrupted. Start again or keep typing.")
                             return
                         }
                         let now = ContinuousClock.now
@@ -391,6 +406,10 @@ extension LiveSessionController {
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
                     guard let self, self.captureID == deviceSession, let route = self.requestedVoice else { return }
+                    if self.listeningWhileTakenOver, self.voiceHandoff == nil,
+                       self.foreground() != self.boundTarget {
+                        return self.setMicrophoneEnabled(false)
+                    }
                     if self.voiceDraftBinding != nil && !self.voiceDraftPrivacyAllowed {
                         self.revokeVoiceDraftRecovery()
                     } else {
@@ -398,7 +417,7 @@ extension LiveSessionController {
                     }
                     guard self.liveAudioIsCurrent(),
                           self.voiceChoice.liveRoute(recording: route.recording) == route else {
-                        self.emergencyStop(reason: "Voice interrupted. Start again or keep typing.")
+                        self.endFailedVoice("Voice interrupted. Start again or keep typing.")
                         return
                     }
                 }
