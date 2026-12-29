@@ -53,6 +53,7 @@ struct OnboardingFlow: View {
         case .welcome: OnboardingWelcome(send: send)
         case .model: OnboardingModelPage(models: screen.models, send: send)
         case .permissions: OnboardingPermissionPage(permissions: screen.permissions, send: send)
+        case .firstTask where screen.showsActivation: OnboardingActivation(screen: screen, send: send)
         case .firstTask: OnboardingTaskPage(task: screen.task, draft: $draft, send: send)
         }
     }
@@ -129,19 +130,19 @@ struct OnboardingWelcome: View {
                         Text(OnboardingStep.welcome.title).font(.canopyLargeTitle).foregroundStyle(.canopyText)
                             .accessibilityAddTraits(.isHeader)
                             .accessibilityFocused($titleFocused)
-                        Text("Ask me for help and I’ll answer on screen. You can speak or type.")
+                        Text("Ask me for help with what’s on your Mac. You can speak or type.")
                             .font(.canopyBody).foregroundStyle(.canopyTextSecondary)
                     }
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                     CardSection {
-                        SettingRow("Type a request or set up Voice", detail: "Set up the mic and choose whether I listen when you open Canopy.", symbol: "mic") {
+                        SettingRow("Work where you are", detail: "I can answer in writing, point things out, or help with a task.", symbol: "mic") {
                             Button("Set up Voice") { send(.openVoice) }.buttonStyle(.canopySecondary)
                         }
                         RowDivider(inset: 60)
-                        SettingRow("Before I send, delete, pay or use a password, I ask.", symbol: "hand.raised") { EmptyView() }
+                        SettingRow("You approve sensitive actions", detail: "I’ll ask before sending, deleting or making a purchase.", symbol: "hand.raised") { EmptyView() }
                         RowDivider(inset: 60)
-                        SettingRow("Press Esc twice to stop me at any time.", symbol: "stop.circle") {
+                        SettingRow("Stop a task", detail: "Stop ends work and leaves an active mic on. Press Esc twice to end work and listening.", symbol: "stop.circle") {
                             HStack(spacing: Theme.Space.xs) { Keycap("Esc"); Keycap("Esc") }.accessibilityHidden(true)
                         }
                     }
@@ -172,7 +173,7 @@ struct OnboardingFooter: View {
                 Button("Skip setup") { send(.skipSetup) }.buttonStyle(.canopyQuiet)
                     .help("Canopy won’t show this again by itself. Everything is in Settings.")
             }
-            if screen.step == .firstTask, let shortcut = screen.registeredShortcut, shortcut != .disabled {
+            if screen.step == .firstTask, !screen.showsActivation, let shortcut = screen.registeredShortcut, shortcut != .disabled {
                 Keycap(shortcut.title).fixedSize().accessibilityLabel("Shortcut, \(shortcut.title)")
             }
             Spacer()
@@ -189,7 +190,7 @@ struct OnboardingFooter: View {
 
     @ViewBuilder private var main: some View {
         switch screen.step {
-        case .welcome: primary("Choose a model", .next)
+        case .welcome: primary("Continue", .next)
         case .model:
             if screen.models.checking != nil {
                 Text("Waiting for a reply…").font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
@@ -205,6 +206,7 @@ struct OnboardingFooter: View {
             } else {
                 Button("Continue without access") { send(.next) }.buttonStyle(.canopySecondary)
             }
+        case .firstTask where screen.showsActivation: primary("Start Canopy", .activate)
         case .firstTask: task
         }
     }
@@ -243,5 +245,35 @@ extension View {
         onChange(of: words) { _, new in
             if let new { AccessibilityNotification.Announcement(new).post() }
         }
+    }
+}
+
+private struct OnboardingActivation: View {
+    let screen: OnboardingScreen
+    let send: (OnboardingAction) -> Void
+
+    var body: some View {
+        OnboardingPage(look: .idle, title: OnboardingStep.firstTask.title,
+                       text: "Open Canopy with your shortcut or from the menu bar.") {
+            CardSection {
+                SettingRow("Shortcut to open Canopy", detail: screen.shortcutStatus) {
+                    Picker("Shortcut to open Canopy", selection: Binding(
+                        get: { screen.preferredShortcut }, set: { send(.selectShortcut($0)) }
+                    )) {
+                        ForEach(AssistantShortcut.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }.labelsHidden().fixedSize()
+                }
+                RowDivider()
+                ToggleRow("Listen when I open Canopy", detail: screen.listeningDetail, isOn: Binding(
+                    get: { screen.listenOnOpen }, set: { send(.listenOnOpen($0)) }
+                ))
+                RowDivider()
+                SettingRow("Microphone and speech recognition") {
+                    Button("Voice settings") { send(.openVoice) }.buttonStyle(.canopySecondary)
+                }
+            }
+            Button("Try a task first") { send(.tryTask) }.buttonStyle(.canopyQuiet)
+        }
+        .announces(screen.listeningDetail)
     }
 }

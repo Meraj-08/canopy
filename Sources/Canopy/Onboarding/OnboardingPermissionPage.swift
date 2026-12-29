@@ -10,16 +10,21 @@ struct OnboardingPermissionPage: View {
 
     var body: some View {
         OnboardingPage(look: look, title: OnboardingStep.permissions.title,
-                       text: "Allow Accessibility to try a task. Screen Recording is optional for apps Canopy can read directly.") {
+                       text: "macOS controls access to your apps. Sharing a window with a provider is a separate choice in Settings.") {
             let nextPermission = permissions.all.allSatisfy { $0.1 == .missing || $0.1 == .allowed }
                 ? permissions.all.first { $0.1 == .missing }?.0 : nil
             CardSection {
-                OnboardingPermissionRow(permission: .accessibility, state: permissions.accessibility,
-                                        why: "So Canopy can find buttons, click and type", symbol: "accessibility", prominent: nextPermission == .accessibility, send: send)
-                RowDivider(inset: 60)
                 OnboardingPermissionRow(permission: .screenRecording, state: permissions.screenRecording,
-                                        why: "So Canopy can look at a window when names are not enough",
-                                        symbol: "macwindow", prominent: nextPermission == .screenRecording, send: send)
+                                        why: "See the window you choose", symbol: "macwindow",
+                                        prominent: nextPermission == .screenRecording, send: send)
+                RowDivider(inset: 60)
+                OnboardingPermissionRow(permission: .accessibility, state: permissions.accessibility,
+                                        why: "Find controls, click and type when you ask", symbol: "accessibility",
+                                        prominent: nextPermission == .accessibility, send: send)
+                RowDivider(inset: 60)
+                OnboardingPermissionRow(permission: .microphone, state: permissions.microphone,
+                                        why: "Optional. Speak when you choose, or type with the mic off.",
+                                        symbol: "mic", send: send)
             }
             if permissions.all.contains(where: { $0.1 == .needsReopen }) { OnboardingReopenCard(send: send) }
             ForEach(permissions.all, id: \.0) { permission, state in

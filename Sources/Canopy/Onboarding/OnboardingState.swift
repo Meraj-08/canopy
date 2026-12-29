@@ -7,9 +7,9 @@ enum OnboardingStep: Int, CaseIterable, Codable, Sendable {
     var title: String {
         switch self {
         case .welcome: "Hi, I’m Canopy."
-        case .model: "Choose who does the thinking"
-        case .permissions: "Let Canopy see and use your apps"
-        case .firstTask: "Try something real"
+        case .model: "Which AI would you like to use?"
+        case .permissions: "Choose what Canopy can access"
+        case .firstTask: "Make it yours"
         }
     }
 }
@@ -111,5 +111,17 @@ extension OnboardingStep {
         case .permissions: .permissions
         case .firstTask: .firstTask
         }
+    }
+}
+
+/// Avoid binding privacy grants and login items to a temporary application copy.
+enum CanopyInstallLocation {
+    static func requiresMove(_ bundleURL: URL) -> Bool {
+        guard bundleURL.pathExtension == "app" else { return false }
+        let url = bundleURL.resolvingSymlinksInPath().standardizedFileURL
+        if url.pathComponents.contains("AppTranslocation") { return true }
+        guard url.path.hasPrefix("/Volumes/") else { return false }
+        // External writable Applications folders are valid installations.
+        return (try? url.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) != false
     }
 }

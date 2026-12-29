@@ -41,6 +41,20 @@ final class OnboardingHost: ObservableObject {
     private let again: Bool
     private var step: OnboardingStep
     private var asking: String?
+    private var tryingTask = false
+    private var choices: AppChoices?
+    private var shortcutController: AssistantShortcutController?
+    private var activate: () -> Void = {}
+
+    func configureActivation(choices: AppChoices, shortcut: AssistantShortcutController, start: @escaping () -> Void) {
+        self.choices = choices
+        shortcutController = shortcut
+        activate = start
+        for source in [choices.objectWillChange, shortcut.objectWillChange, session.voiceChoice.objectWillChange] {
+            source.sink { [weak self] _ in Task { @MainActor in self?.refresh() } }.store(in: &changes)
+        }
+        refresh()
+    }
     private var starting: Task<Void, Never>?
     private var pending: OnboardingRequest?
     private var phase = OnboardingTask.Phase.choosing
@@ -78,7 +92,13 @@ final class OnboardingHost: ObservableObject {
             pending = nil
             phase = .choosing
         }
+        next.permissions.microphone = permissions.state(.microphone)
         next.registeredShortcut = shortcut()
+        next.preferredShortcut = shortcutController?.preferred ?? next.registeredShortcut ?? .controlSpace
+        next.shortcutStatus = shortcutController?.status ?? ""
+        next.listenOnOpen = choices?.listenOnOpen ?? false
+        next.whisperReady = session.voiceChoice.liveRoute() != nil
+        next.tryingTask = tryingTask
         if case .task(let shown) = phase, session.taskView.request == shown.request, session.taskView.started != nil { phase = .task(session.taskView) }
         if case .inputMonitoring = phase {
             let state = permissions.state(.inputMonitoring)
@@ -112,6 +132,17 @@ final class OnboardingHost: ObservableObject {
         defer { refresh() }
         switch action {
         case .next: go(OnboardingStep(rawValue: step.rawValue + 1) ?? step)
+        case .activate:
+            guard screen.showsActivation else { return }
+            end(start: true)
+        case .selectShortcut(let choice): shortcutController?.select(choice)
+        case .listenOnOpen(let enabled): choices?.setListenOnOpen(enabled)
+        case .tryTask: tryingTask = true
+        case .back where tryingTask && step == .firstTask:
+            guard !screen.task.isRunning else { return }
+            pending = nil
+            phase = .choosing
+            tryingTask = false
         case .back: go(OnboardingStep(rawValue: step.rawValue - 1) ?? step)
         case .skipSetup, .finish: end()
         case .lookAgain: connections.look()
@@ -193,13 +224,14 @@ final class OnboardingHost: ObservableObject {
         }
     }
 
-    private func end() {
+    private func end(start: Bool = false) {
         connections.stopCheck()
         if !again, !session.preferences.update({ $0.step = .finished }) {
             problem = "Canopy couldn’t save that you finished. Nothing else was changed. Try again."
             return
         }
         close()
+        if start { activate() }
     }
 
     /// macOS needs a restart. An unfinished introduction comes back by itself.
@@ -209,7 +241,10 @@ final class OnboardingHost: ObservableObject {
             state.finish()
             state.go(to: step)
             state.willReopen()
-            store.save(state)
+            guard store.save(state) else {
+                problem = "Canopy couldn’t save your place. Reopen the introduction from General after restarting."
+                return
+            }
         }
         reopen()
     }

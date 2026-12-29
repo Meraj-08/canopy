@@ -178,7 +178,7 @@ struct OnboardingPictureTests {
     }
 
     private func model(_ models: OnboardingModels) -> OnboardingScreen { .init(step: .model, models: models) }
-    private func task(_ task: OnboardingTask) -> OnboardingScreen { .init(step: .firstTask, task: task) }
+    private func task(_ task: OnboardingTask) -> OnboardingScreen { .init(step: .firstTask, task: task, tryingTask: true) }
 
     @Test func welcome() throws {
         try picture("1-welcome", .init(), looks: [.light, .dark, .init(highContrast: true, reduceTransparency: true)])

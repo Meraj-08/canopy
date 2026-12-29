@@ -9,6 +9,18 @@ struct OnboardingScreen: Equatable {
     var task = OnboardingTask()
     /// The shortcut actually registered by the session, including any fallback.
     var registeredShortcut: AssistantShortcut?
+    var preferredShortcut: AssistantShortcut = .controlSpace
+    var shortcutStatus = ""
+    var listenOnOpen = false
+    var whisperReady = false
+    var tryingTask = false
+
+    var showsActivation: Bool { step == .firstTask && !tryingTask && task.phase == .choosing }
+    var listeningDetail: String {
+        if !permissions.microphone.isAllowed { return "Allow Microphone in Permissions to speak. You can keep typing." }
+        if !whisperReady { return "Set up Whisper in Voice to listen live. You can keep typing." }
+        return listenOnOpen ? "Start Canopy will try to listen when a supported window is ready." : "Start with the microphone off and type instead."
+    }
 }
 
 /// One way to connect a model: the shared row, plus the facts the connection
@@ -120,9 +132,10 @@ enum OnboardingPermission: Equatable {
 struct OnboardingPermissions: Equatable {
     var accessibility: OnboardingPermission = .missing
     var screenRecording: OnboardingPermission = .missing
+    var microphone: OnboardingPermission = .missing
 
     var all: [(CanopyPermission, OnboardingPermission)] {
-        [(.accessibility, accessibility), (.screenRecording, screenRecording)]
+        [(.screenRecording, screenRecording), (.accessibility, accessibility), (.microphone, microphone)]
     }
 }
 
@@ -184,6 +197,7 @@ struct OnboardingRequest: Equatable {
 /// Everything the user can do here. Nothing is decided by the screen itself.
 enum OnboardingAction: Equatable {
     case next, back, skipSetup, finish, openVoice, fixModel
+    case activate, tryTask, selectShortcut(AssistantShortcut), listenOnOpen(Bool)
     // Model
     case lookAgain, getOllama
     case checkSignIn(String), signIn(String), howToGet(String), howToStart(String)
