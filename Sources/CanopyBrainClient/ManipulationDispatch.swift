@@ -3,7 +3,15 @@ import AppKit
 /// OS observations and effects used by the signed desktop manipulation route.
 @MainActor
 struct ManipulationBoundary {
+    struct MotionIdentity: Equatable {
+        let element: AnyHashable
+        let role: String
+        let frame: CGRect
+    }
+
     struct Hit {
+        // Local only. Never serialized or accepted from a command.
+        var motionIdentity: MotionIdentity?
         var namedControl = false
         var canvas: CGRect?
         var scroll: () -> [Double]? = { [] }
@@ -16,6 +24,7 @@ struct ManipulationBoundary {
         let hit: (CGPoint) -> Hit?
         let containsLabel: (String) -> Bool?
         let focus: () async -> Bool
+        var motionScan: () -> Bool = { false }
     }
 
     struct Image {
@@ -221,22 +230,44 @@ enum ManipulationDispatch {
                     captureGeneration: source.identity.captureGeneration, layoutRevision: image.binding.layoutRevision,
                     frameTimestamp: image.preview.timestamp, pixelPoint: startPixel, operation: operation,
                     targetDescription: name)
+                let moving = operation == .move
+                var pinned: ManipulationBoundary.MotionIdentity?
+                var cutoff = image.preview.timestamp
                 outcome = await os.driver.performVisualCoordinate(request, authority: authority, displays: displays,
                     sampleSnapshot: {
-                        guard ready(), let hit = source.hit(start) else { return nil }
+                        guard ready() else { return nil }
+                        let scanStart = Date().timeIntervalSince1970
+                        guard !moving || source.motionScan(), let hit = source.hit(start) else { return nil }
+                        if moving {
+                            guard let identity = hit.motionIdentity, identity.frame.contains(start),
+                                  !identity.role.isEmpty, pinned == nil || pinned == identity,
+                                  current(), image.current(), os.canPost(), os.displays() == displays else { return nil }
+                            pinned = identity
+                        }
                         var named = hit.namedControl
                         if case .drag = operation {
                             guard let end, let last = source.hit(end) else { return nil }
                             named = named || last.namedControl
                         }
-                        let timestamp = authority.hasUnresolvedWrite ? nil : image.matchingTimestamp()
+                        let timestamp = authority.hasUnresolvedWrite && !moving ? nil : image.matchingTimestamp()
                         let now = Date().timeIntervalSince1970
+                        if moving {
+                            guard let timestamp, timestamp >= cutoff,
+                                  (0...BoundedMotionPolicy.maxAllowedAXAgeSeconds).contains(now - scanStart),
+                                  (0...BoundedMotionPolicy.maxAllowedFrameAgeSeconds).contains(now - timestamp),
+                                  abs(scanStart - timestamp) <= BoundedMotionPolicy.maxAllowedCrossModalSkewSeconds
+                            else { return nil }
+                        }
                         return VisualTargetVerificationSnapshot(currentScope: image.binding.scope,
                             currentGeneration: source.identity.captureGeneration, currentLayoutRevision: image.binding.layoutRevision,
                             nowTimestamp: now, hitAccessibleIsInteractiveNamedControl: named,
                             framePixelsUnchanged: timestamp != nil, matchingFrameTimestamp: timestamp)
                     }, confirm: ask, displaySelector: a.display, displaysProvider: { os.displays() },
-                    allowAppearanceChangeAfterWrite: true)
+                    allowAppearanceChangeAfterWrite: !moving, refreshMovement: {
+                        guard current(), os.canPost(), source.current(), image.current() else { return false }
+                        cutoff = Date().timeIntervalSince1970
+                        return await image.refresh()
+                    })
             } else {
                 guard let operation = canvas(a, start: start, end: end, image: image.binding, mods: mods, speed: speed),
                       let initial = source.hit(start), let bounds = initial.canvas, let scroll = initial.scroll() else {

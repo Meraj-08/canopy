@@ -79,6 +79,8 @@ struct NativeGateTests {
     }
 
     @Test(arguments: [
+        "move_budget", "move_stale", "move_scan", "move_wait_stop", "move_no_identity",
+        "move_drift", "move_stop", "move_replaced", "move_recover", "move_stalled",
         "move", "click", "double", "triple", "right", "middle", "drag", "scroll", "display_click",
         "display_ax", "display_local", "display_normalized", "display_backing_pixel",
         "draw", "resize", "marquee", "zoom", "pan_space", "pan_middle", "pan_scroll",
@@ -118,6 +120,13 @@ struct NativeGateTests {
             scope: scope, imageSizePx: CGSize(width: 600, height: 500))
         let image = VisualFrameBinding(frame, layoutRevision: 3)
         let transport = RecordingEventTransport(initialCursor: CGPoint(x: -410, y: 100))
+        let trajectory = primitive.hasPrefix("move_")
+        let origin = CGPoint(x: -218, y: 100)
+        let goal = CGPoint(x: -410, y: 100)
+        if trajectory { transport.cursorLocation = origin }
+        var injected = false
+        var distances: [Double] = []
+        var previous = origin
         let opens = RecordingOpenTargetTransport()
         var approved = 0
         var refreshed = 0
@@ -133,6 +142,17 @@ struct NativeGateTests {
             return primitive != "decline" && primitive != "handwriting_declined"
         }
         transport.onPost = { event, _ in
+            if case .mouseMoved(let point, _) = event, trajectory {
+                distances.append(hypot(point.x - previous.x, point.y - previous.y))
+                if primitive == "move_stop" { authority.revoke() }
+                if primitive == "move_budget", point == goal { transport.cursorLocation.x += 8 }
+                if primitive == "move_stalled" { transport.cursorLocation = origin }
+                if primitive == "move_drift", point == goal, !injected {
+                    transport.cursorLocation.x += 4
+                    injected = true
+                }
+                previous = transport.cursorLocation
+            }
             if case .mouseDown = event { penDowns += 1 }
             if case .mouseDragged = event, primitive == "draw_shortened" {
                 #expect(authority.strokePlan?.apply(.stopHere) == .applied)
@@ -162,10 +182,13 @@ struct NativeGateTests {
             title: "Source", current: { !drop || !["draw_lost", "draw_moved", "draw_resized"].contains(primitive) },
             hit: { point in
                 if covered || (primitive == "handwriting_off_canvas" && point.y > 140) { return nil }
-                return .init(namedControl: primitive == "ax_first", canvas: bounds.insetBy(dx: 10, dy: 10),
+                let replaced = primitive == "move_replaced" && !distances.isEmpty
+                let identity = ManipulationBoundary.MotionIdentity(element: replaced ? 2 : 1, role: "AXCanvas", frame: bounds)
+                return .init(motionIdentity: primitive == "move_no_identity" ? nil : identity,
+                             namedControl: primitive == "ax_first", canvas: bounds.insetBy(dx: 10, dy: 10),
                              scroll: { drop && primitive == "draw_scrolled" ? [0.3] : [] })
             },
-            containsLabel: { _ in false }, focus: { false })
+            containsLabel: { _ in false }, focus: { false }, motionScan: { primitive != "move_scan" || distances.isEmpty })
         let destination = ManipulationBoundary.Window(
             identity: InputTargetIdentity(bundleID: primitive == "cross_app" ? "com.example.destination" : bundle,
                                           pid: primitive == "cross_app" ? 200 : 100, windowID: 77,
@@ -176,8 +199,18 @@ struct NativeGateTests {
         let blank = CanvasVerificationTests.frame()
         var reads = 0
         executor.isolatedManipulation = ManipulationBoundary(source: source,
-            image: .init(binding: image, preview: frame, current: { true }, matchingTimestamp: { Date().timeIntervalSince1970 },
-                         refresh: { refreshed += 1; return primitive != "image_drift" || refreshed == 1 },
+            image: .init(binding: image, preview: frame, current: { true }, matchingTimestamp: {
+                             primitive == "move_stale" && !distances.isEmpty ? frame.timestamp : Date().timeIntervalSince1970
+                         },
+                         refresh: {
+                             refreshed += 1
+                             if primitive == "move_wait_stop", !distances.isEmpty { authority.recordStopRequested() }
+                             if primitive == "move_recover", !distances.isEmpty, !injected {
+                                 injected = true
+                                 return false
+                             }
+                             return primitive != "image_drift" || refreshed == 1
+                         },
                          captureCanvas: { _ in
                              reads += 1
                              if reads == 1 { return blank }
@@ -244,7 +277,8 @@ struct NativeGateTests {
                 ? primitive : "click"
             args["button"] = ["right", "middle"].contains(primitive) ? primitive : "left"
             args["count"] = primitive == "double" ? 2 : primitive == "triple" ? 3 : 1
-            if primitive != "move" { args["modifiers"] = "shift" }
+            if trajectory { args["operation"] = "move" }
+            if primitive != "move", !trajectory { args["modifiers"] = "shift" }
             if primitive.hasPrefix("display_") || primitive == "wrong_display" {
                 args["display"] = primitive == "wrong_display" ? "display 2" : "display 1"
             }
@@ -311,7 +345,21 @@ struct NativeGateTests {
                     && authority.hasUnresolvedWrite && broker.hasBlockingReceipts && approved == 1 && penDowns == 1, "\(result)")
             let drawn = transport.events.count { if case .mouseDragged = $0 { true } else { false } }
             #expect(drawn == 3)
-        case "ax_first", "image_drift", "wrong_display", "decline", "unsafe_url":
+        case "move_drift", "move_recover":
+            #expect(result.dispatchCertainty == .dispatched && approved == 1 && injected)
+            #expect(transport.cursorLocation == goal)
+            #expect(distances.allSatisfy { $0 <= 48 })
+            #expect(distances.reduce(0, +) == (primitive == "move_drift" ? 196 : 192))
+        case "move_budget":
+            #expect(!result.ok && result.dispatchCertainty == .possiblySent)
+            let corrections = distances.count - 5
+            #expect(corrections > 0 && distances.count < 32)
+            #expect(distances.reduce(0, +) + Double(corrections) * 8 <= 600)
+        case "move_stop", "move_replaced", "move_stalled", "move_stale", "move_scan", "move_wait_stop":
+            #expect(result.dispatchCertainty == .possiblySent && !result.ok && !result.retryable)
+            #expect(!distances.isEmpty && distances.reduce(0, +) <= 600)
+            if primitive != "move_stalled" { #expect(distances.count == 1) }
+        case "move_no_identity", "ax_first", "image_drift", "wrong_display", "decline", "unsafe_url":
             #expect(result.dispatchCertainty == .notSent, "\(result)")
             #expect(transport.events.isEmpty && opens.openedURLs.isEmpty && opens.openedFolders.isEmpty)
         case "stop_before_button":

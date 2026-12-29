@@ -3639,7 +3639,15 @@ public final class DesktopActionExecutor {
                 self.visualStream === stream && self.boundScope == bound.scope && self.captureGeneration == generation &&
                     stream.consentIsCurrent && CGPreflightScreenCaptureAccess() && stream.owns(probe)
             }
+            let steering = action.kind == "visual_act" && action.args.operation == "move"
+            var pairedFrame = preview
             func matchingTimestamp() -> Double? {
+                if steering {
+                    guard validScope(), !stream.hasPendingLocalNotice, stream.isCurrent(pairedFrame),
+                          stream.matches(bound), appearance.matches(pairedFrame, revision: stream.currentLayoutRevision)
+                    else { return nil }
+                    return pairedFrame.timestamp
+                }
                 guard validScope(), stream.matches(bound), let frame = stream.latest(since: bound.timestamp),
                       appearance.matches(frame, revision: stream.currentLayoutRevision) else { return nil }
                 return frame.timestamp
@@ -3648,6 +3656,11 @@ public final class DesktopActionExecutor {
                 let cutoff = Date().timeIntervalSince1970
                 guard let frame = try? await stream.frame(since: cutoff), frame.timestamp >= cutoff,
                       appearance.matches(frame, revision: stream.currentLayoutRevision) else { return false }
+                if steering {
+                    guard frame.seq > pairedFrame.seq, frame.timestamp > pairedFrame.timestamp,
+                          frame.imageSizePx == bound.imageSizePx else { return false }
+                    pairedFrame = frame
+                }
                 return matchingTimestamp() != nil
             })
             if action.kind == "canvas" {
@@ -3806,7 +3819,11 @@ public final class DesktopActionExecutor {
                      ["AXLink", "AXSlider", "AXScrollBar", "AXMenuItem", "AXButton", "AXCheckBox", "AXRadioButton",
                       "AXTextField", "AXTextArea", "AXComboBox", "AXPopUpButton", "AXTab"].contains(node.string(kAXRoleAttribute)))
             }
-            return .init(namedControl: control, canvas: canvas.flatMap(AXTreeCrawler.frameAttribute), scroll: {
+            let motionIdentity = AXTreeCrawler.frameAttribute(hit).map {
+                ManipulationBoundary.MotionIdentity(element: AnyHashable(hit), role: hit.string(kAXRoleAttribute), frame: $0)
+            }
+            return .init(motionIdentity: motionIdentity, namedControl: control,
+                         canvas: canvas.flatMap(AXTreeCrawler.frameAttribute), scroll: {
                 var scroll: [Double] = []
                 for node in chain where node.string(kAXRoleAttribute) == "AXScrollArea" {
                     for key in ["AXHorizontalScrollBar", "AXVerticalScrollBar"] {
@@ -3838,6 +3855,10 @@ public final class DesktopActionExecutor {
                 try? await Task.sleep(for: .milliseconds(50))
             }
             return false
+        }, motionScan: {
+            guard app.isActive, scan() != nil, current(),
+                  let target = DesktopTarget(pid: pid, bundle: bundle, window: window) else { return false }
+            return DesktopTarget.foreground() == target
         })
     }
 
