@@ -16,6 +16,10 @@ final class HUDEditor: ObservableObject {
     @Published var dismissedReply: UUID?
     @Published var expandedReply: UUID?
 
+    func toggleReply(_ id: UUID) {
+        expandedReply = expandedReply == id ? nil : id
+    }
+
     func showsHideButton(expanded: Bool) -> Bool {
         hovering || (!expanded && hoveringPanel)
     }
@@ -267,10 +271,11 @@ struct CanopyHUD: View {
             if !expanded {
                 if let reply, let bubbleSize {
                     let readingFullAnswer = editor.expandedReply == reply.id
-                    ConversationBubble(text: reply.text, maximumSize: bubbleSize, isStreaming: reply.isStreaming,
+                    ConversationBubble(text: readingFullAnswer ? reply.fullText : reply.text,
+                                       maximumSize: bubbleSize, isStreaming: reply.isStreaming,
                                        previewLines: readingFullAnswer ? nil : 3,
                                        readingFullAnswer: readingFullAnswer,
-                                       open: { editor.expandedReply = readingFullAnswer ? nil : reply.id },
+                                       open: { editor.toggleReply(reply.id) },
                                        dismiss: { editor.dismissedReply = reply.id })
                         .id(reply.id).pipRegion()
                 } else if let reply, !reply.isStreaming {
@@ -282,7 +287,7 @@ struct CanopyHUD: View {
             }
         }
         .fixedSize()
-        .onChange(of: replyID, initial: true) { _, _ in compactReplyGeometryChanged() }
+        .onChange(of: reply, initial: true) { _, _ in compactReplyGeometryChanged() }
         .onChange(of: editor.expandedReply) { _, _ in compactReplyGeometryChanged() }
         .task(id: trackedReplyID) {
             guard trackedReplyID != nil else { return }

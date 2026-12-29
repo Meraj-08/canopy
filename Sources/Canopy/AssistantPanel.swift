@@ -216,6 +216,8 @@ final class AssistantPanelController: NSObject, ObservableObject {
         isVisible = true
         display = pointerDisplay()
         conversationTargetObservation = liveSession.overlayController.$conversationTargetFrame
+            .map { _ in () }
+            .merge(with: liveSession.overlayController.conversationMarkerChanges)
             .sink { [weak self] _ in self?.scheduleLayout() }
         let events: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown]
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: events) { [weak self] event in
@@ -335,7 +337,10 @@ final class AssistantPanelController: NSObject, ObservableObject {
         if state.tracksPassiveReplyTarget != targetSource.tracksPassively {
             state.tracksPassiveReplyTarget = targetSource.tracksPassively
         }
-        let bubblePlacement = reply == nil ? nil : compactBubblePlacement(on: screen, targetSource: targetSource)
+        let bubblePlacement = reply.flatMap {
+            compactBubblePlacement(on: screen, targetSource: targetSource,
+                                   reference: liveSession.replyReference(for: $0.id))
+        }
         let bubbleSize = bubblePlacement?.bubbleSize(readingFullAnswer: reply?.id == state.editor.expandedReply)
         if state.maximumCompactBubbleSize != bubbleSize { state.maximumCompactBubbleSize = bubbleSize }
         host.layoutSubtreeIfNeeded()
@@ -370,13 +375,16 @@ final class AssistantPanelController: NSObject, ObservableObject {
         }
     }
 
-    private func compactBubblePlacement(on screen: NSScreen, targetSource: ConversationBubbleTargetSource)
+    private func compactBubblePlacement(on fallback: NSScreen, targetSource: ConversationBubbleTargetSource,
+                                        reference: CGRect?)
         -> ConversationBubblePlacement? {
         let target = targetSource.frame(primaryTop: NSScreen.screens.first?.frame.maxY) {
             liveSession.conversationBubbleTargetAXFrame
         }
-        return ConversationBubblePlacement.resolve(display: screen.frame, visible: screen.visibleFrame,
-                                                   safeTopInset: screen.safeAreaInsets.top, target: target)
+        let screen = reference.flatMap { rect in NSScreen.screens.first { $0.frame.contains(rect) } } ?? fallback
+        return ConversationBubblePlacement.reply(display: screen.frame, visible: screen.visibleFrame,
+                                                 safeTopInset: screen.safeAreaInsets.top,
+                                                 window: target, reference: reference)
     }
 }
 

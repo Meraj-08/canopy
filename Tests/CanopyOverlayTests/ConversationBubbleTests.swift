@@ -4,6 +4,56 @@ import Testing
 @testable import CanopyOverlay
 
 struct ConversationBubbleTests {
+    @Test func contextualAnswerReflowsBesideOrAboveTheMarkerAndFallsBackWithoutIt() throws {
+        for display in [CGRect(x: -800, y: 500, width: 800, height: 600),
+                        CGRect(x: 200, y: -900, width: 310, height: 900)] {
+            let visible = display.insetBy(dx: 20, dy: 10)
+            func placement(_ object: CGRect?) -> ConversationBubblePlacement? {
+                .reply(display: display, visible: visible, safeTopInset: 44, window: display, reference: object)
+            }
+            for x in [visible.minX, visible.maxX - 80] {
+                for y in [visible.minY, visible.maxY - 60] {
+                    let marker = CGRect(x: x, y: y, width: 80, height: 60)
+                    let layout = try #require(placement(marker))
+                    for size in [CGSize(width: 160, height: 110), CGSize(width: 800, height: 1200)] {
+                        let frame = try #require(layout.panelFrame(size: size))
+                        #expect(visible.contains(frame))
+                        #expect(frame.maxY <= display.maxY - 49)
+                        #expect(!frame.intersects(marker))
+                    }
+                }
+            }
+            #expect(placement(display) == nil)
+            let fallback = try #require(placement(nil))
+            #expect(fallback == placement(display.offsetBy(dx: 2000, dy: 0)))
+        }
+    }
+
+    @MainActor
+    @Test func referenceRequiresOneCurrentMarkerForTheSameEntry() throws {
+        let bounds = CGRect(x: -800, y: 500, width: 800, height: 600)
+        let display = OverlayDisplay(id: 2, frame: bounds, visibleFrame: bounds, safeTop: 0)
+        let state = OverlayRenderState()
+        let now = ContinuousClock.now
+        let entry = UUID()
+        state.refresh(on: [display], primaryTop: 700,
+                      axWindow: CGRect(x: -800, y: -400, width: 800, height: 600),
+                      identity: UUID(), now: now, show: true, invalidateGuidance: {})
+        let revision = try #require(state.beginGuidance(now: now))
+        let rect = CGRect(x: 100, y: 120, width: 90, height: 70)
+        let marker = ScreenAnnotation(kind: .circle, rect: rect, targetRevision: revision)
+        state.publish([marker])
+        state.bindReference(entry: entry, rect: rect)
+        #expect(state.conversationReference(for: entry, now: now) == CGRect(x: -700, y: 910, width: 90, height: 70))
+        #expect(state.conversationReference(for: UUID(), now: now) == nil)
+        #expect(state.conversationReference(for: entry, now: now + .seconds(6)) == nil)
+        state.publish([marker, ScreenAnnotation(kind: .circle, rect: rect, targetRevision: revision)])
+        state.bindReference(entry: entry, rect: rect)
+        #expect(state.conversationReference(for: entry, now: now) == nil)
+        state.publish([marker])
+        #expect(state.conversationReference(for: entry, now: now) == nil)
+    }
+
     @Test func growingPanelKeepsItsAnchorClearOfTargetOnOffsetDisplay() throws {
         let display = CGRect(x: -1400, y: 420, width: 1400, height: 850)
         let visible = CGRect(x: -1340, y: 448, width: 1340, height: 822)

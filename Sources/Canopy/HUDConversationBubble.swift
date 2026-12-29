@@ -6,6 +6,7 @@ import Foundation
 struct HUDConversationBubble: Equatable {
     let id: UUID
     let text: String
+    let fullText: String
     let isStreaming: Bool
 
     // Filter the entire input before cutting the preview. A partial credential
@@ -18,6 +19,7 @@ struct HUDConversationBubble: Equatable {
         guard !filtered.isEmpty else { return nil }
         let limit = 2_048
         self.id = id
+        self.fullText = filtered
         self.isStreaming = isStreaming
         if filtered.count <= limit {
             self.text = filtered
@@ -56,6 +58,13 @@ extension LiveSessionController {
                   $0.id == id && ($0.status == .completed || $0.status == .preview)
               }) == true else { return nil }
         return HUDConversationBubble(id: id, text: text, isStreaming: isStreaming)
+    }
+
+    func replyReference(for id: UUID) -> CGRect? {
+        guard id == activeEntryID, activeMode == .guide, !external, !conversations.isPrivate,
+              guidanceProbeIsCurrent, executor?.captureHeld != true, executor?.scopeRevoked != true,
+              executor?.hasSensitiveContent != true else { return nil }
+        return overlayController.conversationReference(for: id)
     }
 
     var conversationBubbleTargetSource: ConversationBubbleTargetSource {
