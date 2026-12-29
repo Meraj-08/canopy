@@ -1693,7 +1693,7 @@ struct StartupPictureTests {
 
     @Test func sheets() throws {
         try RenderSupport.pictures("sheet-about", of: AboutSheet(content: .current(bundle: Bundle(for: CanopyAppDelegate.self))))
-        try RenderSupport.pictures("sheet-unreadable", of: UnreadableSettings {})
+        try RenderSupport.pictures("sheet-unreadable", of: UnreadableSettings { true })
         try RenderSupport.pictures("sheet-key", of: KeySheet(company: nil) { _, _ in nil })
         try RenderSupport.pictures("sheet-key-google", of: KeySheet(company: "Google") { _, _ in nil })
         let notes = AppNotes(storage: InMemorySecretStore()), store = ConversationStore(inMemory: true)

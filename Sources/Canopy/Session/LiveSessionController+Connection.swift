@@ -271,8 +271,7 @@ extension LiveSessionController {
             : event.inTargetApp ? "Pip stopped because you used the app it was working in."
             : "Pip stopped because you took over.",
             takeover: takeover,
-            stopTiming: takeover ? .init(inputMs: Double(event.timestampMs)) : nil,
-            keepListening: takeover)
+            stopTiming: takeover ? .init(inputMs: Double(event.timestampMs)) : nil)
     }
 
     private func connect(mode: BrainExecutionMode, initial: GeneralActionNegotiation, healthAttempt: UUID) async throws {

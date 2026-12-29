@@ -68,9 +68,10 @@ final class AssistantPanelController: NSObject, ObservableObject {
         scheduleLayout()
     }
 
-    func activate() {
-        showCompact()
-        requestLaunchListening()
+    func activate(deliberateReopen: Bool = false) {
+        let revealing = !isVisible
+        if revealing { showCompact() }
+        if revealing || deliberateReopen { requestLaunchListening() }
     }
 
     func showExpanded() {
@@ -335,7 +336,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
             state.tracksPassiveReplyTarget = targetSource.tracksPassively
         }
         let bubblePlacement = reply == nil ? nil : compactBubblePlacement(on: screen, targetSource: targetSource)
-        let bubbleSize = bubblePlacement?.bubbleSize
+        let bubbleSize = bubblePlacement?.bubbleSize(readingFullAnswer: reply?.id == state.editor.expandedReply)
         if state.maximumCompactBubbleSize != bubbleSize { state.maximumCompactBubbleSize = bubbleSize }
         host.layoutSubtreeIfNeeded()
         let size = host.fittingSize

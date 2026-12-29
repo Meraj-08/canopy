@@ -573,9 +573,9 @@ struct SettingsHostView: View {
     @ObservedObject private var session: LiveSessionController
     @ObservedObject var preferences: Preferences
     @ObservedObject var removal: DataRemovalService
-    let startFresh: () -> Void
+    let startFresh: () -> Bool
 
-    init(host: SettingsHost, startFresh: @escaping () -> Void) {
+    init(host: SettingsHost, startFresh: @escaping () -> Bool) {
         self.host = host
         session = host.session
         preferences = host.session.preferences
@@ -616,7 +616,9 @@ struct SettingsHostView: View {
 
 struct UnreadableSettings: View {
     @KitState private var confirmingReset = false
-    let startFresh: () -> Void
+    @KitState private var resetFailed = false
+    private let resetFailure = "Canopy couldn’t save fresh settings. Your original settings are still in place."
+    let startFresh: () -> Bool
 
     var body: some View {
         VStack(spacing: Theme.Space.l) {
@@ -624,14 +626,20 @@ struct UnreadableSettings: View {
             MessageCard(message: "Canopy couldn’t read your saved settings. Your choices were not changed.", tone: .caution) {
                 Button("Start with fresh settings…") { confirmingReset = true }.buttonStyle(.canopySecondary)
                     .confirmationDialog("Replace unreadable settings?", isPresented: $confirmingReset, titleVisibility: .visible) {
-                        Button("Replace settings", role: .destructive, action: startFresh)
+                        Button("Replace settings", role: .destructive) {
+                            resetFailed = !startFresh()
+                        }
                         Button("Cancel", role: .cancel) {}
                     } message: {
                         Text("This replaces your saved preferences with defaults. It does not clear task history or API keys.")
                     }
                 Button("Quit") { NSApp.terminate(nil) }.buttonStyle(.canopyQuiet)
             }
+            if resetFailed {
+                MessageCard(message: resetFailure, tone: .caution)
+            }
         }
+        .announces(resetFailed ? resetFailure : nil)
         .padding(Theme.Space.xxl)
         .frame(width: Theme.Size.settings.width, height: Theme.Size.settings.height)
         .background(.canopyCanvas)

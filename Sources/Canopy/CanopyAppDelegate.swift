@@ -101,12 +101,13 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     /// Only the button on the "couldn’t read your saved settings" page comes here.
-    private func startFresh() {
-        guard liveSession.preferences.startFresh() else { return }
+    private func startFresh() -> Bool {
+        guard liveSession.preferences.startFresh() else { return false }
         settingsWindow?.close()
         settingsWindow = nil
         settingsHost = nil
         start()
+        return true
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -138,8 +139,8 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         assistant.rememberDockReopen(at: NSEvent.mouseLocation)
         if CanopyOpenEvent.allowsListening(NSAppleEventManager.shared().currentAppleEvent, active: sender.isActive) {
-            assistant.activate()
-        } else {
+            assistant.activate(deliberateReopen: true)
+        } else if !assistant.isVisible {
             assistant.showCompact()
         }
         return false
@@ -148,6 +149,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private func listenOnOpenIfReady(_ deliberateOpen: Bool) {
         guard Self.isInstalledApp, productionE2ERunner == nil, deliberateOpen,
               !liveSession.preferences.unreadable, setupWindow?.isVisible != true else { return }
+        liveSession.launchVoiceSuppressed = false
         liveSession.listenOnDeliberateOpen(optedIn: choices.listenOnOpen)
     }
 
@@ -215,14 +217,16 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                                     lastApp: { [weak self] in self?.lastApp }),
             startingAt: place, shortcut: { [weak self] in self?.shortcut.active })
         host.close = { [weak self] in self?.setupWindow?.close() }
-        Self.configureActivation(host, choices: choices, shortcut: shortcut) { [weak self] in self?.showAssistant() }
+        Self.configureActivation(host, choices: choices, shortcut: shortcut) { [weak self] in
+            self?.assistant.activate(deliberateReopen: true)
+        }
         host.reopen = { [weak self] in self?.reopenCanopy() }
         host.openSettings = { [weak self] in self?.openSettings() }
         host.openVoice = { [weak self] in
             self?.liveSession.requestVoiceSettings()
             self?.openSettings()
         }
-        let window = makeWindow("Welcome to Canopy", content: OnboardingHostView(host: host))
+        let window = makeWindow("Canopy Settings", content: OnboardingHostView(host: host))
         window.delegate = self
         window.styleMask.remove(.resizable)
         window.setContentSize(Theme.Size.onboarding)
@@ -293,7 +297,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             activity: { [weak self] in self?.openTelemetry() },
             reopen: { [weak self] in self?.reopenCanopy() })
         settingsHost = host
-        let window = makeWindow("Canopy Settings", content: SettingsHostView(host: host) { [weak self] in self?.startFresh() })
+        let window = makeWindow("Canopy Settings", content: SettingsHostView(host: host) { [weak self] in self?.startFresh() ?? false })
         window.styleMask.remove(.resizable)
         window.setContentSize(Theme.Size.settings)
         window.center()

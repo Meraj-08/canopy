@@ -94,10 +94,8 @@ extension SettingsScreen {
             permission(.accessibility, "Find controls, click and type at your request.")
             RowDivider()
             permission(.microphone, "Optional. Typing is available without access.")
-            if content.pointer {
-                RowDivider()
-                permission(.inputMonitoring, "Detect when you take over during pointer tasks.")
-            }
+            RowDivider()
+            permission(.inputMonitoring, "Detect when you take over during pointer tasks.")
             if let detail = content.speechAccess {
                 RowDivider()
                 SettingRow("Speech Recognition", detail: detail) {

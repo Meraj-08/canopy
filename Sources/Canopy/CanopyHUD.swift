@@ -212,8 +212,11 @@ struct CanopyHUD: View {
                 } else if canStop && (!panelHasStop || liveSession.liveEnabled) {
                     HStack {
                         if let activity { Text(activity.title).font(.callout) }
-                        if !panelHasStop {
-                            Button("Stop", role: .destructive, action: stop)
+                        if liveSession.pipNeedsTaskStop && !panelHasStop {
+                            Button("Stop task", role: .destructive, action: stop)
+                        }
+                        if liveSession.micEnabled {
+                            Button("Turn off microphone") { liveSession.setMicrophoneEnabled(false) }
                         }
                     }.pipRegion()
                 }
@@ -283,6 +286,7 @@ struct CanopyHUD: View {
         }
         .fixedSize()
         .onChange(of: replyID, initial: true) { _, _ in compactReplyGeometryChanged() }
+        .onChange(of: editor.expandedReply) { _, _ in compactReplyGeometryChanged() }
         .task(id: trackedReplyID) {
             guard trackedReplyID != nil else { return }
             await ConversationBubbleTargetTracking.watch(
@@ -323,6 +327,16 @@ struct CanopyHUD: View {
             if let compactStatusTitle, canStop {
                 HStack(spacing: 1) {
                     Text(compactStatusTitle).font(.callout.weight(.medium))
+                    if liveSession.pipNeedsTaskStop && liveSession.micEnabled {
+                        Button {
+                            liveSession.setMicrophoneEnabled(false)
+                        } label: {
+                            Image(systemName: "mic.slash")
+                                .frame(width: 26, height: 27)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Turn off microphone")
+                    }
                     Button(role: .destructive, action: stop) {
                         RoundedRectangle(cornerRadius: 1.2)
                             .fill(.black)

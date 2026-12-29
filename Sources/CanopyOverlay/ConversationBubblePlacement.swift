@@ -11,8 +11,12 @@ package struct ConversationBubblePlacement: Equatable {
 
     private let region: CGRect
 
-    package var bubbleSize: CGSize {
-        CGSize(width: region.width, height: min(Self.preferredBubbleHeight, region.height - Self.chromeHeight).rounded(.down))
+    package var bubbleSize: CGSize { bubbleSize(readingFullAnswer: false) }
+
+    package func bubbleSize(readingFullAnswer: Bool) -> CGSize {
+        let available = region.height - Self.chromeHeight
+        let height = readingFullAnswer ? available : min(Self.preferredBubbleHeight, available)
+        return CGSize(width: region.width, height: height.rounded(.down))
     }
 
     package static func appKitTargetFrame(_ axFrame: CGRect?, primaryTop: CGFloat?) -> CGRect? {

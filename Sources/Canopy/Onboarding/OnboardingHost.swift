@@ -301,7 +301,7 @@ final class OnboardingHost: ObservableObject {
 
     func testAndUseKey(_ candidate: APIKeyCandidate, _ key: String) async -> String? {
         guard !again, !ended else { return "Open Intelligence settings to change your model." }
-        return await connections.testAndUse(candidate, key)
+        return await connections.testAndUse(candidate, key: key)
     }
 
     // MARK: First task

@@ -12,7 +12,9 @@ import SwiftUI
 extension LiveSessionController {
     func setMicrophoneEnabled(_ enabled: Bool) {
         guard enabled != micEnabled else { return }
-        guard enabled else { return emergencyStop(reason: "Microphone stopped") }
+        guard enabled else {
+            return emergencyStop(reason: "Microphone stopped", preservingCorrection: pausedTask != nil)
+        }
         voiceStartFailure = nil
         guard voiceStartIssue == nil else { return }
         let joiningTask = isRunning
