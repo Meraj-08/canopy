@@ -402,38 +402,60 @@ public enum LocalMotionGridExtractor {
         // keeps direct BGRA extraction sub-millisecond across any Retina window dimension.
         let tapsPerAxis = 2
 
-        grid.withUnsafeMutableBufferPointer { dst in
-            for row in 0..<height {
-                let y0 = (row * pxHeight) / height
-                let y1 = max(y0 + 1, ((row + 1) * pxHeight) / height)
-                let cellH = y1 - y0
-                let ySamples = min(cellH, tapsPerAxis)
-                let rowOut = row * width
-
-                for col in 0..<width {
-                    let x0 = (col * pxWidth) / width
-                    let x1 = max(x0 + 1, ((col + 1) * pxWidth) / width)
-                    let cellW = x1 - x0
-                    let xSamples = min(cellW, tapsPerAxis)
-
-                    var sum = 0
-                    let count = ySamples * xSamples
-                    for sy in 0..<ySamples {
-                        let py = y0 + ((sy * cellH) + (cellH / (2 * ySamples))) / ySamples
-                        let clampedY = min(pxHeight - 1, max(0, py))
-                        let rowPtr = bytes.advanced(by: clampedY * bytesPerRow)
-                        for sx in 0..<xSamples {
-                            let px = x0 + ((sx * cellW) + (cellW / (2 * xSamples))) / xSamples
-                            let clampedX = min(pxWidth - 1, max(0, px))
-                            let offset = clampedX &* 4
-                            // 32BGRA layout -> BT.601 integer luma: (77*R + 150*G + 29*B + 128) >> 8
-                            let b = Int(rowPtr[offset])
-                            let g = Int(rowPtr[offset &+ 1])
-                            let r = Int(rowPtr[offset &+ 2])
-                            sum &+= (77 &* r &+ 150 &* g &+ 29 &* b &+ 128) >> 8
+        // Every sampled column is the same in each row, so work the columns out once.
+        var columnOffsets = [Int](repeating: 0, count: width * tapsPerAxis)
+        var columnTaps = [Int](repeating: 0, count: width)
+        for col in 0..<width {
+            let x0 = (col * pxWidth) / width
+            let x1 = max(x0 + 1, ((col + 1) * pxWidth) / width)
+            let cellW = x1 - x0
+            let xSamples = min(cellW, tapsPerAxis)
+            columnTaps[col] = xSamples
+            for sx in 0..<xSamples {
+                let px = x0 + ((sx * cellW) + (cellW / (2 * xSamples))) / xSamples
+                columnOffsets[col * tapsPerAxis + sx] = min(pxWidth - 1, max(0, px)) * 4
+            }
+        }
+        grid.withUnsafeMutableBufferPointer { dstBuffer in
+            columnOffsets.withUnsafeBufferPointer { offsetBuffer in
+                columnTaps.withUnsafeBufferPointer { tapBuffer in
+                    guard let dst = dstBuffer.baseAddress, let offsets = offsetBuffer.baseAddress,
+                          let taps = tapBuffer.baseAddress else { return }
+                    var row = 0
+                    while row < height {
+                        let y0 = (row * pxHeight) / height
+                        let y1 = max(y0 + 1, ((row + 1) * pxHeight) / height)
+                        let cellH = y1 - y0
+                        let ySamples = min(cellH, tapsPerAxis)
+                        let firstY = min(pxHeight - 1, max(0, y0 + (cellH / (2 * ySamples)) / ySamples))
+                        let lastY = min(pxHeight - 1, max(0, y0 + (((ySamples - 1) * cellH) + (cellH / (2 * ySamples))) / ySamples))
+                        let rowOut = row &* width
+                        var col = 0
+                        while col < width {
+                            let xSamples = taps[col]
+                            let count = ySamples &* xSamples
+                            var sum = 0
+                            var sy = 0
+                            while sy < ySamples {
+                                let line = bytes + (sy == 0 ? firstY : lastY) &* bytesPerRow
+                                var sx = 0
+                                while sx < xSamples {
+                                    let pixel = line + offsets[col &* tapsPerAxis &+ sx]
+                                    // 32BGRA layout -> BT.601 integer luma: (77*R + 150*G + 29*B + 128) >> 8
+                                    let b = Int(pixel[0])
+                                    let g = Int(pixel[1])
+                                    let r = Int(pixel[2])
+                                    sum &+= (77 &* r &+ 150 &* g &+ 29 &* b &+ 128) >> 8
+                                    sx &+= 1
+                                }
+                                sy &+= 1
+                            }
+                            // An average of values up to 255 always fits.
+                            dst[rowOut &+ col] = UInt8(truncatingIfNeeded: (sum &+ (count >> 1)) / count)
+                            col &+= 1
                         }
+                        row &+= 1
                     }
-                    dst[rowOut &+ col] = UInt8(clamping: (sum &+ (count >> 1)) / count)
                 }
             }
         }
@@ -481,15 +503,16 @@ public enum LocalMotionGridExtractor {
         var out = [UInt8](repeating: 0, count: 256)
         if width == 32 && height == 32 {
             // Fast 2x2 box average for the standard 32x32 -> 16x16 path.
-            for r in 0..<16 {
-                let r0 = (r * 2) * 32
-                let r1 = r0 + 32
-                let outRow = r * 16
-                for c in 0..<16 {
-                    let c0 = c * 2
-                    let sum = Int(grid[r0 + c0]) + Int(grid[r0 + c0 + 1])
-                        + Int(grid[r1 + c0]) + Int(grid[r1 + c0 + 1])
-                    out[outRow + c] = UInt8((sum + 2) >> 2)
+            grid.withUnsafeBufferPointer { gridBuffer in
+                out.withUnsafeMutableBufferPointer { outBuffer in
+                    guard let source = gridBuffer.baseAddress, let target = outBuffer.baseAddress else { return }
+                    var cell = 0
+                    while cell < 256 {
+                        let corner = source + ((cell >> 4) &* 64 &+ (cell & 15) &* 2)
+                        let sum = Int(corner[0]) &+ Int(corner[1]) &+ Int(corner[32]) &+ Int(corner[33])
+                        target[cell] = UInt8(truncatingIfNeeded: (sum &+ 2) >> 2)
+                        cell &+= 1
+                    }
                 }
             }
             return out
@@ -810,7 +833,11 @@ public struct LocalMotionDetector: Sendable {
                 background.withUnsafeBufferPointer { bgPtr in
                     frameDiffScratch.withUnsafeMutableBufferPointer { fdPtr in
                         bgDiffScratch.withUnsafeMutableBufferPointer { bdPtr in
-                            for i in 0..<count {
+                            guard let curPtr = curPtr.baseAddress, let prevPtr = prevPtr.baseAddress,
+                                  let bgPtr = bgPtr.baseAddress, let fdPtr = fdPtr.baseAddress,
+                                  let bdPtr = bdPtr.baseAddress else { return }
+                            var i = 0
+                            while i < count {
                                 let cur = Float(curPtr[i])
                                 let fd = cur - Float(prevPtr[i])
                                 let bd = cur - bgPtr[i]
@@ -818,6 +845,7 @@ public struct LocalMotionDetector: Sendable {
                                 bdPtr[i] = bd
                                 sumFrameDiff += fd
                                 sumBgDiff += bd
+                                i &+= 1
                             }
                         }
                     }
@@ -833,23 +861,27 @@ public struct LocalMotionDetector: Sendable {
             haarHistogram[b] = 0
             absDiffHistogram[b] = 0
         }
-        var haarCount = 0
-        frameDiffScratch.withUnsafeBufferPointer { fdPtr in
-            haarHistogram.withUnsafeMutableBufferPointer { hHist in
-                for r in 0..<(h - 1) {
-                    let r0 = r * w
-                    let r1 = r0 + w
-                    for c in 0..<(w - 1) {
+        let haarCount = (h - 1) * (w - 1)
+        frameDiffScratch.withUnsafeBufferPointer { fdBuffer in
+            haarHistogram.withUnsafeMutableBufferPointer { histogramBuffer in
+                guard let fdPtr = fdBuffer.baseAddress, let hHist = histogramBuffer.baseAddress else { return }
+                var r = 0
+                while r < h &- 1 {
+                    let top = fdPtr + r &* w
+                    let bottom = top + w
+                    var c = 0
+                    while c < w &- 1 {
                         let hh = 0.25 * (
-                            fdPtr[r0 + c]
-                            - fdPtr[r0 + c + 1]
-                            - fdPtr[r1 + c]
-                            + fdPtr[r1 + c + 1]
+                            top[c]
+                            - top[c &+ 1]
+                            - bottom[c]
+                            + bottom[c &+ 1]
                         )
-                        let q = min(255, Int((abs(hh) * 4.0) + 0.5))
-                        hHist[q] += 1
-                        haarCount += 1
+                        let q = Int(((hh < 0 ? -hh : hh) * 4.0) + 0.5)
+                        hHist[q > 255 ? 255 : q] &+= 1
+                        c &+= 1
                     }
+                    r &+= 1
                 }
             }
         }
@@ -874,8 +906,12 @@ public struct LocalMotionDetector: Sendable {
         if maxFlicker > 0 && abs(meanBgDiff) <= maxFlicker && abs(meanBgDiff) >= 0.5 {
             var residualAbsSum: Float = 0
             bgDiffScratch.withUnsafeBufferPointer { bdPtr in
-                for i in 0..<count {
-                    residualAbsSum += abs(bdPtr[i] - meanBgDiff)
+                guard let bdPtr = bdPtr.baseAddress else { return }
+                var i = 0
+                while i < count {
+                    let residual = bdPtr[i] - meanBgDiff
+                    residualAbsSum += residual < 0 ? -residual : residual
+                    i &+= 1
                 }
             }
             let residualMAD = residualAbsSum * invCount
@@ -887,8 +923,12 @@ public struct LocalMotionDetector: Sendable {
         if maxFlicker > 0 && abs(meanFrameDiff) <= frameFlickerCap && abs(meanFrameDiff) >= 0.5 {
             var residualAbsSum: Float = 0
             frameDiffScratch.withUnsafeBufferPointer { fdPtr in
-                for i in 0..<count {
-                    residualAbsSum += abs(fdPtr[i] - meanFrameDiff)
+                guard let fdPtr = fdPtr.baseAddress else { return }
+                var i = 0
+                while i < count {
+                    let residual = fdPtr[i] - meanFrameDiff
+                    residualAbsSum += residual < 0 ? -residual : residual
+                    i &+= 1
                 }
             }
             let residualMAD = residualAbsSum * invCount
@@ -899,16 +939,25 @@ public struct LocalMotionDetector: Sendable {
 
         frameDiffScratch.withUnsafeMutableBufferPointer { fdPtr in
             absDiffHistogram.withUnsafeMutableBufferPointer { aHist in
-                for i in 0..<count {
+                guard let fdPtr = fdPtr.baseAddress, let aHist = aHist.baseAddress else { return }
+                var i = 0
+                while i < count {
                     if dcFrameOffset != 0 { fdPtr[i] -= dcFrameOffset }
-                    let bin = min(255, Int(abs(fdPtr[i]) + 0.5))
-                    aHist[bin] += 1
+                    let fd = fdPtr[i]
+                    let bin = Int((fd < 0 ? -fd : fd) + 0.5)
+                    aHist[bin > 255 ? 255 : bin] &+= 1
+                    i &+= 1
                 }
             }
         }
         if dcBgOffset != 0 {
             bgDiffScratch.withUnsafeMutableBufferPointer { bdPtr in
-                for i in 0..<count { bdPtr[i] -= dcBgOffset }
+                guard let bdPtr = bdPtr.baseAddress else { return }
+                var i = 0
+                while i < count {
+                    bdPtr[i] -= dcBgOffset
+                    i &+= 1
+                }
             }
         }
 
@@ -933,10 +982,10 @@ public struct LocalMotionDetector: Sendable {
         let blocksH = h - 1
         let blockCount = blocksW * blocksH
         activeMaskScratch.withUnsafeMutableBufferPointer { ptr in
-            for i in 0..<count { ptr[i] = 0 }
+            if let base = ptr.baseAddress { memset(base, 0, count) }
         }
         activeBlockScratch.withUnsafeMutableBufferPointer { ptr in
-            for i in 0..<blockCount { ptr[i] = 0 }
+            if let base = ptr.baseAddress { memset(base, 0, blockCount) }
         }
 
         let baseBlockThreshold = Float(config.subtleBlockThreshold)
@@ -946,6 +995,8 @@ public struct LocalMotionDetector: Sendable {
         let minSupport = config.minBlockSupportCells
         let frameSigmaF = Float(effectiveFrameSigma)
         let noisyRegime = effectiveFrameSigma > 2.0
+        // No block's own threshold is lower than this, so most blocks need no local noise estimate.
+        let lowestBlockThreshold = max(baseBlockThreshold, blockSigmaMult * 0.5 * frameSigmaF)
 
         var peakBlockDelta: Float = 0
         var activeBlockCount = 0
@@ -958,32 +1009,33 @@ public struct LocalMotionDetector: Sendable {
                     oscillationStreak.withUnsafeBufferPointer { oscPtr in
                         activeMaskScratch.withUnsafeMutableBufferPointer { maskPtr in
                             activeBlockScratch.withUnsafeMutableBufferPointer { blkPtr in
-                                for r in 0..<blocksH {
-                                    let r0 = r * w
-                                    let r1 = r0 + w
-                                    let bRow = r * blocksW
-                                    for c in 0..<blocksW {
-                                        let i00 = r0 + c
-                                        let i01 = i00 + 1
-                                        let i10 = r1 + c
-                                        let i11 = i10 + 1
-
-                                        let localMAD = 0.25 * (madPtr[i00] + madPtr[i01] + madPtr[i10] + madPtr[i11])
-                                        let oscPenalty: Float = (oscPtr[i00] >= 3 || oscPtr[i01] >= 3
-                                            || oscPtr[i10] >= 3 || oscPtr[i11] >= 3) ? 2.4 : 1.0
-                                        let localSigma = max(frameSigmaF, 1.8 * localMAD * oscPenalty)
-                                        let blockThreshold = max(baseBlockThreshold, blockSigmaMult * 0.5 * localSigma)
-                                        let cellThreshold = max(baseCellThreshold, cellSigmaMult * localSigma)
+                                guard let bdPtr = bdPtr.baseAddress, let fdPtr = fdPtr.baseAddress,
+                                      let madPtr = madPtr.baseAddress, let oscPtr = oscPtr.baseAddress,
+                                      let maskPtr = maskPtr.baseAddress, let blkPtr = blkPtr.baseAddress else { return }
+                                var row = 0
+                                while row < blocksH {
+                                    let r0 = row &* w
+                                    let r1 = r0 &+ w
+                                    let bRow = row &* blocksW
+                                    row &+= 1
+                                    var next = 0
+                                    while next < blocksW {
+                                        let c = next
+                                        next &+= 1
+                                        let i00 = r0 &+ c
+                                        let i01 = i00 &+ 1
+                                        let i10 = r1 &+ c
+                                        let i11 = i10 &+ 1
 
                                         let b00 = bdPtr[i00], b01 = bdPtr[i01]
                                         let b10 = bdPtr[i10], b11 = bdPtr[i11]
                                         let bgMean = 0.25 * (b00 + b01 + b10 + b11)
-                                        let bgAbsMean = abs(bgMean)
+                                        let bgAbsMean = bgMean < 0 ? -bgMean : bgMean
 
                                         let f00 = fdPtr[i00], f01 = fdPtr[i01]
                                         let f10 = fdPtr[i10], f11 = fdPtr[i11]
                                         let frMean = 0.25 * (f00 + f01 + f10 + f11)
-                                        let frAbsMean = abs(frMean)
+                                        let frAbsMean = frMean < 0 ? -frMean : frMean
 
                                         let useBg = bgAbsMean >= frAbsMean
                                         let chosenMean = useBg ? bgMean : frMean
@@ -992,6 +1044,14 @@ public struct LocalMotionDetector: Sendable {
                                         if chosenAbs > peakBlockDelta {
                                             peakBlockDelta = chosenAbs
                                         }
+                                        guard chosenAbs >= lowestBlockThreshold else { continue }
+
+                                        let localMAD = 0.25 * (madPtr[i00] + madPtr[i01] + madPtr[i10] + madPtr[i11])
+                                        let oscPenalty: Float = (oscPtr[i00] >= 3 || oscPtr[i01] >= 3
+                                            || oscPtr[i10] >= 3 || oscPtr[i11] >= 3) ? 2.4 : 1.0
+                                        let localSigma = max(frameSigmaF, 1.8 * localMAD * oscPenalty)
+                                        let blockThreshold = max(baseBlockThreshold, blockSigmaMult * 0.5 * localSigma)
+                                        let cellThreshold = max(baseCellThreshold, cellSigmaMult * localSigma)
                                         guard chosenAbs >= blockThreshold else { continue }
 
                                         let v0 = useBg ? b00 : f00
@@ -1074,20 +1134,29 @@ public struct LocalMotionDetector: Sendable {
         var totalWeight: Double = 0
 
         if confirmedMotion {
-            for r in 0..<h {
-                let rowOff = r * w
-                for c in 0..<w {
-                    let idx = rowOff + c
-                    guard activeMaskScratch[idx] != 0 else { continue }
-                    activeCells += 1
-                    if c < minCol { minCol = c }
-                    if c > maxCol { maxCol = c }
-                    if r < minRow { minRow = r }
-                    if r > maxRow { maxRow = r }
-                    let weight = Double(max(abs(bgDiffScratch[idx]), abs(frameDiffScratch[idx])))
-                    weightedSumX += (Double(c) + 0.5) * weight
-                    weightedSumY += (Double(r) + 0.5) * weight
-                    totalWeight += weight
+            activeMaskScratch.withUnsafeBufferPointer { maskBuffer in
+                bgDiffScratch.withUnsafeBufferPointer { bdBuffer in
+                    frameDiffScratch.withUnsafeBufferPointer { fdBuffer in
+                        guard let mask = maskBuffer.baseAddress, let bdPtr = bdBuffer.baseAddress,
+                              let fdPtr = fdBuffer.baseAddress else { return }
+                        var next = 0
+                        while next < count {
+                            let idx = next
+                            next &+= 1
+                            guard mask[idx] != 0 else { continue }
+                            let r = idx / w
+                            let c = idx &- r &* w
+                            activeCells += 1
+                            if c < minCol { minCol = c }
+                            if c > maxCol { maxCol = c }
+                            if r < minRow { minRow = r }
+                            if r > maxRow { maxRow = r }
+                            let weight = Double(max(abs(bdPtr[idx]), abs(fdPtr[idx])))
+                            weightedSumX += (Double(c) + 0.5) * weight
+                            weightedSumY += (Double(r) + 0.5) * weight
+                            totalWeight += weight
+                        }
+                    }
                 }
             }
             if activeCells < minSupport {
@@ -1273,10 +1342,16 @@ public struct LocalMotionDetector: Sendable {
                     noiseMAD.withUnsafeMutableBufferPointer { madPtr in
                         lastSignOscillation.withUnsafeMutableBufferPointer { signPtr in
                             oscillationStreak.withUnsafeMutableBufferPointer { streakPtr in
-                                for i in 0..<count {
+                                guard let curPtr = curPtr.baseAddress, let fdPtr = fdPtr.baseAddress,
+                                      let bgPtr = bgPtr.baseAddress, let madPtr = madPtr.baseAddress,
+                                      let signPtr = signPtr.baseAddress, let streakPtr = streakPtr.baseAddress else { return }
+                                var next = 0
+                                while next < count {
+                                    let i = next
+                                    next &+= 1
                                     let cur = Float(curPtr[i])
                                     let fd = fdPtr[i]
-                                    let absFd = abs(fd)
+                                    let absFd = fd < 0 ? -fd : fd
 
                                     if absFd >= 2.0 {
                                         let sign: Int8 = fd > 0 ? 1 : -1
@@ -1290,14 +1365,15 @@ public struct LocalMotionDetector: Sendable {
                                         streakPtr[i] -= 1
                                     }
 
-                                    madPtr[i] = min(24.0, madPtr[i] + noiseAlpha * (absFd - madPtr[i]))
+                                    let mad = madPtr[i] + noiseAlpha * (absFd - madPtr[i])
+                                    madPtr[i] = mad > 24.0 ? 24.0 : mad
 
                                     if dcBgOffset != 0 {
                                         bgPtr[i] += dcBgOffset * 0.5
                                     }
 
                                     let bd = cur - bgPtr[i]
-                                    let cellBgAlpha = (abs(bd) >= quietPreserveCutoff && absFd > 0.25 && streakPtr[i] == 0)
+                                    let cellBgAlpha = ((bd < 0 ? -bd : bd) >= quietPreserveCutoff && absFd > 0.25 && streakPtr[i] == 0)
                                         ? (bgAlpha * 0.2)
                                         : bgAlpha
                                     bgPtr[i] += cellBgAlpha * bd
@@ -1330,7 +1406,14 @@ public struct LocalMotionDetector: Sendable {
                         noiseMAD.withUnsafeMutableBufferPointer { madPtr in
                             lastSignOscillation.withUnsafeMutableBufferPointer { signPtr in
                                 oscillationStreak.withUnsafeMutableBufferPointer { streakPtr in
-                                    for i in 0..<count {
+                                    guard let curPtr = curPtr.baseAddress, let fdPtr = fdPtr.baseAddress,
+                                          let maskPtr = maskPtr.baseAddress, let bgPtr = bgPtr.baseAddress,
+                                          let madPtr = madPtr.baseAddress, let signPtr = signPtr.baseAddress,
+                                          let streakPtr = streakPtr.baseAddress else { return }
+                                    var next = 0
+                                    while next < count {
+                                        let i = next
+                                        next &+= 1
                                         let cur = Float(curPtr[i])
                                         if maskPtr[i] != 0 {
                                             bgPtr[i] = cur
@@ -1350,8 +1433,10 @@ public struct LocalMotionDetector: Sendable {
                                                 madPtr[i] *= (1.0 - noiseAlpha)
                                             }
                                         } else {
-                                            let absFd = abs(fdPtr[i])
-                                            madPtr[i] = min(24.0, madPtr[i] + noiseAlpha * (absFd - madPtr[i]))
+                                            let fd = fdPtr[i]
+                                            let absFd = fd < 0 ? -fd : fd
+                                            let mad = madPtr[i] + noiseAlpha * (absFd - madPtr[i])
+                                            madPtr[i] = mad > 24.0 ? 24.0 : mad
                                             if dcBgOffset != 0 {
                                                 bgPtr[i] += dcBgOffset * 0.5
                                             }
@@ -1400,18 +1485,20 @@ public struct LocalMotionDetector: Sendable {
                 return nil
             }
             var total = 0
-            previous.withUnsafeBufferPointer { prevPtr in
-                current.withUnsafeBufferPointer { curPtr in
+            previous.withUnsafeBufferPointer { prevBuffer in
+                current.withUnsafeBufferPointer { curBuffer in
+                    guard let prevPtr = prevBuffer.baseAddress, let curPtr = curBuffer.baseAddress else { return }
                     var r = r0
                     while r <= r1 {
-                        let prevRow = r * width
-                        let curRow = (r + dy) * width
+                        let prevRow = prevPtr + r &* width
+                        let curRow = curPtr + ((r &+ dy) &* width &+ dx)
                         var c = c0
                         while c <= c1 {
-                            total += abs(Int(curPtr[curRow + c + dx]) - Int(prevPtr[prevRow + c]))
-                            c += strideStep
+                            let difference = Int(curRow[c]) &- Int(prevRow[c])
+                            total &+= difference < 0 ? 0 &- difference : difference
+                            c &+= strideStep
                         }
-                        r += strideStep
+                        r &+= strideStep
                     }
                 }
             }
@@ -1454,18 +1541,29 @@ public struct LocalMotionDetector: Sendable {
         let lkC1 = min(width - 2, c1 - max(0, u0))
 
         if lkR1 >= lkR0 && lkC1 >= lkC0 {
-            for r in lkR0...lkR1 {
-                let row = r * width
-                let warpedRow = (r + v0) * width
-                for c in lkC0...lkC1 {
-                    let ix = 0.5 * Double(Int(previous[row + c + 1]) - Int(previous[row + c - 1]))
-                    let iy = 0.5 * Double(Int(previous[(r + 1) * width + c]) - Int(previous[(r - 1) * width + c]))
-                    let it = Double(Int(current[warpedRow + c + u0]) - Int(previous[row + c]))
-                    sxx += ix * ix
-                    syy += iy * iy
-                    sxy += ix * iy
-                    bx -= ix * it
-                    by -= iy * it
+            previous.withUnsafeBufferPointer { prevBuffer in
+                current.withUnsafeBufferPointer { curBuffer in
+                    guard let prevPtr = prevBuffer.baseAddress, let curPtr = curBuffer.baseAddress else { return }
+                    var r = lkR0
+                    while r <= lkR1 {
+                        let line = prevPtr + r &* width
+                        let above = line - width
+                        let below = line + width
+                        let warped = curPtr + ((r &+ v0) &* width &+ u0)
+                        var c = lkC0
+                        while c <= lkC1 {
+                            let ix = 0.5 * Double(Int(line[c &+ 1]) &- Int(line[c &- 1]))
+                            let iy = 0.5 * Double(Int(below[c]) &- Int(above[c]))
+                            let it = Double(Int(warped[c]) &- Int(line[c]))
+                            sxx += ix * ix
+                            syy += iy * iy
+                            sxy += ix * iy
+                            bx -= ix * it
+                            by -= iy * it
+                            c &+= 1
+                        }
+                        r &+= 1
+                    }
                 }
             }
         }
