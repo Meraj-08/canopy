@@ -138,10 +138,11 @@ extension SettingsScreen {
 
     private func modelRow(_ row: ModelRow) -> some View {
         let company = row.company ?? row.name
+        let custom = row.id.hasPrefix("compatible:")
         let plan = content.plans.contains(row.id)
         let recommendation = row.company == "Anthropic" ? nil : row.recommended
         let unverified = content.toolsUnverified.contains(row.id)
-        return SettingRow(row.name, detail: [recommendation.map { "Recommended · \($0)" }, content.status(row)]
+        return SettingRow(row.name, detail: [custom ? company : nil, recommendation.map { "Recommended · \($0)" }, content.status(row)]
             .compactMap { $0 }.joined(separator: "\n")) {
             Group {
                 if unverified {
@@ -153,7 +154,7 @@ extension SettingsScreen {
                 case .signedOut, .blocked(.signedOut): Button("Sign in") { send(.signIn(row)) }.accessibilityLabel("Sign in to \(row.name)")
                 case .notInstalled: Button("How to get it") { send(.help(row)) }.accessibilityLabel("How to get \(row.name)")
                 case .notRunning, .blocked(.localServerOff): Button("How to start it") { send(.help(row)) }.accessibilityLabel("How to start \(row.name)")
-                case .blocked(.badKey): Button("Replace key") { keyCompany = company }.accessibilityLabel("Replace \(company) key")
+                case .blocked(.badKey): Button("Replace key") { keyCompany = custom ? APIKeyCandidate.custom : company }.accessibilityLabel("Replace \(company) key")
                 case .found where row.company != nil && content.keyCompanies.contains(company):
                     Button("Add a key") { keyCompany = company }.accessibilityLabel("Add \(company) key")
                 case .blocked(.chargesUnclear(canAccept: false)), .blocked(.modelRetired), .blocked(.priceUnknown), .blocked(.noModel):

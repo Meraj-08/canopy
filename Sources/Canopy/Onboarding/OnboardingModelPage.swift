@@ -175,6 +175,7 @@ struct OnboardingModelRow: View {
     }
 
     private var tag: Tag? {
+        if choice.id == ModelAccountCheck.grok.rawValue { return Tag("Unavailable", tone: .caution) }
         if needsKey { return nil }
         return switch choice.row.state {
         case .found: Tag(choice.kind == .local ? "Found" : "Found on this Mac")
@@ -192,6 +193,7 @@ struct OnboardingModelRow: View {
 
     private var button: (title: String, action: OnboardingAction)? {
         let id = choice.id
+        if id == ModelAccountCheck.grok.rawValue { return nil }
         if needsKey { return ("Add a key", .addKey(choice.row.company == nil ? nil : id)) }
         return switch choice.row.state {
         case .found: choice.kind == .plan ? ("Check sign-in", .checkSignIn(id)) : ("Use", .choose(id))

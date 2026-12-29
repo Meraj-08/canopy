@@ -417,7 +417,8 @@ public final class Preferences: ObservableObject {
         change(&next)
         if value.step == .finished || defaults.bool(forKey: Self.completedKey) { next.step = .finished }
         if next.step == .finished { next.draft = nil }
-        if next.step == .finished || next.preferredPlannerModel != value.preferredPlannerModel {
+        if next.step == .finished || next.preferredPlannerModel != value.preferredPlannerModel ||
+            next.hostedModel != value.hostedModel {
             next.setupCheckedModel = nil
         }
         if !value.localOnly && !next.localOnly {

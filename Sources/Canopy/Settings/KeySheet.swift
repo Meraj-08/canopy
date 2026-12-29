@@ -46,9 +46,9 @@ struct KeySheet: View {
                 } else {
                     TextField("Server URL (https://example.com/v1)", text: $address)
                         .onChange(of: address) { secret = ""; problem = nil }
-                    Text("Use HTTPS or local loopback. Never put a key in the address or model name.")
+                    Text("Use HTTPS. HTTP requires 127.0.0.1 or [::1]. Keep keys out of the URL and model ID.")
                     TextField("Exact model ID", text: $model)
-                    Text("Estimated USD per million tokens")
+                    Text("USD per million tokens. Both estimates are required to check the test against your spending limit.")
                     HStack {
                         TextField("Input price", text: $input)
                         TextField("Output price", text: $output)
@@ -59,9 +59,15 @@ struct KeySheet: View {
                     Text("Destination").font(.headline)
                     Text(verbatim: candidate.recipient).fixedSize(horizontal: false, vertical: true)
                     Text("Testing sends this key and a fixed test sentence to this provider. It may cost up to $0.01 at the estimated prices. Actual charges may differ.")
-                    Text("If the model replies, Canopy will save the key in Keychain, go online and use this model for future tasks. Task text and allowed screen context may be sent and billed.")
+                    Text("After a verified reply, Canopy saves the key in Keychain and goes online with this model. Future tasks may be billed.")
+                    Text(candidate.taskDisclosure)
                 } else {
-                    Text("Enter a valid server URL, model and two positive prices.")
+                    if let server {
+                        Text(verbatim: server.recipient).fixedSize(horizontal: false, vertical: true)
+                        Text("Enter two positive prices before testing.")
+                    } else {
+                        Text("Enter a valid server URL, model and two positive prices.")
+                    }
                 }
             }.disabled(pending != nil)
             Text(pending != nil ? "Testing connection…" : problem ?? "Not tested")

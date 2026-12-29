@@ -78,7 +78,9 @@ class HostedModels(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.calls)
 
     def test_validate_addresses_and_prices(self):
-        for url in ["http://one.example", "http://127.1", "https://localhost@one.example",
+        for url in ["http://127.0.0.1:8080/v1", "http://[::1]:8080/v1", "https://localhost:8080/v1"]:
+            self.assertEqual(CompatibleServer(url, "chat").recipient, url + "/chat/completions")
+        for url in ["http://localhost:8080/v1", "http://one.example", "http://127.1", "https://localhost@one.example",
                     "https://example.org?q=x", "https://one.example/#fragment", "https://one.example/../v1",
                     "https://example.org:90000", "https://one.example/%2f", "https://one.example\\@other",
                     "https://169.254.169.254", "http://localhost.example", "https://.example.org"]:

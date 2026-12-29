@@ -387,6 +387,10 @@ struct StartupTests {
             let before = run.session.preferences.value
             #expect(host.screen.step == .welcome)
             host.send(.next)
+            host.send(.addKey(nil))
+            let candidate = try #require(APIKeyCandidate(company: "DeepSeek", model: "deepseek-flash"))
+            let error = await host.testAndUseKey(candidate, "replay-fixture")
+            #expect(error != nil && host.keyRequest == nil && mac.checks.asked.isEmpty)
             host.send(.next)
             #expect(run.session.preferences.value == before)
             #expect(mac.launch().introduction == nil)
@@ -475,10 +479,20 @@ struct StartupTests {
             let candidate = try #require(APIKeyCandidate(company: APIKeyCandidate.custom, model: "chat", server: server))
             #expect(APIKeyCandidate(company: "OpenAI", model: "chat", server: server) == nil)
             #expect(APIKeyCandidate(company: APIKeyCandidate.custom, model: "other", server: server) == nil)
-            let success = await run.connections.testAndUse(candidate, key: "original-fixture")
+            let host = try #require(run.introduction)
+            host.send(.next)
+            host.send(.addKey(nil))
+            let success = await host.testAndUseKey(candidate, "original-fixture")
             #expect(success == nil)
             await run.connections.look().value
             #expect(run.connections.entry("compatible:chat")?.row.state == .working)
+            host.keyRequest = nil
+            host.refresh()
+            #expect(host.screen.models.canContinue)
+            host.send(.next)
+            #expect(host.screen.step == .permissions)
+            #expect(run.session.preferences.value.setupCheckedModel == candidate.model.providerSpec)
+            #expect(run.connections.canResumeHostedModel(candidate.model))
             #expect(run.session.plannerRoutes.companies == [server.recipient])
             #expect(!run.session.plannerLocalOnly)
             #expect(!run.session.canSelectPlannerModel(server.selection))
@@ -493,6 +507,64 @@ struct StartupTests {
             #expect(after.session.plannerRoutes.companies == [server.recipient])
             #expect(!after.session.plannerLocalOnly)
             #expect(after.connections.entry("compatible:chat") == nil)
+            // Each launch in TestMac starts with an empty in-memory key store.
+            #expect(!after.connections.canResumeHostedModel(candidate.model))
+            try after.session.keychain.setSecret("original-fixture", for: candidate.account)
+            #expect(after.connections.canResumeHostedModel(candidate.model))
+            let calls = mac.checks.asked
+            await after.connections.look().value
+            let restored = try #require(after.connections.entry(candidate.model.providerSpec))
+            #expect(restored.company == server.recipient && restored.keyCompany == APIKeyCandidate.custom)
+            #expect(restored.row.state == .keySaved && restored.selection == candidate.model)
+            #expect(restored.charge?.contains(candidate.taskDisclosure) == true)
+            #expect(after.connections.use(restored.id, agreed: false) == nil)
+            #expect(mac.checks.asked == calls)
+            mac.checks.answer = .success(0.001)
+            await after.connections.use(restored.id, agreed: true)?.value
+            #expect(after.connections.entry(restored.id)?.row.state == .working)
+            #expect(after.session.preferences.effective.approvedHostedModel == candidate.hosted)
+            let other = try #require(CompatibleServer(baseURL: "https://second.test/v1", model: "chat",
+                                                      inputPerMillion: 1, outputPerMillion: 2))
+            #expect(after.session.preferences.update { $0.hostedModel = .compatible(other) })
+            #expect(after.session.preferences.value.setupCheckedModel == nil)
+            #expect(!after.connections.canResumeHostedModel(candidate.model))
+        }
+    }
+
+    @Test func removingCustomKeyImmediatelyRevokesReadiness() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let server = try #require(CompatibleServer(baseURL: "https://example.test/v1", model: "chat",
+                                                       inputPerMillion: 1, outputPerMillion: 2))
+            let candidate = try #require(APIKeyCandidate(hosted: .compatible(server)))
+            let failure = await run.connections.testAndUse(candidate, key: "fixture")
+            #expect(failure == nil)
+            await run.connections.look().value
+            let id = candidate.model.providerSpec
+            #expect(run.connections.entry(id)?.row.state == .working)
+            #expect(run.connections.removeKey(for: APIKeyCandidate.custom))
+            #expect(run.connections.entry(id) == nil)
+            #expect(!run.connections.canRetry(id))
+            #expect(!run.connections.savedKeys.contains(APIKeyCandidate.custom))
+            #expect(run.session.preferences.effective.approvedHostedModel == nil)
+            let key = try run.session.keychain.getSecret(for: candidate.account)
+            #expect(key == nil)
+            await run.connections.look().value
+            #expect(run.connections.entry(id) == nil)
+        }
+    }
+
+    @Test func grokCannotUseAStaleReadyReport() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let stale = ScriptedChecks.connection(#"{"route_id":"grok-acp","name":"Grok","recipient":"xAI","local":false,"installed":true,"signed_in":true,"usable":true,"code":"ready","detail":"Plan","models":["fixture"]}"#)
+            mac.checks.findings = ModelFindings(connections: [stale])
+            await run.connections.look().value
+            let row = try #require(run.connections.entry("grok-acp"))
+            #expect(row.toolsUnverified && !row.canUse && row.selection == nil)
+            #expect(run.connections.signIn(row.id) == nil)
+            #expect(run.connections.use(row.id, agreed: true) == nil)
+            #expect(mac.checks.asked.isEmpty)
         }
     }
 

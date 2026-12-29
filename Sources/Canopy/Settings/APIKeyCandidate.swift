@@ -41,6 +41,22 @@ struct APIKeyCandidate: Sendable {
         }
     }
 
+    init?(hosted: HostedModel) {
+        switch hosted {
+        case .compatible(let server):
+            self.init(company: Self.custom, model: server.model, server: server)
+        case .deepSeekFlash, .deepSeekPro:
+            self.init(company: "DeepSeek", model: hosted.selection.modelID)
+        }
+    }
+
+    var taskDisclosure: String {
+        if hosted != nil {
+            return "Tasks send your request, the app identifier and basic button and field names. Screen text, pictures and app notes stay off for this connection."
+        }
+        return "Tasks send your request, the app identifier, basic control names and any extra context you allow for this provider."
+    }
+
     static func failure(_ error: Error) -> String {
         switch (error as? ModelReplyCheckError)?.code {
         case "auth_required", "key_changed": "Check the API key and try again."

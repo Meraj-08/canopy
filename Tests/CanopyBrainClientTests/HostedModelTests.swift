@@ -18,13 +18,13 @@ struct HostedModelTests {
     }
 
     @Test func rejectAmbiguousOrInsecureAddresses() {
-        for address in ["http://example.org", "http://127.0.0.2", "https://user@example.org",
+        for address in ["http://localhost:8080/v1", "http://example.org", "http://127.0.0.2", "https://user@example.org",
                         "https://example.org?key=bad", "https://example.org/#fragment", "https://example.org/../v1",
                         "https://example.org:65536", "https://example.org/%2F", "https://example.org\\@bad.org",
                         "https://169.254.169.254", "http://localhost.example.org", "https://.example.org"] {
             #expect(CompatibleServer(baseURL: address, model: "chat") == nil)
         }
-        for address in ["http://localhost:8080/v1", "http://127.0.0.1:8080/v1", "http://[::1]:8080/v1"] {
+        for address in ["https://localhost:8080/v1", "http://127.0.0.1:8080/v1", "http://[::1]:8080/v1"] {
             #expect(CompatibleServer(baseURL: address, model: "chat")?.recipient == address + "/chat/completions")
         }
     }

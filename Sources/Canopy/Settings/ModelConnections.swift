@@ -49,6 +49,12 @@ final class ModelConnections: ObservableObject {
         var charge: String?
         var note: String?
         var toolsUnverified = false
+        var hosted: HostedModel?
+        // A custom URL identifies the recipient on screen. Key removal groups by provider.
+        var keyCompany: String? {
+            guard kind == .key else { return nil }
+            return selection.flatMap { ModelIdentity($0).company } ?? row.company
+        }
         var id: String { row.id }
         var company: String? { row.company }
 
@@ -118,7 +124,13 @@ final class ModelConnections: ObservableObject {
         }
     }
 
-    private var testingKey = false
+    func canResumeHostedModel(_ selected: PlannerModelSelection) -> Bool {
+        guard let hosted = session.preferences.effective.approvedHostedModel,
+              hosted.selection == selected, !session.plannerLocalOnly else { return false }
+        return hasKey(hosted.keychainAccount)
+    }
+
+    @Published private var testingKey = false
     var isChecking: Bool { check != nil || testingKey }
     func entry(_ id: String) -> Entry? { entries.first { $0.id == id } }
 
@@ -146,15 +158,17 @@ final class ModelConnections: ObservableObject {
                 let previous = self.entries
                 var rows = Self.entries(from: findings)
                 if let hosted = session.preferences.effective.approvedHostedModel,
-                   !session.plannerLocalOnly, hasKey(hosted.keychainAccount),
-                   states[hosted.selection.providerSpec] == .working {
+                   hasKey(hosted.keychainAccount), let candidate = APIKeyCandidate(hosted: hosted) {
                     let model = hosted.selection
+                    if session.plannerLocalOnly { states[model.providerSpec] = nil }
                     rows.append(Entry(row: ModelRow(id: model.providerSpec, name: model.modelID,
-                        company: hosted.recipient, state: .working), kind: .key, note: hosted.disclosure))
+                        company: hosted.recipient, state: .keySaved), kind: .key, selection: model,
+                        charge: hosted.disclosure + " A fixed test sentence may be billed. " + candidate.taskDisclosure,
+                        hosted: hosted))
                 }
                 for old in previous {
                     let next = rows.first { $0.id == old.id }
-                    if (old.selection != nil && old.selection != next?.selection) || next == nil ||
+                    if old.hosted != next?.hosted || (old.selection != nil && old.selection != next?.selection) || next == nil ||
                         (old.kind == .plan && next?.row.state != .signedIn) {
                         agreed.remove(old.id)
                         if states[old.id] == .working || old.kind == .plan { states[old.id] = nil }
@@ -299,6 +313,11 @@ final class ModelConnections: ObservableObject {
     func use(_ id: String, agreed now: Bool, as purpose: Purpose = .main) -> Task<Void, Never>? {
         guard !isChecking, let entry = entry(id), entry.canUse, let model = entry.selection else { return nil }
         if let plan = ModelAccountCheck(rawValue: id), endings[plan] != nil { return nil }
+        if let hosted = entry.hosted {
+            guard purpose == .main, hosted == session.preferences.effective.approvedHostedModel,
+                  hosted.selection == model else { return nil }
+        }
+        let keyRevision = entry.hosted.flatMap { session.keychain.keyRevision(for: $0.keychainAccount) }
         if entry.company != nil {
             guard now || agreed.contains(id) else { return nil }
             agreed.insert(id)
@@ -313,7 +332,8 @@ final class ModelConnections: ObservableObject {
         let stillCurrent = { @MainActor [weak self] in
             guard let self, self.check?.id == token else { return false }
             guard !Task.isCancelled, session.generation == generation, session.contextRevision == context,
-                  session.activeEntryID == entryID, session.preferences.effective.revision == settings else {
+                  session.activeEntryID == entryID, session.preferences.effective.revision == settings,
+                  entry.hosted.flatMap({ session.keychain.keyRevision(for: $0.keychainAccount) }) == keyRevision else {
                 self.agreed.remove(id)
                 self.stopCheck()
                 self.show()
@@ -342,7 +362,16 @@ final class ModelConnections: ObservableObject {
             do {
                 try Task.checkCancellation()
                 guard entry.kind != .key || left > 0 else { throw ModelReplyCheckError.rejected("budget_exceeded") }
-                result = .success(try await checks.reply(from: model, localOnly: localOnly, remainingUSD: entry.kind == .key ? hold : left))
+                if let hosted = entry.hosted {
+                    guard let candidate = APIKeyCandidate(hosted: hosted),
+                          let key = try session.keychain.getSecret(for: hosted.keychainAccount) else {
+                        throw ModelReplyCheckError.rejected("auth_required")
+                    }
+                    result = .success(try await checks.testKey(key, candidate: candidate, limit: hold))
+                } else {
+                    result = .success(try await checks.reply(from: model, localOnly: localOnly,
+                                                             remainingUSD: entry.kind == .key ? hold : left))
+                }
             } catch { result = .failure(error) }
             session.replyReservationsUSD = max(0, session.replyReservationsUSD - hold)
             // A stopped check may still have cost something.
@@ -352,11 +381,11 @@ final class ModelConnections: ObservableObject {
             }
             guard stillCurrent(), let self else { return }
             self.check = nil
-            guard self.entry(id)?.selection == model else { return }
+            guard self.entry(id)?.selection == model, self.entry(id)?.hosted == entry.hosted else { return }
             switch result {
             case .success:
                 let backup = self.session.plannerFallback
-                let saved = purpose == .main ? self.session.saveChosenModel(model) : self.session.saveBackupModel(model)
+                let saved = purpose == .main ? self.session.saveChosenModel(model, hosted: entry.hosted) : self.session.saveBackupModel(model)
                 self.states[id] = saved ? .working : before
                 if !saved { self.states[id] = .blocked(.busy); self.failed = id }
                 if saved, purpose == .main {
@@ -563,11 +592,17 @@ final class ModelConnections: ObservableObject {
     }
 
     private func keysChanged(_ companies: Set<String>) {
-        if let row = check?.row, companies.contains(entry(row)?.company ?? "") { stopCheck() }
-        for entry in entries where entry.kind == .key && companies.contains(entry.company ?? "") {
-            states[entry.id] = nil
-            agreed.remove(entry.id)
+        if let row = check?.row, companies.contains(entry(row)?.keyCompany ?? "") { stopCheck() }
+        // Invalidate even before the first discovery after a save, and even if the
+        // next discovery fails. A deleted credential can no longer prove readiness.
+        for id in Set(states.keys).union(agreed) {
+            guard let model = PlannerModelSelection(providerSpec: id), !ModelIdentity.isPlan(model),
+                  let company = ModelIdentity(model).company, companies.contains(company) else { continue }
+            states[id] = nil
+            agreed.remove(id)
+            retryPurpose[id] = nil
         }
+        entries.removeAll { companies.contains($0.keyCompany ?? "") }
         failed = nil
         readKeys()
         // A running helper still holds the old key.

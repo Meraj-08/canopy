@@ -181,7 +181,7 @@ final class OnboardingHost: ObservableObject {
         case .checkSignIn(let id): connections.look(askAbout: id)
         case .signIn(let id): connections.signIn(id)
         case .howToGet(let id), .howToStart(let id): openURL(ModelHelp.page(for: id))
-        case .addKey(let id): keyRequest = KeyRequest(company: id.flatMap { connections.entry($0)?.company })
+        case .addKey(let id): keyRequest = KeyRequest(company: id.flatMap { connections.entry($0)?.keyCompany })
         case .choose(let id):
             connections.failed = nil
             guard let entry = connections.entry(id), entry.canUse else { return }
@@ -251,6 +251,9 @@ final class OnboardingHost: ObservableObject {
         // run a new paid test on launch, or ignore a newer failed check.
         guard !connections.isChecking, connections.failed == nil, connections.search != .failed,
               session.preferences.value.setupCheckedModel == selected.providerSpec else { return false }
+        if ["compatible", "deepseek"].contains(selected.routeID) {
+            return connections.canResumeHostedModel(selected)
+        }
         if let entry = connections.entries.first(where: { $0.selection == selected || $0.id == selected.providerSpec }) {
             if case .blocked = entry.row.state { return false }
             return !entry.toolsUnverified && entry.row.state != .checking
@@ -302,7 +305,7 @@ final class OnboardingHost: ObservableObject {
     }
 
     func testAndUseKey(_ candidate: APIKeyCandidate, _ key: String) async -> String? {
-        guard !again, !ended else { return "Open Intelligence settings to change your model." }
+        guard !again, !ended, step == .model, keyRequest != nil else { return "Open Intelligence settings to change your model." }
         return await connections.testAndUse(candidate, key: key)
     }
 
