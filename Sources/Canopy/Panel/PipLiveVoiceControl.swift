@@ -38,7 +38,7 @@ struct PipLiveVoiceControl: View {
             if session.voiceHandoff != nil { return "Reconnecting microphone…" }
             if session.hudControlsOnly { return "Mic on · " + HUDPresentation.controlsOnlyInstructions }
             guard session.confirmedVoice != nil else { return "Starting live voice… Microphone off." + scope }
-            return "Listening. Say “Canopy” before each request. Say “Stop” to stop the task." + scope
+            return "Listening. " + LiveVoiceCopy.requests + scope
         }
         return "Live voice sends “Canopy…” requests directly. Dictation makes a draft."
     }

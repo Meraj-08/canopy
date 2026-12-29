@@ -402,10 +402,10 @@ struct VoiceSetupTests {
         session.setMicrophoneEnabled(true)
         #expect(session.voiceStartIssue == .accessibility)
         pip.recover(try #require(pip.issue?.settings))
-        #expect(session.requestedSettingsPage == .general && !session.micEnabled)
+        #expect(session.requestedSettingsPage == .privacy && !session.micEnabled)
         session.requestedSettingsPage = nil
         session.setMicrophoneEnabled(true)
-        #expect(session.voiceStartIssue?.settings == .general)
+        #expect(session.voiceStartIssue?.settings == .privacy)
         session.accessibilityAllowed = { true }
         session.setMicrophoneEnabled(true)
         #expect(session.voiceStartIssue == .device)
@@ -479,6 +479,111 @@ struct VoiceSetupTests {
         }
         await Task.yield()
         #expect(session.connection == nil && !session.liveEnabled && !session.isRunning)
+    }
+
+    @Test(arguments: [false, true])
+    func disablingLaunchListeningCancelsOnlyPendingAutomaticStarts(automatic: Bool) async throws {
+        let mac = TestMac()
+        defer { mac.erase() }
+        mac.granted = [.microphone]
+        let (choice, inputs, _, _) = try whisperFixture(defaults: mac.defaults, home: mac.folder)
+        choice.prepare(.base, download: false)
+        for _ in 0..<200 where choice.busy { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(choice.liveRoute() != nil)
+        inputs.devices = [VoiceInputDevice(id: "fixture", name: "Test input")]
+        let target = try #require(DesktopTarget(pid: 100001, bundle: "test.editor", window: nil))
+        let run = mac.launch(voiceChoice: choice, foreground: { target })
+        run.choices.setListenOnOpen(true)
+        run.settings.refresh()
+        let session = run.session
+        defer { session.emergencyStop() }
+        session.activeMode = .guide
+        session.setHUDVisible(true)
+        session.microphoneAllowed = { true }
+        session.accessibilityAllowed = { true }
+        if automatic { session.listenOnDeliberateOpen(optedIn: run.choices.listenOnOpen) }
+        else { session.setMicrophoneEnabled(true) }
+        let route = try #require(session.requestedVoice)
+        let startup = try #require(session.voiceStartupTask)
+        var settings = run.settings.content
+        settings.listenOnOpen = false
+        run.settings.apply(settings)
+        #expect(!run.choices.listenOnOpen)
+        #expect(startup.isCancelled == automatic)
+        #expect(session.micEnabled != automatic)
+        session.setMicrophoneEnabled(false)
+        await startup.value
+        await session.handleServerEvent(.voiceReady(route))
+        #expect(session.confirmedVoice == nil && session.connection == nil && !session.liveEnabled)
+        #expect(session.preparePreviewTyping())
+    }
+
+    @Test func launchOptInKeepsWrittenAnswersVisibleDuringTheSameRecording() async throws {
+        let mac = TestMac()
+        defer { mac.erase() }
+        mac.granted = [.microphone]
+        let (choice, inputs, _, _) = try whisperFixture(defaults: mac.defaults, home: mac.folder)
+        choice.prepare(.base, download: false)
+        for _ in 0..<200 where choice.busy { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(choice.liveRoute() != nil)
+        inputs.devices = [VoiceInputDevice(id: "fixture", name: "Test input")]
+        let target = try #require(DesktopTarget(pid: 100001, bundle: "test.editor", window: nil))
+        let setup = mac.launch(voiceChoice: choice)
+        var settings = setup.settings.content
+        settings.listenOnOpen = true
+        setup.settings.apply(settings)
+        #expect(!setup.session.liveEnabled && mac.asked.isEmpty)
+
+        let run = mac.launch(voiceChoice: choice, foreground: { target })
+        let session = run.session
+        defer { session.emergencyStop() }
+        session.activeMode = .guide
+        session.setHUDVisible(true)
+        session.microphoneAllowed = { true }
+        session.accessibilityAllowed = { true }
+        session.listenOnDeliberateOpen(optedIn: run.choices.listenOnOpen)
+        #expect(!session.showsLiveRequestHint)
+        // Intercept the queued transport before yielding. No helper, AX or device.
+        session.voiceStartupTask?.cancel()
+        let route = try #require(session.requestedVoice)
+        #expect(session.hudPresentation().microphone == .requested)
+        #expect(session.confirmedVoice == nil && !session.screenCaptureEnabled)
+        let gate = LiveExecutionAuthority(mode: .guide)
+        try #require(gate.admit(detector: nil))
+        let conn = BrainConnection(authority: gate)
+        session.authority = gate
+        session.connection = conn
+        session.connectedMode = .guide
+        session.boundTarget = target
+        #expect(!session.beginLiveVoiceTurn(requestID: "early", on: conn))
+        try #require(session.connectionForVoiceConfirmation(route) === conn)
+        // Supply the same post-engine state as the offline LiveConversation tests.
+        session.voiceWatch?.cancel()
+        session.voiceStartupTarget = nil
+        session.captureID = UUID()
+        session.lastAudio = .now
+        session.isLiveStreaming = true
+        #expect(session.hudPresentation().microphone == .live)
+        #expect(session.showsLiveRequestHint)
+        var off = run.settings.content
+        off.listenOnOpen = false
+        run.settings.apply(off)
+        #expect(!run.choices.listenOnOpen && session.confirmedVoice == route)
+        var previous: UUID?
+        for answer in ["About an hour.", "The return route takes forty minutes."] {
+            let request = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+            try #require(session.beginLiveVoiceTurn(requestID: request, on: conn))
+            session.taskStarted = true
+            await session.handleServerEvent(.plannerResult(status: "preview", summary: answer))
+            let bubble = try #require(session.compactConversationBubble(dismissed: previous))
+            #expect(bubble.text == answer && session.confirmedVoice == route)
+            #expect(!session.showsLiveRequestHint)
+            #expect(session.compactConversationBubble(dismissed: bubble.id) == nil)
+            #expect(session.conversations.selectedConversation?.entries.last?.reply == "Live voice request · Preview")
+            previous = bubble.id
+        }
+        session.setMicrophoneEnabled(false)
+        #expect(session.liveVoiceEntryID == nil && session.confirmedVoice == nil)
     }
 
     @Test func deliberateOpenUsesVerifiedVoicePathAndDoesNotRearmAfterStop() async throws {
@@ -609,6 +714,8 @@ struct VoiceSetupTests {
         }
         #expect(LiveVoiceCopy.instructions.contains("“Canopy”"))
         #expect(LiveVoiceCopy.instructions.contains("“Stop”"))
+        #expect(LiveVoiceCopy.requests.contains("follow-ups"))
+        #expect(LiveVoiceCopy.requests.contains("“Mic off”"))
     }
 
     @Test func failedStartDiscardsThePendingRequestAndShowsRecovery() throws {
@@ -642,10 +749,10 @@ struct VoiceSetupTests {
         session.microphoneAllowed = { true }
         session.inputMonitoringAllowed = { false }
         #expect(session.voiceAccessBlocker() == .pointer)
-        #expect(session.voiceAccessBlocker()?.settings == .safety)
+        #expect(session.voiceAccessBlocker()?.settings == .advanced)
         #expect(session.preferences.update { $0.driveConsent = true })
         #expect(session.voiceAccessBlocker() == .monitoring)
-        #expect(session.voiceAccessBlocker()?.settings == .general)
+        #expect(session.voiceAccessBlocker()?.settings == .privacy)
         session.activeMode = .guide
         #expect(session.voiceAccessBlocker() == nil)
         #expect(!session.micEnabled)

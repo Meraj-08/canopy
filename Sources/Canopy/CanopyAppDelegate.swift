@@ -379,14 +379,15 @@ enum CanopyOpenEvent {
             event.paramDescriptor(forKeyword: keyword) != nil || event.attributeDescriptor(forKeyword: keyword) != nil
         }
         guard !has(AEKeyword(keyAELaunchedAsLogInItem)), !has(AEKeyword(keyAELaunchedAsServiceItem)) else { return false }
+        let keyword = AEKeyword(kAEApplicationActivationExpected)
+        let activation = (event.paramDescriptor(forKeyword: keyword) ??
+                          event.attributeDescriptor(forKeyword: keyword))?.booleanValue
+        guard activation != false else { return false }
         switch event.eventID {
         case AEEventID(kAEOpenApplication):
             return active
         case AEEventID(kAEReopenApplication):
-            // A background opener can explicitly request that no activation accompany the event.
-            let keyword = AEKeyword(kAEApplicationActivationExpected)
-            return (event.paramDescriptor(forKeyword: keyword) ??
-                    event.attributeDescriptor(forKeyword: keyword))?.booleanValue ?? active
+            return activation ?? active
         default:
             return false
         }

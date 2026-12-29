@@ -100,7 +100,7 @@ private struct MenuBarHost: View {
                     Text(HUDPresentation.controlsOnlyInstructions)
                 } else if let route = liveSession.confirmedVoice {
                     Text("Listening · \(route.modelTitle)")
-                    Text("Say “Canopy” before each request. Say “Stop” to stop the task. Use the mic button to stop listening.")
+                    Text(LiveVoiceCopy.requests)
                 } else if liveSession.micEnabled {
                     Text("Starting live voice… Waiting for confirmation. Microphone off.")
                 } else {

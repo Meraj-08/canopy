@@ -90,6 +90,8 @@ final class LiveSessionController: ObservableObject {
     static let voiceDraftRetry = "I couldn’t verify the words. Repeat after “Canopy” or type your request."
     var interruptedEdit: InterruptedEdit?
     var voiceWatch: Task<Void, Never>?
+    var voiceStartupTask: Task<Void, Never>?
+    var liveVoiceEntryID: UUID?
     var localVoicePause = LocalVoicePause()
     // While replacing a stopped task's socket, keep the device open but discard every sample.
     var captureID: UUID?
@@ -523,6 +525,9 @@ final class LiveSessionController: ObservableObject {
         didSet {
             if !micEnabled {
                 captureID = nil
+                voiceStartupTask?.cancel()
+                voiceStartupTask = nil
+                liveVoiceEntryID = nil
                 liveVoiceQueries.removeAll()
                 voiceStartupTarget = nil
             }

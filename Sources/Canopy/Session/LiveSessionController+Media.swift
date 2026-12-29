@@ -30,6 +30,7 @@ extension LiveSessionController {
             return emergencyStop(reason: parked ? "Paused. Microphone off. Type Resume to continue." : "Microphone stopped",
                                  preservingCorrection: parked)
         }
+        launchVoiceAttempted = false
         voiceStartFailure = nil
         guard voiceStartIssue == nil else { return }
         let joiningTask = isRunning
@@ -75,8 +76,8 @@ extension LiveSessionController {
         }
         let current = generation
         let currentMedia = mediaGeneration
-        Task { @MainActor in
-            guard current == generation, currentMedia == mediaGeneration else { return }
+        voiceStartupTask = Task { @MainActor in
+            guard !Task.isCancelled, current == generation, currentMedia == mediaGeneration else { return }
             var failure = VoiceStartIssue.connection
             do {
                 if !joiningTask { try await ensureConnected(mode: activeMode) }
@@ -330,7 +331,7 @@ extension LiveSessionController {
                 return stopVoiceStart(.confirmation)
             }
             guard voiceStartupTargetIsCurrent else { return stopVoiceStart(.target) }
-            guard microphoneAllowed() else { return stopVoiceStart(.microphone) }
+            if let issue = voiceAccessBlocker() { return stopVoiceStart(issue) }
             let deviceSession = UUID()
             captureID = deviceSession
             let selectedUID = voiceChoice.selectedMicrophoneUID

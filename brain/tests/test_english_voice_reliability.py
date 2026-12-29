@@ -23,6 +23,21 @@ CLEAR = VoiceContext(evidence=VoiceEvidence(0.99, 0.08, 0.01))
 
 
 class EnglishReliabilityTests(unittest.TestCase):
+    def test_guide_question_is_final_addressed_and_idle_only(self):
+        guide = replace(CLEAR, guide=True)
+        question = "Canopy, how long is this hike?"
+        self.assertEqual(classify_utterance(question, guide).reason, "guide_question")
+        self.assertEqual(classify_utterance(question, guide, is_final=False).kind,
+                         VoiceIntentKind.WRITTEN_CONFIRMATION)
+        for context in (CLEAR, replace(guide, active_goal=True), replace(guide, bystander=True),
+                        replace(guide, lesson_active=True), replace(guide, dictating=True),
+                        replace(guide, evidence=VoiceEvidence(0.1, 0.08, 0.01))):
+            self.assertEqual(classify_utterance(question, context).kind, VoiceIntentKind.WRITTEN_CONFIRMATION)
+        for words in ("How long is this hike?", "Canopy, how long is the?", "Canopy, click that?",
+                      "Canopy, what is this and delete it?", "Canopy, what about sending a payment?"):
+            with self.subTest(words=words):
+                self.assertEqual(classify_utterance(words, guide).kind, VoiceIntentKind.WRITTEN_CONFIRMATION)
+
     def test_production_e2e_phrase_is_a_single_admitted_read_only_command(self):
         with tempfile.TemporaryDirectory() as folder:
             workspace = Path(folder) / "isolated"
