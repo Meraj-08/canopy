@@ -65,7 +65,8 @@ struct CreativeWorkflowInteractionTests {
         try #require(gate.commitWrite())
 
         // Stop or human takeover mid-stroke must fence writes, retain the history socket,
-        // and present one unverified meaning across expanded and collapsed Pip.
+        // and preserve BOTH typed facts: control released (companion.state == .stopped)
+        // and unresolved ink (taskState == .ended(.mayHaveChanged)).
         session.emergencyStop(
             reason: takeover ? "Pip stopped because you took over." : "Stopped",
             takeover: takeover
@@ -76,7 +77,7 @@ struct CreativeWorkflowInteractionTests {
         #expect(session.pausedTask == nil)
         #expect(session.connection === socket && session.stoppedWrite != nil)
         #expect(session.taskState == .ended(.mayHaveChanged))
-        #expect(session.hudActivity() == .unverified)
+        #expect(session.companion.state == .stopped)
 
         let panelBeforeNotice = try renderedSize(
             of: ConnectedCommandPanel(session: session, openPip: {}, openHistory: {},
@@ -107,12 +108,12 @@ struct CreativeWorkflowInteractionTests {
         #expect(menuWithNotice.width <= 341)
         #expect(menuWithNotice.height > menuBeforeNotice.height + 40)
 
-        // A rejected release keeps the uncertain state and native write fence intact.
+        // A rejected release keeps the uncertain state, stopped control state, and native write fence intact.
         session.checkingHistory = token
         session.receiveHistoryCheck(.result(false, token: token))
         #expect(session.historyCheck == notice && session.connection === socket)
         #expect(session.taskState == .ended(.mayHaveChanged))
-        #expect(session.hudActivity() == .unverified)
+        #expect(session.companion.state == .stopped)
         #expect(writer.hasBlockingReceipts)
 
         // Confirmed release clears the stale warning back to idle (never false success).
@@ -186,7 +187,7 @@ struct CreativeWorkflowInteractionTests {
         #expect(session.historyCheck == notice)
         #expect(session.canCheckHistory(token, on: socket))
         #expect(session.taskState == .ended(.mayHaveChanged))
-        #expect(session.hudActivity() == .unverified)
+        #expect(session.companion.state == .stopped)
     }
 
     @Test func handoffWithPendingHistoryCheckMapsToUncertainAcrossExpandedAndCollapsedPip() async throws {
@@ -266,6 +267,158 @@ struct CreativeWorkflowInteractionTests {
         await session.handleServerEvent(.taskUpdated(status: "verified", summary: "I saw the drawing along the sent path."))
         #expect(session.taskState == .ended(.checked("I saw the drawing along the sent path.")))
         #expect(session.hudActivity() == .finished)
+
+        // Written reply without action steps stays a neutral reply, never Finished.
+        session.isRunning = true
+        session.taskStarted = true
+        session.taskView = TaskView(request: "What color is the brush?", app: "com.apple.freeform",
+                                    started: Date(), state: .working)
+        await session.handleServerEvent(.taskUpdated(status: "preview", summary: "The brush is blue."))
+        #expect(session.taskState == .ended(.reply("The brush is blue.")))
+        #expect(session.hudActivity() == .idle)
+    }
+
+    @Test func statusUpdateProseDoesNotOverwriteStructuredGuidanceOrTerminalState() async throws {
+        let (session, cleanup) = try makeSession()
+        defer { session.emergencyStop(); cleanup() }
+
+        // While Guiding, generic status prose updates statusLine without replacing .guiding.
+        session.isRunning = true
+        session.taskStarted = true
+        session.companion.transition(to: .guiding, text: "Guiding")
+        await session.handleServerEvent(.statusUpdate("Looking at controls…"))
+        #expect(session.statusLine == "Looking at controls…")
+        #expect(session.companion.state == .guiding)
+
+        // While awaiting approval, generic prose must not replace .confirming.
+        session.pendingApproval = "Review this step."
+        session.companion.transition(to: .confirming, text: "Review this step.")
+        await session.handleServerEvent(.statusUpdate("Waiting…"))
+        #expect(session.companion.state == .confirming)
+        session.pendingApproval = nil
+
+        // Once stopped/ended, late status prose must not flip companion back to .thinking.
+        session.isRunning = false
+        session.companion.finishTask(status: "unverified", text: "Check target", listening: false)
+        await session.handleServerEvent(.statusUpdate("Late status"))
+        #expect(session.statusLine == "Late status")
+        #expect(session.hudActivity() == .unverified)
+        #expect(session.companion.state != .thinking)
+    }
+
+    @Test func strokeRevisionSurfacesInCommandPanelAndMenuBarViaTaskNotice() throws {
+        let (session, cleanup) = try makeSession()
+        defer { session.emergencyStop(); cleanup() }
+
+        let gate = LiveExecutionAuthority(mode: .drive)
+        try #require(gate.admit { { true } })
+        let bounds = CGRect(x: 100, y: 100, width: 900, height: 650)
+        let wave = [CGPoint(x: 220, y: 300), CGPoint(x: 500, y: 360), CGPoint(x: 780, y: 300)]
+        let plan = ActiveStrokePlan(strokes: [wave], safeRect: bounds, commandID: "stroke-live")
+        gate.strokePlan = plan
+        session.authority = gate
+        session.connection = BrainConnection(authority: gate)
+        session.isRunning = true
+        session.taskStarted = true
+        session.taskView = TaskView(request: "Draw a wave", app: "com.apple.freeform",
+                                    started: Date(), state: .working)
+
+        let panel = PanelConnection(session: session, stopPending: false, mode: .act,
+                                    openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+        let menuBefore = try renderedSize(
+            of: ConnectedMenuBar(session: session, openPip: {}, openHistory: {}, openSettings: {})
+        )
+
+        _ = panel.perform(.correct("a bit left"))
+        #expect(session.statusLine == "Moving the rest of the drawing left.")
+        #expect(session.taskView.notice == "Moving the rest of the drawing left.")
+        #expect(panel.state.task.notice == "Moving the rest of the drawing left.")
+
+        let menuWithNotice = try renderedSize(
+            of: ConnectedMenuBar(session: session, openPip: {}, openHistory: {}, openSettings: {})
+        )
+        #expect(menuWithNotice.width <= 341)
+        #expect(menuWithNotice.height > menuBefore.height)
+
+        _ = panel.perform(.correct("smaller"))
+        #expect(session.taskView.notice == "Drawing the rest smaller.")
+        _ = panel.perform(.correct("stop there"))
+        #expect(session.taskView.notice == "Stopping the drawing here.")
+
+        // Ending the task clears the transient running stroke notice.
+        session.endTask(.stopped, summary: "Stopped", unresolved: false)
+        #expect(session.taskView.notice == nil)
+    }
+
+    @Test func runningCorrectionBeforeConnectionStagesCleanDraftWithoutInsteadPrefixLoop() throws {
+        let target = try #require(DesktopTarget(pid: 99_993, bundle: "com.apple.freeform", window: nil))
+        let (session, cleanup) = try makeSession(foreground: { target })
+        defer { session.emergencyStop(); cleanup() }
+        try #require(session.preferences.update {
+            $0.driveConsent = true
+            $0.confirmations = true
+            $0.localOnly = true
+        })
+
+        // Task is starting (.looking) with no connection established yet.
+        session.isRunning = true
+        session.taskView = TaskView(request: "Draw a line", app: target.bundle, started: Date(), state: .looking)
+
+        let panel = PanelConnection(session: session, stopPending: false, mode: .act,
+                                    openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+        _ = panel.perform(.correct("make it shorter"))
+
+        // The staged draft must NOT be overwritten back to "Instead, make it shorter",
+        // otherwise explicitly submitting it fails with "No paused task in this conversation."
+        #expect(!session.isRunning)
+        #expect(session.pausedTask == nil)
+        #expect(session.draft.text == "make it shorter")
+        #expect(!session.draft.notice.isEmpty)
+
+        // Explicit next submit runs cleanly instead of failing as an orphaned correction.
+        _ = panel.perform(.submit(session.draft.text))
+        #expect(session.isRunning)
+        #expect(session.statusLine != "No paused task in this conversation.")
+    }
+
+    @Test func unresolvedAcknowledgementProtectsUnrelatedTypedDraftAndClearsInvalidatedData() throws {
+        let (session, cleanup) = try makeSession()
+        defer { session.emergencyStop(); cleanup() }
+
+        // 1. An unrelated new typed draft is preserved on acknowledgement and never auto-dispatched.
+        session.endTask(.stopped, summary: "Stopped", unresolved: true)
+        session.companion.transition(to: .stopped, text: "Stopped")
+        session.draft.editorText.wrappedValue = "Draw a blue triangle"
+        try #require(session.draft.isTypedSubmission("Draw a blue triangle"))
+
+        session.settleDraftAfterUnresolvedAcknowledgement(hasBlockingReceipts: false)
+        #expect(!session.isRunning)
+        #expect(session.draft.text == "Draw a blue triangle")
+        #expect(session.draft.isTypedSubmission("Draw a blue triangle"))
+        #expect(session.taskState == .idle)
+        #expect(session.hudActivity() == .idle)
+        #expect(session.statusLine == "Thanks. Review your request and send it when ready.")
+
+        // 2. Voice-derived, Resume replay, and sensitive drafts ARE cleared on acknowledgement.
+        session.endTask(.stopped, summary: "Stopped", unresolved: true)
+        session.draft.load("Resume", voiceDerived: false)
+        session.settleDraftAfterUnresolvedAcknowledgement(hasBlockingReceipts: false)
+        #expect(!session.isRunning && session.draft.text.isEmpty)
+        #expect(session.statusLine == "Thanks. You can type a new task.")
+
+        session.endTask(.stopped, summary: "Stopped", unresolved: true)
+        session.draft.load("click this", voiceDerived: true)
+        session.draft.pendingTranscript = "stale voice"
+        session.settleDraftAfterUnresolvedAcknowledgement(hasBlockingReceipts: false)
+        #expect(!session.isRunning && session.draft.text.isEmpty && session.draft.pendingTranscript == nil)
+
+        // 3. If another blocking receipt still remains, uncertainty stays active.
+        session.endTask(.stopped, summary: "Stopped", unresolved: true)
+        session.draft.editorText.wrappedValue = "Keep my typed draft"
+        session.settleDraftAfterUnresolvedAcknowledgement(hasBlockingReceipts: true)
+        #expect(!session.isRunning && session.draft.text == "Keep my typed draft")
+        #expect(session.taskState == .ended(.mayHaveChanged))
+        #expect(session.statusLine == "Changes are still blocked. Start a new review.")
     }
 
     @Test func parkedUncertainStrokeKeepsUnverifiedActivityAndAcceptsExplicitNewRequest() throws {

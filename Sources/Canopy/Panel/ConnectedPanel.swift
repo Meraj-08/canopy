@@ -152,11 +152,13 @@ struct PanelConnection {
         guard !session.reviewedVoice.isActive, session.draft.pendingTranscript == nil else { return }
         let reviewingVoice = session.voiceDraftReview.stage == .editing
         let interruptedWithoutCheckpoint = session.correctionPhase == .parked && session.pausedTask == nil
+        let runningWithoutConnection = session.isRunning && session.connection == nil
         PanelDraftGate.submit(text, draft: session.draft, isPrivate: session.conversations.isPrivate,
                               keepAfterRefusal: {
             !(reviewingVoice && session.voiceDraftReview.stage == .idle) &&
                 !(interruptedWithoutCheckpoint && session.correctionPhase == .idle) &&
-                !(session.taskView.blocker == .needsPointer && session.draft.text == text)
+                !(session.taskView.blocker == .needsPointer && session.draft.text == text) &&
+                !(runningWithoutConnection && !session.isRunning && session.pausedTask == nil && !session.draft.text.isEmpty)
         }) {
             session.submitDraft()
         }

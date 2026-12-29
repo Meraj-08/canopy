@@ -51,6 +51,7 @@ extension LiveSessionController {
                     ? .partly : .notPossible(summary)
             }
         }
+        taskView.notice = nil
         taskView.steps.removeAll { $0.mark == .working }
         taskView.state = .ended(end)
     }

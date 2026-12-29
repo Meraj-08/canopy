@@ -227,6 +227,7 @@ extension LiveSessionController {
         settleLiveAnswer()
         livePartialTranscript = ""
         clearStreamingReply()
+        taskView.notice = nil
         correctionPhase = .draining
         correctionScreenTarget = screenCaptureEnabled ? boundTarget : nil
         nativeExecution?.cancel()

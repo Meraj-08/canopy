@@ -288,17 +288,37 @@ final class LiveSessionController: ObservableObject {
             }
             do {
                 try broker.acknowledgeUnresolvedIntent(review, manuallyInspected: inspected)
-                self.clearSubmittedDraft()
-                if broker.hasBlockingReceipts {
-                    self.statusLine = "Changes are still blocked. Start a new review."
-                } else {
-                    self.clearAcknowledgedUncertainty(status: "Thanks. You can type a new task.")
-                }
+                self.settleDraftAfterUnresolvedAcknowledgement(hasBlockingReceipts: broker.hasBlockingReceipts)
             } catch {
                 self.statusLine = "Could not acknowledge these receipts. Start a new review."
             }
         }
         return true
+    }
+
+    /// Protects an unrelated new typed draft after acknowledging an earlier unresolved write.
+    /// Clears only invalidated voice/follow-up/resume/sensitive data and never dispatches automatically.
+    func settleDraftAfterUnresolvedAcknowledgement(hasBlockingReceipts: Bool) {
+        let trimmed = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shouldClearText = !RequestGuard.allows(draft.text) ||
+            draft.reviewingVoice ||
+            draft.pendingTranscript != nil ||
+            draft.followUpReview != nil ||
+            trimmed.lowercased() == "resume"
+        draft.followUpReview = nil
+        draft.resetVoiceReview()
+        reviewedVoice.reset()
+        draft.notice = ""
+        if shouldClearText { draft.text = "" }
+        if hasBlockingReceipts {
+            statusLine = "Changes are still blocked. Start a new review."
+        } else {
+            let keptDraft = !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let status = keptDraft
+                ? "Thanks. Review your request and send it when ready."
+                : "Thanks. You can type a new task."
+            clearAcknowledgedUncertainty(status: status)
+        }
     }
 
     /// Only called after explicit user acknowledgement confirms no blocking receipts remain.

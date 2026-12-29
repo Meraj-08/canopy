@@ -207,7 +207,10 @@ extension LiveSessionController {
         case .statusUpdate(let msg):
             if !msg.isEmpty {
                 statusLine = msg
-                companion.transition(to: .thinking, text: msg)
+                if isRunning, pendingApproval == nil,
+                   companion.state != .guiding, companion.state != .confirming, companion.state != .acting {
+                    companion.transition(to: .thinking, text: msg)
+                }
                 overlayController.update(annotations: annotationStore.items, companion: companion)
             }
 

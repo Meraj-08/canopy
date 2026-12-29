@@ -163,11 +163,7 @@ extension LiveSessionController {
         revokeVoiceDraftRecovery()
         inputDriver.removeEscapeMonitors()
         annotationStore.clearAll()
-        if unresolved || taskState == .ended(.mayHaveChanged) {
-            companion.finishTask(status: "unverified", text: reason, listening: false)
-        } else {
-            companion.transition(to: .stopped, text: reason)
-        }
+        companion.transition(to: .stopped, text: reason)
         overlayController.update(annotations: [], companion: companion)
         overlayController.hide()
         isLiveStreaming = false

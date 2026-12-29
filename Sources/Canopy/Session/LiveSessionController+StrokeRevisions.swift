@@ -52,16 +52,18 @@ extension LiveSessionController {
     }
 
     private func reportStrokeRevision(_ edit: StrokeEdit, _ result: StrokeRevisionResult) {
-        switch result {
+        let message: String = switch result {
         case .applied:
-            statusLine = Self.strokeRevisionStatus(edit)
+            Self.strokeRevisionStatus(edit)
         case .rejected(let reason):
-            statusLine = switch reason {
+            switch reason {
             case .outOfBounds: "That change exceeds the drawing bounds. Drawing continues unchanged."
             case .finished, .nothingLeft: "The drawing is already finished."
             case .limitReached: "Too many changes for one drawing. Say Stop and start a new request."
             }
         }
+        statusLine = message
+        taskView.notice = message
     }
 
     static func strokeRevisionStatus(_ edit: StrokeEdit) -> String {
