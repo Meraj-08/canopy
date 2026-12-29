@@ -142,7 +142,7 @@ private struct MenuBarHost: View {
                 .padding(.vertical, 6)
             ConnectedMenuBar(
                 session: liveSession,
-                openPip: { assistant.showExpanded() },
+                openPip: { assistant.activate() },
                 openHistory: openHistory,
                 openSettings: openSettings
             )
