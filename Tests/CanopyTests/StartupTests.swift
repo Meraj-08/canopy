@@ -126,13 +126,14 @@ final class TestMac {
 
     private weak var previousStore: ConversationStore?
 
-    func launch(signature: String = "one") -> Run {
+    func launch(signature: String = "one", voiceChoice: VoiceChoice? = nil) -> Run {
         let preferences = Preferences(defaults: UserDefaults(suiteName: suite)!, modelExists: RetiredModels.exists)
         previousStore?.close()
         let directory = folder.appendingPathComponent("Conversations")
         let conversations = ConversationStore(fileURL: directory.appendingPathComponent("history.json"))
         previousStore = conversations
-        let session = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: conversations, preferences: preferences)
+        let session = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: conversations,
+                                            preferences: preferences, voiceChoice: voiceChoice)
         let connections = ModelConnections(session: session, checks: checks)
         let permissions = PermissionWatcher(history: PermissionGrantHistory(defaults: defaults, signature: signature), read: { [unowned self] in
             PermissionSnapshot(screenRecording: granted.contains(.screenRecording), accessibility: granted.contains(.accessibility),
