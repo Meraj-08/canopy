@@ -88,6 +88,38 @@ class HostedModels(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 replace(self.server, input_per_million=rate)
 
+    async def test_custom_connection_on_loopback(self):
+        seen = []
+        replies = iter([(200, answer("chat")), (200, answer("other")),
+                        (401, {"error": "custom-fixture"}), (429, {"error": "custom-fixture"})])
+
+        async def handle(reader, writer):
+            headers = await reader.readuntil(b"\r\n\r\n")
+            length = next(int(line.split(b":")[1]) for line in headers.splitlines()
+                          if line.lower().startswith(b"content-length:"))
+            seen.append((headers, json.loads(await reader.readexactly(length))))
+            status, data = next(replies)
+            body = json.dumps(data).encode()
+            writer.write(f"HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\n"
+                         f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        async with await asyncio.start_server(handle, "127.0.0.1", 0) as listener:
+            port = listener.sockets[0].getsockname()[1]
+            server = replace(self.server, base_url=f"http://127.0.0.1:{port}/v1")
+            for expected in ["answered", "unverified", "auth_required", "quota_exhausted"]:
+                result = await reply.check(request(server))
+                self.assertEqual(result["code"], expected)
+                self.assertNotIn("fixture", str(result))
+        self.assertEqual(len(seen), 4)
+        for headers, body in seen:
+            self.assertIn(b"POST /v1/chat/completions ", headers)
+            self.assertIn(b"Bearer custom-fixture", headers)
+            self.assertNotIn(b"other-fixture", headers)
+            self.assertEqual(body["model"], "chat")
+
     async def test_redirect_never_gets_key(self):
         seen = []
 

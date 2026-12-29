@@ -38,6 +38,9 @@ final class ScriptedChecks: ModelChecking, @unchecked Sendable {
         if let plan { lock.withLock { _asked.append("account " + plan.rawValue) } }
         return findings
     }
+    func testKey(_ key: String, candidate: APIKeyCandidate, limit: Double) async throws -> Double {
+        try await reply(from: candidate.model, localOnly: false, remainingUSD: limit)
+    }
     func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double {
         lock.withLock { _asked.append(model.providerSpec); _localOnly.append(localOnly); _budgets.append(remainingUSD) }
         // Simulate a reply that arrives despite cancellation.
@@ -419,6 +422,97 @@ struct StartupTests {
         #expect(entries.map(\.id) == ["anthropic-api"])
     }
 
+    @Test func liveCandidateOnlyHandsTheTypedKeyToTheApprovedHelper() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let launcher = root.appending(path: ".venv/bin/python3")
+        try FileManager.default.createDirectory(at: launcher.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"""
+        #!/bin/sh
+        [ -z "$OPENAI_API_KEY$GEMINI_API_KEY$ANTHROPIC_API_KEY$DEEPSEEK_API_KEY" ] || exit 1
+        [ "$CANOPY_COMPATIBLE_API_KEY" = "typed-fixture" ] || exit 2
+        /usr/bin/sed 's|^{|{"recipient":"https://one.example/v1/chat/completions","schema_version":1,"code":"answered","reserved_usd":0.002,|'
+        """#.utf8).write(to: launcher)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
+        let server = try #require(CompatibleServer(baseURL: "https://one.example/v1", model: "chat",
+                                                   inputPerMillion: 1, outputPerMillion: 2))
+        let candidate = try #require(APIKeyCandidate(company: APIKeyCandidate.custom, model: "chat", server: server))
+        let saved = InMemorySecretStore()
+        try saved.setSecret("old-fixture", for: candidate.account)
+        let checks = LiveModelChecks(root: root, secrets: saved)
+        let cost = try await checks.testKey("typed-fixture", candidate: candidate, limit: 0.01)
+        #expect(cost == 0.002)
+        let previous = try saved.getSecret(for: candidate.account)
+        #expect(previous == "old-fixture")
+    }
+
+    @Test func cancelledKeyTestDoesNotSaveALateReply() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let candidate = try #require(APIKeyCandidate(company: "DeepSeek", model: "deepseek-flash"))
+            mac.checks.pauseNextReply()
+            let test = Task { await run.connections.testAndUse(candidate, key: "fixture") }
+            defer { mac.checks.releaseReply() }
+            try #require(await until { mac.checks.isWaiting })
+            test.cancel()
+            mac.checks.releaseReply()
+            let failure = await test.value
+            #expect(failure != nil)
+            let saved = try run.session.keychain.getSecret(for: candidate.account)
+            #expect(saved == nil && run.session.preferredPlannerModel == nil)
+        }
+    }
+
+    @Test func testedDestinationSurvivesFailureAndRelaunch() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let server = try #require(CompatibleServer(baseURL: "https://example.test/v1", model: "chat",
+                                                       inputPerMillion: 1, outputPerMillion: 2))
+            let candidate = try #require(APIKeyCandidate(company: APIKeyCandidate.custom, model: "chat", server: server))
+            #expect(APIKeyCandidate(company: "OpenAI", model: "chat", server: server) == nil)
+            #expect(APIKeyCandidate(company: APIKeyCandidate.custom, model: "other", server: server) == nil)
+            let success = await run.connections.testAndUse(candidate, key: "original-fixture")
+            #expect(success == nil)
+            await run.connections.look().value
+            #expect(run.connections.entry("compatible:chat")?.row.state == .working)
+            #expect(run.session.plannerRoutes.companies == [server.recipient])
+            #expect(!run.session.plannerLocalOnly)
+            #expect(!run.session.canSelectPlannerModel(server.selection))
+            #expect(!run.session.saveBackupModel(.init(routeID: "openai", modelID: "gpt-6-luna")))
+            mac.checks.answer = .failure(ModelReplyCheckError.rejected("auth_required"))
+            let failure = await run.connections.testAndUse(candidate, key: "rejected-fixture")
+            #expect(failure != nil && failure?.contains("fixture") == false)
+            let saved = try run.session.keychain.getSecret(for: candidate.account)
+            #expect(saved == "original-fixture")
+            let after = mac.launch()
+            #expect(after.session.preferences.effective.approvedHostedModel == candidate.hosted)
+            #expect(after.session.plannerRoutes.companies == [server.recipient])
+            #expect(!after.session.plannerLocalOnly)
+            #expect(after.connections.entry("compatible:chat") == nil)
+        }
+    }
+
+    @Test func planReadinessRequiresReplyAndExpiresOnSignOut() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            for (id, model) in [("codex-app-server", "gpt-6-luna"), ("antigravity-acp", "gemini-4-neon-high")] {
+                let signed = ScriptedChecks.connection(#"{"route_id":"\#(id)","name":"Plan","recipient":"Company","local":false,"installed":true,"signed_in":true,"usable":false,"code":"billing_unverified","detail":"Plan","models":["\#(model)"]}"#)
+                mac.checks.findings = ModelFindings(connections: [signed])
+                await run.connections.look(askAbout: id).value
+                #expect(run.connections.entry(id)?.row.state == .signedIn)
+                #expect(run.connections.use(id, agreed: false) == nil)
+                await run.connections.use(id, agreed: true)?.value
+                #expect(run.connections.entry(id)?.row.state == .working)
+                #expect(mac.checks.asked.last == id + ":" + model)
+                let expired = ScriptedChecks.connection(#"{"route_id":"\#(id)","name":"Plan","recipient":"Company","local":false,"installed":true,"signed_in":false,"usable":false,"code":"signed_out","detail":"Expired","models":[]}"#)
+                mac.checks.findings = ModelFindings(connections: [expired])
+                await run.connections.look().value
+                #expect(run.connections.entry(id)?.row.state == .signedOut)
+                #expect(!run.connections.canRetry(id))
+            }
+        }
+    }
+
     @Test func onlineModelIsSavedOnlyAfterUseAndARealAnswer() async throws {
         try await mac { mac in
             let run = mac.launch()
@@ -439,11 +533,11 @@ struct StartupTests {
             #expect(host.screen.models.problem?.title == "Google didn’t accept your key")
 
             #expect(!run.connections.canRetry(id))
-            #expect(run.connections.saveKey("replacement", for: "Google"))
-            try #require(await until { run.connections.entry(id)?.canUse == true })
             mac.checks.answer = .success(0.01)
-            let retry = try #require(run.connections.use(id, agreed: true))
-            await retry.value
+            let google = try #require(APIKeyCandidate(company: "Google", model: "gemini-3.5-flash-lite"))
+            let failure = await run.connections.testAndUse(google, key: "replacement")
+            #expect(failure == nil)
+            await run.connections.look().value
             await settle()
             #expect(host.screen.models.working?.id == id)
             #expect(run.session.preferredPlannerModel?.providerSpec == id && !run.session.plannerLocalOnly)
@@ -1295,7 +1389,9 @@ struct StartupTests {
         await mac { mac in
             let run = mac.launch()
             await run.connections.look().value
-            #expect(run.connections.saveKey("fixture", for: "OpenAI"))
+            let candidate = APIKeyCandidate(company: "OpenAI", model: "gpt-6-luna")!
+            let failure = await run.connections.testAndUse(candidate, key: "fixture")
+            #expect(failure == nil)
             #expect(run.connections.savedKeys == ["OpenAI"])
             await run.connections.look().value
             await run.connections.use("openai:gpt-6-luna", agreed: true)?.value
@@ -1555,7 +1651,7 @@ struct StartupPictureTests {
         func settings(_ name: String, _ page: SettingsScreen.Page) throws {
             run.settings.refresh()
             for look in RenderSupport.Look.both {
-                let view = SettingsScreen(content: .constant(run.settings.content), page: page, send: { _ in }, saveKey: { _, _ in })
+                let view = SettingsScreen(content: .constant(run.settings.content), page: page, send: { _ in }, saveKey: { _, _ in nil })
                 let image = try RenderSupport.image(of: view, size: Theme.Size.settings, look: look)
                 #expect(RenderSupport.colourCount(image, step: 15) > 10)
                 try RenderSupport.save(image, "host-\(name)-\(look.name)")
@@ -1567,7 +1663,7 @@ struct StartupPictureTests {
         try settings("model-online-backup", .model)
         try settings("privacy-online", .privacy)
         for look in RenderSupport.Look.both {
-            let view = SettingsScreen(content: .constant(run.settings.content), page: .model, send: { _ in }, saveKey: { _, _ in }).defaultScrollAnchor(.bottom)
+            let view = SettingsScreen(content: .constant(run.settings.content), page: .model, send: { _ in }, saveKey: { _, _ in nil }).defaultScrollAnchor(.bottom)
             try RenderSupport.save(try RenderSupport.image(of: view, size: Theme.Size.settings, look: look), "host-model-bottom-\(look.name)")
         }
         run.settings.send(.localOnly(true))
@@ -1598,8 +1694,8 @@ struct StartupPictureTests {
     @Test func sheets() throws {
         try RenderSupport.pictures("sheet-about", of: AboutSheet(content: .current(bundle: Bundle(for: CanopyAppDelegate.self))))
         try RenderSupport.pictures("sheet-unreadable", of: UnreadableSettings {})
-        try RenderSupport.pictures("sheet-key", of: KeySheet(company: nil) { _, _ in })
-        try RenderSupport.pictures("sheet-key-google", of: KeySheet(company: "Google") { _, _ in })
+        try RenderSupport.pictures("sheet-key", of: KeySheet(company: nil) { _, _ in nil })
+        try RenderSupport.pictures("sheet-key-google", of: KeySheet(company: "Google") { _, _ in nil })
         let notes = AppNotes(storage: InMemorySecretStore()), store = ConversationStore(inMemory: true)
         try RenderSupport.pictures("sheet-notes-empty", of: AppNotesSettings(notes: notes, conversations: store))
         try notes.save("New drafts go in the Work folder.", id: nil, bundle: "com.apple.TextEdit", name: "TextEdit")

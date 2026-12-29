@@ -4,16 +4,19 @@ import Foundation
 /// Saving what the user picked on the introduction and Settings screens.
 extension LiveSessionController {
     /// Call only after the user pressed Use for this exact model and it answered.
-    func saveChosenModel(_ model: PlannerModelSelection) -> Bool {
+    func saveChosenModel(_ model: PlannerModelSelection, hosted: HostedModel? = nil) -> Bool {
         guard canApplySetup, !reviewedVoice.isActive, lesson == nil, lessonResume == nil else { return false }
-        let changed = preferredPlannerModel != model
+        let special = ["compatible", "deepseek"].contains(model.routeID)
+        guard special == (hosted != nil), hosted == nil || hosted?.selection == model else { return false }
+        let changed = preferredPlannerModel != model || preferences.value.hostedModel != hosted
         let local = ModelIdentity.isLocal(model), plan = ModelIdentity.isPlan(model)
-        guard local || ModelIdentity(model).isKnown, !plan || isSupportedSubscriptionModel(model) else { return false }
+        guard local || special || ModelIdentity(model).isKnown, !plan || isSupportedSubscriptionModel(model) else { return false }
         let change: (inout Preferences.Record) -> Void = {
             let wasLocalOnly = $0.localOnly
             if changed { $0.localPlannerConsent = nil }
             if !local { $0.localOnly = false }
             $0.subscriptionAllowCloud = plan
+            $0.hostedModel = hosted
             $0.preferredPlannerModel = model.providerSpec
             $0.providerManagedPlannerModel = plan ? model.providerSpec : nil
             $0.providerChain = ""
@@ -50,7 +53,8 @@ extension LiveSessionController {
         change(&wanted)
         // Check first, so a refusal changes nothing.
         if !wanted.localOnly {
-            let seen = Set(before + [model.flatMap { ModelIdentity($0).company }].compactMap { $0 })
+            let recipient = wanted.approvedHostedModel?.recipient ?? model.flatMap { ModelIdentity($0).company }
+            let seen = Set(before + [recipient].compactMap { $0 })
             guard let companies = wanted.plannerRoutes.companies, Set(companies).isSubset(of: seen) else { return false }
         }
         guard preferences.update(change) else { return false }
@@ -64,7 +68,7 @@ extension LiveSessionController {
 
     /// Never from this Mac to an online company, and never from a plan to a paid key.
     static func canBackUp(_ main: PlannerModelSelection, with backup: PlannerModelSelection) -> Bool {
-        guard main != backup else { return false }
+        guard main != backup, ![main, backup].contains(where: { ["deepseek", "compatible"].contains($0.routeID) }) else { return false }
         if ModelIdentity.isLocal(backup) { return true }
         if ModelIdentity.isLocal(main) { return false }
         return ModelIdentity.isPlan(main) == ModelIdentity.isPlan(backup)

@@ -17,6 +17,7 @@ protocol ModelChecking: Sendable {
     func look(askAbout plan: ModelAccountCheck?, saved: PlannerModelSelection?) async throws -> ModelFindings
     /// Sends one fixed test sentence and returns the amount to count against the spending limit.
     func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double
+    func testKey(_ key: String, candidate: APIKeyCandidate, limit: Double) async throws -> Double
     func signIn(_ plan: ModelAccountCheck) async throws
     /// Removes what Canopy keeps for a plan, never the sign-in.
     func disconnect(_ plan: ModelAccountCheck) async throws
@@ -27,6 +28,9 @@ protocol ModelChecking: Sendable {
 }
 
 extension ModelChecking {
+    func testKey(_ key: String, candidate: APIKeyCandidate, limit: Double) async throws -> Double {
+        throw ModelConnectionError.helperUnavailable
+    }
     func keepsSignIn(_ plan: ModelAccountCheck) async -> Bool { false }
 }
 
@@ -112,7 +116,8 @@ final class ModelConnections: ObservableObject {
         }
     }
 
-    var isChecking: Bool { check != nil }
+    private var testingKey = false
+    var isChecking: Bool { check != nil || testingKey }
     func entry(_ id: String) -> Entry? { entries.first { $0.id == id } }
 
     // MARK: Looking
@@ -136,7 +141,24 @@ final class ModelConnections: ObservableObject {
             switch result {
             case .success(let findings):
                 self.readKeys()
-                self.entries = Self.entries(from: findings)
+                let previous = self.entries
+                var rows = Self.entries(from: findings)
+                if let hosted = session.preferences.effective.approvedHostedModel,
+                   !session.plannerLocalOnly, hasKey(hosted.keychainAccount),
+                   states[hosted.selection.providerSpec] == .working {
+                    let model = hosted.selection
+                    rows.append(Entry(row: ModelRow(id: model.providerSpec, name: model.modelID,
+                        company: hosted.recipient, state: .working), kind: .key, note: hosted.disclosure))
+                }
+                for old in previous {
+                    let next = rows.first { $0.id == old.id }
+                    if (old.selection != nil && old.selection != next?.selection) || next == nil ||
+                        (old.kind == .plan && next?.row.state != .signedIn) {
+                        agreed.remove(old.id)
+                        if states[old.id] == .working || old.kind == .plan { states[old.id] = nil }
+                    }
+                }
+                self.entries = rows
                 if self.entry(ModelAccountCheck.codex.rawValue)?.note == CodexDevice.unsupportedAddress {
                     self.codexMessage = CodexDevice.unsupportedAddress
                 } else if self.codexMessage == CodexDevice.unsupportedAddress {
@@ -150,6 +172,13 @@ final class ModelConnections: ObservableObject {
         }
         lookup = (token, task)
         return task
+    }
+
+    private func clearPreviousSuccess(except id: String) {
+        for index in entries.indices where entries[index].id != id && entries[index].row.state == .working {
+            states[entries[index].id] = nil
+            entries[index].row.state = Self.restingState(entries[index])
+        }
     }
 
     /// Puts what this session learned back on the rows.
@@ -211,7 +240,7 @@ final class ModelConnections: ObservableObject {
         let name = ModelIdentity.plans[connection.id] ?? connection.name
         var entry = Entry(row: ModelRow(id: connection.id, name: name, company: plan.recipient, state: .found), kind: .plan)
         // A stale sign-in or billing result cannot override the current catalog.
-        if plan == .codex || plan == .antigravity, connection.code != .notInstalled,
+        if plan == .grok || connection.code != .notInstalled,
            let reason = PlannerModelCatalog.subscriptionProviders.first(where: { $0.id == connection.id })?.unavailableReason {
             entry.toolsUnverified = true
             entry.row.state = .blocked(.chargesUnclear(canAccept: false))
@@ -266,7 +295,7 @@ final class ModelConnections: ObservableObject {
     /// `agreed` is true only when the user pressed Use on the sheet that names the company.
     @discardableResult
     func use(_ id: String, agreed now: Bool, as purpose: Purpose = .main) -> Task<Void, Never>? {
-        guard check == nil, let entry = entry(id), entry.canUse, let model = entry.selection else { return nil }
+        guard !isChecking, let entry = entry(id), entry.canUse, let model = entry.selection else { return nil }
         if let plan = ModelAccountCheck(rawValue: id), endings[plan] != nil { return nil }
         if entry.company != nil {
             guard now || agreed.contains(id) else { return nil }
@@ -321,6 +350,7 @@ final class ModelConnections: ObservableObject {
             }
             guard stillCurrent(), let self else { return }
             self.check = nil
+            guard self.entry(id)?.selection == model else { return }
             switch result {
             case .success:
                 let backup = self.session.plannerFallback
@@ -328,6 +358,7 @@ final class ModelConnections: ObservableObject {
                 self.states[id] = saved ? .working : before
                 if !saved { self.states[id] = .blocked(.busy); self.failed = id }
                 if saved, purpose == .main {
+                    self.clearPreviousSuccess(except: id)
                     self.droppedBackup = nil
                     if let backup, !ModelIdentity.isLocal(backup), self.session.plannerFallback == nil {
                         self.droppedBackup = ModelIdentity(backup).name
@@ -453,25 +484,75 @@ final class ModelConnections: ObservableObject {
 
     private func readKeys() {
         savedKeys = Set(ModelIdentity.keyAccounts.filter { hasKey($0.value) }.keys)
+        if APIKeyCandidate.customAccounts(session.defaults).contains(where: hasKey) {
+            savedKeys.insert(APIKeyCandidate.custom)
+        }
     }
 
-    /// False when macOS could not save the key.
-    func saveKey(_ key: String, for company: String) -> Bool {
-        guard let account = ModelIdentity.keyAccounts[company] else { return false }
-        do { try session.keychain.setSecret(key, for: account) } catch { return false }
-        keysChanged([company])
-        return true
+    /// Only called by the sheet's explicit Test and use action. A failed probe never
+    /// touches Keychain or the selected route, including when replacing an active key.
+    func testAndUse(_ candidate: APIKeyCandidate, key: String) async -> String? {
+        let unavailable = "Finish the current task or check, then try again."
+        guard !isChecking, session.canApplySetup, !session.reviewedVoice.isActive else { return unavailable }
+        guard !key.isEmpty, key.utf8.count <= 8192, !key.contains(where: { $0.isWhitespace }),
+              !key.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return "Enter a valid API key." }
+        let entryID = session.activeEntryID
+        let revision = session.preferences.effective.revision
+        let generation = session.generation, context = session.contextRevision
+        let store = session.keychain, account = candidate.account
+        let version = store.keyRevision(for: account)
+        let hold = min(Self.replyLimitUSD, session.remainingAllowance)
+        guard hold > 0 else { return "Your spending limit has been reached." }
+        testingKey = true
+        defer { testingKey = false }
+        session.replyReservationsUSD += hold
+        do {
+            let spent = try await checks.testKey(key, candidate: candidate, limit: hold)
+            session.replyReservationsUSD += spent - hold
+        } catch {
+            session.replyReservationsUSD += ((error as? ModelReplyCheckError)?.reservedUSD ?? 0) - hold
+            return APIKeyCandidate.failure(error)
+        }
+        guard !Task.isCancelled, session.activeEntryID == entryID, session.canApplySetup, session.generation == generation,
+              session.contextRevision == context, session.preferences.effective.revision == revision,
+              store.keyRevision(for: account) == version else { return unavailable }
+        do {
+            let old = try store.getSecret(for: account)
+            try store.setSecret(key, for: account)
+            guard session.saveChosenModel(candidate.model, hosted: candidate.hosted) else {
+                if let old { try store.setSecret(old, for: account) }
+                else { try store.deleteSecret(for: account) }
+                return unavailable
+            }
+        } catch { return "Couldn’t update Keychain. Check the saved connection before trying again." }
+        if candidate.server != nil {
+            let records = Set(APIKeyCandidate.customAccounts(session.defaults)).union([account])
+            session.defaults.set(Array(records), forKey: APIKeyCandidate.accountsKey)
+        }
+        keysChanged([candidate.company])
+        clearPreviousSuccess(except: candidate.model.providerSpec)
+        states[candidate.model.providerSpec] = .working
+        show()
+        return nil
     }
 
     func removeKey(for company: String) -> Bool {
-        guard let account = ModelIdentity.keyAccounts[company] else { return false }
-        do { try session.keychain.deleteSecret(for: account) } catch { return false }
+        let accounts = company == APIKeyCandidate.custom ? APIKeyCandidate.customAccounts(session.defaults)
+            : [ModelIdentity.keyAccounts[company]].compactMap { $0 }
+        guard !accounts.isEmpty else { return false }
+        do {
+            for account in accounts { try session.keychain.deleteSecret(for: account) }
+        } catch { return false }
+        if company == APIKeyCandidate.custom { session.defaults.removeObject(forKey: APIKeyCandidate.accountsKey) }
         forget(company)
         return true
     }
 
     /// After every saved key was deleted somewhere else.
-    func keysWereDeleted() { ModelIdentity.keyAccounts.keys.forEach(forget) }
+    func keysWereDeleted() {
+        ModelIdentity.keyAccounts.keys.forEach(forget)
+        forget(APIKeyCandidate.custom)
+    }
 
     private func forget(_ company: String) {
         // A model that needs this key can't answer any more. Say so now, not in the next task.
@@ -593,10 +674,24 @@ actor LiveModelChecks: ModelChecking {
     func look(askAbout plan: ModelAccountCheck?, saved: PlannerModelSelection?) async throws -> ModelFindings {
         let confirmed = await local.confirmed()
         try Task.checkCancellation()
-        let api = saved.flatMap { ModelReplyAccount(provider: $0.routeID) == nil ? nil : $0 }
+        let api = saved.flatMap { ["openai", "anthropic", "gemini"].contains($0.routeID) ? $0 : nil }
         let report = try await service.discover(checkOnline: plan, verifiedLocal: confirmed, savedAPIModel: api, answered: proof)
         return ModelFindings(connections: report.connections, confirmedLocal: confirmed,
                              recommended: report.recommended, reason: report.recommendationReason)
+    }
+
+    func testKey(_ key: String, candidate: APIKeyCandidate, limit: Double) async throws -> Double {
+        try Task.checkCancellation()
+        let scratch = InMemorySecretStore()
+        try scratch.setSecret(key, for: candidate.account)
+        let consent = ModelReplyConsent(model: candidate.model, recipient: candidate.recipient,
+            useApproved: true, sharingApproved: true, billingApproved: true, maxSpendUSD: limit,
+            compatible: candidate.server)
+        guard let probe = SelectedReplyKey(repoRoot: root, model: candidate.model, sessionID: service.sessionID,
+            localOnly: false, consent: consent, remainingUSD: limit, secrets: scratch)
+        else { throw ModelReplyCheckError.rejected("unsupported") }
+        let answer = try await withTaskCancellationHandler { try await probe.check() } onCancel: { probe.revoke() }
+        return answer.reservedUSD
     }
 
     func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double {

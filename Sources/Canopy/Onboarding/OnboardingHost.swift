@@ -32,7 +32,7 @@ final class OnboardingHost: ObservableObject {
     var openURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
 
     private let session: LiveSessionController
-    private let connections: ModelConnections
+    let connections: ModelConnections
     let permissions: PermissionWatcher
     private let store: OnboardingStore
     private let runner: any FirstTaskRunning
@@ -299,10 +299,9 @@ final class OnboardingHost: ObservableObject {
         reopen()
     }
 
-    /// False keeps the sheet's message on screen.
-    func saveKey(_ company: String, _ key: String) {
-        guard !again, !ended else { return }
-        if !connections.saveKey(key, for: company) { problem = "macOS couldn’t save this key. Nothing was changed. Try again." }
+    func testAndUseKey(_ candidate: APIKeyCandidate, _ key: String) async -> String? {
+        guard !again, !ended else { return "Open Intelligence settings to change your model." }
+        return await connections.testAndUse(candidate, key)
     }
 
     // MARK: First task
@@ -416,38 +415,11 @@ struct OnboardingHostView: View {
 
     var body: some View {
         OnboardingFlow(screen: host.screen, send: host.send)
-            .sheet(item: $host.keyRequest) { KeySheet(company: $0.company, save: host.saveKey) }
+            .sheet(item: $host.keyRequest) { KeySheet(company: $0.company, save: host.testAndUseKey) }
             .alert("Something wasn’t saved", isPresented: Binding(get: { host.problem != nil }, set: { if !$0 { host.problem = nil } })) {
                 Button("OK") {}
             } message: { Text(host.problem ?? "") }
             .task { await host.permissions.watch() }
             .onAppear { if host.screen.step == .model { host.send(.lookAgain) } }
-    }
-}
-
-/// Picks the company first when the user only said "a key".
-struct KeySheet: View {
-    static let companies = ["OpenAI", "Anthropic", "Google"]
-    @KitState private var chosen: String
-    private let fixed: Bool
-    let save: (String, String) -> Void
-
-    init(company: String?, save: @escaping (String, String) -> Void) {
-        _chosen = .init(initialValue: company ?? Self.companies[0])
-        fixed = company != nil
-        self.save = save
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            if !fixed {
-                SegmentPicker("Company", selection: $chosen, options: Self.companies.map { .init($0, $0) })
-                    .padding([.horizontal, .top], 24)
-            }
-            // A new field for each company, so a half-typed key never goes to the wrong one.
-            SettingsKeyEntry(company: chosen, save: save).id(chosen)
-        }
-        .frame(width: 400)
-        .background(.canopyCanvas)
     }
 }

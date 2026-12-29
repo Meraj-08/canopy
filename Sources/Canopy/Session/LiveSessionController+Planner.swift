@@ -52,7 +52,7 @@ extension LiveSessionController {
     }
 
     func canSelectPlannerModel(_ model: PlannerModelSelection) -> Bool {
-        guard model.routeID.lowercased() != "fake" else { return false }
+        guard !["fake", "compatible", "deepseek"].contains(model.routeID.lowercased()) else { return false }
         if let provider = PlannerModelCatalog.provider(for: model.routeID) {
             return canSelectPlannerModel && provider.canSignIn
         }

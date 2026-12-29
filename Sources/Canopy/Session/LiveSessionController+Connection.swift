@@ -313,6 +313,7 @@ extension LiveSessionController {
         let fallback = preferred.flatMap(effectiveFallback(for:))
         let requested = routes.route(pairedRequest: external, useFallback: fallback != nil).joined(separator: ",")
         let providerChain = permittedChain(requested)
+        let hosted = external || localOnly ? nil : preferences.effective.approvedHostedModel
         // The running helper holds a paused task's checkpoint. Turning live view on must not replace it.
         var resumingWithout = false
         if drivePause.isResuming, let held = await processManager.requestedPlan { resumingWithout = !held.usesLiveView }
@@ -385,7 +386,8 @@ extension LiveSessionController {
             let runningPlan = await processManager.requestedPlan
             if needsManagedLaunch(running: brainAlreadyRunning, active: runningPlan, requested: plan) {
                 try Task.checkCancellation()
-                try await processManager.start(plan: plan, secrets: keychain)
+                try await processManager.start(plan: plan, secrets: keychain,
+                    approvedHostedModel: hosted?.selection.providerSpec == providerChain ? hosted : nil)
                 try Task.checkCancellation()
                 requiresFreshSetupPlan = false
             }

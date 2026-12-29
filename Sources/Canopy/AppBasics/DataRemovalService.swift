@@ -148,6 +148,7 @@ struct DataRemovalStore: Sendable {
     let notesAccount: String
     let apiKeysStore: any SecretStoring
     let apiKeyAccounts: [String]
+    var customAccounts: @Sendable () -> [String] = { [] }
 
     init(
         anchorDirectory: URL? = nil,
@@ -172,14 +173,17 @@ struct DataRemovalStore: Sendable {
     static func live() -> DataRemovalStore {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let appSupport = home.appendingPathComponent("Library/Application Support/Canopy", isDirectory: true)
-        return DataRemovalStore(
+        var live = DataRemovalStore(
             anchorDirectory: home,
             conversationsDirectory: appSupport.appendingPathComponent("Conversations", isDirectory: true),
             runHistoryDirectory: appSupport.appendingPathComponent("RunHistory", isDirectory: true),
             usesDefaultRunHistoryArchive: true,
             notesStore: KeychainStore(service: "com.canopy.app-notes"),
-            apiKeysStore: KeychainStore(service: "com.canopy.brain.apikeys")
+            apiKeysStore: KeychainStore(service: "com.canopy.brain.apikeys"),
+            apiKeyAccounts: BrainProcessManager.knownKeyEnvVars + [ModelReplyAccount.deepseek.rawValue]
         )
+        live.customAccounts = { APIKeyCandidate.customAccounts(.standard) }
+        return live
     }
 }
 
@@ -576,7 +580,7 @@ final class DataRemovalService: ObservableObject {
 
     private func deleteAPIKeyItems() throws -> Int {
         var removed = 0
-        for account in store.apiKeyAccounts {
+        for account in store.apiKeyAccounts + store.customAccounts() {
             do {
                 let existed = try store.apiKeysStore.getSecret(for: account) != nil
                 try store.apiKeysStore.deleteSecret(for: account)

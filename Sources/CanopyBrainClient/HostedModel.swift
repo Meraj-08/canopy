@@ -64,7 +64,7 @@ public struct CompatibleServer: Codable, Equatable, Sendable {
 }
 
 /// Only supplied after approval for this session. Does not authorize a fallback.
-public enum HostedModel: Equatable, Sendable {
+public enum HostedModel: Codable, Equatable, Sendable {
     case deepSeekFlash, deepSeekPro
     case compatible(CompatibleServer)
 

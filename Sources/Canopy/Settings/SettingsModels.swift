@@ -36,13 +36,6 @@ extension SettingsScreen {
         case .results:
             if content.rows.isEmpty {
                 MessageCard("No model found yet.", message: "Add an API key, or install Ollama for a free model that stays on this Mac.") {
-                    if !content.keyCompanies.isEmpty {
-                        Menu("Add a key") {
-                            ForEach(content.keyCompanies, id: \.self) { name in
-                                Button(name) { keyCompany = name }
-                            }
-                        }.fixedSize()
-                    }
                     Button("Get Ollama") { send(.getOllama) }
                 }
             } else {
@@ -86,16 +79,18 @@ extension SettingsScreen {
         }
         if !content.keyCompanies.isEmpty {
             CardSection("API keys", note: "You pay per use") {
-                ForEach(content.keyCompanies, id: \.self) { company in
-                    if company != content.keyCompanies.first { RowDivider() }
-                    let saved = content.savedKeys.contains(company)
-                    SettingRow(company == "Anthropic" ? "Claude (Anthropic)" : company, detail: saved ? "Saved" : "Not added") {
-                        Button(saved ? "Replace" : "Add") { keyCompany = company }
-                            .accessibilityLabel(saved ? "Replace \(company) key" : "Add \(company) key")
-                        if saved {
-                            Button("Remove", role: .destructive) { deletion = .key(company) }.buttonStyle(.canopyDanger)
-                                .accessibilityLabel("Remove \(company) key")
+                SettingRow("Use an API key", detail: "Claude requires an Anthropic API key. Claude Code plan sign-in is unavailable.") {
+                    Button("Choose provider…") { keyCompany = "" }
+                }
+                ForEach(content.keyCompanies.filter { content.savedKeys.contains($0) }, id: \.self) { company in
+                    RowDivider()
+                    SettingRow(company, detail: company == APIKeyCandidate.custom
+                        ? "Remove deletes all custom server keys from Keychain." : "Saved in Keychain") {
+                        if company != "OpenRouter" && company != APIKeyCandidate.custom {
+                            Button("Replace") { keyCompany = company }.accessibilityLabel("Replace \(company) key")
                         }
+                        Button("Remove", role: .destructive) { deletion = .key(company) }.buttonStyle(.canopyDanger)
+                            .accessibilityLabel("Remove \(company) key")
                     }
                 }
             }
@@ -301,32 +296,11 @@ struct OnlineAgreement: View {
     }
 }
 
-struct SettingsKeyEntry: View {
-    let company: String
-    let save: (String, String) -> Void
-    @KitState private var secret = ""
-    @Environment(\.dismiss) private var dismiss
-
+enum SettingsKeyEntry {
     static func submit(_ value: inout String, company: String, save: (String, String) -> Void) {
         let key = value.trimmingCharacters(in: .whitespacesAndNewlines)
         value = ""
         if !key.isEmpty { save(company, key) }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("\(company) API key").font(.canopyTitle)
-            SecureField("Enter your \(company) key", text: $secret)
-            HStack {
-                Spacer()
-                Button("Cancel") { secret = ""; dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save key") {
-                    Self.submit(&secret, company: company, save: save)
-                    dismiss()
-                }.disabled(secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .buttonStyle(.canopyPrimary)
-            }
-        }.padding(24).frame(width: 400).onDisappear { secret = "" }
     }
 }
 

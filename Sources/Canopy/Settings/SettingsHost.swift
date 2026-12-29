@@ -225,7 +225,9 @@ final class SettingsHost: ObservableObject {
         next.discovery = switch connections.search {
         case .looking: .looking
         case .failed: .failed
-        case .found: .results(connections.entries.map(\.row))
+        case .found: .results(connections.entries.filter {
+            $0.kind != .key || $0.row.state != .found
+        }.map(\.row))
         }
         next.plans = Set(connections.entries.filter { $0.kind == .plan }.map(\.id)).union(ModelIdentity.plans.keys)
         next.codexMessage = connections.codexMessage
@@ -248,6 +250,10 @@ final class SettingsHost: ObservableObject {
         next.active = main.map { model in
             let id = Self.row(model)
             let who = ModelIdentity(model)
+            if let hosted = saved.approvedHostedModel, hosted.selection == model {
+                return connections.entry(id)?.row ?? ModelRow(id: id, name: model.modelID,
+                    company: hosted.recipient, state: .keySaved)
+            }
             return connections.entry(id)?.row ?? ModelRow(id: id, name: who.name, company: who.isKnown ? who.company : "its server", state: .keySaved)
         }
         next.alternative = session.plannerFallback.map { model in
@@ -375,11 +381,6 @@ final class SettingsHost: ObservableObject {
                 voice.prepare(model, download: false)
             }
         }
-    }
-
-    func saveKey(_ company: String, _ key: String) {
-        notice = connections.saveKey(key, for: company) ? nil : "macOS couldn’t save this key. Nothing was changed. Try again."
-        refresh()
     }
 
     // MARK: Requests
@@ -586,7 +587,7 @@ struct SettingsHostView: View {
             UnreadableSettings(startFresh: startFresh)
         } else {
             SettingsScreen(content: host.binding, requestedPage: $session.requestedSettingsPage,
-                           send: host.send, saveKey: host.saveKey)
+                           send: host.send, saveKey: host.connections.testAndUse)
                 .sheet(item: $host.sheet) { sheet in
                     switch sheet {
                     case .notes: AppNotesSettings(notes: host.session.appNotes, conversations: host.session.conversations)

@@ -278,7 +278,7 @@ struct SettingsScreen: View {
     @Binding var content: SettingsContent
     @Binding var requestedPage: Page?
     let send: (SettingsRequest) -> Void
-    let saveKey: (String, String) -> Void
+    let saveKey: KeySheet.Test
     @KitState var page: Page? = .general
     @KitState var keyCompany: String?
     @KitState var backupDecision: ModelRow?
@@ -308,7 +308,7 @@ struct SettingsScreen: View {
     @Environment(\.accessibilityReduceTransparency) private var solid
 
     init(content: Binding<SettingsContent>, page: Page = .general, requestedPage: Binding<Page?> = .constant(nil),
-         send: @escaping (SettingsRequest) -> Void, saveKey: @escaping (String, String) -> Void) {
+         send: @escaping (SettingsRequest) -> Void, saveKey: @escaping KeySheet.Test) {
         _content = content
         _requestedPage = requestedPage
         _page = State(initialValue: requestedPage.wrappedValue ?? page)
@@ -416,7 +416,7 @@ struct SettingsScreen: View {
             }
         }
         .sheet(isPresented: Binding(get: { keyCompany != nil }, set: { if !$0 { keyCompany = nil } })) {
-            if let keyCompany { SettingsKeyEntry(company: keyCompany, save: saveKey) }
+            if let keyCompany { KeySheet(company: keyCompany, save: saveKey) }
         }
         .confirmationDialog("Delete saved \(deletion?.title ?? "") from this Mac? This can’t be undone.",
                             isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),
