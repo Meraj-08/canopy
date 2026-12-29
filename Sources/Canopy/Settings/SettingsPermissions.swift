@@ -3,12 +3,25 @@ import SwiftUI
 
 extension LiveSessionController {
     var windowSharingStatus: String {
-        guard screenCaptureEnabled else { return "Off" }
-        guard let stream = windowStream, stream.consentIsCurrent,
-              executor?.captureHeld != true, executor?.scopeRevoked != true,
-              executor?.hasSensitiveContent != true else { return "Paused" }
-        if picturesAllowed { return pipHasWindowFrame ? "On" : "Waiting for window" }
-        return textAllowed ? "Text only" : "Off"
+        guard taskStarted, !plannerLocalOnly, !localPlannerConnected, !external,
+              let active = connectedProviders.first else { return "Off" }
+        let text = taskSharing.allows(.text, providerSpec: active)
+        let pictures = screenCaptureEnabled && picturesAllowed
+        guard text || pictures else { return "Off" }
+        guard let staged = sharingGate.staged else { return "Off" }
+        guard isRunning, pausedTask == nil, connection != nil, authority?.isActive == true,
+              let executor, !executor.captureHeld, !executor.scopeRevoked, !executor.hasSensitiveContent,
+              staged == sharingScope, let target = boundTarget, targetIsCurrent else { return "Paused" }
+        if screenCaptureEnabled {
+            guard let stream = windowStream, stream.target == target, stream.consentIsCurrent else { return "Paused" }
+            if pictures && sharingGate.stagedIncludesPictures {
+                return sharingGate.confirmedObservation == observationGeneration && pipHasWindowFrame
+                    ? "On" : "Waiting for window"
+            }
+        }
+        // The matching AX send completed. This is not proof of provider receipt.
+        guard text, !sharingGate.stagedIncludesPictures else { return "Off" }
+        return sharingGate.confirmedObservation == observationGeneration ? "Text only" : "Paused"
     }
 }
 

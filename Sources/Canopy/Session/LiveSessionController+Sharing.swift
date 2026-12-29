@@ -10,10 +10,13 @@ struct SharingGate {
     private var given = SharingChoices()
     private(set) var revision: UInt64 = 0
     private(set) var staged: SharingScope?
+    // Display only. Staging a grant does not mean the send completed.
+    var confirmedObservation: Int?
 
     mutating func beginTask(saved: SharingChoices) {
         revision &+= 1
         staged = nil
+        confirmedObservation = nil
         atTaskStart = choices(saved: saved)
         reported = SharingChoices()
         given = SharingChoices()
@@ -22,6 +25,7 @@ struct SharingGate {
     /// The brain uses these choices until it gets another observation.
     mutating func give(saved: SharingChoices, scope: SharingScope, includePictures: Bool) -> SharingChoices {
         staged = scope
+        confirmedObservation = nil
         given = duringTask(saved: saved)
         // A saved choice for a different model is never a capability for this connection.
         let recipients = Set(scope.providers.compactMap(SharingCompany.init(providerSpec:)))

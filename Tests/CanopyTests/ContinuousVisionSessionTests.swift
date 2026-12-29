@@ -246,6 +246,54 @@ struct ContinuousVisionSessionTests {
         }
     }
 
+    @Test(.enabled(if: python != nil), arguments: [
+        "local", "provider", "window", "staged", "retired", "sensitive", "held", "revoked", "withdrawn", "stop", "picture"
+    ])
+    func settingsReflectOnlyTheCurrentSharedObservation(_ change: String) async throws {
+        try await withFixture { f in
+            let session = f.session
+            let connection = try #require(session.connection)
+            try #require(session.preferences.update { $0.providerChain = Self.provider })
+            try #require(session.preferences.update { $0.localOnly = false })
+            if change == "picture" {
+                try await f.show(20)
+            } else {
+                session.endSharing()
+            }
+            session.isRunning = true
+            session.taskStarted = true
+            #expect(session.windowSharingStatus == "Off")
+            try await session.observeTarget(on: connection, target: f.target)
+            if change == "picture" {
+                #expect(session.windowSharingStatus == "On")
+                f.executor.holdCapture()
+                #expect(session.windowSharingStatus == "Paused")
+                return
+            }
+            #expect(!session.screenCaptureEnabled)
+            #expect(session.windowSharingStatus == "Text only")
+            switch change {
+            case "local": try #require(session.preferences.update { $0.localOnly = true })
+            case "provider": session.recordConnectedProviders(["anthropic:replacement"])
+            case "window":
+                session.boundTarget = try #require(DesktopTarget(pid: f.target.pid, bundle: f.target.bundle,
+                    window: AXUIElementCreateApplication(f.target.pid - 1)))
+            case "staged": _ = session.sharingForBrain(includePictures: false)
+            case "retired": session.retireTurnObservation()
+            case "sensitive":
+                let scope = try #require(f.executor.syntheticWindow?.scope)
+                f.executor.bindObservationScope(scope, hasSecureControl: true)
+            case "held": f.executor.holdCapture()
+            case "revoked": f.executor.revokeCaptureScope()
+            case "withdrawn": session.setSharing(.text, company: "Anthropic", enabled: false)
+            default: session.stopTask()
+            }
+            let off = ["local", "withdrawn", "stop"].contains(change)
+            #expect(session.windowSharingStatus == (off ? "Off" : "Paused"))
+            if change == "stop" { #expect(!session.taskStarted && !session.isRunning) }
+        }
+    }
+
     @Test(.enabled(if: python != nil), arguments: ["open", "differentGoal", "scroll", "stop", "consent", "expired", "noGrant"])
     func truncatedWindowOnlyAllowsExplicitStandaloneOpen(_ mode: String) async throws {
         let command = mode == "scroll" ? "scroll down" : "open Notes"

@@ -189,6 +189,13 @@ extension LiveSessionController {
             return LessonEvidence(documentID: sample.document, statusVerified: executor.lessonStatusVerified)
         }
 
+        func confirmSharingStatus() {
+            guard observationID == observationGeneration, connection === conn,
+                  sharingGate.staged == sharingScope, sharing == sharingScope else { return }
+            sharingGate.confirmedObservation = observationID
+            objectWillChange.send()
+        }
+
         func captureIsCurrent() -> Bool {
             let image = mediaRequirement == .imageRequired
             return sharing.matches(sharingScope, includingPictures: image) &&
@@ -314,6 +321,7 @@ extension LiveSessionController {
                 }
                 throw CancellationError()
             }
+            confirmSharingStatus()
             return
         }
         guard captureIsCurrent() else { throw CancellationError() }
@@ -474,6 +482,7 @@ extension LiveSessionController {
             recoveredObservation = recovering != nil
             readGate.pictureSent()
             try await conn.sendScreenFrame(jpeg: frame.jpeg, seq: frame.seq, timestamp: frame.timestamp)
+            confirmSharingStatus()
         } else {
             if let localRead { stream?.discardLocalAXRead(localRead) }
             guard captureIsCurrent() else { throw CancellationError() }
@@ -696,6 +705,10 @@ extension LiveSessionController {
     /// A preview may already be on the wire when the Mac retires the scan.
     /// Invalidate its source before yielding to the connection.
     func retireTurnObservation() {
+        if sharingGate.confirmedObservation != nil {
+            sharingGate.confirmedObservation = nil
+            objectWillChange.send()
+        }
         continuity = nil
         latestSelectedLocalFrame = nil
         currentTurn?.previewObservationRetired = true
