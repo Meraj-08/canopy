@@ -73,11 +73,6 @@ final class AssistantPanelController: NSObject, ObservableObject {
         requestLaunchListening()
     }
 
-    func toggle() {
-        show()
-        setExpanded(!expanded)
-    }
-
     func showExpanded() {
         show()
         setExpanded(true)

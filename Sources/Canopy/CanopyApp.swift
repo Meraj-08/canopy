@@ -7,6 +7,16 @@ import SwiftUI
 @main
 enum CanopyEntry {
     @MainActor static func main() {
+        guard !CanopyInstallLocation.requiresMove(Bundle.main.bundleURL) else {
+            let app = NSApplication.shared
+            app.activate()
+            let alert = NSAlert()
+            alert.messageText = "Move Canopy to Applications"
+            alert.informativeText = "Copy Canopy to Applications or your Applications folder, then open it from there."
+            alert.addButton(withTitle: "Quit")
+            alert.runModal()
+            return
+        }
         if let status = InstalledModelTrial.launch(arguments: CommandLine.arguments, bundle: .main) {
             exit(status)
         }

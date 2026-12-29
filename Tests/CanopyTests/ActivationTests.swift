@@ -35,4 +35,30 @@ struct ActivationTests {
             #expect(!CanopyInstallLocation.requiresMove(URL(fileURLWithPath: path)))
         }
     }
+
+    @Test func delegateBindingStartsCloudOnceWithMicrophoneDenied() throws {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let run = mac.launch()
+        let host = try #require(run.introduction)
+        let delegate = CanopyAppDelegate()
+        run.session.microphoneAllowed = { false }
+        var shows = 0
+        CanopyAppDelegate.configureActivation(host, choices: run.choices, shortcut: delegate.shortcut) {
+            shows += 1
+            run.session.setHUDVisible(true)
+            run.session.listenOnDeliberateOpen(optedIn: run.choices.listenOnOpen)
+        }
+        host.send(.next)
+        host.send(.next)
+        host.send(.next)
+        host.send(.listenOnOpen(true))
+        #expect(!run.session.liveEnabled)
+        host.send(.activate)
+        host.send(.activate)
+        #expect(shows == 1 && mac.asked.isEmpty)
+        #expect(!run.session.liveEnabled && run.session.confirmedVoice == nil)
+        run.session.draft.editorText.wrappedValue = "Where should I start?"
+        #expect(run.session.draft.isTypedSubmission("Where should I start?"))
+    }
 }

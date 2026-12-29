@@ -215,6 +215,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                                     lastApp: { [weak self] in self?.lastApp }),
             startingAt: place, shortcut: { [weak self] in self?.shortcut.active })
         host.close = { [weak self] in self?.setupWindow?.close() }
+        Self.configureActivation(host, choices: choices, shortcut: shortcut) { [weak self] in self?.showAssistant() }
         host.reopen = { [weak self] in self?.reopenCanopy() }
         host.openSettings = { [weak self] in self?.openSettings() }
         host.openVoice = { [weak self] in
@@ -229,6 +230,16 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         setupWindow = window
         liveSession.responseTiming.registerPresentationWindow(window, for: .onboarding)
         return window
+    }
+
+    static func configureActivation(_ host: OnboardingHost, choices: AppChoices,
+                                    shortcut: AssistantShortcutController, show: @escaping () -> Void) {
+        var pending: (() -> Void)? = show
+        host.configureActivation(choices: choices, shortcut: shortcut) {
+            let show = pending
+            pending = nil
+            show?()
+        }
     }
 
     /// macOS gives some permissions only to a fresh start. The new copy opens after this one has closed.
