@@ -159,7 +159,7 @@ struct CanopyHUDTests {
         let voice = VoiceChoice(defaults: mac.defaults, environment: [:], helper: nil, listMicrophones: { [] })
         let session = mac.launch(voiceChoice: voice).session
         session.draft.load("Move this block down.")
-        let setup = try render(session, expanded: true, name: "voice-setup-with-draft")
+        let setup = try render(session, expanded: true, name: "voice-setup-with-draft", hosted: true)
         #expect(setup.width <= 892 && setup.height <= 1200)
         #expect(!session.micEnabled && session.confirmedVoice == nil)
         #expect(session.draft.text == "Move this block down.")
@@ -167,7 +167,7 @@ struct CanopyHUDTests {
         // Request-only fixture. Rendering never starts or confirms capture.
         session.micEnabled = true
         session.correctionPhase = .parked
-        let warmup = try render(session, expanded: true, name: "voice-warmup-with-stop")
+        let warmup = try render(session, expanded: true, name: "voice-warmup-with-stop", hosted: true)
         #expect(warmup.width <= 892 && warmup.height <= 1200)
         #expect(session.hudPresentation().microphone == .requested)
         #expect(session.pipHideStopsWork)
@@ -180,7 +180,7 @@ struct CanopyHUDTests {
         let compact = try render(session, expanded: false, name: "voice-approval-compact")
         #expect(compact.width < setup.width)
         let expanded = try render(session, expanded: true, name: "voice-approval-expanded",
-                                  maximumSize: CGSize(width: 320, height: 240))
+                                  maximumSize: CGSize(width: 320, height: 240), hosted: true)
         #expect(expanded.width <= 640 && expanded.height <= 480)
         #expect(session.hudPresentation().accessibilityValue == "Waiting for review · Mic requested")
         #expect(session.pendingApproval != nil && session.draft.text == "Move this block down.")
@@ -188,15 +188,22 @@ struct CanopyHUDTests {
 
     private func render(_ session: LiveSessionController, expanded: Bool, name: String,
                         scheme: ColorScheme = .dark,
-                        maximumSize: CGSize = CGSize(width: 446, height: 600)) throws -> CGImage {
+                        maximumSize: CGSize = CGSize(width: 446, height: 600),
+                        hosted: Bool = false) throws -> CGImage {
         let content = CanopyHUD(liveSession: session, expanded: .constant(expanded),
                                 openWorkspace: {}, openSettings: {}, editor: HUDEditor(), hideAssistant: {},
                                 maximumExpandedSize: maximumSize)
-        let renderer = ImageRenderer(content: content
+        let view = content
             .environment(\.colorScheme, scheme)
-            .transaction { $0.disablesAnimations = true })
-        renderer.scale = 2
-        let image = try #require(renderer.cgImage)
+            .transaction { $0.disablesAnimations = true }
+        let image: CGImage
+        if hosted {
+            image = try #require(RenderSupport.image(of: view, look: .init(dark: scheme == .dark)).cgImage)
+        } else {
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 2
+            image = try #require(renderer.cgImage)
+        }
         if let directory = ProcessInfo.processInfo.environment["CANOPY_HUD_RENDER_DIR"] {
             let png = try #require(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
             try png.write(to: URL(fileURLWithPath: directory).appending(path: name + ".png"))
