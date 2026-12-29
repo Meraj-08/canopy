@@ -571,8 +571,9 @@ class RejectedUnknownStaleAndAuthorityTests(unittest.IsolatedAsyncioTestCase):
             nonlocal reads
             reads += 1
             ctx = orig_context()
-            # Read 1: up-front plan check; Read 2: pre-s1; Read 3: post-s1 verification; Read 4: pre-s2 -> drifted!
-            if reads >= 4:
+            # Read 1: plan check; Read 2: pre-s1; Read 3: live pre-send s1;
+            # Read 4: post-s1 verify; Read 5: pre-s2 -> drifted!
+            if reads >= 5:
                 rig.active_app = "com.apple.Safari"
                 return orig_context()
             return ctx
@@ -1057,8 +1058,9 @@ class BrainSessionCapabilityIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 def fenced_ctx():
                     nonlocal reads
                     reads += 1
-                    # Read 1: plan check; Read 2: pre-s1; Read 3: post-s1 verify; Read 4: pre-s2 -> trigger fence!
-                    if reads == 4:
+                    # Read 1: plan check; Read 2: pre-f1; Read 3: live pre-send f1;
+                    # Read 4: post-f1 verify; Read 5: pre-t2 -> trigger fence!
+                    if reads == 5:
                         mutator(rig)
                     return orig_ctx()
 
@@ -1432,6 +1434,187 @@ class CanopyServerEntryPointTests(unittest.IsolatedAsyncioTestCase):
         }, session=sid3).to_json())
         inactive = await self._recv(ws3, "error")
         self.assertEqual(inactive.data["code"], "inactive")
+
+    async def test_async_permit_invalidation_stop_consent_and_observation_drift_send_zero_frames(self):
+        """PR #345 Finding 1: changes while async issue_permit awaits must prevent wire send."""
+        cases = (
+            ("stopped", lambda r: setattr(r, "stopped", True), "stopped"),
+            ("drive_consent_revoked", lambda r: setattr(r, "drive_consent", False), "blocked"),
+            ("general_actions_revoked", lambda r: setattr(r, "general_actions", False), "blocked"),
+            ("observation_advanced", lambda r: setattr(r, "observation_id", r.observation_id + 1), "stale"),
+            ("window_changed", lambda r: setattr(r, "window_id", 99), "stale"),
+            ("scope_changed", lambda r: setattr(r, "scope_id", "scope-changed"), "stale"),
+            ("capture_gen_changed", lambda r: setattr(r, "capture_generation", r.capture_generation + 1), "stale"),
+            ("app_drifted", lambda r: setattr(r, "active_app", "com.apple.Notes"), "stale"),
+            ("invalidated", lambda r: setattr(r, "observation_invalidated", True), "stale"),
+        )
+        for name, mutate, expected_status in cases:
+            with self.subTest(case=name):
+                rig = _OfflineDesktopRig(
+                    active_app="com.apple.TextEdit",
+                    observed_facts=frozenset({Fact.WINDOW, Fact.FOCUSED}),
+                    known_elements=frozenset({1}),
+                )
+
+                async def slow_permit(wire, descriptor, ctx):
+                    await asyncio.sleep(0)
+                    mutate(rig)
+                    return rig.issue_permit(wire, descriptor, ctx)
+
+                outcome = await rig.desktop.execute_capability_plan(
+                    [step("t1", "type", text="Must never send")],
+                    context_provider=rig.context,
+                    issue_permit=slow_permit,
+                )
+                self.assertFalse(outcome.ok)
+                self.assertEqual(outcome.status, expected_status)
+                self.assertEqual(outcome.dispatch_certainty, DispatchCertainty.NOT_SENT)
+                self.assertEqual(outcome.dispatched_count, 0)
+                self.assertEqual(rig.sent, [])
+
+    async def test_verified_window_and_focus_facts_bind_app_scope_window_and_block_drift(self):
+        """PR #345 Finding 2: TextEdit -> focused Notes (or window/scope) drift blocks TYPE."""
+        drift_cases = (
+            ("textedit_to_focused_notes", "com.apple.Notes", "scope-notes", 99),
+            ("same_app_other_window", "com.apple.TextEdit", "scope-1", 43),
+            ("same_app_other_scope", "com.apple.TextEdit", "scope-2", 42),
+        )
+        for label, new_app, new_scope, new_win in drift_cases:
+            with self.subTest(drift=label):
+                rig = _OfflineDesktopRig(
+                    active_app="com.apple.TextEdit",
+                    observed_facts=frozenset({Fact.WINDOW}),
+                    known_elements=frozenset({1}),
+                )
+                orig_ctx = rig.context
+                reads = 0
+
+                def drifting_ctx():
+                    nonlocal reads
+                    reads += 1
+                    # Read 1: plan check; Read 2: pre-f1; Read 3: live pre-send f1;
+                    # Read 4: post-f1 verify (still TextEdit); Read 5: pre-t2 -> drifted!
+                    if reads >= 5:
+                        rig.active_app = new_app
+                        rig.scope_id = new_scope
+                        rig.window_id = new_win
+                        rig.observed_facts = {Fact.WINDOW, Fact.FOCUSED}
+                    return orig_ctx()
+
+                outcome = await rig.desktop.execute_capability_plan(
+                    [
+                        step("f1", "focus", element_ref=1),
+                        step("t2", "type", "f1", text="TextEdit-only text"),
+                    ],
+                    context_provider=drifting_ctx,
+                    issue_permit=rig.issue_permit,
+                )
+                self.assertFalse(outcome.ok)
+                self.assertEqual(outcome.status, "stale")
+                self.assertEqual(outcome.failed_step_id, "t2")
+                self.assertEqual((outcome.dispatched_count, outcome.verified_count), (1, 1))
+                self.assertEqual([m["kind"] for m in rig.sent], ["focus"])
+
+    async def test_server_owner_reconciliation_clears_only_matching_dispatch_id_and_recovers(self):
+        """PR #345 Finding 3: mismatched receipts stay blocked; exact owner reconciliation recovers."""
+        from canopy_brain.commands import CommandKind
+        from canopy_brain.server import PendingEffect
+
+        # 1. settle_document_effect & _settle_mail (VERIFIED and NOT_SENT) clear only matching ID.
+        _, session, ws, sid, scope, journal = await self._connect()
+        editor = AXElement(1, "AXTextArea", "Body", (0, 0, 400, 300), enabled=True, focused=True)
+        session.update_elements([editor], window_id=88)
+
+        # Simulate timed-out document edit leaving unresolved_command + journal + pending_effect.
+        jid = journal.record_intent(
+            session_id=sid, permit_id="p-doc", command_kind="type",
+            target_app="com.apple.TextEdit", action_id="cmd-doc-timeout",
+        )
+        self.assertTrue(journal.mark(jid, JournalStatus.UNCERTAIN, reason="unknown_effect"))
+        session.desktop.unresolved_command = "cmd-doc-timeout"
+        session.pending_effect = PendingEffect(
+            "cmd-doc-timeout", session.observation_id, "com.apple.TextEdit", 88, scope,
+            editor, CommandKind.TYPE, journal_id=jid, timed_out=True,
+        )
+
+        # Mismatched settlement fails and keeps the fence active.
+        session.update_elements([editor], window_id=88)
+        self.assertFalse(session.settle_document_effect("wrong-cmd-id"))
+        self.assertEqual(session.desktop.unresolved_command, "cmd-doc-timeout")
+        blocked = await session.execute_capability_plan([step("c1", "verify", expect="Body")])
+        self.assertFalse(blocked.ok)
+        self.assertEqual(blocked.status, "handoff")
+        self.assertEqual(blocked.dispatched_count, 0)
+
+        # Exact owner reconciliation clears BOTH pending_effect AND DesktopDispatch.unresolved_command.
+        self.assertTrue(session.settle_document_effect("cmd-doc-timeout"))
+        self.assertIsNone(session.pending_effect)
+        self.assertIsNone(session.desktop.unresolved_command)
+        self.assertEqual(journal.unresolved_count(), 0)
+
+        # Confirmed non-delivery via _settle_mail(NOT_SENT) also clears matching unresolved_command.
+        jid2 = journal.record_intent(
+            session_id=sid, permit_id="p-mail", command_kind="mail",
+            target_app="com.apple.mail", action_id="cmd-mail-timeout",
+        )
+        self.assertTrue(journal.mark(jid2, JournalStatus.UNCERTAIN, reason="unknown_effect"))
+        session.desktop.unresolved_command = "cmd-mail-timeout"
+        session.pending_effect = PendingEffect(
+            "cmd-mail-timeout", session.observation_id, "com.apple.mail", 88, scope,
+            None, CommandKind.MAIL, journal_id=jid2, timed_out=True, mail_operation="archive",
+        )
+        self.assertTrue(await session._settle_mail(JournalStatus.NOT_SENT))
+        self.assertIsNone(session.pending_effect)
+        self.assertIsNone(session.desktop.unresolved_command)
+        self.assertEqual(journal.unresolved_count(), 0)
+
+        # 2. Subsequent capability plan over the live WebSocket recovers cleanly after reconciliation!
+        await ws.send(Envelope("capability.plan.execute", {
+            "steps": [step("r1", "verify", expect="Body")],
+        }, session=sid).to_json())
+        await self._recv(ws, "task.started")
+        act = await self._recv(ws, "action.execute")
+        self.assertEqual(act.data["kind"], "verify")
+        await self._ax_snapshot(ws, sid, scope, cmd_id=act.data["cmd_id"], focused=True)
+        await ws.send(Envelope("action.result", {
+            "cmd_id": act.data["cmd_id"], "ok": True, "verified": True,
+            "evidence": "AX label verified", "dispatch_certainty": "not_sent",
+        }, session=sid).to_json())
+        recovered = await self._recv(ws, "task.updated")
+        await self._recv(ws, "budget.update")
+        self.assertTrue(recovered.data["capability_plan"]["ok"])
+        self.assertEqual(recovered.data["capability_plan"]["verified_count"], 1)
+
+        # 3. Mismatched action.readback keeps unresolved_command blocked; matching readback clears it.
+        _, session2, ws2, sid2, scope2, journal2 = await self._connect()
+        editor2 = AXElement(1, "AXTextArea", "Body", (0, 0, 400, 300), enabled=True, focused=True)
+        session2.update_elements([editor2], window_id=88)
+        jid3 = journal2.record_intent(
+            session_id=sid2, permit_id="p-rb", command_kind="type",
+            target_app="com.apple.TextEdit", action_id="cmd-rb-1",
+            window=(scope2, "88:1"),
+        )
+        self.assertTrue(journal2.mark(jid3, JournalStatus.UNCERTAIN, reason="unknown_effect"))
+        session2.desktop.unresolved_command = "cmd-rb-1"
+
+        # Mismatched readback cmd_id -> error, fence stays intact.
+        await ws2.send(Envelope("action.readback", {
+            "cmd_id": "cmd-wrong", "target_app": "com.apple.TextEdit",
+            "scope_id": scope2, "window_id": 88, "editor_ref": 1, "verified": True,
+        }, session=sid2).to_json())
+        rb_err = await self._recv(ws2, "error")
+        self.assertEqual(rb_err.data["code"], "unexpected_readback")
+        self.assertEqual(session2.desktop.unresolved_command, "cmd-rb-1")
+
+        # Matching readback cmd_id -> reconciles journal AND clears DesktopDispatch.unresolved_command.
+        await ws2.send(Envelope("action.readback", {
+            "cmd_id": "cmd-rb-1", "target_app": "com.apple.TextEdit",
+            "scope_id": scope2, "window_id": 88, "editor_ref": 1, "verified": True,
+        }, session=sid2).to_json())
+        ack = await self._recv(ws2, "action.readback.ack")
+        self.assertEqual(ack.data["cmd_id"], "cmd-rb-1")
+        self.assertIsNone(session2.desktop.unresolved_command)
+        self.assertEqual(journal2.unresolved_count(), 0)
 
 
 if __name__ == "__main__":

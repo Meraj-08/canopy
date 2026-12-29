@@ -37,6 +37,7 @@ from .capability_registry import Fact as CapabilityFact, _normalize_window_posit
 from .dispatch import (
     CapabilityExecutionContext,
     CapabilityPlanOutcome,
+    CapabilityRejection,
     DesktopDispatch,
     DispatchCertainty,
     execute_capability_plan,
@@ -2090,6 +2091,12 @@ class BrainSession:
             self._verified_command = cmd_id, cmd.kind.value, self._plan_target()
         return {**result, "dispatch_certainty": certainty, "cmd_id": cmd_id, "dispatched": True}
 
+    def _reconcile_dispatch_effect(self, cmd_id: str | None) -> bool:
+        """Clear DesktopDispatch.unresolved_command only when the exact cmd_id is reconciled."""
+        if cmd_id and isinstance(self.desktop, DesktopDispatch):
+            return self.desktop.reconcile_unresolved(cmd_id)
+        return False
+
     async def _settle_mail(self, outcome: JournalStatus) -> bool:
         effect = self.pending_effect
         if (not effect or not effect.timed_out or self.stopped or effect.interrupted
@@ -2098,6 +2105,7 @@ class BrainSession:
                 or not self._record_effect(outcome, reconcile=True)):
             return False
         self.pending_effect = None
+        self._reconcile_dispatch_effect(effect.command_id)
         if self.on_mail_settled and self.journal and effect.journal_id:
             await self.on_mail_settled(self, effect.journal_id)
         return True
@@ -2126,6 +2134,7 @@ class BrainSession:
         if effect.kind == CommandKind.NEW_DOCUMENT:
             self._document_origin = CreatedDocument.verified(self, effect)
         self.pending_effect = None
+        self._reconcile_dispatch_effect(effect.command_id)
         return True
 
     async def _create_for_selection(self, task: TaskRecord, plan: InstantMatch, trace: dict) -> list[dict]:
@@ -2388,6 +2397,13 @@ class BrainSession:
                 prev_facts = desktop._active_verified_facts
                 prev_origins = desktop._active_undo_origins
 
+                expected_target = (
+                    _ctx_snapshot.canonical_app,
+                    _ctx_snapshot.scope_id,
+                    _ctx_snapshot.window_id,
+                )
+                expected_obs = _ctx_snapshot.observation_id
+
                 def _in_flight_ctx() -> CapabilityExecutionContext:
                     in_flight = (
                         self.pending_effect.command_id
@@ -2398,11 +2414,19 @@ class BrainSession:
                         reviewed_edit_lease
                         or (in_flight is not None and in_flight.startswith("review-"))
                     )
-                    return self.capability_execution_context(
+                    live_ctx = self.capability_execution_context(
                         reviewed_edit_lease=lease_active,
                         text_sharing=text_sharing,
                         in_flight_cmd_id=in_flight,
                     )
+                    if live_ctx.observation_id != expected_obs:
+                        raise CapabilityRejection("target observation changed before dispatch", status="stale")
+                    if (
+                        (CapabilityFact.WINDOW in descriptor.requires or CapabilityFact.FOCUSED in descriptor.requires)
+                        and (live_ctx.canonical_app, live_ctx.scope_id, live_ctx.window_id) != expected_target
+                    ):
+                        raise CapabilityRejection("verified target drifted before dispatch", status="stale")
+                    return live_ctx
 
                 desktop.bind_capability_context(
                     _in_flight_ctx,
@@ -3921,7 +3945,9 @@ class CanopyBrainServer:
             if valid and session.pending_effect:
                 if (session.pending_effect.observed(session)
                         and session._record_effect(JournalStatus.VERIFIED, reconcile=True)):
+                    reconciled_id = session.pending_effect.command_id
                     session.pending_effect = None
+                    session._reconcile_dispatch_effect(reconciled_id)
                     await voice_error("The Mac confirmed the previous edit. No new action was sent.")
                 else:
                     await voice_error("The previous action is uncertain. Check the desktop before reconnecting.")
@@ -4051,6 +4077,7 @@ class CanopyBrainServer:
                     if (unsent.is_set() and session.pending_effect is effect
                             and session._record_effect(JournalStatus.NOT_SENT, reconcile=True)):
                         session.pending_effect = None
+                        session._reconcile_dispatch_effect(effect.command_id)
                 token = None
                 if (pending and task and task.status == "stopped" and task.resumable
                         and task.checkpoint_target and task.steps and session.on_progress
@@ -4655,6 +4682,8 @@ class CanopyBrainServer:
                         except (OSError, sqlite3.Error):
                             pass
                         if released:
+                            if session.pending_effect and session.pending_effect.journal_id == offer.action_id:
+                                session._reconcile_dispatch_effect(session.pending_effect.command_id)
                             session.history_offer = None
                             session.history_notice_token = None
                             # Retire the entire turn, including queued speech and
@@ -4813,6 +4842,7 @@ class CanopyBrainServer:
                     effect = session.pending_effect
                     if (self.owner_token and env.session == session.session_id and not effect
                             and (not worker or worker.done()) and reconcile_readback(session, env.data)):
+                        session._reconcile_dispatch_effect(env.data.get("cmd_id"))
                         await shutdown("readback")
                         await emit("action.readback.ack", env.data)
                     elif (session.voice_v1 and env.session == session.session_id

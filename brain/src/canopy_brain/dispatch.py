@@ -569,6 +569,26 @@ class CapabilityPlanOutcome:
     dispatch_certainty: DispatchCertainty = DispatchCertainty.NOT_SENT
 
 
+def _target_identity(ctx: CapabilityExecutionContext) -> tuple[str | None, str | None, int | None]:
+    """Bind app-scoped verified facts to the exact (app, scope_id, window_id) snapshot."""
+    return (ctx.canonical_app, ctx.scope_id, ctx.window_id)
+
+
+def _permit_observation_key(
+    ctx: CapabilityExecutionContext,
+) -> tuple[int, str | None, str | None, str | None, int | None, int, frozenset[int] | None]:
+    """Exact observation identity underlying an issued permit."""
+    return (
+        ctx.observation_id,
+        ctx.canonical_app,
+        ctx.active_app,
+        ctx.scope_id,
+        ctx.window_id,
+        ctx.capture_generation,
+        ctx.known_elements,
+    )
+
+
 def _coerce_certainty(value: object) -> DispatchCertainty:
     if isinstance(value, DispatchCertainty):
         return value
@@ -713,19 +733,26 @@ def _verify_capability_outcome(
             if after_app != params["app"].lower() or Fact.WINDOW not in after_facts:
                 return False, "stale", DispatchCertainty.NOT_SENT, False, "Inspected window was not observed"
         elif kind == CommandKind.FOCUS:
-            if after_app != before_ctx.canonical_app or Fact.FOCUSED not in after_facts:
+            if (
+                _target_identity(after_ctx) != _target_identity(before_ctx)
+                or Fact.FOCUSED not in after_facts
+            ):
                 return False, "stale", DispatchCertainty.POSSIBLY_SENT, True, "Focused field was not observed"
         elif kind == CommandKind.NEW_DOCUMENT:
             if after_app != "textedit" or Fact.WINDOW not in after_facts or Fact.FOCUSED not in after_facts:
                 return False, "stale", DispatchCertainty.POSSIBLY_SENT, True, "New blank TextEdit window was not observed"
         elif kind != CommandKind.CROSS_DRAG:
-            if after_app != before_ctx.canonical_app:
+            if (
+                after_app != before_ctx.canonical_app
+                or (before_ctx.scope_id is not None and after_ctx.scope_id != before_ctx.scope_id)
+                or (before_ctx.window_id is not None and after_ctx.window_id != before_ctx.window_id)
+            ):
                 return (
                     False,
                     "stale",
                     DispatchCertainty.POSSIBLY_SENT if certainty != DispatchCertainty.NOT_SENT else DispatchCertainty.NOT_SENT,
                     certainty != DispatchCertainty.NOT_SENT,
-                    "Active application changed unexpectedly",
+                    "Active application or target window changed unexpectedly",
                 )
 
     return True, "verified", certainty, False, ""
@@ -1181,14 +1208,28 @@ class DesktopDispatch:
         ) -> dict[str, Any]:
             cmd = step_to_command(normalized_step)
             wire = cmd.to_wire(normalized_step["cmd_id"])
+            permit_obs = _permit_observation_key(ctx)
             permit_or_coro = issue_permit(wire, descriptor, ctx)
             permit = await permit_or_coro if pyinspect.isawaitable(permit_or_coro) else permit_or_coro
+
+            def _live_pre_send_ctx() -> CapabilityExecutionContext:
+                live_ctx = context_provider()
+                if not isinstance(live_ctx, CapabilityExecutionContext):
+                    raise CapabilityRejection("invalid capability execution context", status="blocked")
+                _check_context_fences(live_ctx, unresolved_command=self.unresolved_command)
+                if _permit_observation_key(live_ctx) != permit_obs:
+                    raise CapabilityRejection(
+                        "target observation changed before dispatch",
+                        status="stale",
+                    )
+                return live_ctx
+
             prev_provider = self._capability_context_provider
             prev_require = self._require_registered_capabilities
             prev_tags = self._allow_server_tags
             prev_facts = self._active_verified_facts
             prev_origins = self._active_undo_origins
-            self.bind_capability_context(lambda: ctx, require_registered=True, allow_server_tags=False)
+            self.bind_capability_context(_live_pre_send_ctx, require_registered=True, allow_server_tags=False)
             self._active_verified_facts = verified_facts
             self._active_undo_origins = undo_origins
             try:
@@ -1284,10 +1325,17 @@ async def execute_capability_plan(
             dispatch_certainty=DispatchCertainty.NOT_SENT,
         )
 
-    # Track live verified state strictly from real verified native outcomes.
+    # Track live verified state strictly from real verified native outcomes,
+    # binding app-scoped facts (WINDOW, FOCUSED) to their exact (app, scope, window).
     verified_ids: set[str] = set()
     producers: dict[Fact, str] = {}
     ambient_facts: set[Fact] = set(initial_ctx.effective_facts)
+    verified_app: str | None = initial_ctx.canonical_app
+    fact_targets: dict[Fact, tuple[str | None, str | None, int | None]] = {}
+    initial_target = _target_identity(initial_ctx)
+    for scoped_fact in (Fact.WINDOW, Fact.FOCUSED):
+        if scoped_fact in initial_ctx.observed_facts:
+            fact_targets[scoped_fact] = initial_target
     undoable_origins: dict[str, str] = dict(initial_ctx.undoable_origins)
     outcomes: list[CapabilityStepOutcome] = []
     dispatched_count = 0
@@ -1309,13 +1357,28 @@ async def execute_capability_plan(
             if any(dep not in verified_ids for dep in deps):
                 raise CapabilityRejection("unverified prerequisite dependency", status="stale")
 
+            live_target = _target_identity(ctx)
+            if Fact.ACTIVE in descriptor.requires and verified_app is not None and ctx.canonical_app != verified_app:
+                raise CapabilityRejection("active application drifted before dispatch", status="stale")
+            for scoped_fact in (Fact.WINDOW, Fact.FOCUSED):
+                if scoped_fact in descriptor.requires:
+                    expected_target = fact_targets.get(scoped_fact)
+                    if expected_target is None or live_target != expected_target:
+                        raise CapabilityRejection(
+                            f"verified {scoped_fact.value} target drifted before dispatch",
+                            status="stale",
+                        )
+
             live_verified_facts = set(ambient_facts) | set(producers.keys())
             if ctx.text_sharing:
                 live_verified_facts.add(Fact.TEXT_SHARING)
             else:
                 live_verified_facts.discard(Fact.TEXT_SHARING)
-            if ctx.canonical_app is not None and Fact.ACTIVE in live_verified_facts:
-                live_verified_facts.add(Fact.ACTIVE)
+            if verified_app is not None and ctx.canonical_app != verified_app:
+                live_verified_facts.discard(Fact.ACTIVE)
+            for scoped_fact in (Fact.WINDOW, Fact.FOCUSED):
+                if scoped_fact in live_verified_facts and fact_targets.get(scoped_fact) != live_target:
+                    live_verified_facts.discard(scoped_fact)
 
             validate_registered_command(
                 step,
@@ -1414,14 +1477,17 @@ async def execute_capability_plan(
                 dispatch_certainty=certainty,
             )
 
-        # Advance live verified facts and undo origins strictly from verified native outcomes.
+        # Advance live verified facts, target bindings, and undo origins strictly from verified native outcomes.
         verified_count += 1
         verified_ids.add(cmd_id)
         kind = descriptor.capability
+        after_target = _target_identity(after_ctx) if isinstance(after_ctx, CapabilityExecutionContext) else (None, None, None)
         if kind in (CommandKind.OPEN, CommandKind.DISPLAY_FOCUS):
             producers.clear()
             ambient_facts.difference_update({Fact.ACTIVE, Fact.WINDOW, Fact.FOCUSED})
+            fact_targets.clear()
             undoable_origins.clear()
+            verified_app = after_ctx.canonical_app if isinstance(after_ctx, CapabilityExecutionContext) else None
         else:
             if kind == CommandKind.MOVE_WINDOW and _normalize_window_position(params["position"]) == "undo":
                 undoable_origins.pop(params["value"], None)
@@ -1438,9 +1504,17 @@ async def execute_capability_plan(
             else:
                 producers = {}
             ambient_facts.difference_update({Fact.WINDOW, Fact.FOCUSED})
+            fact_targets.pop(Fact.WINDOW, None)
+            fact_targets.pop(Fact.FOCUSED, None)
+            if isinstance(after_ctx, CapabilityExecutionContext) and kind != CommandKind.CROSS_DRAG:
+                verified_app = after_ctx.canonical_app
 
         for fact in descriptor.produces:
             producers[fact] = cmd_id
+            if fact in (Fact.WINDOW, Fact.FOCUSED):
+                fact_targets[fact] = after_target
+            elif fact == Fact.ACTIVE and isinstance(after_ctx, CapabilityExecutionContext):
+                verified_app = after_ctx.canonical_app
 
     return CapabilityPlanOutcome(
         ok=True,
