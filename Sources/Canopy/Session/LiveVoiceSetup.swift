@@ -1,3 +1,10 @@
+enum LiveVoiceCopy {
+    static let start = "Start live voice"
+    static let setup = "Set up live voice…"
+    static let verified = "Choose \(start) in Pip or Live microphone in the leaf menu. The panel mic dictates a draft."
+    static let instructions = "Set up Whisper and allow the microphone below. If Pip is hidden, choose Show Assistant in the leaf menu. Focus the intended window, then expand Pip and choose \(start), or turn on Live microphone in the leaf menu. Say “Canopy” before each request and “Stop” to finish. The panel mic makes a draft for review."
+}
+
 /// Separate from the current task's status and draft. A failed attempt to join a task
 /// must not hide an approval, an unresolved write warning or a pending transcript.
 enum VoiceStartIssue: Equatable {

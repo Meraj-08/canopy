@@ -47,6 +47,7 @@ extension LiveSessionController {
             // A new recording starts with a fresh read gate. Joining a task keeps its history.
             readGate.beginTask()
         }
+        voiceStartupTarget = target
         requestedVoice = route
         micEnabled = true
         statusLine = "Confirming local \(route.modelTitle)…"
@@ -69,6 +70,7 @@ extension LiveSessionController {
                 guard current == generation, currentMedia == mediaGeneration else { return }
                 let verifiedLocal = await conn.routeHandshake?.localOnly == true
                 guard current == generation, currentMedia == mediaGeneration, connection === conn else { return }
+                guard voiceStartupTargetIsCurrent else { return stopVoiceStart(.target) }
                 let reviewDraft = !joiningTask && verifiedLocal && prepareVoiceDraftRecovery(route: route, target: boundTarget)
                 failure = .confirmation
                 try await conn.setLive(true, route: route, reviewDraft: reviewDraft,
@@ -206,6 +208,13 @@ extension LiveSessionController {
         })
     }
 
+    // Joining a running task skips observation. Its window can still change while
+    // the helper confirms the route, even if the app and task stay the same.
+    var voiceStartupTargetIsCurrent: Bool {
+        guard let target = voiceStartupTarget else { return activeMode == .dryRun && boundTarget == nil }
+        return boundTarget == target && foreground() == target
+    }
+
     // A missing speech provider must never leave the microphone running.
     func beginCapture(_ route: VoiceRoute) async throws {
         guard micEnabled, !isLiveStreaming, requestedVoice == route,
@@ -214,6 +223,7 @@ extension LiveSessionController {
         }
         let current = mediaGeneration
         do {
+            guard boundTarget == voiceStartupTarget else { return stopVoiceStart(.target) }
             if !isRunning {
                 do { try await observeTarget(on: conn, target: boundTarget) }
                 catch {
@@ -225,6 +235,7 @@ extension LiveSessionController {
             guard authority?.isActive == true, voiceChoice.liveRoute(recording: route.recording) == route else {
                 return stopVoiceStart(.confirmation)
             }
+            guard voiceStartupTargetIsCurrent else { return stopVoiceStart(.target) }
             guard microphoneAllowed() else { return stopVoiceStart(.microphone) }
             let selectedUID = voiceChoice.selectedMicrophoneUID
             let selectedDeviceID: AudioDeviceID?
@@ -286,6 +297,7 @@ extension LiveSessionController {
                 }
             }
             localVoicePause.startRecording()
+            voiceStartupTarget = nil
             isLiveStreaming = true
             companion.transition(to: .listening, text: "Local \(route.modelTitle) · Listening")
             overlayController.update(annotations: annotationStore.items, companion: companion)

@@ -156,7 +156,7 @@ struct CanopyHUD: View {
             focusComposer()
         }
         .onDisappear {
-            panelTalk.cancel(voice)
+            panelTalk.hudDidDisappear(liveSession)
             appNotesEditor.reset()
             liveSession.pipWatch.dismiss()
         }

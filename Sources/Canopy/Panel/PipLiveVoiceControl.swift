@@ -27,7 +27,7 @@ struct PipLiveVoiceControl: View {
     }
 
     var label: String {
-        guard session.micEnabled else { return "Start live voice" }
+        guard session.micEnabled else { return LiveVoiceCopy.start }
         return session.confirmedVoice == nil ? "Cancel voice startup" : "End live voice"
     }
 
@@ -74,7 +74,7 @@ struct PipLiveVoiceControl: View {
                     .accessibilityHint(hint)
                 }
                 if let page = blocker?.settings {
-                    Button(page == .voice ? "Set up live voice…" : "Open \(page.rawValue) settings…") {
+                    Button(page == .voice ? LiveVoiceCopy.setup : "Open \(page.rawValue) settings…") {
                         recover(page)
                     }
                     .buttonStyle(.link)

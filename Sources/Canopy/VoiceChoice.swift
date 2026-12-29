@@ -172,7 +172,7 @@ final class VoiceChoice: ObservableObject {
         status = switch next.provider {
         case .typing: "Typing selected."
         case .apple: "Apple Speech selected. Use the panel mic to dictate a draft."
-        case .whisper: "Whisper verified. Choose Start live voice in Pip, or use the panel mic to dictate a draft."
+        case .whisper: "Whisper verified. \(LiveVoiceCopy.verified)"
         }
     }
 
@@ -227,7 +227,7 @@ final class VoiceChoice: ObservableObject {
                           !saved.conflict(environment: environment, helper: helper, model: candidate.url)
                     else { throw WhisperBaseError.integrity }
                     lease = candidate
-                    status = "\(model.title) is verified. Choose Start live voice in Pip, or use the panel mic to dictate a draft."
+                    status = "\(model.title) is verified. \(LiveVoiceCopy.verified)"
                 } else {
                     commit(VoiceSelection(.whisper, language: saved.language, revision: candidate.revision, model: model), candidate: candidate)
                 }

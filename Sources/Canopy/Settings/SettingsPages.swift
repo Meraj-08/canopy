@@ -140,8 +140,7 @@ extension SettingsScreen {
     }
 
     @ViewBuilder var voice: some View {
-        MessageCard("Live microphone", message: "Set up Whisper and allow the microphone below. If Pip is hidden, choose Show Assistant in the leaf menu. Focus the app you want to use, then choose Start live voice in Pip. Say “Canopy” before each request and “Stop” to finish.",
-                    symbol: "mic")
+        MessageCard("Live microphone", message: LiveVoiceCopy.instructions, symbol: "mic")
         if content.canDownloadWhisper { whisperSetup }
         if let note = content.voiceNote { MessageCard(message: note, symbol: "info.circle") }
         CardSection("Microphone") {

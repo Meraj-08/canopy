@@ -76,6 +76,8 @@ final class LiveSessionController: ObservableObject {
     var pendingSpokenPoints: [SpokenPoint]?
     let voiceChoice: VoiceChoice
     var requestedVoice: VoiceRoute?
+    // Keep the Start click's target only until the asynchronous route is confirmed.
+    var voiceStartupTarget: DesktopTarget?
     @Published var voiceDraftReview = VoiceDraftReview()
     @Published var livePartialTranscript = ""
     @Published var streamingReply: String?
@@ -468,7 +470,12 @@ final class LiveSessionController: ObservableObject {
     @Published var requestedSettingsPage: SettingsScreen.Page?
     var liveVoiceQueries = Set<String>()
     @Published var micEnabled = false {
-        didSet { if !micEnabled { liveVoiceQueries.removeAll() } }
+        didSet {
+            if !micEnabled {
+                liveVoiceQueries.removeAll()
+                voiceStartupTarget = nil
+            }
+        }
     }
     @Published var screenCaptureEnabled = false
     var liveEnabled: Bool { micEnabled || screenCaptureEnabled }

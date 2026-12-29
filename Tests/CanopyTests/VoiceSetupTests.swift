@@ -1,3 +1,4 @@
+import ApplicationServices
 import CanopyBrainClient
 import CryptoKit
 import Foundation
@@ -96,8 +97,12 @@ struct VoiceSetupTests {
         pip.microphoneAction()
         #expect(pip.issue == .microphone)
         #expect(session.voiceStartIssue == .microphone)
+        pip.recover(try #require(pip.issue?.settings))
+        #expect(session.requestedSettingsPage == .voice)
+        session.requestedSettingsPage = nil
         session.microphoneAllowed = { true }
-        #expect(!session.micEnabled)
+        #expect(pip.issue == nil && pip.label == LiveVoiceCopy.start)
+        #expect(!session.micEnabled && session.requestedVoice == nil)
         session.accessibilityAllowed = { false }
         session.setMicrophoneEnabled(true)
         #expect(session.voiceStartIssue == .accessibility)
@@ -136,6 +141,8 @@ struct VoiceSetupTests {
         #expect(choice.managedModelPath == url.path)
         #expect(pip.issue == nil && pip.label == "Start live voice")
         #expect(choice.status.contains("Start live voice in Pip"))
+        #expect(choice.status.contains("Live microphone in the leaf menu"))
+        #expect(choice.status.contains("draft"))
         #expect(try Data(contentsOf: recovered) == bytes)
         #expect(session.confirmedVoice == nil && !session.liveEnabled)
 
@@ -149,6 +156,7 @@ struct VoiceSetupTests {
             start()
             let route = try #require(session.requestedVoice)
             let watchdog = try #require(session.voiceWatch)
+            #expect(session.voiceStartupTarget == inputs.target)
             start()
             #expect(session.requestedVoice == route && session.micEnabled)
             #expect(session.confirmedVoice == nil && pip.label == "Cancel voice startup")
@@ -163,6 +171,7 @@ struct VoiceSetupTests {
             cancel()
             start()
             #expect(watchdog.isCancelled)
+            #expect(session.voiceStartupTarget == nil)
             #expect(!session.micEnabled)
             #expect(session.requestedVoice == nil)
             #expect(session.connection == nil && session.authority == nil && !session.isRunning)
@@ -171,6 +180,45 @@ struct VoiceSetupTests {
         }
         await Task.yield()
         #expect(session.connection == nil && !session.liveEnabled && !session.isRunning)
+    }
+
+    @Test func startupDoesNotFollowADifferentWindowOrCanopy() throws {
+        let id = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: id))
+        defer { defaults.removePersistentDomain(forName: id) }
+        let inputs = Inputs()
+        let choice = VoiceChoice(defaults: defaults, environment: [:], helper: nil, listMicrophones: { [] })
+        let session = LiveSessionController(defaults: defaults, foreground: { inputs.target }, voiceChoice: choice)
+        session.activeMode = .guide
+        let original = try #require(DesktopTarget(pid: 12345, bundle: "com.apple.TextEdit",
+                                                 window: AXUIElementCreateApplication(12345)))
+        let changed = try #require(DesktopTarget(pid: original.pid, bundle: original.bundle, window: nil))
+        session.voiceStartupTarget = original
+        session.boundTarget = original
+        inputs.target = original
+        #expect(session.voiceStartupTargetIsCurrent)
+        inputs.target = changed
+        #expect(!session.voiceStartupTargetIsCurrent)
+        session.boundTarget = changed
+        #expect(!session.voiceStartupTargetIsCurrent)
+        inputs.target = DesktopTarget(pid: 12345, bundle: "dev.canopy.Canopy", window: nil)
+        #expect(inputs.target == nil)
+        #expect(DesktopTarget(pid: getpid(), bundle: original.bundle, window: nil) == nil)
+        #expect(!session.voiceStartupTargetIsCurrent)
+        session.stopVoiceStart(.target)
+        #expect(session.voiceStartupTarget == nil && !session.liveEnabled)
+        #expect(session.voiceStartFailure == .target)
+    }
+
+    @Test func liveSetupNamesTheAvailableControlsAndWakePhrase() {
+        #expect(LiveVoiceCopy.setup == "Set up live voice…")
+        #expect(LiveVoiceCopy.start == "Start live voice")
+        for phrase in [LiveVoiceCopy.start, "Live microphone in the leaf menu", "draft"] {
+            #expect(LiveVoiceCopy.instructions.contains(phrase))
+            #expect(LiveVoiceCopy.verified.contains(phrase))
+        }
+        #expect(LiveVoiceCopy.instructions.contains("“Canopy”"))
+        #expect(LiveVoiceCopy.instructions.contains("“Stop”"))
     }
 
     @Test func failedStartDiscardsThePendingRequestAndShowsRecovery() throws {

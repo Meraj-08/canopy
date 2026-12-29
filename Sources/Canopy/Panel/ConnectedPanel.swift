@@ -216,6 +216,12 @@ final class PanelTalk: ObservableObject {
         token = nil
     }
 
+    /// A key panel may briefly order out to surrender keyboard focus on collapse.
+    func hudDidDisappear(_ session: LiveSessionController) {
+        guard session.hudVisible == false else { return }
+        cancel(session.reviewedVoice)
+    }
+
     /// Leaves no capture running after this panel is gone.
     func cancel(_ voice: VoiceSession) {
         attached.value = false
