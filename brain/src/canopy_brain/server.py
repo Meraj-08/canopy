@@ -3618,6 +3618,67 @@ class CanopyBrainServer:
         async def notes_bypassed():
             await emit("task.app_notes.bypassed", {})
 
+        async def run_capability_plan(
+            steps_payload: list[Any],
+            *,
+            text: str = "",
+            reviewed_edit_lease: bool = False,
+        ) -> None:
+            if task_events:
+                await emit("task.started", {"mode": session.mode.value, "target_app": session.active_app})
+            task_id = f"task_{uuid.uuid4().hex[:8]}"
+            task = TaskRecord(task_id=task_id, text=text, mode=session.mode.value)
+            if len(session.tasks) >= 128:
+                session.tasks.pop(next(iter(session.tasks)))
+            session.tasks[task_id] = task
+            session.stream_guard.begin_turn()
+            try:
+                plan_outcome = await session.execute_capability_plan(
+                    steps_payload,
+                    task=task,
+                    reviewed_edit_lease=reviewed_edit_lease,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if not task_events:
+                    await emit("error", {"code": "task_failed", "message": "Capability plan execution failed"})
+                    return
+                await report_result({"task": {"task_id": task_id, "status": "failed",
+                                              "summary": "Capability plan execution failed"}})
+                return
+            if asyncio.current_task().cancelling() or correction_paused:
+                return
+            await report_result({
+                "task": task.to_dict(),
+                "capability_plan": {
+                    "ok": plan_outcome.ok,
+                    "status": plan_outcome.status,
+                    "dispatched_count": plan_outcome.dispatched_count,
+                    "verified_count": plan_outcome.verified_count,
+                    "failed_step_id": plan_outcome.failed_step_id,
+                    "unresolved_effect": plan_outcome.unresolved_effect,
+                    "dispatch_certainty": plan_outcome.dispatch_certainty.value,
+                    "reason": plan_outcome.reason,
+                    "steps": [
+                        {
+                            "cmd_id": s.cmd_id,
+                            "capability": s.capability,
+                            "ok": s.ok,
+                            "status": s.status,
+                            "dispatched": s.dispatched,
+                            "verified": s.verified,
+                            "dispatch_certainty": s.dispatch_certainty.value,
+                            "retryable": s.retryable,
+                            "unresolved_effect": s.unresolved_effect,
+                        }
+                        for s in plan_outcome.steps
+                    ],
+                },
+                "route": "capability:registry",
+                "budget": session.budget.report(),
+            })
+
         async def run(text: str | None, *, pointing=None, native_paragraph=False, reply_id=None, resuming=False, saved=None, app_notes: AppNotes | None = None,
                       app_notes_rejected=False, speech_start_ns: int | None = None,
                       preliminary_receipts: list[dict] | None = None, early: bool = False) -> None:
@@ -5109,6 +5170,29 @@ class CanopyBrainServer:
                                  if has_notes else None)
                         await start(text, reply_id=env.data.get("reply_id"), app_notes=notes,
                                     app_notes_rejected=has_notes and notes is None)
+                elif env.type == "capability.plan.execute":
+                    if (not self.owner_token or not session.desktop or env.session != session.session_id
+                            or session.stopped or current_lesson or voice or correction_paused
+                            or session.scoped_background):
+                        await emit("error", {"code": "inactive", "message": "Requires an idle authenticated session"})
+                    elif worker and not worker.done():
+                        await emit("error", {"code": "busy", "message": "Task already running"})
+                    elif (not isinstance(env.data, dict)
+                            or not set(env.data) <= {"steps", "text", "reviewed_edit_lease"}
+                            or not isinstance(env.data.get("steps"), list)
+                            or ("text" in env.data and not isinstance(env.data["text"], str))
+                            or ("reviewed_edit_lease" in env.data and type(env.data["reviewed_edit_lease"]) is not bool)):
+                        await emit("error", {"code": "invalid_plan", "message": "Invalid capability plan request"})
+                    else:
+                        plan_text = env.data.get("text", "")
+                        if plan_text and session.privacy.scrub_request(plan_text)[1]:
+                            await emit("task.updated", session.private_request_stop())
+                        else:
+                            worker = asyncio.create_task(run_capability_plan(
+                                env.data["steps"],
+                                text=plan_text,
+                                reviewed_edit_lease=env.data.get("reviewed_edit_lease", False),
+                            ))
                 elif env.type == "live.start":
                     if not self.owner_token or session.stopped or voice:
                         await emit("error", {"code": "inactive", "message": "Requires an idle authenticated session"})

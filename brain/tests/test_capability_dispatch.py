@@ -1202,5 +1202,237 @@ class BrainSessionCapabilityIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kinds, ["focus", "type", "inspect"])
 
 
+class CanopyServerEntryPointTests(unittest.IsolatedAsyncioTestCase):
+    """Real CanopyBrainServer WebSocket entry point (`capability.plan.execute`) offline proofs."""
+
+    async def _connect(self, *, action_timeout: float = 1.0):
+        token = secrets.token_hex()
+        tmp = Path(tempfile.mkdtemp(prefix="canopy-w135-ws-"))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        journal = ActionJournal(tmp / "journal.db")
+        self.addCleanup(journal.close)
+        server = CanopyBrainServer(owner_token=token, action_timeout=action_timeout)
+        listener = await self.enterAsyncContext(websockets.serve(server.handle_connection, "127.0.0.1", 0))
+        url = f"ws://127.0.0.1:{listener.sockets[0].getsockname()[1]}/v1/session"
+        ws = await self.enterAsyncContext(websockets.connect(url))
+
+        nonce = secrets.token_hex()
+        await ws.send(Envelope("session.create", {
+            "mode": "drive",
+            "drive_consent": True,
+            "owner_nonce": nonce,
+            "owner_proof": make_owner_proof(token, nonce),
+            "capabilities": ["task.started", "capture.invalidation", "act.general.v1"],
+        }).to_json())
+        created = Envelope.from_json(await asyncio.wait_for(ws.recv(), 2))
+        self.assertEqual(created.type, "session.created")
+        sid = created.session
+        session = server.sessions[sid]
+        session.journal = journal
+        scope = "00000000-0000-0000-0000-000000000002"
+        await ws.send(Envelope("ax.elements", {
+            "active_app": "com.apple.TextEdit",
+            "scope_id": scope,
+            "window_id": 88,
+            "scan_status": "complete",
+            "elements": [
+                {"ref": 1, "role": "AXTextArea", "label": "Body", "frame": [0, 0, 400, 300],
+                 "enabled": True, "focused": False, "secure": False},
+            ],
+        }, session=sid).to_json())
+        for _ in range(50):
+            if session.active_app == "com.apple.TextEdit" and 1 in session.elements:
+                break
+            await asyncio.sleep(0.01)
+        return server, session, ws, sid, scope, journal
+
+    async def _recv(self, ws, expected_type: str) -> Envelope:
+        ev = Envelope.from_json(await asyncio.wait_for(ws.recv(), 2))
+        self.assertEqual(ev.type, expected_type, ev.data)
+        return ev
+
+    async def _ax_snapshot(self, ws, sid: str, scope: str, *, cmd_id: str, focused: bool = True) -> None:
+        await ws.send(Envelope("ax.elements", {
+            "cmd_id": cmd_id,
+            "active_app": "com.apple.TextEdit",
+            "scope_id": scope,
+            "window_id": 88,
+            "scan_status": "complete",
+            "elements": [
+                {"ref": 1, "role": "AXTextArea", "label": "Body", "frame": [0, 0, 400, 300],
+                 "enabled": True, "focused": focused, "secure": False},
+            ],
+        }, session=sid).to_json())
+
+    async def test_server_entry_point_multi_step_success_and_ordinary_command_preserved(self):
+        _, session, ws, sid, scope, journal = await self._connect()
+        plan = [
+            step("p1", "focus", element_ref=1),
+            step("p2", "type", "p1", text="Server entry ok"),
+            step("p3", "inspect", "p2", app="TextEdit"),
+            step("p4", "verify", "p3", expect="Server entry ok"),
+        ]
+        await ws.send(Envelope("capability.plan.execute", {"steps": plan, "text": "Focus, type, verify"}, session=sid).to_json())
+        await self._recv(ws, "task.started")
+
+        # Step 1: focus #1
+        a1 = await self._recv(ws, "action.execute")
+        self.assertEqual((a1.data["kind"], a1.data["element"]), ("focus", 1))
+        await self._ax_snapshot(ws, sid, scope, cmd_id=a1.data["cmd_id"], focused=True)
+        await ws.send(Envelope("action.result", {
+            "cmd_id": a1.data["cmd_id"], "ok": True, "verified": True,
+            "evidence": "AX focus matched", "dispatch_certainty": "observed_effect",
+        }, session=sid).to_json())
+
+        # Step 2: type
+        a2 = await self._recv(ws, "action.execute")
+        self.assertEqual((a2.data["kind"], a2.data["args"]["text"]), ("type", "Server entry ok"))
+        await self._ax_snapshot(ws, sid, scope, cmd_id=a2.data["cmd_id"], focused=True)
+        await ws.send(Envelope("action.result", {
+            "cmd_id": a2.data["cmd_id"], "ok": True, "verified": True,
+            "evidence": "AX selection replacement matched", "dispatch_certainty": "observed_effect",
+        }, session=sid).to_json())
+
+        # Step 3: inspect
+        a3 = await self._recv(ws, "action.execute")
+        self.assertEqual(a3.data["kind"], "inspect")
+        await self._ax_snapshot(ws, sid, scope, cmd_id=a3.data["cmd_id"], focused=True)
+        await ws.send(Envelope("action.result", {
+            "cmd_id": a3.data["cmd_id"], "ok": True, "verified": True,
+            "evidence": "AX window scanned", "dispatch_certainty": "not_sent",
+        }, session=sid).to_json())
+
+        # Step 4: verify
+        a4 = await self._recv(ws, "action.execute")
+        self.assertEqual((a4.data["kind"], a4.data["args"]["expect"]), ("verify", "Server entry ok"))
+        await self._ax_snapshot(ws, sid, scope, cmd_id=a4.data["cmd_id"], focused=True)
+        await ws.send(Envelope("action.result", {
+            "cmd_id": a4.data["cmd_id"], "ok": True, "verified": True,
+            "evidence": "AX label verified", "dispatch_certainty": "not_sent",
+        }, session=sid).to_json())
+
+        updated = await self._recv(ws, "task.updated")
+        await self._recv(ws, "budget.update")
+        self.assertTrue(updated.data["capability_plan"]["ok"])
+        self.assertEqual(updated.data["capability_plan"]["verified_count"], 4)
+        self.assertEqual(updated.data["task"]["status"], "completed")
+        self.assertEqual(journal.unresolved_count(), 0)
+
+        # Ordinary unrelated command path (`input.text.append`) remains preserved on the same server.
+        await ws.send(Envelope("input.text.append", {"text": "scroll down"}, session=sid).to_json())
+        await self._recv(ws, "task.started")
+        scroll_act = await self._recv(ws, "action.execute")
+        self.assertEqual(scroll_act.data["kind"], "scroll")
+        await self._ax_snapshot(ws, sid, scope, cmd_id=scroll_act.data["cmd_id"], focused=True)
+        await ws.send(Envelope("action.result", {
+            "cmd_id": scroll_act.data["cmd_id"], "ok": True, "verified": True,
+            "evidence": "AX scrollbar value changed", "dispatch_certainty": "observed_effect",
+        }, session=sid).to_json())
+        scroll_done = await self._recv(ws, "task.updated")
+        await self._recv(ws, "budget.update")
+        self.assertEqual(scroll_done.data["task"]["status"], "completed")
+        self.assertIsNone(session.pending_effect)
+
+    async def test_server_entry_point_denial_stale_uncertain_and_stop_prevent_subsequent_sends(self):
+        # 1. Unknown capability + authority-key injection rejected with zero action.execute frames.
+        _, session, ws, sid, scope, journal = await self._connect()
+        await ws.send(Envelope("capability.plan.execute", {
+            "steps": [step("u1", "open", target="TextEdit")],
+            "text_sharing": True,  # forbidden authority override key
+        }, session=sid).to_json())
+        err = await self._recv(ws, "error")
+        self.assertEqual(err.data["code"], "invalid_plan")
+
+        await ws.send(Envelope("capability.plan.execute", {
+            "steps": [step("u2", "document.insert_image", path="x.png")],
+        }, session=sid).to_json())
+        await self._recv(ws, "task.started")
+        upd = await self._recv(ws, "task.updated")
+        await self._recv(ws, "budget.update")
+        self.assertFalse(upd.data["capability_plan"]["ok"])
+        self.assertEqual(upd.data["capability_plan"]["status"], "rejected")
+        self.assertEqual(upd.data["capability_plan"]["dispatched_count"], 0)
+
+        # 2. Stale mid-plan invalidation (`ax.invalidated`) after step 1 prevents step 2 from sending.
+        await ws.send(Envelope("capability.plan.execute", {
+            "steps": [
+                step("s1", "focus", element_ref=1),
+                step("s2", "type", "s1", text="Must not send"),
+            ],
+        }, session=sid).to_json())
+        await self._recv(ws, "task.started")
+        a1 = await self._recv(ws, "action.execute")
+        await self._ax_snapshot(ws, sid, scope, cmd_id=a1.data["cmd_id"], focused=True)
+        await ws.send(Envelope("ax.invalidated", {}, session=sid).to_json())
+        await ws.send(Envelope("action.result", {
+            "cmd_id": a1.data["cmd_id"], "ok": True, "verified": True,
+            "evidence": "AX focus matched", "dispatch_certainty": "observed_effect",
+        }, session=sid).to_json())
+        stale_upd = await self._recv(ws, "task.updated")
+        await self._recv(ws, "budget.update")
+        self.assertFalse(stale_upd.data["capability_plan"]["ok"])
+        self.assertEqual(stale_upd.data["capability_plan"]["status"], "stale")
+        self.assertEqual(stale_upd.data["capability_plan"]["dispatched_count"], 1)
+
+        # 3. Uncertain timeout sets unresolved journal + dispatch fence, blocking subsequent plans & commands.
+        _, session2, ws2, sid2, _scope2, journal2 = await self._connect(action_timeout=0.06)
+        await ws2.send(Envelope("capability.plan.execute", {
+            "steps": [
+                step("t1", "focus", element_ref=1),
+                step("t2", "type", "t1", text="Blocked by timeout"),
+            ],
+        }, session=sid2).to_json())
+        await self._recv(ws2, "task.started")
+        act_t1 = await self._recv(ws2, "action.execute")
+        self.assertEqual(act_t1.data["kind"], "focus")
+        # Deliberately omit action.result -> timeout!
+        timeout_upd = await self._recv(ws2, "task.updated")
+        await self._recv(ws2, "budget.update")
+        self.assertFalse(timeout_upd.data["capability_plan"]["ok"])
+        self.assertEqual(timeout_upd.data["capability_plan"]["status"], "timeout")
+        self.assertEqual(timeout_upd.data["capability_plan"]["dispatched_count"], 1)
+        self.assertIsNotNone(timeout_upd.data["capability_plan"]["unresolved_effect"])
+        self.assertEqual(journal2.unresolved_count(), 1)
+
+        # Follow-on capability plan is blocked with handoff and zero action.execute sent.
+        await ws2.send(Envelope("capability.plan.execute", {
+            "steps": [step("t3", "open", target="Notes")],
+        }, session=sid2).to_json())
+        await self._recv(ws2, "task.started")
+        handoff_upd = await self._recv(ws2, "task.updated")
+        await self._recv(ws2, "budget.update")
+        self.assertEqual(handoff_upd.data["capability_plan"]["status"], "handoff")
+        self.assertEqual(handoff_upd.data["capability_plan"]["dispatched_count"], 0)
+
+        # Ordinary follow-on command is also fenced by pending_effect / journal.
+        await ws2.send(Envelope("input.text.append", {"text": "scroll down"}, session=sid2).to_json())
+        await self._recv(ws2, "task.started")
+        ord_handoff = await self._recv(ws2, "task.updated")
+        await self._recv(ws2, "budget.update")
+        self.assertEqual(ord_handoff.data["task"]["status"], "handoff")
+        self.assertEqual(ord_handoff.data["task"]["commands_dispatched"], 0)
+
+        # 4. Stop (`task.dismiss`) mid-plan cancels worker and prevents step 2 from ever sending.
+        _, session3, ws3, sid3, _scope3, _journal3 = await self._connect(action_timeout=1.0)
+        await ws3.send(Envelope("capability.plan.execute", {
+            "steps": [
+                step("k1", "focus", element_ref=1),
+                step("k2", "type", "k1", text="Must never send after Stop"),
+            ],
+        }, session=sid3).to_json())
+        await self._recv(ws3, "task.started")
+        await self._recv(ws3, "action.execute")
+        await ws3.send(Envelope("task.dismiss", {}, session=sid3).to_json())
+        stopped = await self._recv(ws3, "task.updated")
+        self.assertEqual(stopped.data["task"]["status"], "stopped")
+        self.assertTrue(session3.stopped)
+        self.assertIsNone(session3.desktop.pending)
+        await ws3.send(Envelope("capability.plan.execute", {
+            "steps": [step("k3", "open", target="Notes")],
+        }, session=sid3).to_json())
+        inactive = await self._recv(ws3, "error")
+        self.assertEqual(inactive.data["code"], "inactive")
+
+
 if __name__ == "__main__":
     unittest.main()
