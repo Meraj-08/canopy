@@ -335,10 +335,9 @@ struct StartupTests {
             try #require(host.screen.step == .permissions)
             let before = mac.checks.asked
             if hosted { mac.checks.findings = ModelFindings() }
+            if removedBeforeLaunch { try mac.keys.deleteSecret(for: candidate.account) }
             let resumed = mac.launch()
             let intro = try #require(resumed.introduction)
-            // Each TestMac launch has a fresh in-memory store.
-            if !removedBeforeLaunch { try resumed.session.keychain.setSecret("fixture", for: candidate.account) }
             try #require(await until { intro.screen.savedModelState != .checking })
             if removedBeforeLaunch {
                 #expect(intro.screen.savedModelState == .unavailable)
