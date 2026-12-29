@@ -1318,9 +1318,9 @@ public actor BrainConnection {
 
 #if DEBUG
     private(set) var loopbackEnvelopes: [Data]?
-    func beginEnvelopeLoopback() {
+    func beginEnvelopeLoopback(session: String = "offline") {
         precondition(task == nil && sessionID == nil)
-        sessionID = "offline"
+        sessionID = session
         loopbackEnvelopes = []
     }
 #endif

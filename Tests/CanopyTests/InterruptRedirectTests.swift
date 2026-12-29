@@ -46,6 +46,7 @@ struct InterruptRedirectTests {
     }
 
     private func running(foreground: @escaping @MainActor () -> DesktopTarget? = { nil },
+                         checkpoint: UUID = UUID(),
                          _ body: (LiveSessionController, LiveExecutionAuthority, UUID) async throws -> Void) async throws {
         let domain = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))
@@ -70,7 +71,7 @@ struct InterruptRedirectTests {
         session.taskStarted = true
         session.progressConversation = session.conversations.selectedID
         session.progressPrivate = session.conversations.isPrivate
-        let id = UUID()
+        let id = checkpoint
         let raw = #"{"type":"task.progress","data":{"id":"\#(id)","steps":[{"request":"Archive matches","condition":"","state":"pending","done":false}]}}"#
         await session.handleServerEvent(try #require(BrainServerEvent.parse(jsonString: raw)))
         try #require(session.showsTaskSteps)
@@ -205,11 +206,56 @@ struct InterruptRedirectTests {
     }
 
 #if DEBUG
+    nonisolated private static let brainPython = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"]
+
+    @Test(.enabled(if: brainPython != nil, "Requires the brain test environment"))
+    func helperConsumesComposerCheckpointOnce() async throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let scratch = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let helper = Process()
+        let input = Pipe(), output = Pipe()
+        helper.executableURL = URL(fileURLWithPath: try #require(Self.brainPython))
+        helper.arguments = ["-B", "-s", root.appending(path: "brain/tests/composer_resume_loopback.py").path]
+        helper.environment = ["HOME": scratch.path, "PYTHONPATH": root.appending(path: "brain/src").path]
+        helper.currentDirectoryURL = scratch
+        helper.standardInput = input
+        helper.standardOutput = output
+        let (exits, signal) = AsyncStream<Int32>.makeStream()
+        helper.terminationHandler = { process in
+            signal.yield(process.terminationStatus)
+            signal.finish()
+        }
+        try helper.run()
+        defer { if helper.isRunning { helper.terminate() } }
+        // The helper bounds both sides of the pipe exchange with a 15s alarm.
+        let reader = output.fileHandleForReading
+        let hello = await Task.detached { reader.availableData }.value
+        let decoded = try JSONDecoder().decode([String: String].self, from: hello)
+        let checkpoint = try #require(decoded["checkpoint"].flatMap(UUID.init(uuidString:)))
+        let session = try #require(decoded["session"])
+        try await exerciseComposerResume("fresh", checkpoint: checkpoint, sessionID: session) { frame in
+            try input.fileHandleForWriting.write(contentsOf: frame + Data([10]))
+            try input.fileHandleForWriting.close()
+        }
+        var iterator = exits.makeAsyncIterator()
+        let status = await iterator.next()
+        #expect(status == 0)
+    }
+
     @Test(arguments: ["fresh", "review", "changed"])
     func composerResumeSendsOriginalCheckpointOnly(_ scenario: String) async throws {
+        try await exerciseComposerResume(scenario)
+    }
+
+    private func exerciseComposerResume(_ scenario: String, checkpoint: UUID = UUID(),
+                                        sessionID: String = "offline",
+                                        send: @escaping @MainActor (Data) throws -> Void = { _ in }) async throws {
         let target = try #require(DesktopTarget(pid: 100001, bundle: "test.editor", window: nil))
         var focused: DesktopTarget? = target
-        try await running(foreground: { focused }) { session, oldGate, id in
+        try await running(foreground: { focused }, checkpoint: checkpoint) { session, oldGate, id in
             session.setHUDVisible(true)
             session.boundTarget = target
             session.taskSteps = []
@@ -224,7 +270,7 @@ struct InterruptRedirectTests {
 
             let gate = LiveExecutionAuthority(mode: .drive)
             let connection = BrainConnection(authority: gate)
-            await connection.beginEnvelopeLoopback()
+            await connection.beginEnvelopeLoopback(session: sessionID)
             var observations = 0
             session.submissionFixture = .init(connect: { owner, mode in
                 try #require(mode == .drive && owner.authority == nil && connection !== old)
@@ -260,6 +306,7 @@ struct InterruptRedirectTests {
                 return
             }
             try #require(frames.count == 1)
+            try send(frames[0])
             let decoded = try JSONSerialization.jsonObject(with: frames[0])
             let envelope = try #require(decoded as? [String: Any])
             #expect(envelope["type"] as? String == "task.resume")

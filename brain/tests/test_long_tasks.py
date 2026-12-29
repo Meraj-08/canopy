@@ -345,6 +345,9 @@ class ResumeConnection(ReviewFixture):
                    capabilities=["task.started", "capture.invalidation", "act.general.v1", "task.progress"])
 
     async def test_disconnect_then_explicit_one_use_resume(self):
+        await self.exercise_one_use_resume()
+
+    async def exercise_one_use_resume(self, receive_wire=None):
         from canopy_brain.protocol import make_owner_proof
         target = dict(active_app="com.apple.TextEdit", elements=[self.field], window_id=41,
                       scope_id="11111111-1111-1111-1111-111111111111", scan_status="complete")
@@ -368,8 +371,12 @@ class ResumeConnection(ReviewFixture):
         self.session.router.stream_plan = AsyncMock(return_value=("local:fixture", ['say "Check the app"'], 1))
         target["scope_id"] = "22222222-2222-2222-2222-222222222222"
         self.post("ax.elements", **target)
-        self.post("task.resume", resume_id=token, text="resume")
+        if receive_wire is None:
+            self.post("task.resume", resume_id=token, text="resume")
+        else:
+            self.incoming.put_nowait(receive_wire(token, self.sid))
         await self.read("task.started")
+        self.assertNotIn(token, self.server.paused)
         action = (await self.read("action.execute")).data
         self.assertEqual(action["kind"], "inspect")
         self.post("ax.elements", cmd_id=action["cmd_id"], **target)
