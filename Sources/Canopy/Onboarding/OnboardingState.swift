@@ -103,6 +103,17 @@ extension OnboardingStore {
     }
 }
 
+extension Preferences.Step {
+    init(_ step: OnboardingStep) {
+        self = switch step {
+        case .welcome: .meet
+        case .model: .model
+        case .permissions: .permissions
+        case .firstTask: .firstTask
+        }
+    }
+}
+
 extension OnboardingStep {
     init(_ saved: Preferences.Step) {
         self = switch saved {
