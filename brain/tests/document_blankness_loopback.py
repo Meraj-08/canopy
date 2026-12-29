@@ -18,8 +18,9 @@ async def run(case):
     server = CanopyBrainServer(owner_token=os.environ["CANOPY_OWNER_TOKEN"], local_only=True,
                                providers=[ProviderSpec("ollama", "fixture")])
     create = server._create
+    literal = {"hi": "अंबर की छत", "hinglish": "Canopy ka test"}.get(case, "Canopy test")
     plan = AsyncMock(side_effect=[("test:synthetic", [step], 1) for step in
-                                  ("open TextEdit", "new_document", 'type "Canopy test"')])
+                                  ("open TextEdit", "new_document", f'type "{literal}"', "done ok", "complete")])
     consumed, messages, actions, outcomes = [], [], [], []
     proofs = []
     consume = BlanknessCheck.consume
@@ -40,10 +41,15 @@ async def run(case):
         class Trace:
             async def send(self, wire):
                 event = Envelope.from_json(wire)
+                if event.type == "confirm.request":
+                    assert plan.await_count == 3
                 if event.type == "action.execute":
                     actions.append(event.data["kind"])
                 if event.type == "task.updated":
-                    outcomes.append(event.data["task"]["status"])
+                    task = event.data["task"]
+                    outcomes.append(task["status"])
+                    if task["status"] == "completed":
+                        assert (task["commands_dispatched"], task["commands_verified"]) == (4, 3)
                 await socket.send(wire)
 
             async def __aiter__(self):
@@ -73,16 +79,22 @@ async def run(case):
     expected = ["session.create", "ax.elements", "input.text.append"] + pair * 2 + ["confirm.reply"]
     if not cancelled:
         expected += pair[::-1] if case == "late" else pair
+    retry = case in ("valid", "hi", "hinglish", "wrong", "replay")
+    if case == "changed":
+        expected += ["confirm.reply"]
+    if retry:
+        expected += ["confirm.reply"] + pair
     if case == "replay":
         expected += pair
     assert messages == expected
     assert len(proofs) == (0 if cancelled else 2 if case == "replay" else 1)
     if case == "replay":
         assert proofs[0] == proofs[1]
-    assert plan.await_count == 3
-    assert actions == ["open", "new_document"] + ([] if cancelled else ["type"])
-    assert consumed == ([True] if case in ("valid", "replay") else [])
-    assert outcomes == ["declined" if cancelled else "failed" if case == "late" else "blocked"]
+    assert plan.await_count == (5 if retry and case != "wrong" else 3)
+    assert actions == ["open", "new_document"] + ([] if cancelled else ["type"] * (2 if retry else 1))
+    assert consumed == ([True] if retry or case == "changed" else [])
+    expected_status = {"late": "failed", "expired": "blocked", "wrong": "failed", "changed": "declined"}
+    assert outcomes == ["declined" if cancelled else expected_status.get(case, "completed")]
 
 
 if __name__ == "__main__":

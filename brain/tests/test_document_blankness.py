@@ -27,13 +27,15 @@ class BlanknessTests(protocol.ReviewFixture):
         self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence=evidence,
                   dispatch_certainty="observed_effect", partial_change=False)
 
-    async def reviewed(self):
-        await self.create(protocol.TYPE, 'ax_set #2 "Canopy test"')
-        request = await self.review()
+    async def reviewed(self, kind="type"):
+        await self.create(protocol.TYPE if kind == "type" else 'ax_set #2 "Canopy test"', "done ok", "complete")
+        request = (await self.read("confirm.request")).data
+        self.assertEqual(request["editor_ref"], 2)
+        self.assertEqual(request["command"]["kind"], kind)
         self.assertIsNone(self.session.desktop.pending)
         self.approve(request["review_id"], elements=[self.draft], window_id=43,
                      capture_generation=self.session.capture_generation + 1)
-        action = await self.action("type")
+        action = await self.action(kind)
         effect = self.session.pending_effect
         self.assertEqual(action["cmd_id"], "review-" + request["review_id"])
         self.assertIsNotNone(effect.blankness)
@@ -47,7 +49,7 @@ class BlanknessTests(protocol.ReviewFixture):
                             partial_change=False, evidence="", dispatch_certainty="not_sent", message="Field moved")
         return effect
 
-    async def test_correlated_refusal_validates_once_without_retry(self):
+    async def test_consumed_but_withheld_proof_cannot_retry(self):
         effect = await self.reviewed()
         self.assertIsNone(self.session._document_origin)
         check = effect.blankness
@@ -171,15 +173,120 @@ class BlanknessTests(protocol.ReviewFixture):
             self.assertIsNone(self.session._verified_command)
             self.assertIsNone(self.session._document_origin)
 
-    async def test_previous_approval_cannot_decide_a_fresh_edit(self):
+    async def retry_review(self):
         first = await self.reviewed()
         self.post("ax.elements", **self.scan)
         self.post("action.result", **self.refusal)
-        await self.status("blocked")
-        await self.read("budget.update")
-        self.post("input.text.append", text="type send email")
-        await self.read("task.started")
         new = (await self.read("confirm.request")).data
+        self.assertEqual(new["task_id"], first.document_task)
+        self.assertEqual(new["editor_ref"], 3)
+        self.assertEqual(new["command"]["args"], dict(text="Canopy test", expect="new_document"))
+        self.assertNotIn("permit", new["command"])
+        self.assertEqual(self.session.router.stream_plan.await_count, 3)
+        return first, new
+
+    async def retry_action(self):
+        first, new = await self.retry_review()
+        self.approve(new["review_id"], elements=self.scan["elements"], window_id=43,
+                     capture_generation=self.session.capture_generation + 1)
+        action = await self.action("type")
+        self.assertNotEqual(action["cmd_id"], first.command_id)
+        self.assertIsNone(self.session.pending_effect.blankness)
+        return action
+
+    async def completed_retry(self, kind, evidence):
+        await self.reviewed(kind)
+        self.post("ax.elements", **self.scan)
+        self.post("action.result", **self.refusal)
+        request = (await self.read("confirm.request")).data
+        self.assertEqual(request["editor_ref"], 3)
+        if kind == "ax_set":
+            self.assertEqual(request["command"]["element"], 3)
+            self.assertIn("#3", request["command"]["line"])
+        self.approve(request["review_id"], elements=self.scan["elements"], window_id=43,
+                     capture_generation=self.session.capture_generation + 1)
+        action = await self.action(kind)
+        self.assertEqual(action["args"].get("value", action["args"].get("text")), "Canopy test")
+        self.post("ax.elements", active_app=protocol.APP, elements=self.scan["elements"], cmd_id=action["cmd_id"],
+                  scan_status="complete", scope_id=self.session.scope_id, window_id=43,
+                  capture_generation=self.session.capture_generation + 1)
+        self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence=evidence,
+                  dispatch_certainty="observed_effect", partial_change=False)
+        await self.status("completed")
+        task = self.session.tasks[request["task_id"]]
+        self.assertEqual((task.commands_dispatched, task.commands_verified), (4, 3))
+        self.assertIsNone(self.session.pending_effect)
+
+    async def test_type_retry(self):
+        await self.completed_retry("type", "AX selection replacement matched")
+
+    async def test_set_retry(self):
+        await self.completed_retry("ax_set", "AX field value matched")
+
+    async def test_retry_needs_exact_readback(self):
+        action = await self.retry_action()
+        self.post("ax.elements", **{**self.scan, "cmd_id": action["cmd_id"],
+                  "capture_generation": self.session.capture_generation + 1, "document_blankness": None})
+        self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True,
+                  evidence="AX field value matched", dispatch_certainty="observed_effect", partial_change=False)
+        await self.status("unverified")
+
+    async def test_failed_refusal_settlement_keeps_fence(self):
+        effect = await self.reviewed()
+        with patch.object(self.session, "_record_effect", return_value=False), patch.object(
+                BlanknessCheck, "consume") as consume:
+            self.post("ax.elements", **self.scan)
+            self.post("action.result", **self.refusal)
+            await self.status("handoff")
+            consume.assert_not_called()
+        self.assertIs(self.session.pending_effect, effect)
+
+    async def test_uncertain_retry_keeps_fence(self):
+        action = await self.retry_action()
+        self.post("ax.elements", active_app=protocol.APP, elements=self.scan["elements"], cmd_id=action["cmd_id"],
+                  scan_status="complete", scope_id=self.session.scope_id, window_id=43,
+                  capture_generation=self.session.capture_generation + 1)
+        self.post("action.result", **dict(self.refusal, cmd_id=action["cmd_id"], dispatch_certainty="possibly_sent"))
+        await self.status("failed")
+        self.assertEqual(self.session.pending_effect.command_id, action["cmd_id"])
+        self.assertEqual(self.session.router.stream_plan.await_count, 3)
+
+    async def test_second_refusal_terminal(self):
+        action = await self.retry_action()
+        self.post("ax.elements", **{**self.scan, "cmd_id": action["cmd_id"],
+                  "capture_generation": self.session.capture_generation + 1})
+        self.post("action.result", **dict(self.refusal, cmd_id=action["cmd_id"]))
+        await self.status("blocked")
+        self.assertEqual(self.session.router.stream_plan.await_count, 3)
+
+    async def test_changed_intent_during_retry(self):
+        first, new = await self.retry_review()
+        self.session.tasks[first.document_task].text = "type something else"
+        self.approve(new["review_id"], elements=self.scan["elements"], window_id=43,
+                     capture_generation=self.session.capture_generation + 1)
+        await self.status("stale")
+
+    async def test_changed_step_during_retry(self):
+        first, new = await self.retry_review()
+        self.session.tasks[first.document_task].steps[-1]["state"] = "verified"
+        self.approve(new["review_id"], elements=self.scan["elements"], window_id=43,
+                     capture_generation=self.session.capture_generation + 1)
+        await self.status("stale")
+
+    async def test_revoked_consent_during_retry(self):
+        _, new = await self.retry_review()
+        self.session.safety.drive_consent = False
+        self.approve(new["review_id"], elements=self.scan["elements"], window_id=43,
+                     capture_generation=self.session.capture_generation + 1)
+        await self.status("stale")
+
+    async def test_missing_retry_generation(self):
+        _, new = await self.retry_review()
+        self.approve(new["review_id"], elements=self.scan["elements"], window_id=43)
+        await self.status("stale")
+
+    async def test_previous_approval_cannot_decide_a_fresh_edit(self):
+        first, new = await self.retry_review()
         old = first.command_id.removeprefix("review-")
         self.assertNotEqual(new["review_id"], old)
         self.approve(old, elements=self.scan["elements"], window_id=43)

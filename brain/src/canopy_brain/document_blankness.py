@@ -73,9 +73,13 @@ class BlanknessCheck:
     field_ref: int = 0
     refused: bool = False
 
+    def authority_current(self, s: BrainSession) -> bool:
+        return (s.session_id == self.origin.session_id and time.monotonic() < self.deadline
+                and _current(s, self.origin.task_id))
+
     def current(self, s: BrainSession, effect: PendingEffect) -> bool:
         o = self.origin
-        return (s.session_id == o.session_id and time.monotonic() < self.deadline and _current(s, o.task_id)
+        return (self.authority_current(s)
                 and effect.document_edit and effect.document_task == o.task_id
                 and effect.kind in (CommandKind.TYPE, CommandKind.AX_SET)
                 and effect.command_id == self.reviewed_id != o.command_id
