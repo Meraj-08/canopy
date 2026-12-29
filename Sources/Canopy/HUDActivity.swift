@@ -15,6 +15,8 @@ enum HUDCaptureStatus: Equatable, Sendable {
 /// Shared projected status for collapsed Pip, expanded Pip, Workspace, and VoiceOver.
 /// Derived strictly from structured runtime events — never from display prose or privacy facts.
 struct HUDPresentation: Equatable, Sendable {
+    static let controlsOnlyInstructions = "Say Stop or Mic off. Type Resume to continue."
+
     struct Label: Equatable, Sendable {
         let title: String
         let icon: String
@@ -59,6 +61,7 @@ struct HUDPresentation: Equatable, Sendable {
         reviewing: Bool = false,
         liveMic: Bool = false,
         reconnectingMic: Bool = false,
+        controlsOnly: Bool = false,
         sharing: Bool = false,
         requesting: Bool = false,
         sharingRequested: Bool = false,
@@ -76,7 +79,8 @@ struct HUDPresentation: Equatable, Sendable {
         let handoff = liveMic && reconnectingMic
         let micStatus: HUDCaptureStatus = liveMic ? .live : (requesting ? .requested : .off)
         let screenStatus: HUDCaptureStatus = sharing ? .live : (sharingRequested ? .requested : .off)
-        let activity = HUDActivity.resolve(
+        let restricted = controlsOnly && liveMic && !handoff
+        let resolved = HUDActivity.resolve(
             companion: companion,
             running: running,
             voice: handoff ? .idle : voice,
@@ -96,9 +100,15 @@ struct HUDPresentation: Equatable, Sendable {
             retired: retired
         )
 
+        // Takeover feedback is pinned as a reply. It is not a new answer or an open command channel.
+        let parked = restricted && task?.state == .ended(.takenOver) &&
+            !pendingReview && !running && [.reply, .listening, .microphone, .stopped].contains(resolved)
+        let activity: HUDActivity = parked ? .waiting : resolved
         let baseLabel = activity.label
         let title: String
-        if activity == .thinking && (stopPending || pausing) {
+        if parked {
+            title = "Paused"
+        } else if activity == .thinking && (stopPending || pausing) {
             title = pausing && !stopPending ? "Pausing" : "Stopping"
         } else if activity == .waiting, !retired, case .ended(.paused) = task?.state, !pendingReview, task?.state != .asking {
             title = "Paused"
@@ -110,6 +120,8 @@ struct HUDPresentation: Equatable, Sendable {
         switch micStatus {
         case .live where handoff:
             parts.append("Mic on · Reconnecting")
+        case .live where restricted:
+            parts.append("Mic on · " + controlsOnlyInstructions)
         case .live where activity != .listening && activity != .microphone:
             parts.append("Mic on")
         case .requested where activity != .requesting:
@@ -454,6 +466,10 @@ extension VoiceControlActivity {
 extension LiveSessionController {
     /// Physical capture stays live across a task socket handoff.
     var hudLiveMic: Bool { micEnabled && confirmedVoice != nil }
+    var hudControlsOnly: Bool {
+        listeningWhileTakenOver && hudLiveMic && voiceHandoff == nil
+    }
+
     /// Live microphone was requested and is awaiting route/capture confirmation.
     var hudMicRequested: Bool { micEnabled && !hudLiveMic }
     /// The authorized stream published a local frame. This does not grant input or prove remote delivery.
@@ -487,6 +503,7 @@ extension LiveSessionController {
             reviewing: draft.pendingTranscript != nil || draft.reviewingVoice,
             liveMic: hudLiveMic,
             reconnectingMic: voiceHandoff != nil,
+            controlsOnly: hudControlsOnly,
             sharing: hudSharingConfirmed,
             requesting: hudMicRequested,
             sharingRequested: hudSharingRequested,

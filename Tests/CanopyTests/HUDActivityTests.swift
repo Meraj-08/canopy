@@ -479,6 +479,25 @@ struct HUDActivityTests {
         #expect(neither.activity == .idle && neither.compactLabel == nil && neither.accessibilityValue == "Ready" && !neither.canStop)
     }
 
+    @Test func takeoverGuidanceOverridesPinnedFeedbackOnlyAfterConfirmation() {
+        var companion = CompanionModel()
+        companion.displayVoiceFeedback("Still paused")
+        let task = TaskView(state: .ended(.takenOver))
+        let pending = HUDPresentation.resolve(companion: companion, liveMic: true, reconnectingMic: true,
+                                              controlsOnly: true, task: task)
+        #expect(pending.accessibilityValue.contains("Mic on · Reconnecting"))
+        #expect(!pending.accessibilityValue.contains("Say Stop"))
+        let confirmed = HUDPresentation.resolve(companion: companion, liveMic: true, controlsOnly: true,
+                                                task: task)
+        #expect(confirmed.activity == .waiting)
+        #expect(confirmed.accessibilityValue == "Paused · Mic on · Say Stop or Mic off. Type Resume to continue.")
+        #expect(confirmed.startupAwareTitle == confirmed.accessibilityValue)
+        #expect(confirmed.compactLabel?.title == confirmed.accessibilityValue)
+        let off = HUDPresentation.resolve(companion: companion, controlsOnly: true, task: task)
+        #expect(off.microphone == .off)
+        #expect(!off.accessibilityValue.contains("Say Stop"))
+    }
+
     @Test func handoffDisclosesRetainedCaptureWhileForwardingIsPaused() {
         let status = HUDPresentation.resolve(companion: CompanionModel(), liveMic: true,
                                              reconnectingMic: true, sharingRequested: true)
