@@ -1,6 +1,15 @@
 import ApplicationServices
 import Foundation
 
+extension PromptInjectionFilter {
+    /// Snapshot and Guide verification must group the same displayed names.
+    func axDisplayLabel(_ raw: String) -> String {
+        // A dynamic label can change between traversal and this read.
+        guard WindowCaptureScope.allowsText(raw, words: false) else { return "" }
+        return String(redactSecrets(raw).redactedText.prefix(96))
+    }
+}
+
 /// How a control that shares its label with others is told apart. The context
 /// is untrusted text for the panel and the planner. It never lowers a risk.
 public struct AXSameLabel: Codable, Sendable, Equatable {
@@ -266,6 +275,11 @@ struct AXWindowScan<Node: Hashable> {
                       withinBudget: () -> Bool = { true }) -> Self {
         let nodes = AXTraversal.scan([root], limit: limit, withinBudget: withinBudget, children: reader.children)
         return Self(nodes, root: root, bundle: bundle, general: true, reader: reader, label: label, withinBudget: withinBudget)
+    }
+
+    func keepsGuide(_ handle: Node, named name: String, group: Group?) -> Bool {
+        !name.isEmpty && !blocked && !human && status == .complete && controls.contains(handle)
+            && groups[name] == group
     }
 
     /// The same controls carry this name, in the same order, places and surroundings.

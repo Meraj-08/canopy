@@ -371,6 +371,11 @@ struct MemoryMutationTests {
         #expect(store.selectedMemory.compactMap(\.fact) == [original])
     }
 
+    @Test func questionDoesNotAuthorizeProceed() {
+        #expect(TaskFollowUp("DO  IT NOW?") == nil)
+        #expect(TaskFollowUp("DO  IT NOW!") == .proceed)
+    }
+
     @Test(arguments: ["Do it", "Go ahead", "Do it!", "Do that", "Let's do it.", "DO  IT NOW!",
                       "Please go ahead!", "Go ahead and do that."])
     func pendingPreviewRefusesGenericTaskFollowUp(_ phrase: String) throws {

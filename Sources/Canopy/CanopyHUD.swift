@@ -274,7 +274,7 @@ struct CanopyHUD: View {
                                        dismiss: { editor.dismissedReply = reply.id })
                         .id(reply.id).pipRegion()
                 } else if let reply, !reply.isStreaming {
-                    detailPill("Reply ready", icon: "text.bubble")
+                    replyReadyPill.buttonStyle(.plain)
                 }
                 watchPanel
                     .frame(maxWidth: 340).pipRegion()
@@ -360,9 +360,10 @@ struct CanopyHUD: View {
             }
             if let voiceStatus, voiceStatus != activity?.title {
                 detailPill(voiceStatus, icon: voice.activity == .blocked ? "exclamationmark.circle" : "waveform")
+                    .buttonStyle(.plain)
             }
             if let compactSessionStatus {
-                detailPill(compactSessionStatus, icon: nil)
+                detailPill(compactSessionStatus, icon: nil).buttonStyle(.plain)
             }
             if let issue = launchVoiceIssue {
                 pill { Label("Mic off", systemImage: "mic.slash") }
@@ -497,6 +498,11 @@ struct CanopyHUD: View {
             .overlay { Capsule().strokeBorder(.primary.opacity(0.12)).allowsHitTesting(false) }
     }
 
+    // Unlike the status pills, this button sits outside compactDetails' input region.
+    var replyReadyPill: some View {
+        detailPill("Reply ready", icon: "text.bubble").pipRegion()
+    }
+
     private func detailPill(_ text: String, icon: String?) -> some View {
         Button { expanded = true } label: {
             pill {
@@ -505,7 +511,6 @@ struct CanopyHUD: View {
             }
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
         .help("Open Canopy to read the full message")
         .accessibilityHint("Open Canopy to read the full message")
     }

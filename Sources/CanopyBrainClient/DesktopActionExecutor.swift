@@ -1297,6 +1297,7 @@ public final class DesktopActionExecutor {
         let expectedRole = snapshot.role
         let expectedLabel = snapshot.label
         let expectedGroup = sameLabel[ref]
+        let filter = self.filter
         let bundle = target.bundle
         return GroundedGuideControl(
             target: target,
@@ -1334,20 +1335,10 @@ public final class DesktopActionExecutor {
                     bundle: bundle,
                     limit: Self.generalScanLimit,
                     reader: budget.limiting(Self.liveReader(cache)),
-                    label: { node in
-                        guard budget.available else { return "" }
-                        let raw = cache.rawLabel(node)
-                        return raw.count > 160 ? String(raw.prefix(160)) : raw
-                    },
+                    label: { budget.available ? filter.axDisplayLabel(cache.rawLabel($0)) : "" },
                     withinBudget: { budget.available }
                 )
-                guard budget.available, !scan.blocked, !scan.human,
-                      scan.status == .complete,
-                      scan.controls.contains(where: { CFEqual($0, handle) }) else { return false }
-                if let expectedGroup {
-                    return scan.keeps(expectedGroup, named: expectedLabel)
-                }
-                return scan.groups[expectedLabel] == nil
+                return budget.available && scan.keepsGuide(handle, named: expectedLabel, group: expectedGroup)
             },
             handleMatcher: { candidate in
                 CFEqual(candidate, handle)
@@ -2267,9 +2258,7 @@ public final class DesktopActionExecutor {
     }
 
     private func displayLabel(_ raw: String) -> String {
-        // A dynamic label can change between the traversal and this read.
-        guard WindowCaptureScope.allowsText(raw, words: false) else { return "" }
-        return String(filter.redactSecrets(raw).redactedText.prefix(96))
+        filter.axDisplayLabel(raw)
     }
 
     private func documentMatches(_ win: AXUIElement) -> Bool {
