@@ -9,7 +9,15 @@ struct ManipulationBoundary {
         let frame: CGRect
     }
 
+    struct InkControls {
+        let window, canvas, pen, zoom: AnyHashable
+        let scale: Double
+        let transform: CGAffineTransform
+    }
+
     struct Hit {
+        var canvasID: AnyHashable?
+        var inkControls: @MainActor () -> InkControls? = { nil }
         // Local only. Never serialized or accepted from a command.
         var motionIdentity: MotionIdentity?
         var namedControl = false
@@ -55,7 +63,7 @@ enum ManipulationDispatch {
     private static let secondsPerWaypoint = 0.035
 
     static func run(
-        _ action: DesktopAction, boundary os: ManipulationBoundary, authority: LiveExecutionAuthority,
+        _ action: DesktopAction, boundary os: ManipulationBoundary, authority: LiveExecutionAuthority, ink: PartialInkEvidence? = nil,
         current: @escaping @MainActor () -> Bool,
         approval: @MainActor (String, String, ActionConfirmation.Picture?) -> ((String) async -> Bool)?,
         forceReview: Bool, speed: CursorSpeedPreset
@@ -64,6 +72,10 @@ enum ManipulationDispatch {
               !authority.hasUnresolvedWrite, current() else { return .refused("Manipulation requires current local Drive authority.") }
 
         let a = action.args
+        if let ink {
+            guard action.kind == "canvas", a.canvas_op == "draw", a.modifiers == nil,
+                  ink.commandID != action.id, ink.valid else { return .refused("Check the interrupted drawing.") }
+        }
         let mods = a.modifiers.map { $0.components(separatedBy: "+") } ?? []
         guard MacKeyMapper.parseModifiers(mods) != nil else { return .refused("Invalid modifiers.") }
         let outcome: NativeInputOutcome
@@ -274,11 +286,26 @@ enum ManipulationDispatch {
                     return .refused("No accessible canvas surface at the marked point.")
                 }
                 let (gesture, points) = operation
+                if let ink, points != ink.tail { return .refused("The remaining path changed.") }
+                func surface() -> InkSurface? {
+                    guard a.canvas_op == "draw", mods.isEmpty, source.identity.documentPath?.isEmpty == false,
+                          let hit = source.hit(start), hit.canvas == bounds, !hit.namedControl,
+                          let controls = hit.inkControls(), hit.canvasID == controls.canvas,
+                          let offsets = hit.scroll(), offsets == scroll else { return nil }
+                    return InkSurface(window: controls.window, canvas: controls.canvas, pen: controls.pen,
+                                      zoom: controls.zoom, scale: controls.scale, transform: controls.transform,
+                                      scroll: offsets,
+                                      bounds: bounds, target: source.identity, displays: displays)
+                }
+                var baseline: InkBaseline?
+                var original: InkSurface?
                 let request = CanvasRequest(surface: CanvasSurface(target: source.identity, canvasBounds: bounds),
-                                            operation: gesture, reviewRequired: forceReview)
+                                            operation: gesture, reviewRequired: forceReview || ink != nil)
                 func onCanvas(_ point: CGPoint) -> Bool {
                     guard display.containsPointSafely(point), let hit = source.hit(point) else { return false }
-                    return hit.canvas == bounds && !hit.namedControl
+                    guard hit.canvas == bounds && !hit.namedControl else { return false }
+                    guard let ink else { return true }
+                    return hit.canvasID == ink.surface.canvas && hit.scroll() == scroll
                 }
                 var writingTime = 0.0
                 if let strokes = gesture.drawingStrokes {
@@ -294,6 +321,12 @@ enum ManipulationDispatch {
                     if index % 16 == 15 { await Task.yield() }
                     guard current(), onCanvas(point) else { return .refused("Gesture leaves the unobscured canvas.") }
                 }
+                func inkCurrent() -> Bool {
+                    guard let ink else { return true }
+                    guard ink.valid, (authority.strokePlan?.revision ?? 0) == 0 else { return false }
+                    guard let live = surface() else { return false }
+                    return ink.surface.matches(live)
+                }
                 var expired = false
                 let timedAsk: (String) async -> Bool = { reason in
                     guard await ask(reason) else { return false }
@@ -306,14 +339,39 @@ enum ManipulationDispatch {
                 let needsPixels = a.canvas_op != "zoom"
                 let drawn = await os.driver.performCanvas(request, commandID: action.id, authority: authority, displays: displays,
                     verifyTarget: {
-                        ready() && points.first.map(onCanvas) == true && points.last.map(onCanvas) == true
+                        ready() && inkCurrent() &&
+                            points.first.map(onCanvas) == true && points.last.map(onCanvas) == true
                             ? source.identity : nil
                     }, confirm: timedAsk, prepareCanvas: {
                         guard needsPixels else { return true }
-                        before = await CanvasVerification.bounded(authority) { await image.captureCanvas(bounds) }
+                        let read = image.captureCanvas
+                        @MainActor func capture() async -> CanvasPixels? {
+                            await CanvasVerification.bounded(authority) { await read(bounds) }
+                        }
+                        if let ink {
+                            guard await ink.verify(points: points, current: {
+                                ready() && timeAllows() ? surface() : nil
+                            }, capture: {
+                                before = await capture()
+                                return before
+                            }) else { return false }
+                        } else {
+                            let candidate = points.count >= 3 ? surface() : nil
+                            before = await capture()
+                            if let candidate, let before {
+                                let window = image.binding.scope.bounds
+                                baseline = await Task.detached {
+                                    InkBaseline(before, window: window, canvas: bounds, points: points)
+                                }.value
+                                if let live = surface(), candidate.matches(live) { original = candidate }
+                            }
+                        }
                         expired = !timeAllows()
                         return !expired && ready() && initial.scroll() == scroll
                     }, postedPoint: { point, down in
+                        if let original, let baseline {
+                            authority.strokePlan?.postedInk(point, surface: original, baseline: baseline)
+                        }
                         if paths.isEmpty { firstMark = authority.lastWriteTimestamp }
                         if down { paths.append([point]) }
                         else { paths[paths.count - 1].append(point) }
@@ -322,7 +380,7 @@ enum ManipulationDispatch {
                 let check = CanvasVerification(window: image.binding.scope.bounds, canvas: bounds,
                                                operation: gesture, paths: paths)
                 func stable() -> Bool {
-                    image.current() && os.displays() == displays && source.current() &&
+                    inkCurrent() && image.current() && os.displays() == displays && source.current() &&
                         onCanvas(start) && points.last.map(onCanvas) == true && initial.scroll() == scroll
                 }
                 if !drawn.ok || check.shortened, !drawn.finishedUnread, drawn.stepsExecuted > 0, !paths.isEmpty {
@@ -337,6 +395,7 @@ enum ManipulationDispatch {
                 if drawn.ok && needsPixels {
                     let unknown = DesktopResult.failure("The gesture was sent, but I lost sight of the canvas. Check the window.")
                     guard let before else { return unknown }
+                    let resumed = ink?.baseline
                     let result = await CanvasVerification.bounded(authority) { () -> CanvasVerification.Result? in
                         for attempt in 0..<3 {
                             if attempt > 0 { try? await Task.sleep(for: .milliseconds(65)) }
@@ -345,6 +404,11 @@ enum ManipulationDispatch {
                                   !Task.isCancelled, authority.isActive, current(), stable(),
                                   let result = await Task.detached(operation: { check.compare(before, after) }).value
                             else { return nil }
+                            if let resumed, result.verified {
+                                guard await Task.detached(operation: {
+                                    resumed.matches(after, through: resumed.points.count - 1, completedFrom: before)
+                                }).value else { return nil }
+                            }
                             if result.verified || attempt == 2 { return result }
                         }
                         return nil

@@ -286,10 +286,21 @@ struct StoppedWriteTests {
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"] != nil))
     func stopStrokeClickAndDrawOnce() async throws {
+        try await exerciseStoppedStroke(takeover: false)
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"] != nil))
+    func acknowledgedTakeoverWithoutInkProofRefusesContinue() async throws {
+        try await exerciseStoppedStroke(takeover: true)
+    }
+
+    private func exerciseStoppedStroke(takeover: Bool) async throws {
         try await SharingSessionTests().withRecordedBrain(localOnly: true, canvas: true) { url, owner, log in
             let broker = try ExecutionBroker(directory: log.deletingLastPathComponent().appending(path: "Writer"))
             let session = LiveSessionController(foreground: { nil }, isolatedWriter: broker)
             session.activeMode = .drive
+            session.progressConversation = session.conversations.selectedID
+            session.progressPrivate = session.conversations.isPrivate
             defer { session.emergencyStop() }
             let transport = RecordingEventTransport()
             let driver = LiveCGEventDriver(transport: transport, stepSleepMs: 0, approachTarget: false)
@@ -298,6 +309,12 @@ struct StoppedWriteTests {
                                              windowBounds: bounds, displayID: 102, captureGeneration: 4)
             var permits = LocalPermitGuard()
             var ids = Set<String>()
+            func checkHelperCounts(_ expected: Int) throws {
+                for name in ["canvas-issuances", "canvas-actions"] {
+                    let bytes = try Data(contentsOf: log.deletingLastPathComponent().appending(path: name))
+                    #expect(bytes.count == expected, "Unexpected helper count for \(name)")
+                }
+            }
             for first in [true, false] {
                 guard case .accepted(let grant) = try broker.admit(caller: "local", request: UUID().uuidString,
                                                                   body: "Draw") else {
@@ -330,6 +347,7 @@ struct StoppedWriteTests {
                                                 now: Date().timeIntervalSince1970, authority: gate)
                 try #require(allowed)
                 ids.insert(permit.permitID)
+                try checkHelperCounts(first ? 1 : 2)
                 try broker.consumeDesktopAction(grant, action: action, sessionID: sid, sourceBundle: target.bundleID)
                 let points = try #require(action.args.points).split(separator: ";").map { pair in
                     let xy = pair.split(separator: ",").compactMap { Int($0) }
@@ -340,7 +358,10 @@ struct StoppedWriteTests {
                                             operation: .dragDraw(points: points))
                 session.nativeActionPending = true
                 transport.onPost = { event, _ in
-                    if first, case .mouseDragged = event { session.emergencyStop() }
+                    if first, case .mouseDragged = event {
+                        if takeover { session.handleTakeover(.init(kind: .mouseClick, timestampMs: 1000), gate: gate) }
+                        else { session.emergencyStop() }
+                    }
                 }
                 let result = await driver.performCanvas(request, authority: gate, verifyTarget: { target },
                                                         confirm: { _ in true })
@@ -357,11 +378,37 @@ struct StoppedWriteTests {
                         Issue.record("Missing stroke notice")
                         return
                     }
+                    let posted = transport.events.count
+                    if takeover {
+                        session.draft.editorText.wrappedValue = "Keep going!"
+                        try #require(session.draft.isTypedSubmission("Keep going!"))
+                    }
                     session.checkHistory(token, on: socket)
                     session.checkHistory(token, on: socket)
                     try await waitUntil { session.connection == nil }
                     #expect(broker.unresolved.map(\.id) == [grant.id])
                     #expect(broker.beginUnresolvedIntentReview() == nil)
+                    if takeover {
+                        try #require(!broker.hasBlockingReceipts && session.interruptedInk == nil)
+                        try #require(session.interruptedCanvas && session.pausedTask == nil)
+                        #expect(session.draft.text.isEmpty)
+                        try checkHelperCounts(1)
+                        #expect(session.statusLine == LiveSessionController.missingInkMessage)
+                        for confirmed in [false, true] {
+                            for request in ["Continue", "Resume", "Keep going!"] {
+                                #expect(!session.submitCommand(request, mode: .drive, notes: nil,
+                                                               confirmedResume: confirmed, typed: true))
+                                #expect(session.statusLine == LiveSessionController.missingInkMessage)
+                                try checkHelperCounts(1)
+                            }
+                        }
+                        await session.handleServerEvent(.takeoverControl(UUID(), "resume", 1...1))
+                        #expect(!session.micEnabled && !session.screenCaptureEnabled && !session.isRunning)
+                        #expect(session.connection == nil && session.grant == nil && session.pendingApproval == nil)
+                        try checkHelperCounts(1)
+                        #expect(transport.events.count == posted && !gate.commitWrite())
+                        return
+                    }
                     transport.clear()
                 } else {
                     #expect(result.ok && ids.count == 2)

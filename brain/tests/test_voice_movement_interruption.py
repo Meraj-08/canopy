@@ -101,6 +101,58 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
         self.feed(3)
         self.assertEqual((await self.read("live.state")).data["control"], "stop_task")
 
+    async def test_controls_only_final_is_recording_bound_and_never_a_task(self):
+        recording = request()
+        self.submit("live.start", **recording, controls_only=True, takeover_controls=True)
+        self.assertTrue((await self.read("live.state")).data["controls_only"])
+        for seq, text in enumerate(('“Continue”', "they said resume", "Continue and send", "yes",
+                                    "Canopy, approve", "Actually, use Friday", "Continue?",
+                                    "Continue", "Canopy, resume.", "Canopy, actually, use Friday"), 1):
+            self.stt.canned_text = text
+            self.feed(seq)
+            if seq <= 7:
+                self.assertEqual((await self.read("error")).data["code"], "voice_feedback")
+            else:
+                self.assertEqual((await self.read("live.takeover")).data, {
+                    "first_seq": seq, "last_seq": seq, "recording_id": recording["voice_route"]["recording_id"],
+                    "control": "resume" if seq < 10 else "actually, use Friday"})
+            self.assertFalse(self.session.tasks)
+            self.assertTrue(self.socket.sent.empty())
+        self.stt.canned_text = "Mic off."
+        self.feed(11)
+        self.assertEqual((await self.read("live.state")).data["control"], "mic_off")
+
+    async def test_controls_only_stop_supersedes_unsettled_continue(self):
+        self.submit("live.start", **request(), controls_only=True, takeover_controls=True)
+        await self.read("live.state")
+        transcribe = self.stt.transcribe
+        entered = asyncio.Event()
+
+        async def delayed(*args, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                await asyncio.Future()
+            return await transcribe(*args, **kwargs)
+
+        self.stt.transcribe = delayed
+        self.stt.canned_text = "Continue"
+        self.feed(1)
+        await asyncio.wait_for(entered.wait(), 1)
+        self.stt.canned_text = "Stop"
+        self.feed(2)
+        self.assertEqual((await self.read("live.state")).data["control"], "stop_task")
+        self.assertTrue(self.socket.sent.empty())
+        self.assertFalse(self.session.tasks)
+
+    def test_controls_only_rejects_ambient_or_unverified_intent(self):
+        from canopy_brain.audio.utterance import VoiceContext
+        from canopy_brain.guardrails import VoiceEvidence
+        from canopy_brain.server import _takeover_control
+        good = VoiceEvidence(.98, .15, .01)
+        for context in [VoiceContext(), VoiceContext(good, bystander=True), VoiceContext(good, dictating=True),
+                        VoiceContext(VoiceEvidence(.5, .15, .01)), VoiceContext(VoiceEvidence(.98, .15, .1))]:
+            self.assertIsNone(_takeover_control("Continue", context))
+
     async def test_repeated_stop_and_late_success(self):
         await self.start_motion()
         self.stt.canned_text = "Stop"

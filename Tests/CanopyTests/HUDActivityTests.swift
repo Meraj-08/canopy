@@ -493,7 +493,12 @@ struct HUDActivityTests {
         #expect(confirmed.accessibilityValue == "Paused · Mic on · Say Stop or Mic off. Type Resume to continue.")
         #expect(confirmed.startupAwareTitle == confirmed.accessibilityValue)
         #expect(confirmed.compactLabel?.title == confirmed.accessibilityValue)
-        let off = HUDPresentation.resolve(companion: companion, controlsOnly: true, task: task)
+        let spoken = HUDPresentation.resolve(companion: companion, liveMic: true, controlsOnly: true,
+                                             spokenContinue: true, task: task)
+        #expect(spoken.accessibilityValue.contains("Finish editing, then say Continue"))
+        #expect(!spoken.accessibilityValue.contains("Type Resume"))
+        let off = HUDPresentation.resolve(companion: companion, controlsOnly: true, spokenContinue: true, task: task)
+        #expect(!off.accessibilityValue.contains("say Continue"))
         #expect(off.microphone == .off)
         #expect(!off.accessibilityValue.contains("Say Stop"))
     }

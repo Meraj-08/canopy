@@ -3,11 +3,14 @@ import asyncio
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from canopy_brain.commands import parse_command
 from canopy_brain.dispatch import DesktopDispatch
+from canopy_brain.server import CanopyBrainServer, TaskRecord
+from canopy_brain.goal_check import task_steps
+from canopy_brain.task_progress import target_context
 from canopy_brain.protocol import Envelope, MediaRequirement
 
 if __package__:
@@ -74,6 +77,69 @@ class PartialInputSessionTests(GeneralActFixture):
         self.setUp()
         bind_image(self.s)
         return await self.run_goal([plan], [outcome], goal)
+
+    async def test_verified_navigation_can_resume_but_ink_blocks_unrelated_remaining_steps(self):
+        pan = "canvas pan 80 100 230 240 space"
+        draw = "canvas draw 80 100 100 125 230 240"
+        for commands in [(pan,), ("canvas zoom 80 100 100 mod=cmd",), ("canvas resize 80 100 230 240",),
+                         ("canvas marquee 80 100 230 240",), (draw,), (draw, pan)]:
+            with self.subTest(commands=commands):
+                self.setUp()
+                self.s.scope_id = "original"
+                self.s.scan_status = "complete"
+                self.s.update_elements([button()], window_id=51)
+                goal = 'first type "blue" then type "green"'
+                task = TaskRecord("canvas", goal, mode="drive", checkpoint_target=(APP, 51),
+                                  checkpoint_context=target_context(self.s.elements), steps=task_steps(goal))
+                # Incidental navigation does not count as proof of either remaining step.
+                for command in commands:
+                    bind_image(self.s)
+                    self.outcomes = [(dict(ok=True, verified=True, dispatch_certainty="observed_effect",
+                                           evidence="Canvas changed"), [button()], APP, 51)]
+                    receipt = await self.s.process_command(
+                        parse_command(command), task=task,
+                        gesture_frame=(self.s.latest_frame_seq, self.s.latest_frame_jpeg),
+                        gesture_deadline=asyncio.get_running_loop().time() + 60)
+                    self.assertEqual(receipt["status"], "verified", receipt)
+                self.assertEqual(len(self.permits), len(commands))
+                self.assertIsNone(self.s.pending_effect)
+                self.assertEqual(len(task.steps), 2)
+                server = CanopyBrainServer(providers=[])
+                self.assertEqual(server._pause(self.s, task), draw not in commands)
+                saved = server._resume_checkpoint(task.resume_id, False)
+                self.setUp()
+                self.s.scope_id = "fresh"
+                self.s.scan_status = "complete"
+                self.s.update_elements([button()], window_id=51)
+                self.outcomes = [(dict(ok=True, verified=True, dispatch_certainty="observed_effect",
+                                       evidence="Inspected"), [button()], APP, 51)]
+                self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ['say "Check"'], 1))
+                result = await self.s.resume_task(saved, "resume")
+                if draw in commands:
+                    self.assertEqual(result["task"]["status"], "blocked")
+                    self.assertFalse(self.commands)
+                    self.s.router.stream_plan.assert_not_awaited()
+                else:
+                    self.assertEqual([c["kind"] for c in self.commands], ["inspect"])
+                    self.s.router.stream_plan.assert_awaited_once()
+                    self.assertIsNone(server._resume_checkpoint(task.resume_id, True))
+
+    async def test_signed_draw_cannot_issue_generic_resume_even_after_verified_receipt(self):
+        bind_image(self.s)
+        result = await self.run_goal(
+            ["canvas draw 80 100 100 125 230 240", 'say "Check"'],
+            [(dict(ok=True, verified=True, dispatch_certainty="observed_effect",
+                   evidence="Stroke verified"), [button()], APP, 51)],
+            "Draw a short stroke on the canvas")
+        self.assertEqual(len(self.permits), 1)
+        task = self.s.tasks[result["task_id"]]
+        self.assertTrue(task.canvas_dispatched)
+        self.assertNotIn("canvas_dispatched", result)
+        self.assertIsNone(self.s.pending_effect)
+        server = CanopyBrainServer(providers=[])
+        task.resumable = True  # Simulate recovery restoring its previous checkpoint eligibility.
+        self.assertFalse(server._pause(self.s, task))
+        self.assertNotIn(task.resume_id, server.paused)
 
     async def test_interrupted_input_keeps_the_write_fence_and_adds_no_undo(self):
         rows = [("Draw a short stroke on the canvas", "canvas draw 80 100 100 125 230 240"),

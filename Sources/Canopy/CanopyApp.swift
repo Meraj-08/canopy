@@ -97,7 +97,7 @@ private struct MenuBarHost: View {
                 if liveSession.voiceHandoff != nil {
                     Text("Reconnecting microphone…")
                 } else if liveSession.hudControlsOnly {
-                    Text(HUDPresentation.controlsOnlyInstructions)
+                    Text(liveSession.takeoverInstructions)
                 } else if let route = liveSession.confirmedVoice {
                     Text("Listening · \(route.modelTitle)")
                     Text("Say “Canopy” before each request. Say “Stop” to stop the task. Use the mic button to stop listening.")

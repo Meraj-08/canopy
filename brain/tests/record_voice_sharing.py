@@ -47,8 +47,54 @@ def recorded_voice_brain(token):
                 await socket.send(message)
 
             async def __aiter__(self):
+                recording = None
                 async for raw in socket:
                     event = Envelope.from_json(raw)
+                    if event.type == "task.resume":
+                        with open("resumes", "a") as out:
+                            print(event.data["resume_id"], file=out)
+                        await socket.send(Envelope("task.started", dict(mode="drive", target_app="test.editor"),
+                                                   session=event.session).to_json())
+                        if Path("blocked").exists():
+                            data = dict(task=dict(status="blocked", summary="Changed target"))
+                            await socket.send(Envelope("task.updated", data, session=event.session).to_json())
+                        else:
+                            step = dict(request="Check", condition="", state="verified", done=True)
+                            data = dict(id=event.data["resume_id"], steps=[step])
+                            for _ in range(2):
+                                await socket.send(Envelope("task.progress", data, session=event.session).to_json())
+                        continue
+                    if event.type == "live.start":
+                        if event.data.get("takeover_controls"):
+                            recording = event.data["voice_route"]["recording_id"]
+                        else:
+                            with open("restarts", "a") as out:
+                                print(event.data["voice_route"]["recording_id"], file=out)
+                            if Path("fast").exists():
+                                data = dict(task=dict(status="completed", summary="Finished"))
+                                await socket.send(Envelope("task.updated", data, session=event.session).to_json())
+                                if not Path("fast-ready").exists():
+                                    continue
+                    if event.type == "task.pause" and recording:
+                        data = dict(recording_id=recording, control="resume", first_seq=1, last_seq=1)
+                        await socket.send(Envelope("live.takeover", data, session=event.session).to_json())
+                        recording = None
+                        continue
+                    if event.type == "task.pause" and Path("disconnect").exists():
+                        await socket.close()
+                        return
+                    if event.type == "task.pause" and Path("unavailable").exists():
+                        await socket.send(Envelope("error", dict(code="voice_unavailable"),
+                                                   session=event.session).to_json())
+                        continue
+                    if event.type == "task.pause" and Path("stopped").exists():
+                        await socket.send(Envelope("live.state", dict(state="stopped"),
+                                                   session=event.session).to_json())
+                        continue
+                    if event.type == "task.pause" and Path("ordered-mic-off").exists():
+                        data = dict(state="stopped", control="mic_off")
+                        await socket.send(Envelope("live.state", data, session=event.session).to_json())
+                        continue
                     if event.type == "task.pause":
                         # The client has a queued Resume. Simulate the first
                         # terminal frame sent for an interrupted voice task.

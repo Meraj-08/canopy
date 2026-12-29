@@ -23,7 +23,8 @@ extension LiveSessionController {
                              notes: (AppNotes.Review, Set<UUID>)?, resuming: LessonSample? = nil,
                              requiredReviewTarget: DesktopTarget? = nil, confirmedResume: Bool = false,
                              routedTarget: DesktopTarget? = nil, typed: Bool = false,
-                             spokenPoints: [SpokenPoint]? = nil) -> Bool {
+                             spokenPoints: [SpokenPoint]? = nil,
+                             spokenTakeover: (TakeoverSpeech, ContinuousClock.Instant)? = nil) -> Bool {
         if let routedTarget {
             guard mode == .background, notes == nil, requiredReviewTarget == nil, resuming == nil,
                   backgroundDestinations.contains(where: { $0.target == routedTarget }) else { return false }
@@ -32,6 +33,17 @@ extension LiveSessionController {
         let typedStopInputMs = typed ? ResponseTiming.currentUserInputEventMs() : nil
         guard admitRequest(text) else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if discardedContinuation, pausedTask == nil, mode == .drive, !isRunning,
+           heldParagraph == nil, progressInCurrentConversation, !interruptedCanvas,
+           CommandIntentParser.parse(trimmed) == .resume {
+            statusLine = "No paused task in this conversation."
+            return false
+        }
+        if drivePause.needsCanvasProof || (mode == .drive && !isRunning && interruptedCanvas && progressInCurrentConversation),
+           CommandIntentParser.parse(trimmed) == .resume {
+            statusLine = Self.missingInkMessage
+            return false
+        }
         if notes == nil, resuming == nil, requiredReviewTarget == nil {
             if heldParagraph != nil, correctionPhase == .parked, mode == .drive,
                routedTarget == nil, spokenPoints == nil {
@@ -119,11 +131,30 @@ extension LiveSessionController {
         }
         // No fallback to observation, routing, a model or execution for a local request.
         guard !localReply else { return false }
-        if listeningWhileTakenOver { setMicrophoneEnabled(false) }
+        if let (speech, _) = spokenTakeover {
+            guard continuation, canSpeakContinue, let source = connection,
+                  source.authority === authority, pausedTask == speech.checkpoint else { return false }
+            // Keep only the authenticated reader. No media, positive events or
+            // desktop authority may transfer to the next connection.
+            let reader = eventLoopTask
+            eventLoopTask = nil
+            connection = nil
+            setMicrophoneEnabled(false)
+            retiringVoice = (source, reader, speech.checkpoint)
+        } else if listeningWhileTakenOver { setMicrophoneEnabled(false) }
+        defer {
+            if spokenTakeover != nil && !drivePause.isResuming { _ = finishRetiringVoice() }
+        }
         if micEnabled && (voiceHandoff != nil || !isLiveStreaming || mode != activeMode || continuation) {
             emergencyStop(reason: "Switched to typed input")
         }
         let target = routedTarget ?? foreground()
+        if let (speech, _) = spokenTakeover {
+            guard continuation, pausedTask == speech.checkpoint, target == speech.target else {
+                statusLine = "Still paused. Check the original window."
+                return false
+            }
+        }
         guard acceptsFollowUp(trimmed, target: target, mode: mode,
                               ordinarySubmission: routedTarget == nil && notes == nil &&
                                   requiredReviewTarget == nil && resuming == nil) else { return false }
@@ -147,6 +178,10 @@ extension LiveSessionController {
         if continuation || correcting {
             guard resumeID != nil, mode == .drive, notes == nil, requiredReviewTarget == nil else {
                 statusLine = "No paused task in this conversation."
+                return false
+            }
+            guard !drivePause.needsCanvasProof else {
+                statusLine = Self.missingInkMessage
                 return false
             }
             if correcting {
@@ -282,7 +317,7 @@ extension LiveSessionController {
         start(request, mode: requestMode, target: target, followUp: bridge, notes: notes,
               localReview: requiredReviewTarget != nil,
               resumeID: continuation ? resumeID : nil, correction: correction, confirmedResume: confirmedResume,
-              routed: routedTarget != nil, typed: typed && bridge == nil, pointing: spokenPoints != nil)
+              routed: routedTarget != nil, typed: typed && bridge == nil, pointing: spokenPoints != nil, spokenStart: spokenTakeover?.1)
         return true
     }
 
@@ -315,7 +350,8 @@ extension LiveSessionController {
                        followUp: ContinuityScope.Intent? = nil,
                        notes: (AppNotes.Review, Set<UUID>)?, localReview: Bool = false, resumeID: UUID? = nil,
                        correction: String? = nil, confirmedResume: Bool = false, routed: Bool = false,
-                       typed: Bool = false, modelReview: ModelSwitchReview? = nil, pointing: Bool = false) {
+                       typed: Bool = false, modelReview: ModelSwitchReview? = nil, pointing: Bool = false,
+                       spokenStart: ContinuousClock.Instant? = nil) {
         if typed, notes == nil, !localReview, resumeID == nil, !routed, !liveEnabled,
            !backgroundSchedule.running, lessonResume == nil {
             recordModelIntent(goal: trimmed)
@@ -389,8 +425,14 @@ extension LiveSessionController {
                     scope = .ordinary
                 }
                 let expectedObservation = observationGeneration &+ 1
+                if spokenStart != nil {
+                    guard let retiringVoice, retiringVoice.checkpoint == resumeID, let gate = authority,
+                          retiringVoice.connection.authority?.fenceReplacement(gate) == true else {
+                        return emergencyStop(reason: "Voice continuation cancelled.")
+                    }
+                }
 #if DEBUG
-                if let submissionFixture { try submissionFixture.observe(self, conn, target) }
+                if let submissionFixture { try await submissionFixture.observe(self, conn, target) }
                 else { try await observeTarget(on: conn, target: target, routed: routed, continuity: scope) }
 #else
                 try await observeTarget(on: conn, target: target, routed: routed, continuity: scope)
@@ -448,7 +490,13 @@ extension LiveSessionController {
                             && self.currentTurn === requestedTurn && self.maySendModelReview(modelReview)
                     }
                 } else if let resumeID {
-                    try await conn.resumeTask(resumeID, correction: correction, confirmed: confirmedResume)
+                    if let spokenStart {
+                        guard retiringVoice?.connection.authority?.takeoverVetoed == false,
+                              ContinuousClock.now - spokenStart < .seconds(10), takeoverHandsOff(spokenStart),
+                              !confirmedResume, foreground() == target else { throw CancellationError() }
+                    }
+                    try await conn.resumeTask(resumeID, correction: correction, confirmed: confirmedResume,
+                                              spokenTakeover: spokenStart != nil)
                 } else if let followUp {
                     guard let replyID = replyTurn?.id else { throw CancellationError() }
                     try await conn.sendLocalFollowUp(followUp.rawValue, revision: turn, replyID: replyID) { [weak self] in
@@ -500,6 +548,7 @@ extension LiveSessionController {
                 }
             } catch {
                 guard requestedGeneration == generation, currentTurn === requestedTurn else { return }
+                if spokenStart != nil { return emergencyStop(reason: "Couldn’t verify the paused task. Check the original window.") }
                 executor?.clearRequestedView()
                 guard correctionPhase == .idle else { return }
                 if backgroundSchedule.running {

@@ -964,8 +964,8 @@ public final class LiveCGEventDriver {
         var steps = 0
         var wrote = false
         func fail(_ error: NativeInputError) -> NativeInputOutcome {
-            plan.finish()
             let released = settleHeldInputs()
+            plan.finish()
             guard wrote else { return .refused(error) }
             return .interrupted(error, stepsExecuted: steps, releasedInputs: released)
         }

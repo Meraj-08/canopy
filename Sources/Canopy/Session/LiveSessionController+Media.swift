@@ -19,6 +19,15 @@ extension LiveSessionController {
         else { emergencyStop(reason: reason) }
     }
 
+    private func watchVoiceConfirmation(_ route: VoiceRoute, timeout: Duration = .seconds(30)) {
+        voiceWatch?.cancel()
+        voiceWatch = Task { [weak self] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            guard let self, self.requestedVoice == route else { return }
+            self.stopVoiceStart(.confirmation)
+        }
+    }
+
     func setMicrophoneEnabled(_ enabled: Bool) {
         guard enabled != micEnabled else { return }
         guard enabled else {
@@ -30,6 +39,19 @@ extension LiveSessionController {
             return emergencyStop(reason: parked ? "Paused. Microphone off. Type Resume to continue." : "Microphone stopped",
                                  preservingCorrection: parked)
         }
+#if DEBUG
+        if let route = submissionFixture?.simulatedMicrophone, let connection {
+            requestedVoice = route
+            micEnabled = true
+            watchVoiceConfirmation(route, timeout: submissionFixture?.confirmationTimeout ?? .seconds(30))
+            Task { @MainActor in
+                guard self.connection === connection, self.requestedVoice == route else { return }
+                do { try await connection.setLive(true, route: route, liveCorrections: true) }
+                catch { if self.connection === connection { self.stopVoiceStart(.confirmation) } }
+            }
+            return
+        }
+#endif
         voiceStartFailure = nil
         guard voiceStartIssue == nil else { return }
         let joiningTask = isRunning
@@ -68,11 +90,7 @@ extension LiveSessionController {
         requestedVoice = route
         micEnabled = true
         statusLine = "Confirming local \(route.modelTitle)…"
-        voiceWatch = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(30)) } catch { return }
-            guard let self, self.requestedVoice == route else { return }
-            self.stopVoiceStart(.confirmation)
-        }
+        watchVoiceConfirmation(route)
         let current = generation
         let currentMedia = mediaGeneration
         Task { @MainActor in
@@ -292,7 +310,21 @@ extension LiveSessionController {
     }
 
     // A missing speech provider must never leave the microphone running.
-    func beginCapture(_ route: VoiceRoute) async throws {
+    func beginCapture(_ route: VoiceRoute, takeoverControls: Bool = false) async throws {
+#if DEBUG
+        if submissionFixture?.simulatedMicrophone != nil {
+            guard requestedVoice == route, micEnabled, authority?.isActive == true else { throw CancellationError() }
+            voiceWatch?.cancel()
+            isLiveStreaming = true
+            captureID = UUID()
+            lastAudio = .now
+            if takeoverControls, let pausedTask, let boundTarget {
+                authority?.pauseForCorrection()
+                takeoverSpeech = TakeoverSpeech(recording: route.recording, checkpoint: pausedTask, target: boundTarget)
+            }
+            return
+        }
+#endif
         if voiceHandoff != nil {
             guard requestedVoice?.recording == route.recording else { return }
             guard isLiveStreaming, liveAudioIsCurrent(), voiceStartupTargetIsCurrent,
@@ -302,6 +334,10 @@ extension LiveSessionController {
             if listeningWhileTakenOver {
                 // This socket can carry audio but may never write or observe a window.
                 authority?.pauseForCorrection()
+                if takeoverControls, let pausedTask, let boundTarget, boundTarget.window != nil,
+                   authority?.acceptsTakeoverControl == true {
+                    takeoverSpeech = TakeoverSpeech(recording: route.recording, checkpoint: pausedTask, target: boundTarget)
+                }
             }
             voiceHandoff?.cancel()
             voiceHandoff = nil
@@ -309,8 +345,10 @@ extension LiveSessionController {
             acceptAudioAfter = .now
             localVoicePause.startRecording()
             voiceStartupTarget = nil
-            statusLine = listeningWhileTakenOver ? "Paused. Listening for Stop or Mic off. Type Resume to continue."
+            statusLine = listeningWhileTakenOver ? (canSpeakContinue ? "Paused. " + HUDPresentation.spokenContinueInstructions
+                : "Paused. Listening for Stop or Mic off. Type Resume to continue.")
                 : "Stopped · Listening"
+            if listeningWhileTakenOver && drivePause.needsCanvasProof { statusLine = takeoverInstructions }
             companion.transition(to: .listening, text: statusLine)
             if listeningWhileTakenOver { presentVoiceFeedback(statusLine) }
             return
@@ -381,6 +419,10 @@ extension LiveSessionController {
                         self.lastAudio = now
                         guard let conn = self.audioDestination(captured: captured) else { return }
                         let current = self.mediaGeneration
+                        // Timestamp the beginning of the 16 kHz mono PCM16 packet.
+                        // A buffer straddling the user's click is not a fresh response.
+                        let packetStart = captured - .seconds(Double(pcm.count) / 32_000)
+                        self.takeoverSpeech?.observe(seq, captured: packetStart)
                         self.observeVoiceLevel(rms, samples: pcm.count / 2, seq: seq, now: now)
                         guard self.connection === conn, current == self.mediaGeneration else { return }
                         if self.correctionPhase == .idle,

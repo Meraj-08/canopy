@@ -3,6 +3,85 @@ import Testing
 @testable import CanopyBrainClient
 
 struct VoiceRouteTests {
+    @Test func publishedVetoAlreadyPreventsCommitBeforeCleanup() throws {
+        let source = LiveExecutionAuthority(mode: .drive, controlsOnly: true)
+        let writer = LiveExecutionAuthority(mode: .drive)
+        try #require(source.admit { { true } })
+        try #require(writer.admit { { true } })
+        try #require(source.fenceReplacement(writer))
+        try #require(writer.isActive && !source.takeoverVetoed)
+        // Stop the reader at the first unlocked boundary after publication.
+        // Deliberately withhold its cleanup until the competing write has run.
+        let pendingCleanup = source.latchTakeoverVeto()
+        try #require(source.takeoverVetoed && pendingCleanup === writer)
+        let committed = writer.commitWrite()
+        pendingCleanup?.revoke()
+        #expect(!committed && !writer.hasUnresolvedWrite)
+        #expect(!source.finishReplacement())
+    }
+
+    @Test func writerIsFencedBeforeRetiringInputCleanup() throws {
+        let source = LiveExecutionAuthority(mode: .drive, controlsOnly: true)
+        let writer = LiveExecutionAuthority(mode: .drive)
+        let other = LiveExecutionAuthority(mode: .drive, controlsOnly: true)
+        try #require(source.admit { { true } })
+        try #require(writer.admit { {
+            // Reenter during commitWrite's last monitor check, outside the writer lock.
+            if source.acceptsTakeoverControl { _ = source.latchTakeoverVeto() }
+            return true
+        } })
+        #expect(!source.fenceReplacement(other))
+        try #require(source.fenceReplacement(writer))
+        source.pauseForCorrection()
+        #expect(!writer.commitWrite())
+        #expect(source.takeoverVetoed && !writer.isActive && !writer.hasUnresolvedWrite)
+        #expect(!source.finishReplacement())
+        #expect(!writer.commitWrite())
+        writer.revoke()
+    }
+
+    @Test func navigationDoesNotEraseInk() throws {
+        let gate = LiveExecutionAuthority(mode: .drive)
+        func send(_ operation: String) throws {
+            let raw = #"{"type":"action.execute","data":{"cmd_id":"step","kind":"canvas","args":{"canvas_op":"\#(operation)"}}}"#
+            gate.received(try #require(BrainServerEvent.parse(jsonString: raw)))
+        }
+        for op in ["zoom", "pan", "marquee", "resize"] {
+            try send(op)
+            #expect(!gate.needsCanvasProof)
+        }
+        for op in ["draw", "handwriting", "unknown", ""] {
+            try send(op)
+            try send("pan")
+            #expect(gate.needsCanvasProof)
+            gate.received(.taskStarted(mode: .drive, target: "test.editor"))
+            #expect(!gate.needsCanvasProof)
+        }
+    }
+
+    @Test @MainActor func retiringReaderLossBeforeAndAfterLink() throws {
+        for event in [BrainServerEvent.disconnected, .voiceUnavailable("offline"), .liveState("stopped"),
+                      .spokenMicOff, .spokenTaskStop] {
+            for timing in ["before", "linked", "retired"] {
+                let source = LiveExecutionAuthority(mode: .drive, controlsOnly: true)
+                let replacement = LiveExecutionAuthority(mode: .drive)
+                try #require(source.admit { { true } })
+                try #require(replacement.admit { { true } })
+                source.pauseForCorrection()
+                source.revoke() // Normal local teardown leaves the ordered reader installed.
+                if timing == "before" {
+                    source.received(event)
+                    #expect(!source.fenceReplacement(replacement))
+                    continue
+                }
+                try #require(source.fenceReplacement(replacement))
+                if timing == "retired" { try #require(source.finishReplacement()) }
+                source.received(event)
+                #expect(replacement.commitWrite() == (timing == "retired"))
+            }
+        }
+    }
+
     @Test func differentArtifactAtSameRevisionCannotEnableAudio() throws {
         for id in VoiceRoute.allowedModels {
             let selected = VoiceRoute(selection: UUID(), language: "en", modelID: id)

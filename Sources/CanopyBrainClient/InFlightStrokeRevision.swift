@@ -71,6 +71,24 @@ package final class ActiveStrokePlan {
     private var sequence: UInt32 = 0
     private var onsetRevision: Int?
 
+    private var ink: PartialInkEvidence?
+
+    func postedInk(_ point: CGPoint, surface: InkSurface, baseline: InkBaseline) {
+        ink = nil
+        guard let commandID, !isFinished, revision == 0, penDown, stroke == 0,
+              base.count == 1, base[0] == baseline.points, index > 0, index + 1 < base[0].count,
+              point == base[0][index] else { return }
+        ink = PartialInkEvidence(commandID: commandID, surface: surface, baseline: baseline,
+                                 index: index, expires: .now + .seconds(30))
+    }
+
+    /// Called synchronously on takeover after releasing held input. No readback here.
+    package func takePartialInk() -> PartialInkEvidence? {
+        defer { ink = nil }
+        guard !isFinished, revision == 0, penDown, let ink, ink.index == index, ink.valid else { return nil }
+        return ink
+    }
+
     package let commandID: String?
     package private(set) var revision = 0
     package private(set) var isFinished = false
@@ -91,6 +109,7 @@ package final class ActiveStrokePlan {
 
     func finish() {
         guard !isFinished else { return }
+        ink = nil
         isFinished = true
         onsetRevision = nil
         let finish = onFinish

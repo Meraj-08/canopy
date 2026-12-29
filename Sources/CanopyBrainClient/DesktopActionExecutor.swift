@@ -251,6 +251,7 @@ public final class DesktopActionExecutor {
     private var window: AXUIElement?
     private var focused: AXUIElement?
     private var manipulationDestination: DesktopTarget?
+    package var partialInkReview: PartialInkEvidence?
     package var paragraphWrite: ParagraphWrite?
     package var paragraphBold: ParagraphBold?
     package var paragraphSelection: ReviewedParagraphSelection?
@@ -2701,6 +2702,9 @@ public final class DesktopActionExecutor {
 
     public func execute(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode,
                         grant: ExecutionBroker.Grant? = nil, localRequest: String? = nil) async -> DesktopResult {
+        let ink = partialInkReview
+        partialInkReview = nil
+        defer { ink?.invalidate() }
         documentRefusal = nil
         let isArchive = action.kind == "mail" && action.args.operation == "archive"
         if !isArchive { clearMailReview() }
@@ -2760,7 +2764,7 @@ public final class DesktopActionExecutor {
             before = (createdDocument, scan, lease.review.taskID, lease.expires)
         }
         let dispatched = await dispatch(action, sessionID: sessionID, mode: mode, repeated: repeated,
-                                        askAboutTwin: askAboutTwin, authority: authority, requestedView: view, localRequest: localRequest)
+                                        askAboutTwin: askAboutTwin, authority: authority, requestedView: view, localRequest: localRequest, ink: ink)
         var result = authority.endCommand(dispatched)
         // endCommand distinguishes pre-write failures from committed, uncertain input.
         if action.kind == "move_window", action.args.position == "undo" {
@@ -2860,7 +2864,7 @@ public final class DesktopActionExecutor {
 
     private func dispatch(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode, repeated: Bool,
                           askAboutTwin: Bool, authority: LiveExecutionAuthority,
-                          requestedView: QuietMenu.RequestedView?, localRequest: String?) async -> DesktopResult {
+                          requestedView: QuietMenu.RequestedView?, localRequest: String?, ink: PartialInkEvidence?) async -> DesktopResult {
         let approval = approvedLesson
         approvedLesson = nil
         preparedLesson = nil
@@ -2915,12 +2919,15 @@ public final class DesktopActionExecutor {
            route != .everyday && route != .inspection {
             return .refused("Use the exact action for this app.")
         }
+        if ink != nil && (route != .manipulation || action.kind != "canvas" || action.args.canvas_op != "draw") {
+            return .refused("The remaining drawing needs a fresh canvas action.")
+        }
         if isolated, route == .mail, let isolatedMail {
             return await performMail(action, using: isolatedMail, authority: authority, repeated: repeated)
         }
         if isolated, route == .manipulation, let boundary = isolatedManipulation {
             let saved = binding
-            return await ManipulationDispatch.run(action, boundary: boundary, authority: authority, current: {
+            return await ManipulationDispatch.run(action, boundary: boundary, authority: authority, ink: ink, current: {
                 self.manipulationCurrent(action, authority: authority, identity: saved)
             }, approval: { title, detail, picture in
                 self.manipulationApproval(action, app: bundle, title: title, detail: detail,
@@ -3288,7 +3295,7 @@ public final class DesktopActionExecutor {
                 })
             return await performMail(action, using: workflow, authority: authority, repeated: repeated)
         case .manipulation:
-            return await performManipulation(action, in: context, repeated: repeated)
+            return await performManipulation(action, in: context, repeated: repeated, ink: ink)
         case .button:
             guard let ref = action.element, let control = referenced, let snapshot = snapshots[ref] else {
                 return .refused("Use an observed control")
@@ -3802,7 +3809,7 @@ public final class DesktopActionExecutor {
     }
 
     private func performManipulation(_ action: DesktopAction, in context: GeneralContext,
-                                     repeated: Bool) async -> DesktopResult {
+                                     repeated: Bool, ink: PartialInkEvidence?) async -> DesktopResult {
         guard scanAllows(action), !hasSensitiveContent, requiredDocument == nil, requiredPID == nil,
               context.stillCurrent() else { return .refused("A complete, unprotected window observation is required.") }
         let identity = binding
@@ -3894,7 +3901,7 @@ public final class DesktopActionExecutor {
         defer {
             if context.authority.hasUnresolvedWrite { visualFrame = nil }
         }
-        return await ManipulationDispatch.run(action, boundary: os, authority: context.authority,
+        return await ManipulationDispatch.run(action, boundary: os, authority: context.authority, ink: ink,
             current: {
                 self.manipulationCurrent(action, authority: context.authority, identity: identity) &&
                     (context.authority.hasUnresolvedWrite ? context.sameWindow() : context.stillCurrent())
@@ -4009,7 +4016,10 @@ public final class DesktopActionExecutor {
             let motionIdentity = AXTreeCrawler.frameAttribute(hit).map {
                 ManipulationBoundary.MotionIdentity(element: AnyHashable(hit), role: hit.string(kAXRoleAttribute), frame: $0)
             }
-            return .init(motionIdentity: motionIdentity, namedControl: control,
+            // Generic AX supplies bounds and scroll, but cannot attest to a pen or
+            // document transform. Never infer either from control titles.
+            return .init(canvasID: canvas.map { AnyHashable($0) },
+                         motionIdentity: motionIdentity, namedControl: control,
                          canvas: canvas.flatMap(AXTreeCrawler.frameAttribute), scroll: {
                 var scroll: [Double] = []
                 for node in chain where node.string(kAXRoleAttribute) == "AXScrollArea" {

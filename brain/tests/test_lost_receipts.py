@@ -308,7 +308,7 @@ class JournalPrivacy(unittest.IsolatedAsyncioTestCase):
                     result = await s.process_command(parse_command(line))
                     self.assertTrue(result["ok"], result)
 
-    async def start_stroke(self, plan):
+    async def start_stroke(self, plan, *, resume=None):
         socket = Socket()
         handler = asyncio.create_task(self.brain.handle_connection(socket))
 
@@ -328,8 +328,10 @@ class JournalPrivacy(unittest.IsolatedAsyncioTestCase):
             return event
 
         nonce = secrets.token_hex()
+        capabilities = ["task.started", "capture.invalidation", "act.general.v1", "task.progress"] if resume else []
         post("session.create", mode="drive", drive_consent=True, history_controls=True,
-             owner_nonce=nonce, owner_proof=make_owner_proof(self.brain.owner_token, nonce))
+             owner_nonce=nonce, owner_proof=make_owner_proof(self.brain.owner_token, nonce),
+             capabilities=capabilities, revoked_tasks=[])
         sid = (await read("session.created")).session
         session = self.brain.sessions[sid]
         observe(session, "com.figma.Desktop")
@@ -342,8 +344,30 @@ class JournalPrivacy(unittest.IsolatedAsyncioTestCase):
             return "local:fixture", [next(plans)], 1.0
 
         session.router.stream_plan = scripted
-        post("input.text.append", text="Draw a short stroke on the canvas")
+        if resume:
+            post("task.resume", resume_id=resume, text="resume", confirmed=True)
+        else:
+            post("input.text.append", text="Draw a short stroke on the canvas")
         return session, post, read, close
+
+    async def test_history_checked_does_not_restore_interrupted_drawing(self):
+        session, post, read, _ = await self.start_stroke(CANVAS)
+        await read("action.execute")
+        task, = session.tasks.values()
+        self.assertTrue(task.canvas_dispatched)
+        post("task.dismiss")
+        notice = (await read("history.check")).data
+        await read("task.updated")
+        self.assertEqual(self.brain.journal.unresolved_count(), 1)
+        post("history.checked", token=notice["token"])
+        self.assertTrue((await read("history.result")).data["released"])
+        self.assertEqual(self.brain.journal.unresolved_count(), 0)
+        self.assertNotIn(task.resume_id, self.brain.paused)
+        fresh, _, next_event, _ = await self.start_stroke(CANVAS, resume=task.resume_id)
+        self.assertTrue(fresh._resume_history_clear())
+        await next_event("task.started")
+        self.assertEqual((await next_event("task.updated")).data["task"]["status"], "blocked")
+        self.assertFalse(fresh.desktop.pending or fresh.mic_authorized)
 
     async def test_lost_stop_notice_is_offered_again_after_refusal(self):
         _, post, read, close = await self.start_stroke(CANVAS)

@@ -85,6 +85,167 @@ struct InterruptRedirectTests {
         session.lastAudio = start
     }
 
+    private func discardFromPanel(_ session: LiveSessionController, expected: String) {
+        let panel = PanelConnection(session: session, stopPending: false, mode: .act,
+                                    openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+        _ = panel.perform(.endTask)
+        expectDiscardFeedback(session, expected: expected)
+    }
+
+    private func expectDiscardFeedback(_ session: LiveSessionController, expected: String) {
+        let caption = session.overlayController.currentCaption
+        #expect(session.statusLine == expected)
+        #expect(session.companion.statusText == expected)
+        #expect(caption.caption == expected)
+        #expect(caption.accessibilityLabel == "\(caption.headline): \(expected)")
+        #expect(session.pausedTask == nil && !session.isRunning)
+    }
+
+    @Test(arguments: ["stop", "cancel", "second", "expiry", "review"])
+    func interruptedInkCannotAuthorizeContinuation(_ scenario: String) async throws {
+        try await running { session, gate, _ in
+            session.setHUDVisible(true)
+            let bounds = CGRect(x: 0, y: 0, width: 100, height: 100)
+            let points = [10, 40, 80].map { CGPoint(x: $0, y: 30) }
+            let frame = CanvasPixels(width: 100, height: 100, bytes: Data(repeating: 255, count: 40000))
+            let baseline = try #require(InkBaseline(frame, window: bounds, canvas: bounds, points: points))
+            let surface = InkSurface(window: 1, canvas: 2, pen: 3, zoom: 4, scale: 1,
+                transform: .identity, scroll: [], bounds: bounds,
+                target: InputTargetIdentity(bundleID: "example.fixture", pid: 1, windowID: 5,
+                                            windowBounds: bounds, documentPath: "fixture"), displays: [])
+            let raw = #"{"type":"action.execute","data":{"cmd_id":"map","kind":"canvas","args":{"canvas_op":"draw"}}}"#
+            gate.received(try #require(BrainServerEvent.parse(jsonString: raw)))
+            let transport = RecordingEventTransport()
+            let driver = LiveCGEventDriver(transport: transport, stepSleepMs: 0, approachTarget: false)
+            gate.inputDriver = driver
+            let request = CanvasRequest(surface: CanvasSurface(target: surface.target, canvasBounds: bounds),
+                                        operation: .dragDraw(points: points))
+            let cursor = session.agentCursor
+            let generation = cursor.lifecycle.generation
+#if DEBUG
+            var captures = 0
+            session.didCaptureInk = {
+                captures += 1
+                guard case .mouseUp = transport.events.last else {
+                    Issue.record("Capture preceded mouse-up")
+                    return
+                }
+                #expect(cursor.lifecycle.generation == generation)
+            }
+            defer { session.didCaptureInk = nil }
+#endif
+            let outcome = await driver.performCanvas(request, commandID: "map", authority: gate,
+                verifyTarget: { surface.target }, confirm: { _ in true }, postedPoint: { point, down in
+                    guard !down, point == points[1], let plan = gate.strokePlan else { return }
+                    // Only this synthetic fixture supplies trusted pen and transform evidence.
+                    plan.postedInk(point, surface: surface, baseline: baseline)
+                    session.handleTakeover(.init(kind: .mouseClick, timestampMs: 1000), gate: gate)
+                    guard case .mouseUp = transport.events.last else {
+                        Issue.record("Held pen survived takeover")
+                        return
+                    }
+                    #expect(session.interruptedInk != nil && plan.takePartialInk() == nil)
+                    #expect(cursor.lifecycle.lastDismissReason == .takeover && !cursor.lifecycle.state.isActive)
+#if DEBUG
+                    #expect(captures == 1)
+#endif
+                })
+            try #require(!outcome.ok && gate.strokePlan == nil && gate.hasUnresolvedWrite)
+            let proof = try #require(session.interruptedInk)
+            #expect(proof.commandID == "map" && proof.tail == Array(points.dropFirst()))
+            #expect(session.statusLine.contains(LiveSessionController.missingInkMessage))
+            switch scenario {
+            case "stop": session.stopTask()
+            case "cancel":
+                discardFromPanel(session, expected: "Paused task discarded. A desktop change may have occurred. Check the target.")
+            case "second": session.handleTakeover(.init(kind: .mouseClick, timestampMs: 1001), gate: gate)
+            case "expiry":
+                session.expireInterruptedInk(proof, now: proof.expires - .seconds(1))
+                #expect(proof.valid)
+                session.expireInterruptedInk(proof, now: proof.expires)
+            default:
+                session.emergencyStop(reason: "Paused to review an interrupted request")
+                session.settleDraftAfterUnresolvedAcknowledgement(hasBlockingReceipts: false)
+            }
+            #expect(!proof.valid && session.interruptedInk == nil)
+            for request in ["Continue", "Resume", "Keep going!"] {
+                #expect(!session.submitCommand(request, mode: .drive, notes: nil, typed: true))
+                let expected = scenario == "cancel" ? "No paused task in this conversation." : LiveSessionController.missingInkMessage
+                #expect(session.statusLine == expected)
+                #expect(session.connection == nil && session.grant == nil && !session.isRunning)
+            }
+        }
+    }
+
+    @Test func discardPreservesUnrelatedWarning() async throws {
+        try await running { session, gate, _ in
+            session.handleTakeover(.init(kind: .mouseClick, timestampMs: 1000), gate: gate)
+            try #require(session.pausedTask != nil)
+            let warning = "Changes are still blocked. Start a new review."
+            session.statusLine = warning
+            session.companion.transition(to: .stopped, text: warning)
+            session.overlayController.update(annotations: [], companion: session.companion)
+            discardFromPanel(session, expected: warning)
+        }
+    }
+
+    @Test(arguments: ["pan", "zoom", "drawThenPan", "ordinary"])
+    func acknowledgementWordingAfterTakeover(_ scenario: String) async throws {
+        try await running { session, gate, id in
+            let operations = scenario == "ordinary" ? [] : scenario == "drawThenPan" ? ["draw", "pan"] : [scenario]
+            for op in operations {
+                let raw = #"{"type":"action.execute","data":{"cmd_id":"\#(op)","kind":"canvas","args":{"canvas_op":"\#(op)"}}}"#
+                gate.received(try #require(BrainServerEvent.parse(jsonString: raw)))
+            }
+            session.handleTakeover(.init(kind: .mouseClick, timestampMs: 1000), gate: gate)
+            try #require(session.pausedTask == id)
+            let checked = "Checked. You can make a new request."
+            let draft = "Continue the sketch in blue"
+            session.draft.editorText.wrappedValue = draft
+            session.clearAcknowledgedUncertainty(status: checked)
+            let before = scenario == "drawThenPan" ? LiveSessionController.missingInkMessage : checked
+            try #require(session.statusLine == before && session.companion.statusText == before)
+            try #require(session.overlayController.currentCaption.caption == before)
+            try #require(session.overlayController.currentCaption.accessibilityLabel.hasSuffix(before))
+            #expect(session.draft.text == draft)
+            session.discardPausedTask()
+            // The next acknowledgement republishes the caption and can mask stale guidance.
+            let after = scenario == "drawThenPan" ? "Paused task discarded. Check the drawing." : checked
+            expectDiscardFeedback(session, expected: after)
+            #expect(session.draft.text == draft)
+            session.clearAcknowledgedUncertainty(status: checked)
+            #expect(session.statusLine == checked && session.draft.text == draft)
+            #expect(!session.submitCommand("Continue", mode: .drive, notes: nil, typed: true))
+            #expect(session.statusLine == "No paused task in this conversation.")
+            #expect(session.connection == nil && !session.isRunning && session.drivePause.revoked.contains(id))
+        }
+    }
+
+    @Test(arguments: ["Continue", "Keep going!", "Resume!", "Continue the sketch in blue"])
+    func tokenlessInkPauseSurvivesReview(_ draft: String) async throws {
+        try await running { session, gate, _ in
+            let raw = #"{"type":"action.execute","data":{"cmd_id":"ink","kind":"canvas","args":{"canvas_op":"draw"}}}"#
+            gate.received(try #require(BrainServerEvent.parse(jsonString: raw)))
+            let conn = try #require(session.connection)
+            listen(session, at: .now)
+            session.beginLiveCorrection(on: conn)
+            session.completeLiveCorrectionPause(resumeID: nil, uncertain: true)
+            try #require(session.interruptedCanvas && session.pausedTask == nil && !gate.isActive)
+            session.emergencyStop(reason: "Paused for review", interrupted: true)
+            session.draft.editorText.wrappedValue = draft
+            try #require(session.draft.isTypedSubmission(draft))
+            session.settleDraftAfterUnresolvedAcknowledgement(hasBlockingReceipts: false)
+            #expect(session.draft.text == (draft == "Continue the sketch in blue" ? draft : ""))
+            #expect(session.statusLine == LiveSessionController.missingInkMessage)
+            #expect(session.connection == nil && !session.isRunning)
+            for text in ["Continue", "Resume", "Keep going!"] {
+                #expect(!session.submitCommand(text, mode: .drive, notes: nil, typed: true))
+                #expect(session.statusLine == LiveSessionController.missingInkMessage)
+                #expect(session.connection == nil && !session.isRunning && session.grant == nil)
+            }
+        }
+    }
+
     @Test func frozenBrainCannotDelayLocalPause() async throws {
         try await running { session, gate, id in
             let now = ContinuousClock.now
@@ -210,6 +371,15 @@ struct InterruptRedirectTests {
 
     @Test(.enabled(if: brainPython != nil, "Requires the brain test environment"))
     func helperConsumesComposerCheckpointOnce() async throws {
+        try await helperCheckpoint(spoken: false)
+    }
+
+    @Test(.enabled(if: brainPython != nil, "Requires the brain test environment"))
+    func helperConsumesSpokenCheckpointOnce() async throws {
+        try await helperCheckpoint(spoken: true)
+    }
+
+    private func helperCheckpoint(spoken: Bool) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let scratch = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -219,6 +389,7 @@ struct InterruptRedirectTests {
         let input = Pipe(), output = Pipe()
         helper.executableURL = URL(fileURLWithPath: try #require(Self.brainPython))
         helper.arguments = ["-B", "-s", root.appending(path: "brain/tests/composer_resume_loopback.py").path]
+        if spoken { helper.arguments?.append("--spoken") }
         helper.environment = ["HOME": scratch.path, "PYTHONPATH": root.appending(path: "brain/src").path]
         helper.currentDirectoryURL = scratch
         helper.standardInput = input
@@ -236,7 +407,12 @@ struct InterruptRedirectTests {
         let decoded = try JSONDecoder().decode([String: String].self, from: hello)
         let checkpoint = try #require(decoded["checkpoint"].flatMap(UUID.init(uuidString:)))
         let session = try #require(decoded["session"])
-        try await exerciseComposerResume("fresh", checkpoint: checkpoint, sessionID: session) { frame in
+        let control = try decoded["control"].map { wire in
+            try #require(BrainServerEvent.parse(jsonString: wire, expectedSession: decoded["voice_session"]))
+        }
+        try #require((control != nil) == spoken)
+        try await exerciseComposerResume(spoken ? "spoken" : "fresh", checkpoint: checkpoint,
+                                         sessionID: session, control: control) { frame in
             try input.fileHandleForWriting.write(contentsOf: frame + Data([10]))
             try input.fileHandleForWriting.close()
         }
@@ -365,13 +541,181 @@ struct InterruptRedirectTests {
         #expect(data["correction"] as? String == "")
     }
 
-    @Test(arguments: ["fresh", "review", "workspaceReview", "workspaceCancel", "changed", "stopDuringObservation"])
+    @Test(arguments: ["fresh", "navigation", "discardNavigation", "review", "workspaceReview", "workspaceCancel", "changed", "stopDuringObservation"])
     func composerResumeSendsOriginalCheckpointOnly(_ scenario: String) async throws {
         try await exerciseComposerResume(scenario)
     }
 
+    @Test func takeoverControlsRequireMatchingHandshakeAndContiguousPackets() throws {
+        let route = VoiceRoute(selection: UUID(), language: "en")
+        var regular = VoiceGate.pending(route)
+        var restricted = VoiceGate.pendingControls(route)
+        #expect(regular.receive(.takeoverReady(route)) != .takeoverReady(route))
+        #expect(restricted.receive(.takeoverReady(route)) == .takeoverReady(route))
+        let target = try #require(DesktopTarget(pid: 100001, bundle: "test.editor", window: nil))
+        var speech = TakeoverSpeech(recording: route.recording, checkpoint: UUID(), target: target)
+        let now = ContinuousClock.now
+        speech.observe(1, captured: now - .seconds(3))
+        #expect(speech.consume(1...1, now: now) == nil)
+        speech.observe(3, captured: now)
+        #expect(speech.consume(1...3, now: now) == nil)
+        #expect(speech.consume(3...3, now: now) == nil)
+        speech.observe(4, captured: now)
+        #expect(speech.consume(4...4, now: now) == now)
+        #expect(speech.consume(4...4, now: now) == nil)
+    }
+
+    @Test(arguments: ["spoken", "editing", "stale", "wrongRecording", "wrongTarget", "orderedStop",
+                      "orderedMicOff", "spokenChanged", "spokenStopDuringObservation", "staged", "canvas", "typedCanvas", "reviewCanvas"])
+    func spokenTakeoverRequiresFreshIntent(_ scenario: String) async throws {
+        try await exerciseComposerResume(scenario)
+    }
+
+    private func waitForBridge(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(condition())
+    }
+
+    // Hold MainActor delivery while the independent socket reader processes a terminal frame.
+    private func sendWhileDeliveryHeld(_ source: BrainConnection, gate: LiveExecutionAuthority) -> Bool {
+        Task.detached { try await source.pauseTask() }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !gate.takeoverVetoed && ContinuousClock.now < deadline { Thread.sleep(forTimeInterval: 0.002) }
+        return gate.takeoverVetoed
+    }
+
+    @Test(.enabled(if: brainPython != nil, "Requires the brain test environment"), .timeLimit(.minutes(1)),
+          arguments: ["earlyStop", "earlyMicOff", "earlyDisconnect", "earlyUnavailable",
+                      "lateStop", "lateMicOff", "lateDisconnect", "lateUnavailable", "stopped",
+                      "blocked", "fast", "fast-ready", "timeout", "success"])
+    func retiringVoiceCancelsAcrossObservation(_ scenario: String) async throws {
+        try await SharingSessionTests().withRecordedBrain(voice: true) { url, token, requests in
+            let folder = requests.deletingLastPathComponent()
+            func mark(_ name: String) throws { try Data().write(to: folder.appending(path: name)) }
+            func lines(_ name: String) -> [String] {
+                let text = try? String(contentsOf: folder.appending(path: name), encoding: .utf8)
+                return (text ?? "").split(separator: "\n").map(String.init)
+            }
+            try mark("ordered-stop")
+            if scenario.hasSuffix("MicOff") { try mark("ordered-mic-off") }
+            if scenario.hasSuffix("Disconnect") { try mark("disconnect") }
+            if scenario.hasSuffix("Unavailable") { try mark("unavailable") }
+            if ["blocked", "fast-ready", "stopped"].contains(scenario) { try mark(scenario) }
+            if ["fast", "fast-ready", "timeout"].contains(scenario) { try mark("fast") }
+            let target = try #require(DesktopTarget(pid: 100001, bundle: "test.editor", window: nil))
+            try await running(foreground: { target }) { session, old, id in
+                session.setHUDVisible(true)
+                session.boundTarget = target
+                session.handleTakeover(.init(kind: .mouseClick, timestampMs: 1000), gate: old)
+                try #require(session.pausedTask == id)
+                let a = LiveExecutionAuthority(mode: .drive, controlsOnly: true)
+                let b = LiveExecutionAuthority(mode: .drive)
+                func connect(_ gate: LiveExecutionAuthority) async throws -> BrainConnection {
+                    try #require(gate.admit { { true } })
+                    let conn = BrainConnection(url: url, ownerToken: token, authority: gate)
+                    try await conn.connect(mode: .drive, driveConsent: true, reportTaskStarts: true,
+                                           refreshVoice: true, localOnly: false,
+                                           expectedProviders: ["codex-acp:model", "antigravity-acp:model"])
+                    return conn
+                }
+                let source = try await connect(a)
+                let replacement = try await connect(b)
+                let first = VoiceRoute(selection: UUID(), language: "en")
+                let next = VoiceRoute(selection: UUID(), language: "en")
+                let early = scenario.hasPrefix("early")
+                let stalled = scenario.hasPrefix("late") || scenario == "stopped"
+                var observations = 0
+                var fenced = false
+                var cleaned = false
+                session.submissionFixture = .init(connect: { owner, mode in
+                    owner.connection = replacement
+                    owner.authority = b
+                    owner.connectedMode = mode
+                }, observe: { owner, conn, requested in
+                    try #require(conn === replacement && requested == target && owner.retiringVoice?.connection === source)
+                    observations += 1
+                    owner.boundTarget = target
+                    let executor = DesktopActionExecutor(ownerToken: token, authority: b)
+                    let scope = WindowCaptureScope(pid: 100001, bundle: target.bundle, windowID: 15,
+                        bounds: CGRect(x: 0, y: 0, width: 400, height: 300),
+                        display: DisplayGeometry(id: 3, widthPt: 1440, heightPt: 900, scale: 2))
+                    executor.syntheticWindow = .init(target: target, scope: scope,
+                        observation: DesktopObservation(bundleID: target.bundle, elements: []))
+                    owner.executor = executor
+                    await owner.installEventReader(on: conn)
+                    if stalled {
+                        fenced = sendWhileDeliveryHeld(source, gate: a) && !b.commitWrite()
+                        try await waitForBridge { owner.retiringVoice == nil && owner.connection == nil }
+                        cleaned = true
+                    } else if scenario == "success" {
+                        let c = LiveExecutionAuthority(mode: .drive, controlsOnly: true)
+                        let unrelated = try await connect(c)
+                        let events = await unrelated.eventStream()
+                        try await unrelated.pauseTask()
+                        for await event in events {
+                            if case .sessionCreated = event { continue }
+                            break
+                        }
+                        try #require(c.takeoverVetoed && b.isActive && !a.takeoverVetoed)
+                        await unrelated.stopAndDisconnect()
+                    }
+                }, simulatedMicrophone: next, confirmationTimeout: scenario == "timeout" ? .seconds(1) : nil)
+                defer { session.submissionFixture = nil }
+                session.connection = source
+                session.authority = a
+                session.boundTarget = target
+                session.captureDeviceCurrent = { true }
+                session.takeoverHandsOff = { _ in
+                    if early { fenced = sendWhileDeliveryHeld(source, gate: a) }
+                    return true
+                }
+                session.requestedVoice = first
+                session.micEnabled = true
+                await session.installEventReader(on: source)
+                let reader = try #require(session.eventLoopTask)
+                try await source.setLive(true, route: first, controlsOnly: true)
+                try await waitForBridge { session.canSpeakContinue }
+                session.takeoverSpeech?.observe(1, captured: .now)
+                try await source.pauseTask()
+                if early {
+                    try await waitForBridge { fenced && !session.micEnabled }
+                    #expect(observations == 0 && session.submissionFixture?.task == nil)
+                } else if stalled {
+                    try await waitForBridge { cleaned }
+                    #expect(fenced && !b.isActive && reader.isCancelled)
+                } else if scenario == "success" {
+                    try await waitForBridge { session.confirmedVoice == next && session.retiringVoice == nil }
+                    #expect(b.isActive && reader.isCancelled && session.taskStarted)
+                } else if scenario == "fast-ready" {
+                    try await waitForBridge { !session.isRunning && session.confirmedVoice == next }
+                    #expect(b.isActive && reader.isCancelled && session.retiringVoice == nil)
+                } else if scenario == "timeout" {
+                    try await waitForBridge { session.voiceStartFailure == .confirmation && session.connection == nil }
+                    #expect(!b.isActive && reader.isCancelled && !session.micEnabled)
+                } else if scenario == "blocked" {
+                    try await waitForBridge { !lines("resumes").isEmpty && !session.isRunning }
+                    #expect(!session.micEnabled && session.retiringVoice == nil)
+                } else {
+                    try await waitForBridge { !session.isRunning && !lines("restarts").isEmpty }
+                    try #require(session.retiringVoice?.connection === source && !reader.isCancelled)
+                    try await source.pauseTask()
+                    try await waitForBridge { session.connection == nil && !session.micEnabled }
+                    #expect(!b.isActive && reader.isCancelled)
+                }
+                #expect(lines("resumes") == (early || stalled ? [] : [id.uuidString.lowercased()]))
+                #expect(lines("restarts") == (["success", "fast", "fast-ready", "timeout"].contains(scenario) ? [next.recording.uuidString] : []))
+                #expect(session.retiringVoice == nil && session.pendingApproval == nil && !b.hasUnresolvedWrite)
+                if !["success", "fast-ready"].contains(scenario) { #expect(!session.isLiveStreaming) }
+                session.emergencyStop()
+                await replacement.stopAndDisconnect()
+                await source.stopAndDisconnect()
+            }
+        }
+    }
+
     private func exerciseComposerResume(_ scenario: String, checkpoint: UUID = UUID(),
-                                        sessionID: String = "offline",
+                                        sessionID: String = "offline", control: BrainServerEvent? = nil,
                                         send: @escaping @MainActor (Data) throws -> Void = { _ in }) async throws {
         let target = try #require(DesktopTarget(pid: 100001, bundle: "test.editor", window: nil))
         var focused: DesktopTarget? = target
@@ -381,8 +725,36 @@ struct InterruptRedirectTests {
             let hiddenSteps = session.taskSteps
             session.taskSteps = []
             let old = try #require(session.connection)
+            if scenario == "navigation" || scenario == "discardNavigation" {
+                let raw = #"{"type":"action.execute","data":{"cmd_id":"pan","kind":"canvas","args":{"canvas_op":"pan"}}}"#
+                oldGate.received(try #require(BrainServerEvent.parse(jsonString: raw)))
+                try #require(!oldGate.needsCanvasProof)
+            }
+            if ["canvas", "typedCanvas", "reviewCanvas"].contains(scenario) {
+                let raw = #"{"type":"action.execute","data":{"cmd_id":"map","kind":"canvas","args":{"canvas_op":"draw"}}}"#
+                oldGate.received(try #require(BrainServerEvent.parse(jsonString: raw)))
+                try #require(oldGate.needsCanvasProof)
+            }
             session.handleTakeover(.init(kind: .mouseClick, timestampMs: 1000), gate: oldGate)
             try #require(session.pausedTask == id && session.connection == nil)
+            if scenario == "discardNavigation" {
+                try #require(session.statusLine.contains("Type Resume"))
+                discardFromPanel(session, expected: "Paused task discarded.")
+                #expect(session.drivePause.revoked.contains(id))
+                for text in ["Continue", "Resume", "Keep going!"] {
+                    #expect(!session.submitCommand(text, mode: .drive, notes: nil, typed: true))
+                    #expect(session.statusLine == "No paused task in this conversation.")
+                    #expect(session.connection == nil && !session.isRunning && session.pausedTask == nil)
+                }
+                return
+            }
+            if scenario == "typedCanvas" || scenario == "reviewCanvas" {
+                try #require(session.drivePause.needsCanvasProof)
+                #expect(!session.submitCommand("Resume", mode: .drive, notes: nil,
+                                               confirmedResume: scenario == "reviewCanvas", typed: true))
+                #expect(session.pausedTask == id && !session.isRunning && session.connection == nil)
+                return
+            }
             let workspaceReview = scenario == "workspaceReview" || scenario == "workspaceCancel"
             let needsReview = scenario == "review" || workspaceReview
             if needsReview {
@@ -405,15 +777,56 @@ struct InterruptRedirectTests {
                 try #require(conn === connection && requested == target && !oldGate.isActive)
                 observations += 1
                 owner.boundTarget = target
-                if scenario == "changed" { focused = nil }
-                if scenario == "stopDuringObservation" {
+                if scenario == "changed" || scenario == "spokenChanged" { focused = nil }
+                if scenario == "stopDuringObservation" || scenario == "spokenStopDuringObservation" {
                     try #require(owner.connection === conn && owner.drivePause.isResuming)
                     owner.stopTask()
                 }
             })
             defer { session.submissionFixture = nil }
-            session.draft.editorText.wrappedValue = "Resume"
-            try #require(session.submitDraft())
+            if needsReview || ["fresh", "navigation", "changed", "stopDuringObservation"].contains(scenario) {
+                session.draft.editorText.wrappedValue = "Resume"
+                try #require(session.submitDraft())
+            } else {
+                let controls = LiveExecutionAuthority(mode: .drive, controlsOnly: true)
+                try #require(controls.admit { { true } })
+                controls.pauseForCorrection()
+                let event = control ?? .takeoverControl(UUID(), "resume", 1...1)
+                guard case .takeoverControl(let recording, _, _) = event else {
+                    Issue.record("Missing helper control")
+                    return
+                }
+                session.connection = BrainConnection(authority: controls)
+                session.authority = controls
+                session.boundTarget = target
+                listen(session, at: .now)
+                session.requestedVoice = VoiceRoute(selection: UUID(), recording: recording, language: "auto")
+                session.captureID = UUID()
+                session.captureDeviceCurrent = { true }
+                var editing = scenario == "editing"
+                session.takeoverHandsOff = { _ in !editing }
+                session.takeoverSpeech = TakeoverSpeech(recording: recording, checkpoint: id, target: target)
+                session.takeoverSpeech?.observe(1, captured: .now - .seconds(scenario == "stale" ? 3 : 0))
+                try #require(session.canSpeakContinue == (scenario != "canvas") && !controls.commitWrite())
+                if scenario == "wrongTarget" { focused = nil }
+                if scenario == "orderedStop" { controls.received(.spokenTaskStop) }
+                if scenario == "orderedMicOff" { controls.received(.spokenMicOff) }
+                if scenario == "wrongRecording" {
+                    await session.handleServerEvent(.takeoverControl(UUID(), "resume", 1...1))
+                } else if scenario == "staged" {
+                    await session.handleServerEvent(.takeoverControl(recording, "actually, use Friday", 1...1))
+                    #expect(session.pendingCorrectionDraft?.voiceDerived == true)
+                } else {
+                    await session.handleServerEvent(event)
+                    editing = false
+                    await session.handleServerEvent(event)
+                }
+                if !["spoken", "spokenChanged", "spokenStopDuringObservation"].contains(scenario) {
+                    #expect(session.pausedTask == id && !session.isRunning && observations == 0)
+                    #expect(session.submissionFixture?.task == nil && !controls.commitWrite())
+                    return
+                }
+            }
             if needsReview {
                 try #require(session.showsPausedTaskReview && !session.showsTaskSteps && session.submissionFixture?.task == nil)
                 let before = await connection.loopbackEnvelopes
@@ -454,7 +867,8 @@ struct InterruptRedirectTests {
             #expect(!session.micEnabled && !session.screenCaptureEnabled && session.pendingApproval == nil)
             let sent = await connection.loopbackEnvelopes
             let frames = try #require(sent)
-            if scenario == "stopDuringObservation" {
+            if scenario == "stopDuringObservation" || scenario == "spokenStopDuringObservation" || scenario == "spokenChanged" {
+                #expect(!session.resumeLiveMicrophone && session.retiringVoice == nil)
                 #expect(session.connection == nil && !session.isRunning && !gate.isActive)
                 #expect(session.drivePause.revoked.contains(id))
                 // Disconnect may already have emitted the cleanup acknowledgement.

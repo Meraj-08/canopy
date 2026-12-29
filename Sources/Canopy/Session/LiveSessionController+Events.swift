@@ -30,11 +30,13 @@ extension LiveSessionController {
     func handleServerEvent(_ incoming: BrainServerEvent) async {
         if listeningWhileTakenOver {
             switch incoming {
-            case .spokenTaskStop, .spokenMicOff, .voiceReady, .sessionCreated,
+            case .spokenTaskStop, .spokenMicOff, .voiceReady, .takeoverReady, .sessionCreated,
                  .plannerModelActive, .budgetUpdate, .privacyRedacted: break
+            case .takeoverControl(let recording, let control, let packets):
+                return receiveTakeoverControl(recording, control: control, packets: packets)
             case .liveTranscript: return
             case .voiceFeedback:
-                return presentVoiceFeedback("Still paused. Type Resume to continue, or say Stop or Mic off.")
+                return presentVoiceFeedback(takeoverInstructions)
             default:
                 // Never grant a review, observation or action on this controls-only socket.
                 return setMicrophoneEnabled(false)
@@ -346,6 +348,9 @@ extension LiveSessionController {
                 emergencyStop(reason: "Execution mode or target changed")
                 return
             }
+            discardInterruptedInk()
+            interruptedCanvas = false
+            discardedContinuation = false
             taskStarted = true
             taskView.state = .working
             watchObservation()
@@ -362,12 +367,30 @@ extension LiveSessionController {
 
         case .taskProgress(let id, let steps):
             guard taskStarted, isRunning, activeMode == .drive, !external else { return }
+            // task.started is also emitted for rejected checkpoints. Only
+            // progress on an accepted Resume permits restarting the opted-in mic.
+            if retiringVoice != nil {
+                guard retiringVoice?.connection.authority?.takeoverVetoed == false else {
+                    return emergencyStop(reason: "Voice continuation cancelled.")
+                }
+                if !micEnabled { setMicrophoneEnabled(true) }
+                if !micEnabled && !finishRetiringVoice() {
+                    return emergencyStop(reason: "Voice continuation cancelled.")
+                }
+            }
             drivePause.resumed()
             settleCorrection(accepted: true)
             progressID = currentTurn?.usedAppNotes == true ? nil : id
             taskSteps = steps
             taskView.steps = Self.visibleSteps(steps, running: true)
         case .taskUpdated(let reportedStatus, let reportedSummary):
+            // A short task can finish before live.start is acknowledged. Keep
+            // the old veto until the new recording is confirmed or cancelled.
+            if retiringVoice != nil {
+                let confirming = micEnabled && requestedVoice != nil && !isLiveStreaming
+                guard confirming ? retiringVoice?.connection.authority?.takeoverVetoed == false : finishRetiringVoice()
+                else { return emergencyStop(reason: "Voice continuation cancelled.") }
+            }
             executor?.dropTaskReference()
             let restoreCommand: String?
             if case .windowRestoreVerified(let command, _) = event {
@@ -510,7 +533,7 @@ extension LiveSessionController {
                 finishBackgroundStep(queuedStep.id, completed: verifiedQueueTurn && !unresolved && authority?.isActive == true)
             }
 
-        case .controlsReady, .spokenTaskStop, .spokenMicOff, .taskPausing, .taskPaused, .liveCorrection, .liveReply, .liveView: return
+        case .takeoverControl, .controlsReady, .spokenTaskStop, .spokenMicOff, .taskPausing, .taskPaused, .liveCorrection, .liveReply, .liveView: return
         case .budgetReservation: return // Handled before task-specific filtering.
         case .budgetUpdate(let report):
             if recordBudget(report), report.remainingUSD == 0 { stopAtSpendingLimit() }
@@ -520,9 +543,15 @@ extension LiveSessionController {
             if count > 0 { clearStreamingReply() }
             redactionCount += count
 
-        case .voiceReady(let route):
+        case .voiceReady(let route), .takeoverReady(let route):
             do {
-                try await beginCapture(route)
+                if retiringVoice?.connection.authority?.takeoverVetoed == true {
+                    return emergencyStop(reason: "Voice continuation cancelled.")
+                }
+                try await beginCapture(route, takeoverControls: event == .takeoverReady(route))
+                if confirmedVoice == route, !finishRetiringVoice() {
+                    return emergencyStop(reason: "Voice continuation cancelled.")
+                }
             } catch {
                 stopVoiceStart(.capture)
             }

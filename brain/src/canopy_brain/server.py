@@ -136,6 +136,7 @@ class TaskRecord:
     checkpoint_context: str = ""
     restored_effects: list[str] = field(default_factory=list)
     resumed: bool = False
+    canvas_dispatched: bool = False
     redirected: bool = False
     active_seconds: float = 0
     created_at: float = field(default_factory=time.time)
@@ -423,6 +424,22 @@ _STROKE_ORDINARY = re.compile(
     r"hang on (?:tight|to (?:it|this|that|(?:the|my|your) [a-z]+))|"
     r"wait[,.:!—–।-]+ *(?:stop by tomorrow|hold on tight|say stop))(?:[, ]+please)?", re.I,
 )
+
+
+def _takeover_control(text: str, context: VoiceContext) -> str | None:
+    """Only called for a settled utterance, after Stop and microphone controls."""
+    if (context.bystander or context.dictating or context.lesson_active or context.active_goal
+            or context.evidence.rejection_reason() or len(text) > 100):
+        return None
+    # Match the entire original utterance. Do not strip quotation marks, extract
+    # substrings or let the general request parser reinterpret a rejected command.
+    direct = re.fullmatch(r"(?:canopy,? +)?(?:continue|resume)[.!]?", text.strip(), re.I | re.ASCII)
+    if direct:
+        return "resume"
+    correction = re.fullmatch(
+        r"canopy,? +((?:actually|instead),? +(?:use +)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))[.!]?",
+        text.strip(), re.I | re.ASCII)
+    return correction[1] if correction and correction_date(correction[1]) else None
 
 
 def _stroke_pause_intent(phrase: str) -> Literal["stop", "pause", "local_pause", "ordinary"] | None:
@@ -1941,6 +1958,13 @@ class BrainSession:
             if native and task and observed_plan and self._plan_observation is observed_plan:
                 owner = native.start(task.task_id, cmd_id, self.route_digest())
                 wire_command = dict(command, reference_owner=owner)
+            # A general checkpoint cannot describe a verified partial stroke.
+            # Keep this independent of the recovery loop restoring resumable.
+            # Match the native reader. Unknown operations require proof, and
+            # navigation never clears earlier ink on a multi-step task.
+            if (task and cmd.kind == CommandKind.CANVAS
+                    and cmd.args.get("canvas_op") not in ("pan", "zoom", "resize", "marquee")):
+                task.canvas_dispatched = True
             result = await self.desktop.execute(wire_command, permit.to_dict())
             # Keep native equality proofs out of public results and planner receipts.
             for key in ("edit_stamp", "appended_to"):
@@ -2560,8 +2584,8 @@ class BrainSession:
         if self.privacy.scrub_request(task.text)[1] or any(
                 self.privacy.scrub_request(step["request"])[1] for step in task.steps):
             return self.private_request_stop()
-        if (not task.resumable or task.attempts >= 128 or task.active_seconds >= 1200 or self.session_id == old_session
-                or self.route_digest() != route or self.pending_effect or not self.desktop
+        if (task.canvas_dispatched or not task.resumable or task.attempts >= 128 or task.active_seconds >= 1200
+                or self.session_id == old_session or self.route_digest() != route or self.pending_effect or not self.desktop
                 or not app or not window or (self.active_app, self.observed_window_id) != (app, window)
                 or not self.scope_id or self.scope_revoked or self.capture_held
                 or self.has_secure_control() or self.observation_invalidated.is_set()
@@ -3186,6 +3210,9 @@ class CanopyBrainServer:
             data = self.checkpoints.take(token, confirmed)
             if not data or data.get("task", {}).get("mode") != ExecutionMode.DRIVE.value:
                 return None
+            # Legacy checkpoints do not establish whether a canvas command ran.
+            if data["task"].get("canvas_dispatched") is not False:
+                return None
             task = TaskRecord(**data["task"], resume_id=token, status="stopped",
                               restored_effects=data["effects"])
             task.checkpoint_target = tuple(task.checkpoint_target)
@@ -3223,7 +3250,8 @@ class CanopyBrainServer:
     def _pause(self, session: BrainSession, task: TaskRecord) -> bool:
         if (session.journal is self.private_journal or session.mode != ExecutionMode.DRIVE
                 or getattr(session, "scoped_background", False)
-                or task.mode != ExecutionMode.DRIVE.value or session.pending_effect or not task.resumable):
+                or task.mode != ExecutionMode.DRIVE.value or session.pending_effect or not task.resumable
+                or task.canvas_dispatched):
             return False
         if self.checkpoints:
             _, route, budget, old_session, app, window, notes = session.checkpoint(task)
@@ -3236,7 +3264,7 @@ class CanopyBrainServer:
             effects = task.restored_effects + [fingerprint(key) for key, _, _ in task.verified_inputs]
             fields = ("task_id", "text", "mode", "commands_dispatched", "commands_blocked",
                       "commands_verified", "attempts", "active_seconds", "created_at",
-                      "checkpoint_target", "checkpoint_context", "saw_directives", "redirected")
+                      "checkpoint_target", "checkpoint_context", "saw_directives", "redirected", "canvas_dispatched")
             receipt_fields = ("action", "before", "after", "evidence", "evidence_source", "activated",
                               "matched_steps", "position", "matching_literal_ids", "literal_in_goal",
                               "control_literal_ids", "focus_literal_ids", "dictation_clauses", "control_in_goal")
@@ -4461,8 +4489,20 @@ class CanopyBrainServer:
 
             controls_only = selected is not None and data.get("controls_only") is True
 
+            consumed_control = 0
+
             async def paused_feedback(text: str, context: VoiceContext, packets: tuple[int, int] | None) -> bool:
-                # Stop and Mic off have already been handled by VoiceInput.
+                nonlocal consumed_control
+                if (data.get("takeover_controls") is True and packets and selected
+                        and consumed_control < packets[0] <= packets[1]
+                        and session.mode == ExecutionMode.DRIVE and session.mic_authorized
+                        and not session.stopped and not current_lesson and not session.pending_effect):
+                    consumed_control = packets[1]
+                    control = _takeover_control(text, context)
+                    if control and not session.privacy.scrub_request(text)[1]:
+                        await emit("live.takeover", {"recording_id": selected["recording_id"],
+                                   "first_seq": packets[0], "last_seq": packets[1], "control": control})
+                        return True
                 await voice_feedback("Paused. Type Resume to continue, or say Stop or Mic off.")
                 return True
 
@@ -4527,6 +4567,8 @@ class CanopyBrainServer:
                 state.data["voice_route"] = selected
                 if controls_only:
                     state.data["controls_only"] = True
+                    if data.get("takeover_controls") is True and session.mode == ExecutionMode.DRIVE:
+                        state.data["takeover_controls"] = True
             await emit("live.state", state.data)
 
         async def revocation_error() -> None:
@@ -5231,6 +5273,16 @@ class CanopyBrainServer:
                                 await emit("error", {"code": "checkpoint_unavailable",
                                                      "message": "Could not read the paused task. Reconnect to revoke it."})
                                 return
+                            if env.data.get("spoken_takeover") is True:
+                                # Empty AX sets have a stable fingerprint too. They cannot prove
+                                # that the original editor or selected object is still present.
+                                objects = [e for e in session.elements.values() if e.focused or e.selected]
+                                if (env.data.get("confirmed") is not False or not saved
+                                        or (correction and not correction_date(correction))
+                                        or not saved[0].checkpoint_context or not objects
+                                        or any(e.ambiguous or e.secure or not e.enabled for e in objects)
+                                        or saved[0].checkpoint_context != target_context(session.elements)):
+                                    saved = None
                             worker = asyncio.create_task(run(correction or text, resuming=True, saved=saved))
                     elif "native_paragraph" in env.data:
                         if (env.data["native_paragraph"] is not True or not self.owner_token or not task_events

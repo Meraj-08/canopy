@@ -41,14 +41,14 @@ enum VoiceGate: Equatable {
 
     mutating func receive(_ event: BrainServerEvent) -> BrainServerEvent {
         switch event {
-        case .voiceReady(let route), .controlsReady(let route):
-            let expected: VoiceGate = event == .controlsReady(route) ? .pendingControls(route) : .pending(route)
+        case .voiceReady(let route), .controlsReady(let route), .takeoverReady(let route):
+            let expected: VoiceGate = event == .voiceReady(route) ? .pending(route) : .pendingControls(route)
             guard self == expected else {
                 self = .closed
                 return .voiceUnavailable("Voice confirmation mismatch")
             }
             self = .listening(route)
-            return .voiceReady(route)
+            return event == .takeoverReady(route) ? event : .voiceReady(route)
         case .spokenTaskStop, .spokenMicOff:
             guard case .listening = self else {
                 self = .closed
