@@ -102,6 +102,7 @@ struct CanopyHUD: View {
     }
 
     private var canStop: Bool { liveSession.pipHideStopsWork }
+    private var approvalPending: Bool { liveSession.isRunning && liveSession.pendingApproval != nil }
     private var panelHasStop: Bool {
         PanelSessionFacts.task(liveSession.taskView, sessionRunning: liveSession.isRunning).isRunning
     }
@@ -199,7 +200,16 @@ struct CanopyHUD: View {
                 .contextMenu { Button("Open Setup…", action: openSetup) }
                 .zIndex(compactActivity ? 1 : 0)
             if expanded {
-                if canStop && (!panelHasStop || liveSession.liveEnabled) {
+                if approvalPending {
+                    VStack(spacing: 4) {
+                        if let activity { Text(activity.title).font(.callout) }
+                        HStack {
+                            Button("Show the question", action: liveSession.bringPendingReviewForward)
+                                .buttonStyle(.canopySecondary)
+                            Button("Stop", role: .destructive, action: stop)
+                        }
+                    }.pipRegion()
+                } else if canStop && (!panelHasStop || liveSession.liveEnabled) {
                     HStack {
                         if let activity { Text(activity.title).font(.callout) }
                         if !panelHasStop {
@@ -370,7 +380,7 @@ struct CanopyHUD: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if !holdToTalk {
+            if !holdToTalk && voiceAvailable {
                 ReviewedInput(choice: liveSession.voiceChoice, voice: voice, beforeRecording: {
                     fieldFocused = false
                     liveSession.workspaceRecording = false

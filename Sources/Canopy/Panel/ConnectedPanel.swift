@@ -369,20 +369,6 @@ struct PauseReview: View {
     }
 }
 
-/// The question itself stays in the approval window. This only opens it.
-private struct ApprovalArea: View {
-    @ObservedObject var session: LiveSessionController
-
-    var body: some View {
-        if session.taskView.state == .asking || session.pendingApproval != nil {
-            Button("Show the question") { session.bringPendingReviewForward() }
-                .buttonStyle(.canopySecondary)
-                .padding(Theme.Space.l)
-                .accessibilityLabel("Show the question")
-        }
-    }
-}
-
 struct ConnectedCommandPanel: View {
     @ObservedObject var session: LiveSessionController
     var openPip: () -> Void
@@ -420,7 +406,6 @@ struct ConnectedCommandPanel: View {
             VStack(alignment: .leading, spacing: 0) {
                 PauseReview(session: session)
                 HistoryCheckNotice(session: session)
-                ApprovalArea(session: session)
                 PairedWindowSharing(session: session, consent: session.pairedObservationConsent)
             }
         }
