@@ -5,7 +5,63 @@ import Testing
 @testable import Canopy
 
 @MainActor
+private final class ReplyReadyProbe {
+    var trigger: (() -> Void)?
+    var expansions = 0
+}
+
+// Hidden panels cannot receive mouse events. Check the configured SwiftUI
+// action independently of the host's AppKit hit test.
+private struct ReplyReadyStyle: PrimitiveButtonStyle {
+    let probe: ReplyReadyProbe
+
+    func makeBody(configuration: Configuration) -> some View {
+        probe.trigger = { configuration.trigger() }
+        return Button(configuration).buttonStyle(.plain)
+    }
+}
+
+@MainActor
 struct AssistantInputTests {
+    @Test func replyReadyPillAcceptsHitsAndExpandsWithoutTakingFocus() throws {
+        _ = NSApplication.shared
+        let panel = AssistantPanel.makeHUDPanel()
+        let editor = HUDEditor()
+        let probe = ReplyReadyProbe()
+        let session = LiveSessionController(foreground: { nil })
+        let hud = CanopyHUD(liveSession: session, expanded: Binding(get: { false }, set: {
+            if $0 { probe.expansions += 1 }
+        }), openWorkspace: {}, openSettings: {}, editor: editor, hideAssistant: {},
+            maximumCompactBubbleSize: nil)
+        let content = hud.replyReadyPill
+            .buttonStyle(ReplyReadyStyle(probe: probe))
+            .frame(width: 380, height: 150, alignment: .bottom)
+            .pipInput(editor)
+        let host = AssistantHostingView(rootView: content)
+        host.editor = editor
+        panel.setContentSize(CGSize(width: 380, height: 150))
+        panel.contentView = host
+        defer {
+            probe.trigger = nil
+            panel.contentView = nil
+        }
+        host.layoutSubtreeIfNeeded()
+        let image = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: image)
+        let pill = try #require(editor.hitRegions.first)
+        #expect(pill.minY > 57 && pill.width > 40 && pill.height > 10)
+        func hit(_ x: CGFloat) -> NSView? {
+            host.hitTest(host.convert(CGPoint(x: x, y: pill.midY), to: host.superview))
+        }
+        #expect(hit(pill.midX) != nil)
+        #expect(pill.minX > 4 && hit(pill.minX - 4) == nil)
+        #expect(pill.maxX + 4 < host.bounds.maxX && hit(pill.maxX + 4) == nil)
+        let trigger = try #require(probe.trigger)
+        trigger()
+        #expect(probe.expansions == 1)
+        #expect(!panel.canBecomeKey && !panel.isKeyWindow && !panel.isVisible)
+    }
+
     @Test func compactArtworkRendersInShareableWindow() throws {
         _ = NSApplication.shared
         var frames = Set<Data>()
