@@ -335,7 +335,7 @@ struct SettingsViewTests {
         #expect(message("Google").contains("plus names, file names and text on screen"))
         #expect(message("OpenAI").contains("plus screenshots"))
         #expect(!message("OpenAI").contains("plus names"))
-        #expect(message("Anthropic").contains("By default, Pip leaves out file and note names, page text and screenshots."))
+        #expect(message("Anthropic").contains("By default, Canopy leaves out file and note names, page text and screenshots."))
         data.sharePictures.insert("Google")
         #expect(message("Google").contains("text on screen and screenshots"))
         #expect(!message("Google").contains("stay on this Mac"))

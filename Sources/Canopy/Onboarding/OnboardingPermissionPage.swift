@@ -30,6 +30,9 @@ struct OnboardingPermissionPage: View {
             ForEach(permissions.all, id: \.0) { permission, state in
                 OnboardingPermissionHelp(permission: permission, state: state, send: send)
             }
+            Text("Input Monitoring lets Canopy detect when you take over and press Esc twice during pointer tasks. You can allow it in Settings → Permissions when pointer control is on.")
+                .font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
+                .fixedSize(horizontal: false, vertical: true)
             Button("Recheck access") { send(.recheckAccess) }.buttonStyle(.canopySecondary)
             if !permissions.accessibility.isAllowed {
                 Text("Guide, Act and Watch need Accessibility. You can allow it later.")

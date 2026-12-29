@@ -2,7 +2,7 @@ import CanopyBrainClient
 import CanopyCore
 import SwiftUI
 
-/// Step 4. The task itself runs in Pip's panel. This page starts it and shows
+/// Step 4. The task itself runs in Canopy's panel. This page starts it and shows
 /// the steps and the result that were really reported.
 struct OnboardingTaskPage: View {
     let task: OnboardingTask
@@ -32,7 +32,7 @@ struct OnboardingTaskPage: View {
                     }
                 case .needsPointer:
                     MessageCard("Pointer and keyboard are off",
-                                message: "To run it, turn on “Let Pip use my pointer and keyboard” in Settings > Advanced. Or choose another task.",
+                                message: "To run it, turn on “Let Canopy use my pointer and keyboard” in Settings > Advanced. Or choose another task.",
                                 symbol: "cursorarrow.motionlines") {
                         Button("Open Settings") { send(.openSettings) }.buttonStyle(.canopyPrimary)
                         Button("Choose another task") { send(.tryAnotherTask) }.buttonStyle(.canopySecondary)
@@ -50,7 +50,7 @@ struct OnboardingTaskPage: View {
     @ViewBuilder private var choices: some View {
         CardSection {
             example(.act, "Canopy does it for you, in a new document")
-            // Without a model Pip can only follow direct commands.
+            // Without a model Canopy can only follow direct commands.
             if task.hasModel {
                 RowDivider(inset: 42)
                 example(.guide, "Canopy shows you where, and you click")

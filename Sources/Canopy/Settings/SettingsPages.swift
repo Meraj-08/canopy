@@ -163,8 +163,8 @@ extension SettingsScreen {
         MessageCard("Sensitive actions", message: "Review sends, purchases and deletions before confirming. Type passwords yourself.",
                     symbol: "lock.shield")
         CardSection("Pointer and keyboard") {
-            ToggleRow("Let Pip use my pointer and keyboard",
-                      detail: "When off, Pip works only inside the app you chose, and some tasks won’t be possible.",
+            ToggleRow("Let Canopy use my pointer and keyboard",
+                      detail: "When off, Canopy works only inside the app you chose, and some tasks won’t be possible.",
                       isOn: $content.pointer)
             RowDivider()
             SettingRow("Action pace", detail: content.speed.summary) {
@@ -173,8 +173,8 @@ extension SettingsScreen {
                     .frame(width: 240)
             }
             RowDivider()
-            ToggleRow("Show Pip’s cursor",
-                      detail: "Shows a click-through cursor and action badge while Pip acts. Hidden while guiding and when you stop or take over.",
+            ToggleRow("Show Canopy’s cursor",
+                      detail: "Shows a click-through cursor and action badge while Canopy acts. Hidden while guiding and when you stop or take over.",
                       isOn: $content.showAgentCursor)
             RowDivider()
             SettingRow("Taking over", detail: SettingsContent.takeoverText + " Sensitivity changes apply to the next connection.") {
@@ -195,9 +195,9 @@ extension SettingsScreen {
     }
 
     @ViewBuilder var voice: some View {
-        MessageCard("Live microphone", message: LiveVoiceCopy.instructions, symbol: "mic")
+        MessageCard("Live microphone", message: "Choose a live model and allow microphone access to speak. Stop ends a task. Switch off the mic to end listening.", symbol: "mic")
         CardSection {
-            ToggleRow("Listen when I open Canopy", detail: "After voice setup, start the mic when you open Canopy with a supported window ready. Say “Canopy” before each request.", isOn: $content.listenOnOpen)
+            ToggleRow("Listen when I open Canopy", detail: "Start listening on a deliberate open when a supported window and verified live model are ready. Apple Speech creates drafts for review.", isOn: $content.listenOnOpen)
         }
         if content.canDownloadWhisper { whisperSetup }
         if let note = content.voiceNote { MessageCard(message: note, symbol: "info.circle") }
@@ -297,7 +297,7 @@ extension SettingsScreen {
         }
         CardSection {
             ToggleRow("Local planning in Act",
-                      detail: "For front-window tasks, Pip keeps a connection to your model on this Mac. It uses task details, controls and permitted text or pictures. Any backup must be local. Approvals and Stop still apply.",
+                      detail: "For front-window tasks, Canopy keeps a connection to your model on this Mac. It uses task details, controls and permitted text or pictures. Any backup must be local. Approvals and Stop still apply.",
                       isOn: $content.localPlanner)
                 .disabled(!content.localPlanner && !content.localPlannerOffered)
         }
@@ -483,7 +483,7 @@ struct OnlineSharing: View {
 
     static func defaultDisclosure(_ company: String) -> String {
         "When you run a task, your request and the names of the buttons and fields in the app go to \(company). "
-            + "By default, Pip leaves out file and note names, page text and screenshots."
+            + "By default, Canopy leaves out file and note names, page text and screenshots."
     }
 
     static func disclosure(company: String, text: Bool, pictures: Bool) -> String {
@@ -494,9 +494,9 @@ struct OnlineSharing: View {
         case (true, false):
             return "\(basic), plus names, file names and text on screen. Screenshots stay on this Mac."
         case (false, true):
-            return "\(basic), plus screenshots of the window Pip is using. These may show file names, note names and page text."
+            return "\(basic), plus screenshots of the window Canopy is using. These may show file names, note names and page text."
         case (true, true):
-            return "\(basic), plus names, file names, text on screen and screenshots of the window Pip is using."
+            return "\(basic), plus names, file names, text on screen and screenshots of the window Canopy is using."
         }
     }
 
@@ -508,7 +508,7 @@ struct OnlineSharing: View {
             CardSection {
                 ToggleRow("Send names and text on screen to \(company)", detail: "Includes file and note names.", isOn: $text)
                 RowDivider()
-                ToggleRow("Send pictures of the window to \(company)", detail: "Only the window Pip is using.", isOn: $pictures)
+                ToggleRow("Send pictures of the window to \(company)", detail: "Only the window Canopy is using.", isOn: $pictures)
             }
         }
         if nextTask { NextTaskNote() }

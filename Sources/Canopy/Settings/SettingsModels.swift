@@ -4,16 +4,16 @@ import SwiftUI
 extension SettingsScreen {
     @ViewBuilder var models: some View {
         if let name = content.retired {
-            MessageCard("\(name) is no longer available", message: "Its company has retired it, so Pip can’t use it. Choose a new model.",
+            MessageCard("\(name) is no longer available", message: "Its company has retired it, so Canopy can’t use it. Choose a new model.",
                         tone: .caution)
         } else if content.chooseAgain {
-            MessageCard("Choose a model again", message: "Your saved models were changed outside Canopy, so Pip isn’t using them.", tone: .caution)
+            MessageCard("Choose a model again", message: "Your saved models were changed outside Canopy, so Canopy isn’t using them.", tone: .caution)
         } else if content.onlinePaused, let active = content.active {
-            MessageCard("Keep everything on this Mac is on", message: "\(active.name) is online, so Pip can’t use it now. "
+            MessageCard("Keep everything on this Mac is on", message: "\(active.name) is online, so Canopy can’t use it now. "
                         + "Choose a model on this Mac, or press Use to go online with \(active.name).", tone: .caution)
         }
         if let active = content.active, content.plans.contains(active.id) || !content.rows.contains(where: { $0.id == active.id }) {
-            CardSection("Model Pip uses") {
+            CardSection("Model Canopy uses") {
                 if content.plans.contains(active.id) {
                     SettingRow(active.name, detail: "Your plan, extra charges possible") {
                         Button("Stop using this plan") { send(.stopPlan) }
@@ -120,7 +120,7 @@ extension SettingsScreen {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if !plan && active.company != nil {
                     RowDivider()
-                    SettingRow("Spending limit per session", detail: "Pip stops at this amount. It is an estimate. It doesn’t cover plans.") {
+                    SettingRow("Spending limit per session", detail: "Canopy stops at this amount. It is an estimate. It doesn’t cover plans.") {
                         Text(content.limit.formatted(.currency(code: "USD"))).monospacedDigit()
                         Stepper("Spending limit per session", value: $content.limit, in: 0.25...50, step: 0.25)
                             .labelsHidden().accessibilityValue(content.limit.formatted(.currency(code: "USD")))

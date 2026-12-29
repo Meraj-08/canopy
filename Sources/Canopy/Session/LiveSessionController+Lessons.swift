@@ -187,7 +187,7 @@ extension LiveSessionController {
         }
         guard driveLessonEnabled else {
             if !preferences.effective.driveConsent {
-                statusLine = "Turn on “Let Pip use my pointer and keyboard” in Settings > Advanced before Pip presses “\(sample.control.label)” in \(sample.appName)."
+                statusLine = "Turn on “Let Canopy use my pointer and keyboard” in Settings > Advanced before Pip presses “\(sample.control.label)” in \(sample.appName)."
             } else {
                 statusLine = "Turn on confirmations in Settings before Pip presses “\(sample.control.label)” in \(sample.appName)."
             }

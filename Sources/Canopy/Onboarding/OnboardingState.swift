@@ -99,7 +99,9 @@ extension OnboardingStore {
                 return state.step
             }
         }
-        return preferences.value.step == .finished ? nil : OnboardingStep(preferences.value.step)
+        let saved = preferences.value
+        if saved.step == .firstTask && saved.reviewedSetupAccess != true { return .permissions }
+        return saved.step == .finished ? nil : OnboardingStep(saved.step)
     }
 }
 
@@ -116,12 +118,21 @@ extension OnboardingStep {
 
 /// Avoid binding privacy grants and login items to a temporary application copy.
 enum CanopyInstallLocation {
-    static func requiresMove(_ bundleURL: URL) -> Bool {
-        guard bundleURL.pathExtension == "app" else { return false }
-        let url = bundleURL.resolvingSymlinksInPath().standardizedFileURL
-        if url.pathComponents.contains("AppTranslocation") { return true }
-        guard url.path.hasPrefix("/Volumes/") else { return false }
-        // External writable Applications folders are valid installations.
-        return (try? url.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) != false
+    static func requiresMove(_ bundleURL: URL, readOnly: (URL) -> Bool? = {
+        try? $0.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly
+    }) -> Bool {
+        guard bundleURL.pathExtension.lowercased() == "app" else { return false }
+        func temporary(_ location: URL) -> Bool {
+            let path = location.path
+            return location.pathComponents.contains("AppTranslocation")
+                || location.deletingLastPathComponent().lastPathComponent == "Downloads"
+                || path.hasPrefix("/tmp/") || path.hasPrefix("/private/tmp/")
+                || path.hasPrefix(FileManager.default.temporaryDirectory.path + "/")
+        }
+        if temporary(bundleURL) { return true }
+        let resolved = bundleURL.resolvingSymlinksInPath().standardizedFileURL
+        if temporary(resolved) { return true }
+        // Missing metadata is not evidence that a writable external installation is a DMG.
+        return resolved.path.hasPrefix("/Volumes/") && readOnly(resolved) == true
     }
 }

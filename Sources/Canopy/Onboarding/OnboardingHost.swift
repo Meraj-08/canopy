@@ -41,7 +41,7 @@ final class OnboardingHost: ObservableObject {
     private let again: Bool
     private var step: OnboardingStep
     private var asking: String?
-    private var tryingTask = false
+    private var ended = false
     private var choices: AppChoices?
     private var shortcutController: AssistantShortcutController?
     private var activate: () -> Void = {}
@@ -98,7 +98,8 @@ final class OnboardingHost: ObservableObject {
         next.shortcutStatus = shortcutController?.status ?? ""
         next.listenOnOpen = choices?.listenOnOpen ?? false
         next.whisperReady = session.voiceChoice.liveRoute() != nil
-        next.tryingTask = tryingTask
+        next.replay = again
+        if again { next.savedModelName = session.preferredPlannerModel.map { ModelIdentity($0).name } }
         if case .task(let shown) = phase, session.taskView.request == shown.request, session.taskView.started != nil { phase = .task(session.taskView) }
         if case .inputMonitoring = phase {
             let state = permissions.state(.inputMonitoring)
@@ -119,7 +120,15 @@ final class OnboardingHost: ObservableObject {
         case .failed: models.search = .couldNotLook
         case .found:
             let rows = connections.entries.map {
-                OnboardingChoice(row: $0.row, kind: $0.kind, model: $0.model, charge: $0.charge, note: $0.note)
+                var row = $0.row
+                if row.state == .working {
+                    let selected = session.preferredPlannerModel
+                    let matches = $0.selection.map { $0 == selected } ?? (selected?.providerSpec == row.id)
+                    if !matches || connections.isChecking || session.needsOnlineConfirmation || $0.toolsUnverified {
+                        row.state = .found
+                    }
+                }
+                return OnboardingChoice(row: row, kind: $0.kind, model: $0.model, charge: $0.charge, note: $0.note)
             }
             models.search = rows.isEmpty ? .nothingFound : .found(rows)
         }
@@ -129,22 +138,42 @@ final class OnboardingHost: ObservableObject {
     // MARK: Actions
 
     func send(_ action: OnboardingAction) {
+        guard !ended else { return }
         defer { refresh() }
+        if again {
+            switch action {
+            case .next, .back, .activate, .reopenCanopy, .recheckAccess, .openSystemSettings, .openSettings, .openVoice: break
+            default: return
+            }
+        }
         switch action {
-        case .next: go(OnboardingStep(rawValue: step.rawValue + 1) ?? step)
+        case .next:
+            guard step != .firstTask else { return }
+            if step == .model && !again && !models.canContinue { return }
+            if step == .permissions && !again && !hasSelection { go(.model); return }
+            go(OnboardingStep(rawValue: step.rawValue + 1) ?? step)
         case .activate:
             guard screen.showsActivation else { return }
-            end(start: true)
-        case .selectShortcut(let choice): shortcutController?.select(choice)
-        case .listenOnOpen(let enabled): choices?.setListenOnOpen(enabled)
-        case .tryTask: tryingTask = true
-        case .back where tryingTask && step == .firstTask:
+            if !again && !hasSelection { go(.model); return }
+            end(start: !again)
+        case .selectShortcut(let choice):
+            guard screen.showsActivation else { return }
+            shortcutController?.select(choice)
+        case .listenOnOpen(let enabled):
+            guard screen.showsActivation else { return }
+            permissions.refresh()
+            guard !enabled || permissions.state(.microphone).isAllowed else { return }
+            choices?.setListenOnOpen(enabled)
+        case .back:
             guard !screen.task.isRunning else { return }
-            pending = nil
             phase = .choosing
-            tryingTask = false
-        case .back: go(OnboardingStep(rawValue: step.rawValue - 1) ?? step)
-        case .skipSetup, .finish: end()
+            pending = nil
+            go(OnboardingStep(rawValue: step.rawValue - 1) ?? step)
+        case .skipSetup: return
+        case .finish:
+            guard step == .firstTask, !screen.task.isRunning else { return }
+            phase = .choosing
+            pending = nil
         case .lookAgain: connections.look()
         case .getOllama: openURL(ModelHelp.ollama)
         case .checkSignIn(let id): connections.look(askAbout: id)
@@ -214,23 +243,43 @@ final class OnboardingHost: ObservableObject {
         }
     }
 
+    private var hasSelection: Bool {
+        guard let selected = session.preferredPlannerModel, !session.needsOnlineConfirmation else { return false }
+        // A resumed setup has already saved the checked selection. Do not silently
+        // run a new paid test on launch, or ignore a newer failed check.
+        guard !connections.isChecking, connections.failed == nil, connections.search != .failed,
+              session.preferences.value.setupCheckedModel == selected.providerSpec else { return false }
+        if let entry = connections.entries.first(where: { $0.selection == selected || $0.id == selected.providerSpec }) {
+            if case .blocked = entry.row.state { return false }
+            return !entry.toolsUnverified && entry.row.state != .checking
+        }
+        return connections.entries.isEmpty
+    }
+
     private func go(_ next: OnboardingStep) {
+        let stepBeforeMove = step
         step = next
         asking = nil
+        guard !again else { return }
         connections.failed = nil
         if next == .model, connections.entries.isEmpty { connections.look() }
-        guard !again else { return }
-        if !session.preferences.update({ $0.step = Preferences.Step(next) }) {
+        let checked = session.preferredPlannerModel?.providerSpec
+        if !session.preferences.update({
+            if stepBeforeMove == .model && next == .permissions { $0.setupCheckedModel = checked }
+            $0.step = Preferences.Step(next)
+            if next == .firstTask { $0.reviewedSetupAccess = true }
+        }) {
             problem = "Canopy couldn’t save your place. You can go on, but it may start again next time."
         }
     }
 
     private func end(start: Bool = false) {
-        connections.stopCheck()
+        if !again { connections.stopCheck() }
         if !again, !session.preferences.update({ $0.step = .finished }) {
             problem = "Canopy couldn’t save that you finished. Nothing else was changed. Try again."
             return
         }
+        ended = true
         close()
         if start { activate() }
     }
@@ -252,6 +301,7 @@ final class OnboardingHost: ObservableObject {
 
     /// False keeps the sheet's message on screen.
     func saveKey(_ company: String, _ key: String) {
+        guard !again, !ended else { return }
         if !connections.saveKey(key, for: company) { problem = "macOS couldn’t save this key. Nothing was changed. Try again." }
     }
 
@@ -292,7 +342,7 @@ final class OnboardingHost: ObservableObject {
             guard !Task.isCancelled else { return }
             self.starting = nil
             if !started, self.phase == .task(waiting) {
-                self.phase = .task(TaskView(request: request.text, state: .ended(.notPossible("Pip couldn’t start this task. Nothing was changed."))))
+                self.phase = .task(TaskView(request: request.text, state: .ended(.notPossible("Canopy couldn’t start this task. Nothing was changed."))))
             }
             self.refresh()
         }

@@ -13,12 +13,13 @@ struct OnboardingScreen: Equatable {
     var shortcutStatus = ""
     var listenOnOpen = false
     var whisperReady = false
-    var tryingTask = false
+    var replay = false
+    var savedModelName: String?
 
-    var showsActivation: Bool { step == .firstTask && !tryingTask && task.phase == .choosing }
+    var showsActivation: Bool { step == .firstTask && task.phase == .choosing }
     var listeningDetail: String {
         if !permissions.microphone.isAllowed { return "Allow Microphone in Permissions to speak. You can keep typing." }
-        if !whisperReady { return "Set up Whisper in Voice to listen live. You can keep typing." }
+        if !whisperReady { return "Apple Speech creates drafts for review. Set up a verified live model in Voice or keep typing." }
         return listenOnOpen ? "Start Canopy will try to listen when a supported window is ready." : "Start with the microphone off and type instead."
     }
 }
@@ -101,7 +102,7 @@ struct OnboardingModels: Equatable {
     var checking: OnboardingChoice? { choices.first { $0.row.state == .checking } }
     var working: OnboardingChoice? { choices.first { $0.row.state == .working } }
 
-    var continueTitle: String { working == nil ? "Continue without a model" : "Continue" }
+    var canContinue: Bool { working != nil && checking == nil && asking == nil && failed == nil }
 
     var problem: OnboardingProblem? {
         guard let choice = choices.first(where: { $0.id == failed }), case .blocked(let blocker) = choice.row.state else { return nil }
@@ -186,7 +187,7 @@ struct OnboardingRequest: Equatable {
     var mode: PipMode
 
     /// Needs no internet, no model, and touches nothing the user already has.
-    static let act = Self(text: "Open TextEdit, create a new blank document, and type Hello from Pip", mode: .act)
+    static let act = Self(text: "Open TextEdit, create a new blank document, and type Hello from Canopy", mode: .act)
     /// A new TextEdit document is made with the pointer and keyboard.
     @MainActor var needsPointer: Bool {
         LiveSessionController.isNewTextEditSubmission(text)
@@ -197,7 +198,7 @@ struct OnboardingRequest: Equatable {
 /// Everything the user can do here. Nothing is decided by the screen itself.
 enum OnboardingAction: Equatable {
     case next, back, skipSetup, finish, openVoice, fixModel
-    case activate, tryTask, selectShortcut(AssistantShortcut), listenOnOpen(Bool)
+    case activate, selectShortcut(AssistantShortcut), listenOnOpen(Bool)
     // Model
     case lookAgain, getOllama
     case checkSignIn(String), signIn(String), howToGet(String), howToStart(String)

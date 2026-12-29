@@ -31,6 +31,8 @@ public final class Preferences: ObservableObject {
         public fileprivate(set) var revision = 0
         public var step: Step = .meet
         fileprivate var setupDecisionRecorded: Bool?
+        public var reviewedSetupAccess: Bool?
+        public var setupCheckedModel: String?
         public var draft: Proposal?
         // Exact progress for the legacy screens, never applied as runtime grants.
         var setupProgress: Data?
@@ -401,6 +403,9 @@ public final class Preferences: ObservableObject {
         change(&next)
         if value.step == .finished || defaults.bool(forKey: Self.completedKey) { next.step = .finished }
         if next.step == .finished { next.draft = nil }
+        if next.step == .finished || next.preferredPlannerModel != value.preferredPlannerModel {
+            next.setupCheckedModel = nil
+        }
         if !value.localOnly && !next.localOnly {
             let previous = Set(value.plannerRoutes.companies ?? [])
             if next.plannerRoutes.companies.map({ !Set($0).isSubset(of: previous) }) ?? true {

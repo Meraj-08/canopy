@@ -160,6 +160,16 @@ final class TestMac {
     }
 }
 
+extension TestMac.Run {
+    @MainActor func checkSetupModel() async throws {
+        await connections.look().value
+        let check = try #require(connections.use("ollama:qwen3-vl:8b", agreed: false))
+        await check.value
+        introduction?.refresh()
+        try #require(introduction?.screen.models.canContinue == true)
+    }
+}
+
 @MainActor
 struct StartupTests {
     @Test func listeningRequiresAnExplicitForegroundOpenEvent() {
@@ -209,28 +219,36 @@ struct StartupTests {
 
     @Test func firstLaunchOpensOnceAndQuittingKeepsTheStep() async throws {
         try await mac { mac in
-            var host = try #require(mac.launch().introduction)
+            var current = mac.launch()
+            var host = try #require(current.introduction)
             #expect(host.screen.step == .welcome)
             for step in [OnboardingStep.model, .permissions, .firstTask] {
+                if step == .permissions { try await current.checkSetupModel() }
                 host.send(.next)
                 #expect(host.screen.step == step)
-                host = try #require(mac.launch().introduction)
+                current = mac.launch()
+                host = try #require(current.introduction)
                 #expect(host.screen.step == step)
             }
             var closed = 0
             host.close = { closed += 1 }
-            host.send(.finish)
+            host.send(.activate)
             #expect(closed == 1)
             #expect(mac.launch().introduction == nil)
             #expect(mac.launch().introduction == nil)
         }
     }
 
-    @Test func skippingIsFinal() async throws {
+    @Test func onlyPreviouslySavedSkipsAreFinal() async throws {
         try await mac { mac in
             let host = try #require(mac.launch().introduction)
             host.send(.next)
             host.send(.skipSetup)
+            #expect(mac.launch().introduction?.screen.step == .model)
+            mac.defaults.removePersistentDomain(forName: mac.suite)
+            var state = OnboardingState()
+            state.skip()
+            #expect(OnboardingStore(defaults: mac.defaults).save(state))
             #expect(mac.launch().introduction == nil)
         }
     }
@@ -255,7 +273,7 @@ struct StartupTests {
         }
     }
 
-    @Test func recoversEmptyFirstMigrationThenResumesAndHonorsSkip() async throws {
+    @Test func recoversEmptyFirstMigrationAndRejectsPrematureFinish() async throws {
         try await mac { mac in
             var empty = Preferences.Record()
             empty.step = .finished
@@ -269,8 +287,8 @@ struct StartupTests {
             host.send(.next)
             let resumed = try #require(mac.launch().introduction)
             #expect(resumed.screen.step == .model)
-            resumed.send(.skipSetup)
-            #expect(mac.launch().introduction == nil)
+            resumed.send(.finish)
+            #expect(mac.launch().introduction?.screen.step == .model)
             #expect(mac.asked.isEmpty)
         }
     }
@@ -284,6 +302,10 @@ struct StartupTests {
             host.send(.choose("ollama:qwen3-vl:8b"))
             try #require(await until { host.screen.models.working != nil })
             host.send(.finish)
+            #expect(run.session.preferences.value.step == .model)
+            host.send(.next)
+            host.send(.next)
+            host.send(.activate)
             let reopened = mac.launch()
             #expect(reopened.introduction == nil && reopened.session.hasPlannerModel)
             #expect(mac.asked.isEmpty && !reopened.session.preferences.value.driveConsent)
@@ -503,7 +525,10 @@ struct StartupTests {
         try await mac { mac in
             let run = mac.launch()
             let host = try #require(run.introduction)
-            for _ in 0..<3 { host.send(.next) }
+            host.send(.next)
+            try await run.checkSetupModel()
+            host.send(.next)
+            host.send(.next)
             #expect(host.screen.step == .firstTask)
             #expect(LiveSessionController.isNewTextEditSubmission(OnboardingRequest.act.text))
             host.send(.start(.act))
@@ -542,6 +567,7 @@ struct StartupTests {
             upgraded.session.taskView = result
             #expect(await until { resumed.screen.task.phase == .task(result) })
             resumed.send(.finish)
+            resumed.send(.activate)
             #expect(mac.launch(signature: "three").introduction == nil)
             #expect(mac.asked == [.accessibility])
         }
@@ -1556,8 +1582,11 @@ struct StartupPictureTests {
         try settings("model-retired", .model)
 
         mac.defaults.removePersistentDomain(forName: mac.suite)
-        let host = try #require(mac.launch().introduction)
+        let setup = mac.launch()
+        let host = try #require(setup.introduction)
         for step in OnboardingStep.allCases {
+            #expect(host.screen.step == step)
+            if step == .model { try await setup.checkSetupModel() }
             try RenderSupport.pictures("host-intro-\(step.rawValue)", of: OnboardingHostView(host: host), size: Theme.Size.onboarding)
             host.send(.next)
             try await Task.sleep(for: .milliseconds(50))
