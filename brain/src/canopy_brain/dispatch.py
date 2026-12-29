@@ -600,6 +600,22 @@ def _coerce_certainty(value: object) -> DispatchCertainty:
     return DispatchCertainty.POSSIBLY_SENT
 
 
+_OBSERVED_FACT_PRODUCERS = frozenset({
+    CommandKind.OPEN,
+    CommandKind.DISPLAY_FOCUS,
+    CommandKind.INSPECT,
+    CommandKind.FOCUS,
+    CommandKind.NEW_DOCUMENT,
+})
+
+
+def _requires_post_context(descriptor: Descriptor, *, require_observation_advance: bool) -> bool:
+    return (
+        descriptor.capability in _OBSERVED_FACT_PRODUCERS
+        or (require_observation_advance and descriptor.risk != Risk.READ)
+    )
+
+
 def _verify_capability_outcome(
     descriptor: Descriptor,
     params: Mapping[str, Any],
@@ -687,73 +703,85 @@ def _verify_capability_outcome(
                 f"{descriptor.capability.value} requires observed_effect verification",
             )
 
-    if after_ctx is not None:
-        if after_ctx.stopped:
-            return False, "stopped", certainty, certainty != DispatchCertainty.NOT_SENT, "Session stopped"
+    needs_advance = require_observation_advance and (
+        descriptor.capability == CommandKind.INSPECT
+        or (descriptor.risk != Risk.READ and not (satisfied_placement and certainty == DispatchCertainty.NOT_SENT))
+    )
+    needs_post_ctx = needs_advance or descriptor.capability in _OBSERVED_FACT_PRODUCERS
+
+    if after_ctx is None:
+        if needs_post_ctx:
+            return (
+                False,
+                "stale",
+                DispatchCertainty.POSSIBLY_SENT if certainty != DispatchCertainty.NOT_SENT else DispatchCertainty.NOT_SENT,
+                certainty != DispatchCertainty.NOT_SENT,
+                "Missing post-action observation context",
+            )
+        return True, "verified", certainty, False, ""
+
+    if after_ctx.stopped:
+        return False, "stopped", certainty, certainty != DispatchCertainty.NOT_SENT, "Session stopped"
+    if (
+        after_ctx.observation_invalidated
+        or after_ctx.capture_held
+        or after_ctx.scope_revoked
+        or after_ctx.has_secure_control
+        or after_ctx.active_app_protected
+    ):
+        return (
+            False,
+            "stale",
+            DispatchCertainty.POSSIBLY_SENT if certainty != DispatchCertainty.NOT_SENT else DispatchCertainty.NOT_SENT,
+            certainty != DispatchCertainty.NOT_SENT,
+            "Post-action observation invalidated or blocked",
+        )
+    if after_ctx.has_unresolved_effect:
+        return False, "handoff", DispatchCertainty.POSSIBLY_SENT, True, "Unresolved effect reported after step"
+
+    if needs_advance and after_ctx.observation_id <= before_ctx.observation_id:
+        return (
+            False,
+            "stale",
+            DispatchCertainty.POSSIBLY_SENT if certainty != DispatchCertainty.NOT_SENT else DispatchCertainty.NOT_SENT,
+            certainty != DispatchCertainty.NOT_SENT,
+            "Missing fresh observation after action",
+        )
+
+    kind = descriptor.capability
+    after_app = after_ctx.canonical_app
+    after_facts = after_ctx.effective_facts
+    if kind == CommandKind.OPEN:
+        if after_app != params["target"].lower():
+            return False, "stale", DispatchCertainty.POSSIBLY_SENT, True, "Expected target app was not observed"
+    elif kind == CommandKind.DISPLAY_FOCUS:
+        if after_app != params["app"].lower() or Fact.WINDOW not in after_facts:
+            return False, "stale", DispatchCertainty.POSSIBLY_SENT, True, "Focused display window was not observed"
+    elif kind == CommandKind.INSPECT:
+        if after_app != params["app"].lower() or Fact.WINDOW not in after_facts:
+            return False, "stale", DispatchCertainty.NOT_SENT, False, "Inspected window was not observed"
+    elif kind == CommandKind.FOCUS:
         if (
-            after_ctx.observation_invalidated
-            or after_ctx.capture_held
-            or after_ctx.scope_revoked
-            or after_ctx.has_secure_control
-            or after_ctx.active_app_protected
+            _target_identity(after_ctx) != _target_identity(before_ctx)
+            or Fact.FOCUSED not in after_facts
+        ):
+            return False, "stale", DispatchCertainty.POSSIBLY_SENT, True, "Focused field was not observed"
+    elif kind == CommandKind.NEW_DOCUMENT:
+        if after_app != "textedit" or Fact.WINDOW not in after_facts or Fact.FOCUSED not in after_facts:
+            return False, "stale", DispatchCertainty.POSSIBLY_SENT, True, "New blank TextEdit window was not observed"
+    elif kind != CommandKind.CROSS_DRAG:
+        if (
+            after_app != before_ctx.canonical_app
+            or (before_ctx.scope_id is not None and after_ctx.scope_id != before_ctx.scope_id)
+            or (before_ctx.window_id is not None and after_ctx.window_id != before_ctx.window_id)
         ):
             return (
                 False,
                 "stale",
                 DispatchCertainty.POSSIBLY_SENT if certainty != DispatchCertainty.NOT_SENT else DispatchCertainty.NOT_SENT,
                 certainty != DispatchCertainty.NOT_SENT,
-                "Post-action observation invalidated or blocked",
+                "Active application or target window changed unexpectedly",
             )
-        if after_ctx.has_unresolved_effect:
-            return False, "handoff", DispatchCertainty.POSSIBLY_SENT, True, "Unresolved effect reported after step"
-
-        needs_advance = require_observation_advance and (
-            descriptor.capability == CommandKind.INSPECT
-            or (descriptor.risk != Risk.READ and not (satisfied_placement and certainty == DispatchCertainty.NOT_SENT))
-        )
-        if needs_advance and after_ctx.observation_id <= before_ctx.observation_id:
-            return (
-                False,
-                "stale",
-                DispatchCertainty.POSSIBLY_SENT if certainty != DispatchCertainty.NOT_SENT else DispatchCertainty.NOT_SENT,
-                certainty != DispatchCertainty.NOT_SENT,
-                "Missing fresh observation after action",
-            )
-
-        kind = descriptor.capability
-        after_app = after_ctx.canonical_app
-        after_facts = after_ctx.effective_facts
-        if kind == CommandKind.OPEN:
-            if after_app != params["target"].lower():
-                return False, "stale", DispatchCertainty.POSSIBLY_SENT, True, "Expected target app was not observed"
-        elif kind == CommandKind.DISPLAY_FOCUS:
-            if after_app != params["app"].lower() or Fact.WINDOW not in after_facts:
-                return False, "stale", DispatchCertainty.POSSIBLY_SENT, True, "Focused display window was not observed"
-        elif kind == CommandKind.INSPECT:
-            if after_app != params["app"].lower() or Fact.WINDOW not in after_facts:
-                return False, "stale", DispatchCertainty.NOT_SENT, False, "Inspected window was not observed"
-        elif kind == CommandKind.FOCUS:
-            if (
-                _target_identity(after_ctx) != _target_identity(before_ctx)
-                or Fact.FOCUSED not in after_facts
-            ):
-                return False, "stale", DispatchCertainty.POSSIBLY_SENT, True, "Focused field was not observed"
-        elif kind == CommandKind.NEW_DOCUMENT:
-            if after_app != "textedit" or Fact.WINDOW not in after_facts or Fact.FOCUSED not in after_facts:
-                return False, "stale", DispatchCertainty.POSSIBLY_SENT, True, "New blank TextEdit window was not observed"
-        elif kind != CommandKind.CROSS_DRAG:
-            if (
-                after_app != before_ctx.canonical_app
-                or (before_ctx.scope_id is not None and after_ctx.scope_id != before_ctx.scope_id)
-                or (before_ctx.window_id is not None and after_ctx.window_id != before_ctx.window_id)
-            ):
-                return (
-                    False,
-                    "stale",
-                    DispatchCertainty.POSSIBLY_SENT if certainty != DispatchCertainty.NOT_SENT else DispatchCertainty.NOT_SENT,
-                    certainty != DispatchCertainty.NOT_SENT,
-                    "Active application or target window changed unexpectedly",
-                )
 
     return True, "verified", certainty, False, ""
 
@@ -1115,6 +1143,14 @@ class DesktopDispatch:
                 unresolved_command=self.unresolved_command,
             )
             assert descriptor is not None
+            if (
+                _requires_post_context(descriptor, require_observation_advance=require_observation_advance)
+                and after_context is None
+            ):
+                raise CapabilityRejection(
+                    "post-action context callback required to verify step",
+                    status="blocked",
+                )
         except CapabilityRejection as exc:
             raw_id = step.get("cmd_id", "") if isinstance(step, Mapping) else getattr(step, "cmd_id", "")
             raw_cap = step.get("capability", "") if isinstance(step, Mapping) else getattr(step, "capability", "")
@@ -1158,7 +1194,8 @@ class DesktopDispatch:
                 allow_server_tags=prev_tags,
             )
 
-        after_ctx = after_context() if after_context is not None else None
+        raw_after = after_context() if after_context is not None else None
+        after_ctx = raw_after if isinstance(raw_after, CapabilityExecutionContext) else None
         verified, status, certainty, unresolved, reason = _verify_capability_outcome(
             descriptor,
             normalized["parameters"],

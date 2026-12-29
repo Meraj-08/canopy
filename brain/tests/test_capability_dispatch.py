@@ -1616,6 +1616,81 @@ class CanopyServerEntryPointTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(session2.desktop.unresolved_command)
         self.assertEqual(journal2.unresolved_count(), 0)
 
+    async def test_execute_capability_step_requires_post_action_context_for_focus_and_mutations(self):
+        """PR #345 comment PRRT_kwDOWVtd9s7J2iov: missing after_context must fail closed."""
+        from canopy_brain.capability_registry import describe as describe_cap
+        from canopy_brain.dispatch import _verify_capability_outcome
+
+        rig = _OfflineDesktopRig(
+            active_app="com.apple.TextEdit",
+            observed_facts=frozenset({Fact.WINDOW}),
+            known_elements=frozenset({1}),
+        )
+        focus_step = step("f1", "focus", element_ref=1)
+        permit = {"session_id": rig.session_id, "cmd_id": "f1", "target_app": "com.apple.TextEdit"}
+
+        # 1. Default after_context=None with require_observation_advance=True (and even False for FOCUS)
+        # refuses before sending any frame and produces no facts.
+        for require_adv in (True, False):
+            with self.subTest(require_observation_advance=require_adv):
+                rejected = await rig.desktop.execute_capability_step(
+                    focus_step,
+                    context=rig.context(),
+                    permit=permit,
+                    require_observation_advance=require_adv,
+                )
+                self.assertFalse(rejected.ok)
+                self.assertFalse(rejected.verified)
+                self.assertFalse(rejected.dispatched)
+                self.assertEqual(rejected.status, "blocked")
+                self.assertEqual(rejected.dispatch_certainty, DispatchCertainty.NOT_SENT)
+                self.assertEqual(rejected.produced_facts, frozenset())
+                self.assertEqual(rig.sent, [])
+
+        # 2. Defense-in-depth: _verify_capability_outcome with after_ctx=None also refuses FOCUS.
+        verified, status, certainty, unresolved, _reason = _verify_capability_outcome(
+            describe_cap("focus"),
+            {"element_ref": 1},
+            {"ok": True, "status": "verified", "evidence": "AX focus matched",
+             "dispatch_certainty": DispatchCertainty.OBSERVED_EFFECT},
+            before_ctx=rig.context(),
+            after_ctx=None,
+            require_observation_advance=True,
+        )
+        self.assertFalse(verified)
+        self.assertEqual(status, "stale")
+        self.assertEqual(certainty, DispatchCertainty.POSSIBLY_SENT)
+        self.assertTrue(unresolved)
+
+        # 3. Invalid post-action context callback (returning None) fails verification and sets fence.
+        bad_after = await rig.desktop.execute_capability_step(
+            focus_step,
+            context=rig.context(),
+            permit=permit,
+            after_context=lambda: None,  # type: ignore[arg-type]
+        )
+        self.assertFalse(bad_after.ok)
+        self.assertEqual(bad_after.status, "stale")
+        self.assertTrue(bad_after.unresolved_effect)
+        self.assertEqual(bad_after.produced_facts, frozenset())
+        self.assertTrue(rig.desktop.reconcile_unresolved("f1"))
+
+        # 4. Providing a real after_context callback verifies observation advance + FOCUSED cleanly.
+        rig2 = _OfflineDesktopRig(
+            active_app="com.apple.TextEdit",
+            observed_facts=frozenset({Fact.WINDOW}),
+            known_elements=frozenset({1}),
+        )
+        ok_step = await rig2.desktop.execute_capability_step(
+            focus_step,
+            context=rig2.context(),
+            permit={"session_id": rig2.session_id, "cmd_id": "f1", "target_app": "com.apple.TextEdit"},
+            after_context=rig2.context,
+        )
+        self.assertTrue(ok_step.ok, ok_step)
+        self.assertTrue(ok_step.verified)
+        self.assertEqual(ok_step.produced_facts, frozenset({Fact.WINDOW, Fact.FOCUSED}))
+
 
 if __name__ == "__main__":
     unittest.main()
