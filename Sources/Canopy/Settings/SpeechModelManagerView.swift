@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import CanopySpeech
 import SwiftUI
 
@@ -88,32 +89,77 @@ struct SpeechModelManagerView: View {
     }
 }
 
+/// Keep the audio tap lifetime independent of the next SwiftUI render.
+/// Reviewed dictation announces its changes before updating its private state.
+@MainActor
+final class MicrophoneTestLease {
+    private var subscriptions = Set<AnyCancellable>()
+    private var release: (() -> Void)?
+
+    static func available(live: Bool, reviewing: Bool, working: Bool) -> Bool {
+        !live && !reviewing && !working
+    }
+
+    init(live: Published<Bool>.Publisher, working: Published<Bool>.Publisher,
+         reviewing: ObservableObjectPublisher, release: @escaping () -> Void) {
+        self.release = release
+        live.merge(with: working).filter { $0 }.sink { [weak self] _ in
+            self?.stop()
+        }.store(in: &subscriptions)
+        reviewing.sink { [weak self] _ in self?.stop() }.store(in: &subscriptions)
+    }
+
+    func stop() {
+        let cleanup = release
+        release = nil
+        cleanup?()
+    }
+}
+
 /// Measures peak amplitude only. No audio leaves the tap or reaches a recognizer.
 struct MicrophoneTestView: View {
-    @ObservedObject var choice: VoiceChoice
+    @ObservedObject private var session: LiveSessionController
+    @ObservedObject private var reviewed: VoiceSession
+    @ObservedObject private var choice: VoiceChoice
+    @KitState private var lease: MicrophoneTestLease?
+
+    init(session: LiveSessionController) {
+        self.session = session
+        reviewed = session.reviewedVoice
+        choice = session.voiceChoice
+    }
+
+    private var available: Bool {
+        MicrophoneTestLease.available(live: session.micEnabled, reviewing: reviewed.isActive, working: session.isRunning)
+    }
+
     @KitState private var running = false
     @KitState private var peak: Float = 0
     @KitState private var result = ""
     @KitState private var token = UUID()
 
     var body: some View {
-        SettingRow("Input test", detail: running ? "Speak now · Stops after 4 seconds" : result) {
+        let detail = available ? result : "Finish your task, live listening or dictation before testing."
+        SettingRow("Input test", detail: running ? "Speak now · Stops after 4 seconds" : detail) {
             if running { ProgressView(value: min(1, peak * 5)).frame(width: 70) }
             Button(running ? "Stop" : "Test microphone") {
-                if running { stop() } else {
+                if running { stop() } else if available {
                     peak = 0
                     result = ""
                     token = UUID()
                     running = true
                 }
-            }
+            }.disabled(!running && !available)
         }
         .task(id: running) { if running { await measure(token) } }
+        .onChange(of: available) { if !available { stop() } }
         .onChange(of: choice.selectedMicrophoneUID) { stop() }
         .onDisappear { stop() }
     }
 
     private func stop() {
+        lease?.stop()
+        lease = nil
         running = false
         token = UUID()
         result = ""
@@ -121,6 +167,7 @@ struct MicrophoneTestView: View {
 
     private func measure(_ id: UUID) async {
         defer { if token == id { running = false } }
+        guard available, running, id == token, !Task.isCancelled else { return }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             result = "Allow microphone access before testing."
             return
@@ -142,7 +189,18 @@ struct MicrophoneTestView: View {
             }
         }
         input.installTap(onBus: 0, bufferSize: 2048, format: format, block: tap)
-        defer { engine.stop(); input.removeTap(onBus: 0) }
+        let capture = MicrophoneTestLease(live: session.$micEnabled, working: session.$isRunning,
+                                          reviewing: reviewed.objectWillChange) {
+            engine.stop()
+            input.removeTap(onBus: 0)
+            if token == id { running = false }
+        }
+        lease = capture
+        defer {
+            capture.stop()
+            if token == id { lease = nil }
+        }
+        guard available, running, !Task.isCancelled else { return }
         do {
             try engine.start()
             try await Task.sleep(for: .seconds(4))

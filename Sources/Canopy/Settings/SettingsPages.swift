@@ -197,11 +197,11 @@ extension SettingsScreen {
                 .disabled(!content.canChangeLaunchListening)
         }
         if content.canDownloadWhisper { whisperSetup }
+        if !content.canDownloadWhisper, let choice = modelManagement?.session.voiceChoice {
+            SpeechModelManagerView(choice: choice)
+        }
         if let note = content.voiceNote { MessageCard(message: note, symbol: "info.circle") }
         CardSection("Microphone") {
-            if !content.canDownloadWhisper, let choice = modelManagement?.session.voiceChoice {
-                SpeechModelManagerView(choice: choice)
-            }
             if !content.microphones.isEmpty {
                 SettingRow("Input device") {
                     Picker("Input device", selection: $content.microphone) {
@@ -218,8 +218,8 @@ extension SettingsScreen {
                 RowDivider()
             }
             permission(.microphone, "For live listening and reviewed voice typing")
-            if let choice = modelManagement?.session.voiceChoice {
-                MicrophoneTestView(choice: choice)
+            if let session = modelManagement?.session {
+                MicrophoneTestView(session: session)
             }
         }
         if content.needsVoicePlanner {

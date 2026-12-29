@@ -390,7 +390,11 @@ struct SettingsScreen: View {
                                         symbol: "desktopcomputer")
                         }
                         switch page ?? .general {
-                        case .general: general
+                        case .general:
+                            general
+                            if let session = modelManagement?.session {
+                                CardSection("Microphone") { MicrophoneTestView(session: session) }
+                            }
                         case .model: models
                         case .privacy:
                             accessControls

@@ -94,14 +94,21 @@ struct OllamaLibrary: Sendable {
         guard receipt.done, receipt.done_reason == "unload" else { throw Failure.unavailable }
     }
 
-    func remove(_ name: String, allowed: @MainActor @Sendable () -> Bool) async throws {
-        guard await allowed(), try await inventory()[name] != nil,
-              try await inventory("ps")[name] == nil, await allowed() else { throw Failure.protectedModel }
+    func remove(_ name: String, unloadIfNeeded: Bool = false, allowed: @MainActor @Sendable () -> Bool) async throws {
+        guard await allowed(), try await inventory()[name] != nil else { throw Failure.protectedModel }
+        if try await inventory("ps")[name] != nil {
+            guard unloadIfNeeded else { throw Failure.protectedModel }
+            try await unload(name, allowed: allowed)
+            guard try await inventory("ps")[name] == nil else { throw Failure.protectedModel }
+        }
+        guard await allowed() else { throw Failure.protectedModel }
         try Task.checkCancellation()
         _ = try await fetch(request("delete", model: name))
     }
 
     private static func transfer(_ request: URLRequest, progress: @escaping Progress) async throws {
+        guard request.url?.host == "127.0.0.1", request.url?.scheme == "http",
+              request.url?.port == 11434, request.url?.path == "/api/pull" else { throw URLError(.badURL) }
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
         config.timeoutIntervalForRequest = 90

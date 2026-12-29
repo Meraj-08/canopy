@@ -111,7 +111,7 @@ private struct LocalLibraryView: View {
         ), presenting: removing) { name in
             Button("Remove", role: .destructive) { remove(name) }
             Button("Cancel", role: .cancel) {}
-        } message: { _ in Text("Other apps using this local model will lose access too.") }
+        } message: { _ in Text("Ollama will unload this model if needed, then delete it. Other apps will lose access too.") }
     }
 
     private func size(_ bytes: Int64?) -> String {
@@ -133,12 +133,11 @@ private struct LocalLibraryView: View {
                 Button(selected ? "Check" : "Check and switch") {
                     connections.use(entry.id, agreed: false)
                 }.disabled(!entry.canUse || connections.isChecking || job != nil)
-                if ollama && sizes?[name] != nil && management.mayChange(name), let loaded {
-                    if loaded.contains(name) {
+                if ollama && sizes?[name] != nil && management.mayChange(name) {
+                    if loaded?.contains(name) == true {
                         Button("Unload") { unload(name) }.disabled(job != nil)
-                    } else {
-                        Button("Remove", role: .destructive) { removing = name }.disabled(job != nil)
                     }
+                    Button("Remove", role: .destructive) { removing = name }.disabled(job != nil)
                 }
             }
         }
@@ -147,6 +146,9 @@ private struct LocalLibraryView: View {
     private func inspect() async {
         sizes = try? await library.inventory()
         loaded = try? await Set(library.inventory("ps").keys)
+        if sizes != nil && loaded == nil {
+            message = "Ollama couldn’t list loaded models. Remove will retry this check before deleting."
+        }
     }
 
     private func unload(_ name: String) {
@@ -195,7 +197,7 @@ private struct LocalLibraryView: View {
         guard job == nil else { return }
         job = Task {
             do {
-                try await library.remove(name) { management.mayChange(name) }
+                try await library.remove(name, unloadIfNeeded: true) { management.mayChange(name) }
                 message = "Removed \(name)."
             } catch { message = error.localizedDescription }
             job = nil

@@ -1,3 +1,4 @@
+import Combine
 import CanopySpeech
 import Foundation
 import Testing
@@ -96,5 +97,84 @@ struct ModelManagementTests {
         #expect(SpeechModelManagerView.matches("Apple", model: nil))
         let samples: [Float] = [.nan, -0.5, 0.1]
         #expect(samples.withUnsafeBufferPointer(MicrophoneTestView.amplitude) == 0.5)
+    }
+}
+
+private actor LoadedOllamaFixture {
+    var loaded = true
+    var deleted = false
+
+    func reply(_ request: URLRequest) throws -> Data {
+        let model = Data(#"{"models":[{"name":"chat:latest","size":2800000000}]}"#.utf8)
+        switch request.url?.path {
+        case "/api/tags": return model
+        case "/api/ps": return loaded ? model : Data(#"{"models":[]}"#.utf8)
+        case "/api/show": return Data(#"{"capabilities":["completion"]}"#.utf8)
+        case "/api/generate":
+            loaded = false
+            return Data(#"{"done":true,"done_reason":"unload"}"#.utf8)
+        case "/api/delete":
+            #expect(!loaded)
+            #expect(request.httpMethod == "DELETE")
+            deleted = true
+            return Data()
+        default: throw URLError(.unsupportedURL)
+        }
+    }
+}
+
+extension ModelManagementTests {
+    @Test func pullStreamRejectsNonLoopbackBeforeOpeningSession() async {
+        let request = URLRequest(url: URL(string: "http://example.invalid:11434/api/pull")!)
+        await #expect(throws: URLError(.badURL)) {
+            try await OllamaLibrary().stream(request) { _ in }
+        }
+    }
+
+    @Test func confirmedRemovalUnloadsThenRechecksBeforeDeleting() async throws {
+        let fixture = LoadedOllamaFixture()
+        let library = OllamaLibrary(fetch: { try await fixture.reply($0) })
+        try await library.remove("chat:latest", unloadIfNeeded: true) { true }
+        #expect(await fixture.deleted)
+    }
+
+    @Test func missingRuntimeStatusCannotAuthorizeDeletion() async {
+        let library = OllamaLibrary(fetch: { request in
+            if request.url?.path == "/api/tags" {
+                return Data(#"{"models":[{"name":"chat:latest"}]}"#.utf8)
+            }
+            #expect(request.url?.path == "/api/ps")
+            throw OllamaLibrary.Failure.unavailable
+        })
+        await #expect(throws: OllamaLibrary.Failure.unavailable) {
+            try await library.remove("chat:latest", unloadIfNeeded: true) { true }
+        }
+    }
+
+    @MainActor @Test func micTestRejectsAndReleasesForCompetingActivity() {
+        final class Activity {
+            @Published var live = false
+            @Published var working = false
+            let reviewing = ObservableObjectPublisher()
+        }
+        for mask in 0..<8 {
+            #expect(MicrophoneTestLease.available(live: mask & 1 != 0, reviewing: mask & 2 != 0,
+                                                  working: mask & 4 != 0) == (mask == 0))
+        }
+        for event in 0..<3 {
+            let activity = Activity()
+            var releases = 0
+            let lease = MicrophoneTestLease(live: activity.$live, working: activity.$working,
+                                            reviewing: activity.reviewing) { releases += 1 }
+            #expect(releases == 0)
+            switch event {
+            case 0: activity.live = true
+            case 1: activity.working = true
+            default: activity.reviewing.send()
+            }
+            #expect(releases == 1)
+            lease.stop()
+            #expect(releases == 1)
+        }
     }
 }
