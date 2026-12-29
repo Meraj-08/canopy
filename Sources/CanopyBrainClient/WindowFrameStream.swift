@@ -710,16 +710,33 @@ struct WindowSample: Sendable {
 final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, Sendable {
     let cache: WindowFrameCache
     let channel = AsyncStream.makeStream(of: WindowSample.self, bufferingPolicy: .bufferingNewest(1))
+    /// Motion waiting for the main actor. Bounded here, where frames arrive, so a busy main
+    /// actor never leaves more than this behind.
+    let motion: AsyncStream<LocalMotionSignal>
+    private let motionSource: AsyncStream<LocalMotionSignal>.Continuation
     private let onError: (@Sendable () -> Void)?
 
-    init(cache: WindowFrameCache, onError: (@Sendable () -> Void)? = nil) {
+    init(
+        cache: WindowFrameCache,
+        motion: (stream: AsyncStream<LocalMotionSignal>, continuation: AsyncStream<LocalMotionSignal>.Continuation)
+            = WindowStreamOutput.motionQueue(),
+        onError: (@Sendable () -> Void)? = nil
+    ) {
         self.cache = cache
+        self.motion = motion.stream
+        self.motionSource = motion.continuation
         self.onError = onError
+    }
+
+    static func motionQueue()
+        -> (stream: AsyncStream<LocalMotionSignal>, continuation: AsyncStream<LocalMotionSignal>.Continuation) {
+        AsyncStream.makeStream(of: LocalMotionSignal.self, bufferingPolicy: .bufferingNewest(8))
     }
 
     func finish() {
         cache.stop()
         channel.continuation.finish()
+        motionSource.finish()
     }
 
     func interrupt() {
@@ -811,6 +828,7 @@ package final class WindowFrameStream {
     private var stream: SCStream?
     private var output: WindowStreamOutput?
     private var consumer: Task<Void, Never>?
+    var motionDelivery: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
     private var restart: Task<Void, Never>?
     private(set) var generation: UInt64 = 0
@@ -1049,7 +1067,6 @@ package final class WindowFrameStream {
     private var wakeupContinuations: [UUID: AsyncStream<ObservationWakeup>.Continuation] = [:]
     var motionContinuations: [UUID: AsyncStream<LocalMotionSignal>.Continuation] = [:]
     var isStreamClosed: Bool { closed }
-    var captureIsAuthorized: Bool { authorized() }
     var activeMotionCache: WindowFrameCache? { output?.cache }
     package var isStreaming: Bool { output?.cache.stopped == false }
     package var currentScope: WindowCaptureScope? { pinned }
@@ -1182,6 +1199,8 @@ package final class WindowFrameStream {
         output = nil
         consumer?.cancel()
         consumer = nil
+        motionDelivery?.cancel()
+        motionDelivery = nil
         watchdog?.cancel()
         watchdog = nil
         stream?.stopCapture(completionHandler: { _ in })
@@ -1378,26 +1397,17 @@ package final class WindowFrameStream {
     func makeOutput(for scope: WindowCaptureScope) -> WindowStreamOutput {
         let sourceGeneration = generation
         let sourceConsent = consentRevision
-        let sourceLayout = layoutRevision
+        let motion = WindowStreamOutput.motionQueue()
         let cache = WindowFrameCache(
             scope: scope,
             generation: sourceGeneration,
-            layoutRevision: sourceLayout,
+            layoutRevision: layoutRevision,
             dedupThreshold: 0.008,
             localizedCellDeltaThreshold: 20,
             minLocalizedChangedCells: 4,
-            onMotion: { [weak self] signal in
-                Task { @MainActor [weak self] in
-                    self?.emitLocalMotion(
-                        signal,
-                        expectedGeneration: sourceGeneration,
-                        expectedConsent: sourceConsent,
-                        expectedLayout: sourceLayout
-                    )
-                }
-            }
+            onMotion: { motion.continuation.yield($0) }
         )
-        return WindowStreamOutput(cache: cache) { [weak self] in
+        return WindowStreamOutput(cache: cache, motion: motion) { [weak self] in
             Task { @MainActor [weak self] in
                 self?.handleStreamInterruption(generation: sourceGeneration, consent: sourceConsent)
             }
@@ -1431,6 +1441,7 @@ package final class WindowFrameStream {
         output = sink
         localObservation.attach(generation: cache.generation, revision: layoutRevision)
         let expectedLayoutRevision = layoutRevision
+        deliverMotion(sink.motion, from: cache)
         consumer = Task { [weak self] in
             for await sample in sink.channel.stream {
                 guard let self, self.output === sink, !Task.isCancelled, !cache.stopped else { break }

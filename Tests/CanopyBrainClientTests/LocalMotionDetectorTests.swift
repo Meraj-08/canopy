@@ -950,12 +950,16 @@ struct LocalMotionDetectorTests {
         #expect(stream.latestLocalMotionSignal == nil)
     }
 
-    @MainActor private func makeStream(authorized: @escaping @MainActor () -> Bool = { true }) throws -> WindowFrameStream {
+    @MainActor private func makeStream(
+        authorized: @escaping @MainActor () -> Bool = { true },
+        permitted: @escaping @MainActor () -> Bool = { true },
+        focused: (@MainActor () -> WindowCaptureScope?)? = nil
+    ) throws -> WindowFrameStream {
         let fixture = scope
         let target = try #require(DesktopTarget(pid: fixture.pid, bundle: fixture.bundle, window: AXUIElementCreateApplication(fixture.pid)))
         let stream = WindowFrameStream(target: target, authorized: authorized, lostConsent: {}, windows: WindowFacts(
-            permitted: { true },
-            focused: { _, _ in fixture },
+            permitted: permitted,
+            focused: { _, _ in focused.map { $0() } ?? fixture },
             listed: { _ in [[
                 kCGWindowIsOnscreen as String: true,
                 kCGWindowOwnerPID as String: fixture.pid,
@@ -1055,6 +1059,64 @@ struct LocalMotionDetectorTests {
         #expect(afterWait.signals.isEmpty)
         slow.close()
         await slowReader.value
+    }
+
+    /// The capture can keep running for a moment after its permission or window is gone.
+    @MainActor @Test(arguments: ["permission", "window", "moved"])
+    func motionReadsRecheckTheLiveWindowBeforeTheStreamIsInterrupted(lost: String) async throws {
+        var changed = false
+        let fixture = scope
+        let shifted = WindowCaptureScope(
+            pid: fixture.pid, bundle: fixture.bundle, windowID: fixture.windowID,
+            bounds: fixture.bounds.offsetBy(dx: 40, dy: 0), display: fixture.display)
+        let stream = try makeStream(
+            permitted: { !(changed && lost == "permission") },
+            focused: { changed ? (lost == "window" ? nil : lost == "moved" ? shifted : fixture) : fixture })
+        let updates = stream.localMotionUpdates()
+        try await queueSignals(4, fps: 30, on: stream)
+        let live = try #require(stream.latestLocalMotionSignal)
+        #expect(live.motionDetected)
+
+        changed = true
+        #expect(stream.isStreaming)
+        #expect(!stream.isCurrentLocalMotion(live))
+        #expect(stream.latestLocalMotionSignal?.kind == .invalidated)
+        #expect(stream.latestLocalMotionSignal?.timestamp == live.timestamp)
+        let received = Received()
+        let reader = collect(updates, into: received)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(received.signals.isEmpty)
+        stream.close()
+        await reader.value
+    }
+
+    /// Frames keep arriving on the capture queue while the main actor is busy.
+    @MainActor @Test func busyMainActorKeepsOnlyTheNewestMotion() async throws {
+        let stream = try makeStream()
+        let sink = stream.makeOutput(for: scope)
+        stream.deliver(from: sink, scope: scope)
+        // An unlimited subscriber shows everything the source left waiting.
+        let (signals, continuation) = AsyncStream.makeStream(of: LocalMotionSignal.self)
+        stream.motionContinuations[UUID()] = continuation
+        let pixels = try makeBGRA()
+        let start = Date().timeIntervalSince1970 - 1
+        for index in 0..<100 {
+            sink.receive(status: .complete, pixels: pixels, age: 0, now: start + Double(index) / 100,
+                         hostTimestamp: LocalWindowObservation.now)
+        }
+        #expect(sink.cache.motionMetrics.framesProcessed == 100)
+        try await Task.sleep(for: .milliseconds(50))
+        let delivery = try #require(stream.motionDelivery)
+        // An interruption ends delivery by itself, before anything disconnects the stream.
+        sink.finish()
+        await delivery.value
+        stream.close()
+        #expect(stream.motionDelivery == nil)
+        var delivered: [Double] = []
+        for await signal in signals { delivered.append(signal.timestamp) }
+        #expect(delivered.count == 8)
+        #expect(delivered == delivered.sorted())
+        #expect(delivered.last == start + 0.99)
     }
 
     @Test func decodingRefusesWriteAuthorityAndKeepsInitializerBounds() throws {

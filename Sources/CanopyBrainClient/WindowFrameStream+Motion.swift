@@ -40,17 +40,19 @@ extension WindowFrameStream {
     }
 
     /// Whether a signal still describes the source that is authorized and connected now.
-    /// Every pause, close and layout change advances the generation.
+    /// Every pause, close and layout change advances the generation. The window, its permission
+    /// and consent are looked up again too, since the capture can outlive them for a moment.
     package func isCurrentLocalMotion(
         _ signal: LocalMotionSignal,
         now: Double = Date().timeIntervalSince1970
     ) -> Bool {
-        guard !isStreamClosed, isStreaming, captureIsAuthorized,
+        guard !isStreamClosed, isStreaming,
               signal.kind != .invalidated,
               signal.captureGeneration == currentGeneration,
               signal.layoutRevision == currentLayoutRevision,
-              signal.windowID == currentScope?.windowID else { return false }
-        return signal.timestamp <= now && now - signal.timestamp <= WindowFrameCache.maxAge
+              signal.windowID == currentScope?.windowID,
+              signal.timestamp <= now, now - signal.timestamp <= WindowFrameCache.maxAge else { return false }
+        return consentIsCurrent
     }
 
     private func queuedLocalMotion() -> AsyncStream<LocalMotionSignal> {
@@ -65,6 +67,21 @@ extension WindowFrameStream {
                 Task { @MainActor [weak self] in
                     self?.motionContinuations.removeValue(forKey: id)
                 }
+            }
+        }
+    }
+
+    /// One task per connected source. It ends when the source stops.
+    func deliverMotion(_ signals: AsyncStream<LocalMotionSignal>, from cache: WindowFrameCache) {
+        let generation = cache.generation
+        let layout = cache.layoutRevision
+        let consent = consentRevision
+        motionDelivery?.cancel()
+        motionDelivery = Task { [weak self] in
+            for await signal in signals {
+                guard !Task.isCancelled else { return }
+                self?.emitLocalMotion(signal, expectedGeneration: generation,
+                                      expectedConsent: consent, expectedLayout: layout)
             }
         }
     }
