@@ -100,6 +100,7 @@ final class TestMac {
     let suite = "Canopy.StartupTests." + UUID().uuidString
     let defaults: UserDefaults
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("canopy-startup-" + UUID().uuidString)
+    let notesStore = InMemorySecretStore()
     let login = FakeLogin()
     let checks = ScriptedChecks(ScriptedChecks.everything)
     var granted: Set<CanopyPermission> = []
@@ -134,7 +135,8 @@ final class TestMac {
         let conversations = ConversationStore(fileURL: directory.appendingPathComponent("history.json"))
         previousStore = conversations
         let session = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: conversations,
-                                            preferences: preferences, voiceChoice: voiceChoice)
+                                            preferences: preferences, voiceChoice: voiceChoice,
+                                            appNotes: AppNotes(storage: notesStore))
         let connections = ModelConnections(session: session, checks: checks)
         let permissions = PermissionWatcher(history: PermissionGrantHistory(defaults: defaults, signature: signature), read: { [unowned self] in
             PermissionSnapshot(screenRecording: granted.contains(.screenRecording), accessibility: granted.contains(.accessibility),
@@ -147,7 +149,7 @@ final class TestMac {
             OnboardingHost(session: session, connections: connections, permissions: permissions, store: store, runner: runner, startingAt: $0)
         }
         let removal = DataRemovalService(store: DataRemovalStore(anchorDirectory: folder, conversationsDirectory: directory,
-            runHistoryDirectory: folder.appendingPathComponent("RunHistory"), notesStore: InMemorySecretStore(), apiKeysStore: session.keychain),
+            runHistoryDirectory: folder.appendingPathComponent("RunHistory"), notesStore: notesStore, apiKeysStore: session.keychain),
             notificationCenter: NotificationCenter())
         let settings = SettingsHost(session: session, shortcut: nil, connections: connections, permissions: permissions, choices: choices,
                                     login: OpenAtLoginService(controller: login),

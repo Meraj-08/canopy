@@ -117,6 +117,8 @@ final class ConversationStore: ObservableObject {
 
     private var history: History { isPrivate ? transient : saved }
     var conversations: [Conversation] { history.conversations }
+    /// Both History views use this list. The active workspace can still show the current private transcript.
+    var historyTasks: [Conversation] { isPrivate ? [] : saved.conversations }
     var selectedID: UUID? { history.selectedID }
     var selectedConversation: Conversation? { conversations.first { $0.id == selectedID } }
 

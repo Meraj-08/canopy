@@ -59,6 +59,7 @@ struct HistoryView: View {
                     .textFieldStyle(.plain)
                     .font(.canopyBody)
                     .accessibilityLabel("Search tasks")
+                    .disabled(model.isPrivate)
             }
             .padding(.horizontal, Theme.Space.m)
             .frame(height: 32)
@@ -113,10 +114,6 @@ struct HistoryView: View {
                 if let snippet = model.matchSnippet(for: task) {
                     Text(snippet).font(.canopyCallout).foregroundStyle(Color.canopyTextSecondary)
                         .lineLimit(2).multilineTextAlignment(.leading)
-                }
-                if model.isPrivate {
-                    Label("Private task · Not saved", systemImage: "lock")
-                        .font(.canopyCallout).foregroundStyle(Color.canopyTextSecondary)
                 }
             }
             .padding(.horizontal, Theme.Space.s + 2)
@@ -181,7 +178,7 @@ struct HistoryView: View {
                     Button("Try again") { model.refresh() }.buttonStyle(.canopySecondary)
                 } else {
                     EmptyState("Nothing here yet", message: model.isPrivate
-                               ? "Private tasks appear here until you leave private mode."
+                               ? "Leave private mode to see saved tasks."
                                : "Tasks you run will show up here.") {
                         Image(systemName: "clock.arrow.circlepath").font(.system(size: 34)).foregroundStyle(Color.canopyTextTertiary)
                     } actions: { EmptyView() }
@@ -225,10 +222,6 @@ struct HistoryView: View {
         return VStack(alignment: .leading, spacing: Theme.Space.l) {
             HStack(spacing: Theme.Space.s) {
                 HistoryStatus.summary(task).tag
-                if model.isPrivate {
-                    Tag("Private task", tone: .neutral, symbol: "lock")
-                    Tag("Not saved", tone: .neutral)
-                }
                 Text(headerLine(task)).font(.canopyCallout).foregroundStyle(Color.canopyTextSecondary)
             }
             ScrollView {

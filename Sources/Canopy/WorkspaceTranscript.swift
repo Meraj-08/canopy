@@ -423,13 +423,16 @@ struct WorkspaceTaskHistory: View {
                 if let stop { Button("Stop", role: .destructive, action: stop) }
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            if store.conversations.allSatisfy({ $0.entries.isEmpty }) {
+            if store.isPrivate {
+                ContentUnavailableView("Private task", systemImage: "lock",
+                                       description: Text("Leave private mode to see saved tasks."))
+            } else if store.historyTasks.allSatisfy({ $0.entries.isEmpty }) {
                 ContentUnavailableView("No tasks yet", systemImage: "clock",
                                        description: Text("Completed and interrupted tasks will appear here."))
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 15) {
-                        ForEach(store.conversations.sorted { $0.updatedAt > $1.updatedAt }) { chat in
+                        ForEach(store.historyTasks.sorted { $0.updatedAt > $1.updatedAt }) { chat in
                             ForEach(chat.entries.sorted { $0.createdAt > $1.createdAt }) { entry in
                                 VStack(alignment: .leading, spacing: 7) {
                                     HStack {
