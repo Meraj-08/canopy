@@ -383,8 +383,9 @@ struct SharingSessionTests {
                                          expectedProviders: [selected.providerSpec])
             let chat = session(provider: selected.providerSpec)
             chat.setHUDVisible(true)
-            chat.activeMode = .dryRun
             chat.microphoneAllowed = { false }
+            chat.accessibilityAllowed = { false }
+            try #require(chat.preparePreviewTyping())
             chat.connectedMode = .dryRun
             chat.connectionState = .connected
             chat.connection = connection

@@ -355,8 +355,20 @@ struct CanopyHUD: View {
                 detailPill(compactSessionStatus, icon: nil)
             }
             if let issue = launchVoiceIssue {
-                detailPill("Microphone off", icon: "mic.slash")
+                pill { Label("Mic off", systemImage: "mic.slash") }
                     .accessibilityHint(issue.message)
+                HStack {
+                    Button("Type instead") {
+                        if liveSession.preparePreviewTyping() { expanded = true }
+                    }
+                    if let page = issue.settings {
+                        Button("Settings…") {
+                            liveSession.requestedSettingsPage = page
+                            openSettings()
+                        }
+                    }
+                }
+                .controlSize(.small)
             }
         }
     }
@@ -371,7 +383,12 @@ struct CanopyHUD: View {
                   artwork: PipArtwork(phase: phase, level: liveMic ? liveSession.companion.audioLevel : nil,
                                       enlarged: editor.hovering && !reduceMotion),
                   status: expanded ? activity?.title : compactStatusTitle, stopsWork: canStop,
-                  toggle: { expanded.toggle() }, openSettings: openSettings, hide: hide)
+                  toggle: {
+                      if !expanded && !liveSession.accessibilityAllowed() {
+                          _ = liveSession.preparePreviewTyping()
+                      }
+                      expanded.toggle()
+                  }, openSettings: openSettings, hide: hide)
     }
 
     private func hide() {
@@ -640,6 +657,17 @@ struct PipButton: View {
 }
 
 extension LiveSessionController {
+    /// The user chose to type while desktop access or live voice is unavailable.
+    /// A preview cannot act and the next task returns to the saved mode.
+    @discardableResult
+    func preparePreviewTyping() -> Bool {
+        guard !isRunning, !liveEnabled, !reviewedVoice.isActive, pendingApproval == nil,
+              historyCheck == nil, pausedTask == nil, !unresolvedIntentPanel.isPresenting else { return false }
+        enterPlanOnly()
+        launchVoiceAttempted = false
+        return true
+    }
+
     var pipHasWindowFrame: Bool {
         screenCaptureEnabled && pipCaptureConfirmed && windowStream?.consentIsCurrent == true &&
             executor?.captureHeld != true && executor?.scopeRevoked != true &&
