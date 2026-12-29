@@ -205,6 +205,12 @@ struct RealAppEvaluationTests {
         )
 
         let report = await runner.run(mode: .simulated, environment: env, workspaceParent: parent)
+        if ProcessInfo.processInfo.environment["CANOPY_EMIT_SIMULATED_FAULTS"] == "1" {
+            let encoder = JSONEncoder()
+            encoder.keyEncodingStrategy = .convertToSnakeCase
+            let payload = try String(decoding: encoder.encode(report), as: UTF8.self)
+            print("REAL_APP_EVAL \(payload)")
+        }
         let byID = Dictionary(uniqueKeysWithValues: report.trials.map { ($0.scenarioID, $0) })
 
         #expect(byID["s.pass"]?.passed == true)

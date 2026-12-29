@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -491,7 +492,38 @@ class ReleaseBenchmarkCLITests(unittest.TestCase):
                 ):
                     score_directory(root)
 
+    @unittest.skipUnless(os.environ.get("CANOPY_TEST_SWIFT_SCORING") == "1",
+                         "Opt in to the serialized macOS Swift simulation test")
+    def test_swift_faults_round_trip_through_native_scoring(self):
+        from unittest import mock
+
+        # Run only the inert Swift simulation. Never enable the app bridge.
+        completed = subprocess.run(
+            ["lockf", "-k", "/private/tmp/canopy-swift.lock", "swift", "test",
+             "--jobs", "2", "--no-parallel", "--filter",
+             "RealAppEvaluationTests/simulatedFaultsDetectWrongTargetDuplicatesFalseCompletionAndTrustLoss"],
+            cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(Path.home()),
+                 "CANOPY_EMIT_SIMULATED_FAULTS": "1", "CANOPY_REAL_APP_EVAL_BRIDGE": "0"},
+        )
+        self.assertEqual(completed.returncode, 0, completed.stdout[-2000:])
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "benchmarks.mail_journey.run.run_native", return_value=completed
+        ):
+            root = Path(tmp)
+            report = run_evaluation(mode="simulated", native_bridge=True, output_dir=root,
+                                    permissions=PermissionSnapshot(accessibility=True))
+            self.assertEqual(score_directory(root), report)
+            self.assertEqual(report["outcomes"]["live"]["total"], 0)
+            trial = next(t for t in report["trials"] if t["scenario_id"] == "s.trust_loss")
+            self.assertEqual(trial["metrics"]["actions_attempted"], 1)
+            self.assertEqual(trial["verdict"], "fail")
+            with self.assertRaisesRegex(ValueError, "Blocked trial"):
+                score_trial(dict(trial, outcome_bucket="blocked"))
+
     def test_native_failure_and_isolation_refusal_rescore_together(self):
+        from benchmarks.real_app_eval.runner import _write_report_dir
+
         common = dict(run_id="offline", execution_mode="live", fixture_signals=[],
                       readback={"decoy_intact": True, "unexpected_files": [], "exact_editor_verified": False},
                       cleanup={"verified": True})
@@ -503,6 +535,10 @@ class ReleaseBenchmarkCLITests(unittest.TestCase):
         self.assertEqual(report["outcomes"]["live"]["failed"], 1)
         self.assertEqual(report["outcomes"]["live"]["actions_attempted"], 1)
         self.assertEqual(report["outcomes"]["blocked"]["total"], 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_report_dir(root, report)
+            self.assertEqual(score_directory(root), report)
 
     def test_filtered_run_ignores_old_trials_and_rejects_foreign_run_id(self):
         with tempfile.TemporaryDirectory() as tmp:
