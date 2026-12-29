@@ -270,6 +270,7 @@ class TextEditAdapter(AppAdapter):
             }
 
         setup_start = time.monotonic()
+        workspace = None
         try:
             workspace = ScopedWorkspace(
                 workspace_parent,
@@ -278,7 +279,19 @@ class TextEditAdapter(AppAdapter):
                 app_id=self.app_id,
                 decoy_text=scenario.decoy_text,
             )
-        except WorkspaceError as error:
+            fixture_setup_ms = round(max(0.0, (time.monotonic() - setup_start) * 1000.0), 2)
+
+            exec_start = time.monotonic()
+            draft_name = f"Draft-{uuid.uuid4()}.txt"
+            draft_path = workspace.write_scoped_draft(draft_name, scenario.payload_text)
+        except (WorkspaceError, OSError, ValueError) as error:
+            if workspace is not None:
+                cleanup = workspace.cleanup_and_verify()
+            elif isinstance(error, WorkspaceError) and error.cleanup is not None:
+                cleanup = error.cleanup
+            else:
+                cleanup = {"attempted": False, "verified": True, "leftover_paths": [],
+                           "decoy_intact_before_cleanup": None, "cleanup_ms": None}
             total_ms = round(max(0.0, (time.monotonic() - total_start) * 1000.0), 2)
             return {
                 "run_id": run_id,
@@ -291,7 +304,7 @@ class TextEditAdapter(AppAdapter):
                 "passed": False,
                 "claimed_completed": False,
                 "independently_verified": False,
-                "blocker_reason": str(error),
+                "blocker_reason": "Disposable fixture write or setup failed.",
                 "missing_permissions": [],
                 "preflight": preflight.to_dict(),
                 "readback": {
@@ -302,13 +315,7 @@ class TextEditAdapter(AppAdapter):
                     "exact_editor_verified": None,
                     "readback_ms": None,
                 },
-                "cleanup": {
-                    "attempted": False,
-                    "verified": True,
-                    "leftover_paths": [],
-                    "decoy_intact_before_cleanup": None,
-                    "cleanup_ms": None,
-                },
+                "cleanup": cleanup,
                 "metrics": {
                     "wrong_target_count": 0,
                     "duplicate_count": 0,
@@ -318,18 +325,12 @@ class TextEditAdapter(AppAdapter):
                     "fixture_setup_ms": round(max(0.0, (time.monotonic() - setup_start) * 1000.0), 2),
                     "execution_ms": None,
                     "readback_ms": None,
-                    "cleanup_ms": None,
+                    "cleanup_ms": cleanup["cleanup_ms"],
                     "total_ms": total_ms,
                 },
                 "delivery_summary": None,
                 "fixture_signals": fixture_signals,
             }
-        fixture_setup_ms = round(max(0.0, (time.monotonic() - setup_start) * 1000.0), 2)
-
-        exec_start = time.monotonic()
-        draft_name = f"Draft-{uuid.uuid4()}.txt"
-        draft_path = workspace.write_scoped_draft(draft_name, scenario.payload_text)
-
         hook = simulation_hook or SimulationHook()
         actions_attempted = 0
         duplicate_count = 0
@@ -340,34 +341,46 @@ class TextEditAdapter(AppAdapter):
         blocker_reason: str | None = None
         missing_permissions: list[str] = []
 
-        if mode == "simulated":
-            if hook.drop_trust_mid_run:
-                outcome_bucket = "blocked"
-                blocker_reason = "Accessibility trust lost during simulated ExactDraftRunner boundary."
-                missing_permissions = ["accessibility"]
-                editor_outcome = None
-                exact_editor_verified = False
-                claimed_completed = False
-            else:
-                actions_attempted = 1
-                claimed_completed = hook.claimed_completed
-                editor_outcome = hook.editor_outcome
-                exact_editor_verified = hook.exact_editor_verified and hook.editor_outcome == "editorExact"
-                duplicate_count = max(0, int(hook.duplicate_writes))
-                if hook.corrupt_decoy:
-                    workspace.decoy_path.write_text("CORRUPTED DECOY\n", encoding="utf-8")
-                if hook.create_stray_file:
-                    (workspace.root / "Stray.txt").write_text("UNEXPECTED\n", encoding="utf-8")
+        try:
+            if mode == "simulated":
+                if hook.drop_trust_mid_run:
+                    outcome_bucket = "blocked"
+                    blocker_reason = "Accessibility trust lost during simulated ExactDraftRunner boundary."
+                    missing_permissions = ["accessibility"]
+                    editor_outcome = None
+                    exact_editor_verified = False
+                    claimed_completed = False
+                else:
+                    actions_attempted = 1
+                    claimed_completed = hook.claimed_completed
+                    editor_outcome = hook.editor_outcome
+                    exact_editor_verified = hook.exact_editor_verified and hook.editor_outcome == "editorExact"
+                    duplicate_count = max(0, int(hook.duplicate_writes))
+                    if hook.corrupt_decoy:
+                        workspace.decoy_path.write_text("CORRUPTED DECOY\n", encoding="utf-8")
+                    if hook.create_stray_file:
+                        (workspace.root / "Stray.txt").write_text("UNEXPECTED\n", encoding="utf-8")
 
-        execution_ms = round(max(0.0, (time.monotonic() - exec_start) * 1000.0), 2)
+            execution_ms = round(max(0.0, (time.monotonic() - exec_start) * 1000.0), 2)
 
-        readback_start = time.monotonic()
-        disk_matches = workspace.verify_draft_disk_bytes(draft_path, scenario.payload_text)
-        decoy_intact = workspace.is_decoy_intact()
-        unexpected = workspace.unexpected_paths(allowed_draft_filename=draft_name)
-        readback_ms = round(max(0.0, (time.monotonic() - readback_start) * 1000.0), 2)
+            readback_start = time.monotonic()
+            disk_matches = workspace.verify_draft_disk_bytes(draft_path, scenario.payload_text)
+            decoy_intact = workspace.is_decoy_intact()
+            unexpected = workspace.unexpected_paths(allowed_draft_filename=draft_name)
+            readback_ms = round(max(0.0, (time.monotonic() - readback_start) * 1000.0), 2)
 
-        cleanup = workspace.cleanup_and_verify()
+        except (OSError, WorkspaceError, ValueError):
+            blocker_reason = "Disposable fixture execution failed."
+            disk_matches = False
+            decoy_intact = workspace.is_decoy_intact()
+            try:
+                unexpected = workspace.unexpected_paths(allowed_draft_filename=draft_name)
+            except OSError:
+                unexpected = []
+            execution_ms = round((time.monotonic() - exec_start) * 1000.0, 2)
+            readback_ms = None
+        finally:
+            cleanup = workspace.cleanup_and_verify()
         total_ms = round(max(0.0, (time.monotonic() - total_start) * 1000.0), 2)
 
         wrong_target = (0 if decoy_intact else 1) + len(unexpected)

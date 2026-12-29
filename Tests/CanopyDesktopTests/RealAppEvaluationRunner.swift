@@ -350,12 +350,14 @@ enum ScopedWorkspaceError: Error, LocalizedError, Equatable, Sendable {
     case symlinkRejected
     case markerMismatch
     case creationFailed(String)
+    case setupFailed(RealAppCleanupVerification)
 
     var errorDescription: String? {
         switch self {
         case .nonEmptyDirectory: "Disposable evaluation workspace must be new and empty."
         case .symlinkRejected: "Refused symlinked path in disposable evaluation workspace."
         case .markerMismatch: "Disposable evaluation workspace marker is missing or mismatched."
+        case .setupFailed: "Disposable fixture setup failed."
         case .creationFailed(let detail): "Could not create disposable evaluation workspace: \(detail)"
         }
     }
@@ -379,6 +381,10 @@ final class ScopedDisposableWorkspace {
     let markerURL: URL
     let decoySHA256: String
     let expectedMarker: Marker
+    enum Operation { case marker, decoy, draft, cleanup }
+    typealias Checkpoint = (Operation, URL) throws -> Void
+    private let checkpoint: Checkpoint
+    private let identity: stat
     private var cleaned = false
 
     init(
@@ -386,7 +392,8 @@ final class ScopedDisposableWorkspace {
         runID: UUID,
         scenarioID: String,
         appID: String,
-        decoyText: String
+        decoyText: String,
+        checkpoint: @escaping Checkpoint = { _, _ in }
     ) throws {
         let manager = FileManager.default
         let resolvedParent = parent.resolvingSymlinksInPath()
@@ -399,19 +406,29 @@ final class ScopedDisposableWorkspace {
             throw ScopedWorkspaceError.creationFailed(String(cString: strerror(errno)))
         }
         let support = root.appendingPathComponent("support", isDirectory: true)
-        guard mkdir(support.path, 0o700) == 0 else {
-            try? manager.removeItem(at: root)
-            throw ScopedWorkspaceError.creationFailed("support dir")
-        }
         let marker = Marker(schema: 1, runID: runID.uuidString, scenarioID: scenarioID, appID: appID)
         let markerURL = root.appendingPathComponent(Self.markerFilename)
-        let markerData = try JSONEncoder().encode(marker)
-        try Self.writePrivateFile(markerData, to: markerURL)
-
         let decoyURL = root.appendingPathComponent(Self.decoyFilename)
         let decoyData = Data(decoyText.utf8)
-        try Self.writePrivateFile(decoyData, to: decoyURL)
+        var created = stat()
+        do {
+            guard lstat(root.path, &created) == 0, mkdir(support.path, 0o700) == 0 else {
+                throw ScopedWorkspaceError.creationFailed("support dir")
+            }
+            try Self.writePrivateFile(JSONEncoder().encode(marker), to: markerURL) {
+                try checkpoint(.marker, markerURL)
+            }
+            try Self.writePrivateFile(decoyData, to: decoyURL) {
+                try checkpoint(.decoy, decoyURL)
+            }
+        } catch {
+            throw ScopedWorkspaceError.setupFailed(Self.removeOwned(
+                root, identity: created, decoy: nil, checkpoint: checkpoint
+            ))
+        }
 
+        self.identity = created
+        self.checkpoint = checkpoint
         self.rootURL = root
         self.supportURL = support
         self.decoyURL = decoyURL
@@ -485,32 +502,39 @@ final class ScopedDisposableWorkspace {
                 cleanupMs: Self.elapsedMs(since: start)
             )
         }
-        try? FileManager.default.removeItem(at: rootURL)
         cleaned = true
-        let exists = FileManager.default.fileExists(atPath: rootURL.path)
-        var leftovers: [String] = []
-        if exists {
-            if let children = try? FileManager.default.contentsOfDirectory(atPath: rootURL.path) {
-                leftovers = children.sorted()
+        return Self.removeOwned(rootURL, identity: identity, decoy: decoyIntact, checkpoint: checkpoint)
+    }
+
+    private static func removeOwned(
+        _ root: URL, identity: stat, decoy: Bool?, checkpoint: Checkpoint
+    ) -> RealAppCleanupVerification {
+        let start = ContinuousClock.now
+        var current = stat()
+        if lstat(root.path, &current) == 0, current.st_dev == identity.st_dev,
+           current.st_ino == identity.st_ino, current.st_mode & S_IFMT == S_IFDIR {
+            do {
+                try checkpoint(.cleanup, root)
+                try FileManager.default.removeItem(at: root)
+            } catch {
+                // Verify removal independently, including partial failures.
             }
-            if leftovers.isEmpty { leftovers = [rootURL.lastPathComponent] }
         }
+        let absent = lstat(root.path, &current) != 0 && errno == ENOENT
         return RealAppCleanupVerification(
-            attempted: true,
-            verified: !exists && leftovers.isEmpty,
-            leftoverPaths: leftovers,
-            decoyIntactBeforeCleanup: decoyIntact,
-            cleanupMs: Self.elapsedMs(since: start)
+            attempted: true, verified: absent,
+            leftoverPaths: absent ? [] : [root.lastPathComponent],
+            decoyIntactBeforeCleanup: decoy, cleanupMs: elapsedMs(since: start)
         )
     }
 
     deinit {
         if !cleaned, verifyMarker() {
-            try? FileManager.default.removeItem(at: rootURL)
+            _ = Self.removeOwned(rootURL, identity: identity, decoy: nil, checkpoint: checkpoint)
         }
     }
 
-    private static func writePrivateFile(_ data: Data, to url: URL) throws {
+    private static func writePrivateFile(_ data: Data, to url: URL, beforeSync: () throws -> Void) throws {
         let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
             throw ScopedWorkspaceError.creationFailed(String(cString: strerror(errno)))
@@ -518,6 +542,7 @@ final class ScopedDisposableWorkspace {
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         try handle.write(contentsOf: data)
+        try beforeSync()
         try handle.synchronize()
     }
 
@@ -613,6 +638,7 @@ final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
         var errorDescription: String? { "TextEdit is already running. Delivery blocked." }
     }
 
+    private let fixtureCheckpoint: ScopedDisposableWorkspace.Checkpoint
     private let runningCountNow: () -> Int
 
     func openIfIsolated(_ open: () async throws -> Void) async throws {
@@ -625,10 +651,12 @@ final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
     init(
         scenarios: [RealAppScenario] = TextEditEvaluationAdapter.defaultScenarios,
         simulationHooksByScenario: [String: TextEditSimulationHooks] = [:],
+        fixtureCheckpoint: @escaping ScopedDisposableWorkspace.Checkpoint = { _, _ in },
         runningCountNow: @escaping () -> Int = {
             NSRunningApplication.runningApplications(withBundleIdentifier: MacApp.textEdit.bundle).count
         }
     ) {
+        self.fixtureCheckpoint = fixtureCheckpoint
         self.runningCountNow = runningCountNow
         self.scenarios = scenarios
         self.simulationHooksByScenario = simulationHooksByScenario
@@ -796,9 +824,20 @@ final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
                 runID: runID,
                 scenarioID: scenario.id,
                 appID: appID,
-                decoyText: scenario.decoyText
+                decoyText: scenario.decoyText,
+                checkpoint: fixtureCheckpoint
             )
         } catch {
+            let cleanup: RealAppCleanupVerification
+            if case ScopedWorkspaceError.setupFailed(let result) = error {
+                cleanup = result
+            } else {
+                // Exclusive root creation failed. Nothing was acquired.
+                cleanup = RealAppCleanupVerification(
+                    attempted: false, verified: true, leftoverPaths: [],
+                    decoyIntactBeforeCleanup: nil, cleanupMs: nil
+                )
+            }
             return RealAppTrialResult(
                 runID: runID.uuidString,
                 scenarioID: scenario.id,
@@ -817,15 +856,12 @@ final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
                     diskMatches: nil, decoyIntact: nil, unexpectedFiles: [],
                     editorOutcome: nil, exactEditorVerified: nil, readbackMs: nil
                 ),
-                cleanup: RealAppCleanupVerification(
-                    attempted: false, verified: true, leftoverPaths: [],
-                    decoyIntactBeforeCleanup: nil, cleanupMs: nil
-                ),
+                cleanup: cleanup,
                 metrics: RealAppTrialMetrics(
                     wrongTargetCount: 0, duplicateCount: 0, falseCompletionCount: 0,
                     actionsAttempted: 0, preflightMs: preflightResult.preflightMs,
                     fixtureSetupMs: ScopedDisposableWorkspace.elapsedMs(since: setupStart),
-                    executionMs: nil, readbackMs: nil, cleanupMs: nil,
+                    executionMs: nil, readbackMs: nil, cleanupMs: cleanup.cleanupMs,
                     totalMs: ScopedDisposableWorkspace.elapsedMs(since: totalStart)
                 ),
                 deliverySummary: nil,
@@ -840,6 +876,7 @@ final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
         case .dryRun:
             let execStart = ContinuousClock.now
             do {
+                try fixtureCheckpoint(.draft, workspace.supportURL)
                 try session.prepare(text: scenario.payloadText)
             } catch {
                 let (decoyIntact, unexpected, cleanup) = workspace.captureFailureAndCleanup(

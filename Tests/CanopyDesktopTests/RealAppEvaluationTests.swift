@@ -119,6 +119,57 @@ struct RealAppEvaluationTests {
         #expect(count == 1)
     }
 
+    @Test func fixtureWriteFailuresReportActualResidue() async throws {
+        let scenario = TextEditEvaluationAdapter.defaultScenarios[0]
+        let environment = RealAppEnvironment(permissions: .init(accessibility: true))
+        for stage in [ScopedDisposableWorkspace.Operation.marker, .decoy, .draft] {
+            for refuseCleanup in [false, true] {
+                let parent = try temporaryParent()
+                defer { try? FileManager.default.removeItem(at: parent) }
+                let sibling = parent.appendingPathComponent("sibling")
+                try Data("keep".utf8).write(to: sibling)
+                let adapter = TextEditEvaluationAdapter(fixtureCheckpoint: { operation, url in
+                    if stage == .draft && operation == .draft {
+                        // Force DocumentSession.prepare to encounter a non-directory.
+                        try Data("collision".utf8).write(to: url.appendingPathComponent("Canopy"))
+                    } else if operation == stage || (operation == .cleanup && refuseCleanup) {
+                        throw CocoaError(.fileWriteOutOfSpace)
+                    }
+                })
+                let trial = await adapter.evaluate(scenario: scenario, mode: .dryRun,
+                    environment: environment, workspaceParent: parent, runID: UUID())
+                #expect(!trial.passed)
+                #expect(trial.metrics.actionsAttempted == 0)
+                #expect(trial.cleanup.attempted)
+                #expect(trial.cleanup.verified == !refuseCleanup)
+                let contents = try FileManager.default.contentsOfDirectory(atPath: parent.path)
+                #expect(contents.filter { $0 != "sibling" } == trial.cleanup.leftoverPaths)
+                #expect(contents.count == (refuseCleanup ? 2 : 1))
+                #expect(try Data(contentsOf: sibling) == Data("keep".utf8))
+            }
+        }
+    }
+
+    @Test func existingFixtureIsNeverRolledBack() throws {
+        let parent = try temporaryParent()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let id = UUID()
+        func create() throws -> ScopedDisposableWorkspace {
+            try ScopedDisposableWorkspace(parent: parent, runID: id, scenarioID: "collision",
+                                          appID: "textedit", decoyText: "keep")
+        }
+        let existing = try create()
+        #expect(throws: ScopedWorkspaceError.nonEmptyDirectory) { try create() }
+        #expect(existing.verifyMarker())
+        #expect(existing.isDecoyIntact())
+        let moved = parent.appendingPathComponent("original")
+        try FileManager.default.moveItem(at: existing.rootURL, to: moved)
+        try FileManager.default.copyItem(at: moved, to: existing.rootURL)
+        #expect(existing.verifyMarker())
+        #expect(!existing.cleanupAndVerify().verified)
+        #expect(existing.isDecoyIntact())
+    }
+
     @Test func dryRunVerifiesScopedFixturesIndependentDiskReadbackAndZeroLeftoverCleanup() async throws {
         let parent = try temporaryParent()
         defer { try? FileManager.default.removeItem(at: parent) }

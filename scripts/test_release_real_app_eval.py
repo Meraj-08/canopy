@@ -70,6 +70,85 @@ class ScopedWorkspaceTests(unittest.TestCase):
             self.assertTrue(cleanup["decoy_intact_before_cleanup"])
             self.assertFalse(ws.root.exists())
 
+    def test_explicit_workspace_write_failures_and_cleanup_residue(self):
+        from unittest import mock
+        from benchmarks.real_app_eval import fixtures
+
+        write = fixtures._write_private_file
+        remove = fixtures.shutil.rmtree
+        for stage in (MARKER_FILENAME, DECOY_FILENAME, "draft"):
+            for refuse_cleanup in (False, True):
+                with self.subTest(stage=stage, refuse=refuse_cleanup), tempfile.TemporaryDirectory() as tmp:
+                    parent = Path(tmp)
+                    sibling = parent / "unrelated"
+                    sibling.write_text("keep")
+
+                    def partial_write(path, data):
+                        if path.name == stage or (stage == "draft" and path.name.startswith("Draft-")):
+                            write(path, data[:1])
+                            raise OSError("injected write failure")
+                        write(path, data)
+
+                    def cleanup(path):
+                        if refuse_cleanup:
+                            raise OSError("injected cleanup failure")
+                        remove(path)
+
+                    with mock.patch.object(fixtures, "_write_private_file", partial_write), mock.patch.object(
+                        fixtures.shutil, "rmtree", cleanup
+                    ):
+                        report = run_evaluation(
+                            workspace_root=parent, scenarios=["textedit.exact_draft"],
+                            permissions=PermissionSnapshot(accessibility=True),
+                            installed_override={"com.apple.TextEdit"}, running_override={},
+                        )
+                    trial = report["trials"][0]
+                    self.assertFalse(trial["passed"])
+                    self.assertEqual(trial["metrics"]["actions_attempted"], 0)
+                    self.assertTrue(trial["cleanup"]["attempted"])
+                    self.assertEqual(trial["cleanup"]["verified"], not refuse_cleanup)
+                    self.assertEqual(bool(trial["cleanup"]["leftover_paths"]), refuse_cleanup)
+                    self.assertEqual(len(list(parent.iterdir())), 1 + int(refuse_cleanup))
+                    self.assertEqual(sibling.read_text(), "keep")
+
+    def test_partial_simulation_write_keeps_evidence_and_cleans_up(self):
+        from unittest import mock
+
+        write = Path.write_text
+
+        def partial_write(path, *args, **kwargs):
+            result = write(path, *args, **kwargs)
+            if path.name == "Stray.txt":
+                raise OSError("injected late write failure")
+            return result
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(Path, "write_text", partial_write):
+            scenario = "textedit.exact_draft"
+            report = run_evaluation(
+                mode="simulated", workspace_root=Path(tmp), scenarios=[scenario],
+                permissions=PermissionSnapshot(accessibility=True),
+                installed_override={"com.apple.TextEdit"}, running_override={},
+                simulation_hooks={scenario: SimulationHook(create_stray_file=True)},
+            )
+            trial = report["trials"][0]
+            self.assertFalse(trial["passed"])
+            self.assertEqual(trial["metrics"]["actions_attempted"], 1)
+            self.assertEqual(trial["readback"]["unexpected_files"], ["Stray.txt"])
+            self.assertTrue(trial["cleanup"]["verified"])
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_matching_marker_cannot_authorize_deleting_replacement(self):
+        import shutil
+
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            ws = ScopedWorkspace(parent, run_id="r", scenario_id="s", app_id="textedit", decoy_text="keep")
+            moved = ws.root.rename(parent / "original")
+            shutil.copytree(moved, ws.root)
+            self.assertTrue(ws.verify_marker())
+            self.assertFalse(ws.cleanup_and_verify()["verified"])
+            self.assertTrue(ws.is_decoy_intact())
+
     def test_rejects_symlink_parent_nonempty_dir_and_tampered_marker(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
