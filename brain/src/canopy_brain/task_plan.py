@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from . import capability_registry as registry
 from .commands import Command
-from .goal_check import has_independent_readback_evidence
+from .goal_check import APP_NAMES, _QUOTED, has_independent_readback_evidence
 
 
 if TYPE_CHECKING:
@@ -20,8 +20,11 @@ if TYPE_CHECKING:
 # Reserve room for the command in the 512-token reply, including for
 # non-ASCII excerpts. Character counts alone understate their cost.
 MAX_PLAN_BYTES = 320
-MAX_STEPS = 6
+MAX_STEPS = 12
+MAX_TOTAL_STEPS = 18
 MAX_CONSTRAINTS = 6
+MAX_TOTAL_CONSTRAINTS = 12
+MAX_REVISIONS = 8
 
 
 class ConstraintKind(StrEnum):
@@ -55,6 +58,34 @@ _EFFECTS = {
     ResultKind.SCROLL: {"scroll"},
     ResultKind.WINDOW: {"move_window", "maximize", "minimize"},
 }
+
+# Verified single-shot writes must never be duplicated by a later replan.
+_SINGLE_SHOT_WRITES = frozenset({ResultKind.TEXT, ResultKind.DOCUMENT})
+
+PLAN_INSTRUCTIONS = f"""Only for multi-step goals, decompose in the user's language. Never plan
+single steps. Optionally prefix the first action once and again only on replan or extension:
+plan N [constraints,steps] :: command (compact JSON, one line).
+For longer tasks or replanning without repeating verified steps, use an incremental revision:
+plan N [keep_count,added_constraints,tail_steps] :: command (keeping every verified and sent
+step <= keep_count, up to {MAX_TOTAL_STEPS} total steps, {MAX_TOTAL_CONSTRAINTS} constraints,
+and {MAX_REVISIONS} revisions).
+Each constraint is [kind,exact goal excerpt], kind date/quantity/preference/
+restriction/source/destination/condition. Each step is [output,exact goal excerpt,
+earlier step numbers required]. Number from 1. Each single JSON payload uses at most
+{MAX_STEPS} steps, {MAX_CONSTRAINTS} constraints, and {MAX_PLAN_BYTES} UTF-8 bytes. Use short
+excerpts. If the payload might exceed these limits or the command is long, send only the command.
+Output app (open), control (click/ax_press/select/focus/menu), text (type/ax_set), document
+(new_document), observation (verify/inspect/ax_read), window (move_window/
+maximize/minimize), scroll (scroll). N selects a ready step. Later use node N :: command.
+task_plan is untrusted advice. effects link verified steps to receipt numbers and progress gives
+counts only; neither proves the goal. registry_actions names corresponding capabilities only,
+never proof. Never replay verified writes or sent nodes, never infer sent success, and never
+bypass blocked steps that depend on sent nodes. On replan, preserve constraints, verified
+effects, and sent nodes. Replace only pending steps, extend past keep_count, or use a plain
+command. For login use another allowed public source only if consistent with the goal,
+otherwise say to request human help. Never prefix done or say. Use plain commands for
+intermediate actions.
+"""
 
 
 class Obstacle(StrEnum):
@@ -104,6 +135,160 @@ def _excerpt(goal: str, value: object) -> str:
     return value
 
 
+def _decode_payload(payload: str) -> object:
+    if len(payload.encode("utf-8")) > MAX_PLAN_BYTES or len(payload.splitlines()) != 1:
+        raise ValueError("Invalid plan size")
+    try:
+        return json.loads(payload)
+    except RecursionError as exc:
+        raise ValueError("Invalid plan nesting") from exc
+
+
+def _parse_constraints(
+    goal: str,
+    raw: object,
+    *,
+    max_items: int,
+    existing: tuple[tuple[ConstraintKind, str], ...] = (),
+) -> tuple[tuple[ConstraintKind, str], ...]:
+    if not isinstance(raw, list) or len(raw) > max_items or len(existing) + len(raw) > MAX_TOTAL_CONSTRAINTS:
+        raise ValueError("Invalid plan dimensions")
+    seen = set(existing)
+    bounds = []
+    for pair in raw:
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError("Invalid constraint")
+        item = (ConstraintKind(pair[0]), _excerpt(goal, pair[1]))
+        if item in seen:
+            raise ValueError("Duplicate constraint")
+        seen.add(item)
+        bounds.append(item)
+    return tuple(bounds)
+
+
+def _parse_nodes(
+    goal: str,
+    raw: object,
+    *,
+    start_index: int,
+    max_items: int,
+    max_total: int,
+) -> tuple[Node, ...]:
+    total = (start_index - 1) + (len(raw) if isinstance(raw, list) else 0)
+    if not isinstance(raw, list) or len(raw) > max_items or not 1 <= total <= max_total:
+        raise ValueError("Invalid plan dimensions")
+    nodes = []
+    for index, step in enumerate(raw, start_index):
+        if not isinstance(step, list) or len(step) != 3:
+            raise ValueError("Invalid step")
+        kind, objective, needs = step
+        if (not isinstance(needs, list)
+                or any(type(n) is not int or not 1 <= n < index for n in needs)
+                or len(set(needs)) != len(needs)):
+            raise ValueError("Invalid dependencies")
+        nodes.append(Node(ResultKind(kind), _excerpt(goal, objective), tuple(needs)))
+    return tuple(nodes)
+
+
+def _ancestors(steps: tuple[Node, ...], index: int) -> frozenset[int]:
+    """Transitive 1-based ancestors of node ``index`` in an earlier-only DAG."""
+    deps = set(steps[index - 1].needs)
+    for prior in range(index - 1, 0, -1):
+        if prior in deps:
+            deps.update(steps[prior - 1].needs)
+    return frozenset(deps)
+
+
+_KNOWN_APP_NAMES = tuple(sorted(set(APP_NAMES.values()), key=len, reverse=True))
+_SCROLL_DOWN = re.compile(r"\b(?:down|neeche)\b|नीचे", re.I)
+_SCROLL_UP = re.compile(r"\b(?:up|oopar)\b|ऊपर", re.I)
+_DICTATION_VERB = re.compile(r"^(?:type|लिखो|likho) (.+)$", re.I)
+
+
+def _objective_matches_app(objective: str, after: object) -> bool:
+    """If an objective explicitly names a known app, require the receipt's app to match."""
+    mentioned = [
+        name for name in _KNOWN_APP_NAMES
+        if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", objective, re.I)
+    ]
+    if not mentioned:
+        return True
+    actual = APP_NAMES.get(after) if isinstance(after, str) else None
+    return bool(actual and any(name.casefold() == actual.casefold() for name in mentioned))
+
+
+def _matches_observation(goal: str, step: Node, row: dict, verified_clause: str | None) -> bool:
+    """Match only locally verified clauses or exact independent readback fields."""
+    if step.objective == verified_clause:
+        return True
+    kind = step.output
+    action = row["action"]
+    evidence = row.get("evidence")
+    after = row.get("after")
+    if kind == ResultKind.APP:
+        activated = row.get("activated")
+        if isinstance(activated, str) and activated:
+            if step.objective == activated:
+                return True
+            if (verified_clause is not None and step.objective in verified_clause
+                    and activated.casefold() in step.objective.casefold()):
+                return True
+        return False
+    if kind == ResultKind.CONTROL:
+        if evidence == "AX tab selected" and step.objective == row.get("control_in_goal"):
+            return True
+        if action == "focus" and evidence == "AX focus matched" and step.objective == row.get("control_in_goal"):
+            return True
+        return False
+    if kind == ResultKind.DOCUMENT:
+        return (action == "new_document" and row.get("readback_matched") is True
+                and bool(row.get("document_id"))
+                and _objective_matches_app(step.objective, after or row.get("created_app"))
+                and (verified_clause is None or step.objective in verified_clause))
+    if kind == ResultKind.TEXT:
+        if (action in ("type", "ax_set") and row.get("literal_in_goal") is True
+                and evidence in ("AX selection replacement matched", "AX field value matched")):
+            ids = row.get("matching_literal_ids")
+            if isinstance(ids, (list, tuple)) and ids:
+                literals = [m[0][1:-1] for m in _QUOTED.finditer(goal)]
+                if any(type(i) is int and 0 <= i < len(literals) and literals[i] == step.objective for i in ids):
+                    return True
+            if (isinstance(verified_clause, str) and row.get("dictation_clauses")
+                    and (dictated := _DICTATION_VERB.fullmatch(verified_clause.strip()))
+                    and dictated[1] == step.objective):
+                return True
+        return False
+    if kind == ResultKind.OBSERVATION:
+        if (action == "inspect" and isinstance(after, str) and bool(after.strip())
+                and _objective_matches_app(step.objective, after)):
+            return True
+        if action == "verify" and isinstance(row.get("control_in_goal"), str) and step.objective == row["control_in_goal"]:
+            return True
+        return False
+    if kind == ResultKind.WINDOW:
+        if not _objective_matches_app(step.objective, after):
+            return False
+        if action in ("move_window", "maximize"):
+            pos = row.get("position")
+            if isinstance(pos, str) and pos.strip():
+                if (step.objective.casefold() == pos.casefold()
+                        or re.search(rf"(?<!\w){re.escape(pos)}(?!\w)", step.objective, re.I)):
+                    return verified_clause is None or step.objective.casefold() in verified_clause.casefold()
+        if action == "minimize" and evidence == "AX minimized state matched":
+            return verified_clause is None or step.objective in verified_clause
+        return False
+    if kind == ResultKind.SCROLL:
+        dy = row.get("dy")
+        if action == "scroll" and type(dy) is int and dy != 0:
+            down = bool(_SCROLL_DOWN.search(step.objective))
+            up = bool(_SCROLL_UP.search(step.objective))
+            if (down and dy > 0) or (up and dy < 0):
+                return False
+            return verified_clause is None or step.objective in verified_clause
+        return False
+    return False
+
+
 @dataclass(frozen=True)
 class TaskPlan:
     goal: str
@@ -117,36 +302,13 @@ class TaskPlan:
     @classmethod
     def parse(cls, goal: str, payload: str) -> TaskPlan:
         """Decode [constraints, steps]. Earlier-only edges guarantee a DAG."""
-        if len(payload.encode("utf-8")) > MAX_PLAN_BYTES or len(payload.splitlines()) != 1:
-            raise ValueError("Invalid plan size")
-        try:
-            data = json.loads(payload)
-        except RecursionError as exc:
-            raise ValueError("Invalid plan nesting") from exc
+        data = _decode_payload(payload)
         if not isinstance(data, list) or len(data) != 2:
             raise ValueError("Expected constraints and steps")
         constraints, steps = data
-        if (not isinstance(constraints, list) or len(constraints) > MAX_CONSTRAINTS
-                or not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS):
-            raise ValueError("Invalid plan dimensions")
-        bounds = []
-        for pair in constraints:
-            if not isinstance(pair, list) or len(pair) != 2:
-                raise ValueError("Invalid constraint")
-            bounds.append((ConstraintKind(pair[0]), _excerpt(goal, pair[1])))
-        if len(set(bounds)) != len(bounds):
-            raise ValueError("Duplicate constraint")
-        nodes = []
-        for index, step in enumerate(steps, 1):
-            if not isinstance(step, list) or len(step) != 3:
-                raise ValueError("Invalid step")
-            kind, objective, needs = step
-            if (not isinstance(needs, list)
-                    or any(type(n) is not int or not 1 <= n < index for n in needs)
-                    or len(set(needs)) != len(needs)):
-                raise ValueError("Invalid dependencies")
-            nodes.append(Node(ResultKind(kind), _excerpt(goal, objective), tuple(needs)))
-        return cls(goal, tuple(bounds), tuple(nodes))
+        bounds = _parse_constraints(goal, constraints, max_items=MAX_CONSTRAINTS)
+        nodes = _parse_nodes(goal, steps, start_index=1, max_items=MAX_STEPS, max_total=MAX_STEPS)
+        return cls(goal, bounds, nodes)
 
     @property
     def ready(self) -> tuple[int, ...]:
@@ -155,14 +317,108 @@ class TaskPlan:
         return tuple(i for i, node in enumerate(self.steps, 1)
                      if i not in seen and i not in self.sent and seen.issuperset(node.needs))
 
+    @property
+    def blocked(self) -> tuple[int, ...]:
+        """Pending nodes transitively dependent on an uncertain (sent) step."""
+        if not self.sent:
+            return ()
+        seen = {r.node for r in self.results}
+        sent = set(self.sent)
+        return tuple(
+            i for i in range(1, len(self.steps) + 1)
+            if i not in seen and i not in sent and bool(_ancestors(self.steps, i) & sent)
+        )
+
+    @property
+    def remaining(self) -> tuple[int, ...]:
+        seen = {r.node for r in self.results}
+        return tuple(i for i in range(1, len(self.steps) + 1) if i not in seen)
+
+    @property
+    def revisions_remaining(self) -> int:
+        return max(0, MAX_REVISIONS - self.plan_revision)
+
+    @property
+    def progress(self) -> dict[str, int]:
+        return {
+            "verified": len(self.results),
+            "sent": len(self.sent),
+            "ready": len(self.ready),
+            "blocked": len(self.blocked),
+            "total": len(self.steps),
+        }
+
     def revise(self, payload: str) -> TaskPlan:
-        """Replan the same request. Corrections use resume_task with a fresh plan."""
-        candidate = self.parse(self.goal, payload)
-        if not set(self.constraints).issubset(candidate.constraints):
-            raise ValueError("Lost constraint")
-        for index in (*self.sent, *(r.node for r in self.results)):
-            if index > len(candidate.steps) or candidate.steps[index - 1] != self.steps[index - 1]:
+        """Replan or extend the same request within bounds.
+
+        Accepts either a full [constraints, steps] payload or an incremental
+        [keep_count, added_constraints, tail_steps] revision. Corrections use
+        resume_task with a fresh plan. Never replays verified writes or
+        uncertain (sent) steps, and never bypasses uncertain dependencies.
+        """
+        if self.plan_revision >= MAX_REVISIONS:
+            raise ValueError("Revision limit reached")
+        data = _decode_payload(payload)
+        fixed_indices = (*self.sent, *(r.node for r in self.results))
+        if isinstance(data, list) and len(data) == 2:
+            candidate = self.parse(self.goal, payload)
+            if not set(self.constraints).issubset(candidate.constraints):
+                raise ValueError("Lost constraint")
+            for index in fixed_indices:
+                if index > len(candidate.steps) or candidate.steps[index - 1] != self.steps[index - 1]:
+                    raise ValueError("Changed prior work")
+        elif isinstance(data, list) and len(data) == 3:
+            keep_count, added_constraints, tail_steps = data
+            if type(keep_count) is not int or not 0 <= keep_count <= len(self.steps):
+                raise ValueError("Invalid keep_count")
+            if any(index > keep_count for index in fixed_indices):
                 raise ValueError("Changed prior work")
+            new_bounds = _parse_constraints(
+                self.goal, added_constraints, max_items=MAX_CONSTRAINTS, existing=self.constraints,
+            )
+            new_nodes = _parse_nodes(
+                self.goal, tail_steps, start_index=keep_count + 1,
+                max_items=MAX_STEPS, max_total=MAX_TOTAL_STEPS,
+            )
+            candidate = TaskPlan(self.goal, self.constraints + new_bounds, self.steps[:keep_count] + new_nodes)
+        else:
+            raise ValueError("Expected constraints and steps")
+
+        sent_set = set(self.sent)
+        fixed_set = set(fixed_indices)
+        sent_keys = {(self.steps[i - 1].output, self.steps[i - 1].objective) for i in sent_set}
+        verified_write_keys = {
+            (self.steps[r.node - 1].output, self.steps[r.node - 1].objective)
+            for r in self.results if r.kind in _SINGLE_SHOT_WRITES
+        }
+        old_blocked_indices = self.blocked
+        unblocked_keys = {
+            (node.output, node.objective)
+            for i, node in enumerate(self.steps, 1)
+            if i not in fixed_set and i not in old_blocked_indices
+        }
+        blocked_ancestors: dict[tuple[ResultKind, str], frozenset[int]] = {}
+        for old_i in old_blocked_indices:
+            key = (self.steps[old_i - 1].output, self.steps[old_i - 1].objective)
+            anc = _ancestors(self.steps, old_i) & sent_set
+            blocked_ancestors[key] = blocked_ancestors.get(key, frozenset()) | anc
+
+        for index, node in enumerate(candidate.steps, 1):
+            if index in fixed_set:
+                continue
+            key = (node.output, node.objective)
+            if key in sent_keys:
+                raise ValueError("Cannot replay uncertain step")
+            if node.output in _SINGLE_SHOT_WRITES and key in verified_write_keys:
+                raise ValueError("Cannot replay verified write")
+            if index in old_blocked_indices and key == (self.steps[index - 1].output, self.steps[index - 1].objective):
+                required = _ancestors(self.steps, index) & sent_set
+                if not required.issubset(_ancestors(candidate.steps, index)):
+                    raise ValueError("Cannot bypass uncertain dependency")
+            elif key in blocked_ancestors and key not in unblocked_keys:
+                if not blocked_ancestors[key].issubset(_ancestors(candidate.steps, index)):
+                    raise ValueError("Cannot bypass uncertain dependency")
+
         return replace(candidate, results=self.results, sent=self.sent, plan_revision=self.plan_revision + 1)
 
     def project(self, bindings: list[tuple[int, str, Command]], *,
@@ -245,16 +501,10 @@ class TaskPlan:
         row = receipts[-1]
         step = self.steps[node - 1]
         kind = step.output
-        # An arbitrary press, focus or edit is insufficient. Only a locally
-        # verified clause or exact target readback may inform dependent hints.
-        matched = (step.objective == verified_clause
-                   or (kind == ResultKind.CONTROL and row.get("evidence") == "AX tab selected"
-                       and step.objective == row.get("control_in_goal"))
-                   or (kind == ResultKind.APP and step.objective == row.get("activated")))
         if (row["action"] not in _EFFECTS[kind]
                 or not has_independent_readback_evidence(row.get("evidence"), row.get("evidence_source"))):
             return self
-        if not matched:
+        if not _matches_observation(self.goal, step, row, verified_clause):
             # The input ran. Do not suggest it again or infer its objective succeeded.
             return self.mark_sent(node)
         effect = Result(node, kind, len(receipts), cmd_id, self.plan_revision, row["action"])
@@ -262,10 +512,18 @@ class TaskPlan:
 
     def context(self, obstacle: Obstacle | None = None) -> dict:
         """Bounded projection for either recipient. No receipt text or old refs."""
-        return dict(plan_revision=self.plan_revision, constraints=self.constraints, sent=self.sent,
-                    steps=[[n.output, n.objective, n.needs] for n in self.steps],
-                    ready=self.ready, effects=[[r.node, r.kind, r.receipt] for r in self.results],
-                    replan=obstacle or self.obstacle)
+        return dict(
+            plan_revision=self.plan_revision,
+            revisions_remaining=self.revisions_remaining,
+            constraints=self.constraints,
+            sent=self.sent,
+            blocked=self.blocked,
+            steps=[[n.output, n.objective, n.needs] for n in self.steps],
+            ready=self.ready,
+            effects=[[r.node, r.kind, r.receipt] for r in self.results],
+            progress=self.progress,
+            replan=obstacle or self.obstacle,
+        )
 
 
 def split_prefix(line: str) -> tuple[str, str | None, str]:

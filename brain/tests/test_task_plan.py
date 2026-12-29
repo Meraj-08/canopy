@@ -124,13 +124,23 @@ class PlanLoopTests(GeneralActFixture):
     bounds = [["restriction", "sin enviar"]]
 
     def maximum_plan(self):
-        steps = [*STEPS, ["control", "旅", [4]], ["observation", "保存", [5]]]
-        self.assertEqual((len(steps), len(BOUNDS)), (MAX_STEPS, MAX_CONSTRAINTS))
-        steps[0] = ["app", "TextEdit", []]
-        padding = "x" * (MAX_PLAN_BYTES - len(encode(steps).encode()))
+        def compact(steps, constraints):
+            return json.dumps([constraints, steps], ensure_ascii=False, separators=(",", ":"))
+
+        bounds = [["date", "कल"]]
+        steps = [
+            ["app", "TextEdit", []],
+            ["observation", "比較", [1]],
+            ["document", "旅", []],
+            ["text", "保存", [2, 3]],
+            *(["app", "旅", [i]] for i in range(4, MAX_STEPS - 1)),
+            ["text", "保存", [MAX_STEPS - 1]],
+        ]
+        self.assertEqual(len(steps), MAX_STEPS)
+        padding = "x" * (MAX_PLAN_BYTES - len(compact(steps, bounds).encode()))
         steps[-1][1] += padding
         goal = "Open TextEdit then " + GOAL.replace("保存", steps[-1][1])
-        payload = encode(steps)
+        payload = compact(steps, bounds)
         self.assertEqual(len(payload.encode()), MAX_PLAN_BYTES)
         return goal, payload
 
@@ -143,6 +153,8 @@ class PlanLoopTests(GeneralActFixture):
         turn = _LiveTurn(self.s, 0, goal)
         self.assertEqual(turn.parse(line), parse_command(command))
         self.assertEqual(len(turn.plan.steps), MAX_STEPS)
+        # All MAX_CONSTRAINTS multilingual bounds still fit cleanly within MAX_PLAN_BYTES.
+        self.assertEqual(len(TaskPlan.parse(goal, encode(STEPS, BOUNDS)).constraints), MAX_CONSTRAINTS)
         for too_large in (payload + " ", encode([STEPS[0]] * (MAX_STEPS + 1), []),
                           encode([STEPS[0]], BOUNDS + [["condition", "比較"]])):
             with self.assertRaises(ValueError):
