@@ -324,14 +324,19 @@ extension LiveSessionController {
         let requestedGeneration = generation
         let requestedTurn = currentTurn
         let reviewedFollowUp = taskView.requiresFollowUpReview
-        Task { @MainActor [self, notesRevision = appNotes.revision] in
+        let submission = Task { @MainActor [self, notesRevision = appNotes.revision] in
             guard requestedGeneration == generation, isRunning, currentTurn === requestedTurn else { return }
             defer {
                 if pointing, currentTurn === requestedTurn { pendingSpokenPoints = nil }
             }
             var predicate = "entry.authenticated_route"
             do {
+#if DEBUG
+                if let submissionFixture { try submissionFixture.connect(self, mode) }
+                else { try await ensureConnected(mode: mode) }
+#else
                 try await ensureConnected(mode: mode)
+#endif
                 guard requestedGeneration == generation, currentTurn === requestedTurn, let conn = connection,
                       let turn = authority?.activeRevision else { return }
                 // A reused session still watches the last task's app.
@@ -378,7 +383,12 @@ extension LiveSessionController {
                     scope = .ordinary
                 }
                 let expectedObservation = observationGeneration &+ 1
+#if DEBUG
+                if let submissionFixture { try submissionFixture.observe(self, conn, target) }
+                else { try await observeTarget(on: conn, target: target, routed: routed, continuity: scope) }
+#else
                 try await observeTarget(on: conn, target: target, routed: routed, continuity: scope)
+#endif
                 guard requestedGeneration == generation, currentTurn === requestedTurn, connection === conn, !taskStarted,
                       authority?.activeRevision == turn else { return }
                 let current = routed
@@ -530,5 +540,10 @@ extension LiveSessionController {
                 }
             }
         }
+#if DEBUG
+        submissionFixture?.task = submission
+#else
+        _ = submission
+#endif
     }
 }

@@ -204,6 +204,80 @@ struct InterruptRedirectTests {
         }
     }
 
+#if DEBUG
+    @Test(arguments: ["fresh", "review", "changed"])
+    func composerResumeSendsOriginalCheckpointOnly(_ scenario: String) async throws {
+        let target = try #require(DesktopTarget(pid: 100001, bundle: "test.editor", window: nil))
+        var focused: DesktopTarget? = target
+        try await running(foreground: { focused }) { session, oldGate, id in
+            session.setHUDVisible(true)
+            session.boundTarget = target
+            session.taskSteps = []
+            let old = try #require(session.connection)
+            session.handleTakeover(.init(kind: .mouseClick, timestampMs: 1000), gate: oldGate)
+            try #require(session.pausedTask == id && session.connection == nil)
+            if scenario == "review" {
+                var aged = DrivePause()
+                aged.hold(id, now: .now - .seconds(301))
+                session.drivePause = aged
+            }
+
+            let gate = LiveExecutionAuthority(mode: .drive)
+            let connection = BrainConnection(authority: gate)
+            await connection.beginEnvelopeLoopback()
+            var observations = 0
+            session.submissionFixture = .init(connect: { owner, mode in
+                try #require(mode == .drive && owner.authority == nil && connection !== old)
+                try #require(gate.admit { { true } })
+                owner.connection = connection
+                owner.authority = gate
+                owner.connectedMode = mode
+            }, observe: { owner, conn, requested in
+                try #require(conn === connection && requested == target && !oldGate.isActive)
+                observations += 1
+                owner.boundTarget = target
+                if scenario == "changed" { focused = nil }
+            })
+            defer { session.submissionFixture = nil }
+            session.draft.editorText.wrappedValue = "Resume"
+            try #require(session.submitDraft())
+            if scenario == "review" {
+                try #require(session.drivePause.reviewing && session.submissionFixture?.task == nil)
+                let before = await connection.loopbackEnvelopes
+                #expect(before?.isEmpty == true)
+                let panel = PanelConnection(session: session, stopPending: false, mode: .act,
+                                            openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+                _ = panel.perform(.continueTask)
+            }
+            let submitted = try #require(session.submissionFixture?.task)
+            await submitted.value
+            #expect(observations == 1 && !oldGate.commitWrite())
+            #expect(!session.micEnabled && !session.screenCaptureEnabled && session.pendingApproval == nil)
+            let sent = await connection.loopbackEnvelopes
+            let frames = try #require(sent)
+            if scenario == "changed" {
+                #expect(frames.isEmpty)
+                return
+            }
+            try #require(frames.count == 1)
+            let decoded = try JSONSerialization.jsonObject(with: frames[0])
+            let envelope = try #require(decoded as? [String: Any])
+            #expect(envelope["type"] as? String == "task.resume")
+            let data = try #require(envelope["data"] as? [String: Any])
+            #expect(data["resume_id"] as? String == id.uuidString.lowercased())
+            #expect(data["confirmed"] as? Bool == (scenario == "review"))
+            #expect(data["correction"] as? String == "")
+            gate.revoke()
+            do {
+                try await connection.resumeTask(id, correction: nil, confirmed: true)
+                Issue.record("Revoked authority dispatched another Resume")
+            } catch is CancellationError {}
+            let after = await connection.loopbackEnvelopes
+            #expect(after == frames)
+        }
+    }
+#endif
+
     @Test(arguments: ["fresh", "steps", "review", "expired", "conversation", "privacy", "noWindow", "wrongScopeAtStop", "revoked"])
     func typedResumeAfterTakeover(_ scenario: String) async throws {
         let target = try #require(DesktopTarget(pid: 100001, bundle: "test.editor", window: nil))

@@ -531,6 +531,14 @@ final class LiveSessionController: ObservableObject {
     @Published var screenCaptureEnabled = false
     var liveEnabled: Bool { micEnabled || screenCaptureEnabled }
     @Published var taskSteps: [TaskStep] = []
+#if DEBUG
+    struct SubmissionFixture {
+        let connect: @MainActor (LiveSessionController, BrainExecutionMode) throws -> Void
+        let observe: @MainActor (LiveSessionController, BrainConnection, DesktopTarget?) throws -> Void
+        var task: Task<Void, Never>?
+    }
+    var submissionFixture: SubmissionFixture?
+#endif
     @Published var drivePause = DrivePause()
     var pausedTask: UUID? { drivePause.id }
     private var lockObserver: AnyCancellable?

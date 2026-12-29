@@ -1316,8 +1316,21 @@ public actor BrainConnection {
         state = .stopped
     }
 
+#if DEBUG
+    private(set) var loopbackEnvelopes: [Data]?
+    func beginEnvelopeLoopback() {
+        precondition(task == nil && sessionID == nil)
+        sessionID = "offline"
+        loopbackEnvelopes = []
+    }
+#endif
+
     private func sendEnvelope(type: String, data: [String: Any]) async throws {
+#if DEBUG
+        guard task != nil || loopbackEnvelopes != nil else { throw BrainProtocolError.invalidEnvelope("Not connected") }
+#else
         guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
+#endif
         let env: [String: Any] = [
             "type": type,
             "id": UUID().uuidString.prefix(16).lowercased(),
@@ -1331,12 +1344,19 @@ public actor BrainConnection {
         }
         // Stop can revoke native authority before the disconnect reaches this actor.
         // Keep the pause, readback and result channels available for settlement.
-        let scopedInput = authority != nil && type == "input.text.append"
+        let scopedInput = authority != nil && (type == "input.text.append" || type == "task.resume")
         if scopedInput || supportsLocalPlanner && ["input.text.append", "undo.request", "task.resume", "confirm.reply",
                                                    "ax.elements", "ax.result", "ax.text.pending", "ax.text.confirm"].contains(type) {
             guard authority?.isActive == true, !Task.isCancelled else { throw CancellationError() }
         }
         if isHistoryOnly && type != "task.dismiss" && type != "history.checked" { throw CancellationError() }
+#if DEBUG
+        if loopbackEnvelopes != nil {
+            loopbackEnvelopes?.append(bytes)
+            return
+        }
+        guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
+#endif
         try await task.send(.string(text))
     }
 }
