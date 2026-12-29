@@ -16,7 +16,8 @@ from canopy_brain import capability_registry as registry
 from canopy_brain.commands import parse_command
 from canopy_brain.providers import ModelRouter, ProviderSpec, _MAX_OUTPUT_CHARS, _MAX_OUTPUT_TOKENS
 from canopy_brain.realtime.live_contract import LiveScope
-from canopy_brain.recovery import _LiveTurn
+from canopy_brain import recovery
+from canopy_brain.recovery import GENERAL_SYSTEM, _LiveTurn
 from canopy_brain.task_correction import Correction, Decision, Edit, Intent, Outstanding, reconcile
 from canopy_brain.task_lifecycle import Evidence, OwnerSnapshot, TaskLifecycle
 from canopy_brain.task_plan import (
@@ -411,12 +412,27 @@ class BoundedLongerPlanTests(unittest.TestCase):
         self.assertEqual([s.plan_revision for s in prefix], [1] * 6 + [2] * 5)
 
     def test_plan_instructions_document_bounded_extensions_and_replay_safety(self):
+        self.assertIs(recovery.PLAN_INSTRUCTIONS, PLAN_INSTRUCTIONS)
+        self.assertIn(PLAN_INSTRUCTIONS, GENERAL_SYSTEM)
         self.assertIn(str(MAX_TOTAL_STEPS), PLAN_INSTRUCTIONS)
         self.assertIn(str(MAX_TOTAL_CONSTRAINTS), PLAN_INSTRUCTIONS)
         self.assertIn(str(MAX_REVISIONS), PLAN_INSTRUCTIONS)
         self.assertIn("keep_count", PLAN_INSTRUCTIONS)
         self.assertIn("blocked", PLAN_INSTRUCTIONS)
         self.assertNotIn("send/delete content", PLAN_INSTRUCTIONS)
+        # Confirm RegistryStep.as_step() keeps exact 4-key W13.5 dispatch contract on extended plans.
+        goal = "Open TextEdit, inspect, open Finder, inspect"
+        plan = TaskPlan.parse(goal, compact([[], [["app", "TextEdit", []], ["observation", "inspect", [1]]]]))
+        plan = plan.revise(compact([2, [], [["app", "Finder", [2]], ["observation", "inspect", [3]]]]))
+        proj = plan.project([
+            (1, "c1", parse_command("open TextEdit")),
+            (2, "c2", parse_command("inspect TextEdit")),
+            (3, "c3", parse_command("open Finder")),
+            (4, "c4", parse_command("inspect Finder")),
+        ])
+        self.assertIsNotNone(proj)
+        for step in proj:
+            self.assertEqual(set(step.as_step().keys()), {"cmd_id", "capability", "parameters", "depends_on"})
 
 
 class LongUnseenTaskAndInterruptionLoopTests(GeneralActFixture):
@@ -636,6 +652,133 @@ class LongUnseenTaskAndInterruptionLoopTests(GeneralActFixture):
         self.assertEqual(len(last_prompt["task_plan"]["steps"]), 8)
         self.assertEqual(last_prompt["task_plan"]["progress"]["verified"], 5)
         self.assertEqual(last_prompt["task_plan"]["ready"], [6])
+
+    async def test_long_unseen_single_clause_task_exceeds_ten_steps_without_false_stall(self):
+        """An unseen 12-step goal without 'then' separators must not abort at stalled>=10."""
+        goal = (
+            "Review Kyoto flights in Safari before switching to Notes to check Inbox "
+            "followed by TextEdit to inspect draft Notes again for Archive to maximize Finder"
+        )
+        p1 = compact([
+            [["source", "Kyoto"]],
+            [
+                ["app", "Safari", []],
+                ["observation", "Safari", [1]],
+                ["scroll", "flights", [2]],
+                ["app", "Notes", [3]],
+                ["observation", "Notes", [4]],
+                ["control", "Inbox", [5]],
+            ],
+        ])
+        p2 = compact([
+            6,
+            [["destination", "Archive"]],
+            [
+                ["app", "TextEdit", [6]],
+                ["observation", "TextEdit", [7]],
+                ["app", "Notes", [8]],
+                ["control", "Archive", [9]],
+                ["app", "Finder", [10]],
+                ["window", "maximize Finder", [11]],
+            ],
+        ])
+        self.assertLessEqual(len(p1.encode("utf-8")), MAX_PLAN_BYTES)
+        self.assertLessEqual(len(p2.encode("utf-8")), MAX_PLAN_BYTES)
+
+        inbox = button(1, "Inbox", "AXTab")
+        archive = button(2, "Archive", "AXTab")
+        replies = [
+            f"plan 1 {p1} :: open Safari",
+            "node 2 :: inspect Safari",
+            "node 3 :: scroll 400 300 0 -400",
+            "node 4 :: open Notes",
+            "node 5 :: inspect Notes",
+            "node 6 :: ax_press #1",
+            f"plan 7 {p2} :: open TextEdit",
+            "node 8 :: inspect TextEdit",
+            "node 9 :: open Notes",
+            "node 10 :: ax_press #2",
+            "node 11 :: open Finder",
+            "node 12 :: maximize Finder",
+            'done "All 12 verified steps complete"',
+            "complete",
+        ]
+        outcomes = [
+            (verified("Foreground app verified"), [], "com.apple.Safari", 10),
+            (verified("AX window observed"), [], "com.apple.Safari", 10),
+            (verified("AX scroll matched"), [], "com.apple.Safari", 10),
+            (verified("Foreground app verified"), [inbox], "com.apple.Notes", 20),
+            (verified("AX window observed"), [inbox], "com.apple.Notes", 20),
+            (verified("AX tab selected"), [inbox], "com.apple.Notes", 20),
+            (verified("Foreground app verified"), [], "com.apple.TextEdit", 30),
+            (verified("AX window observed"), [], "com.apple.TextEdit", 30),
+            (verified("Foreground app verified"), [archive], "com.apple.Notes", 20),
+            (verified("AX tab selected"), [archive], "com.apple.Notes", 20),
+            (verified("Foreground app verified"), [], "com.apple.finder", 40),
+            (verified("AX window geometry matched"), [], "com.apple.finder", 40),
+        ]
+        self.s.local_only = True
+        task = await self.run_goal(replies, outcomes, goal)
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual(task["commands_verified"], 12)
+        self.assertEqual(len(self.commands), 12)
+        self.assertEqual(self.prompts[12]["task_plan"]["progress"],
+                         {"verified": 12, "sent": 0, "ready": 0, "blocked": 0, "total": 12})
+
+    async def test_login_wall_mid_long_task_replans_incrementally_without_replaying_writes(self):
+        """Mid-task secure login wall triggers replan='login' and switches pending tail safely."""
+        goal = (
+            'Open TextEdit then create a new blank document then type "Kyoto 23" '
+            'then open Safari then press "Public" without sending'
+        )
+        p1 = compact([
+            [["quantity", "23"], ["restriction", "without sending"]],
+            [
+                ["app", "TextEdit", []],
+                ["document", "new blank document", [1]],
+                ["text", "Kyoto 23", [2]],
+                ["app", "Safari", [3]],
+                ["observation", "Safari", [4]],
+            ],
+        ])
+        # Login wall appears after open Safari -> incrementally replace pending node 5 with public tab.
+        p2 = compact([
+            4,
+            [],
+            [["control", "Public", [4]]],
+        ])
+        editor = button(42, "Body", "AXTextArea", focused=True)
+        secure_login = button(99, "", "AXTextField", secure=True)
+        public_tab = button(5, "Public", "AXTab")
+
+        self.s.local_only = True
+        task = await self.run_goal(
+            [
+                f"plan 1 {p1} :: open TextEdit",
+                "node 2 :: new_document",
+                'node 3 :: type "Kyoto 23"',
+                "node 4 :: open Safari",
+                f"plan 5 {p2} :: ax_press #5",
+                'done "Public source checked after draft"',
+                "complete",
+            ],
+            [
+                (verified("Foreground app verified"), [button(1, "Window")], "com.apple.TextEdit", 20),
+                (verified("AX verified a new focused blank unsaved TextEdit document"), [editor], "com.apple.TextEdit", 21),
+                (verified("AX selection replacement matched"), [editor], "com.apple.TextEdit", 21),
+                (verified("Foreground app verified"), [secure_login, public_tab], "com.apple.Safari", 30),
+                (verified("AX tab selected"), [public_tab], "com.apple.Safari", 30),
+            ],
+            goal,
+        )
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual([c["kind"] for c in self.commands], ["open", "new_document", "type", "open", "ax_press"])
+        self.assertEqual(self.prompts[4]["task_plan"]["replan"], "login")
+        self.assertEqual(self.prompts[4]["task_plan"]["progress"]["verified"], 4)
+        self.assertEqual(self.prompts[5]["task_plan"]["plan_revision"], 2)
+        self.assertEqual(self.prompts[5]["task_plan"]["progress"]["verified"], 5)
+        self.assertEqual(self.prompts[5]["task_plan"]["constraints"],
+                         [["quantity", "23"], ["restriction", "without sending"]])
 
 
 class LongPlanInterruptionReconciliationTests(unittest.TestCase):
