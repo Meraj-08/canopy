@@ -697,6 +697,28 @@ struct StartupTests {
         }
     }
 
+    @Test func explicitRecheckBeforeRediscoveryAcceptsOnlyTheVerifiedReplacement() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let candidate = try #require(APIKeyCandidate(hosted: .deepSeekFlash))
+            let id = candidate.model.providerSpec
+            let failure = await run.connections.testAndUse(candidate, key: "fixture")
+            try #require(failure == nil)
+            await run.connections.look().value
+            let calls = mac.checks.asked
+            try mac.keys.setSecret("replacement-fixture", for: candidate.account)
+            #expect(!run.connections.hasSetupModel(candidate.model))
+            #expect(run.connections.use(id, agreed: false) == nil)
+            let check = try #require(run.connections.use(id, agreed: true))
+            await check.value
+            #expect(run.connections.entry(id)?.row.state == .working)
+            #expect(run.connections.hasSetupModel(candidate.model))
+            await run.connections.look().value
+            #expect(run.connections.hasSetupModel(candidate.model))
+            #expect(mac.checks.asked == calls + [id])
+        }
+    }
+
     @Test func lateReplyCannotApproveReplacementAcrossLaunches() async throws {
         try await mac { mac in
             let run = mac.launch()

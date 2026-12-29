@@ -437,6 +437,12 @@ final class ModelConnections: ObservableObject {
                 let saved = purpose == .main
                     ? self.session.saveChosenModel(model, hosted: entry.hosted, setupKeyVersion: checkedVersion)
                     : self.session.saveBackupModel(model)
+                // Explicit Use can verify a replacement before the next discovery.
+                // Publish only the versions covered by stillCurrent(), never a fresh read.
+                if saved, entry.kind == .key, let index = self.entries.firstIndex(where: { $0.id == id }) {
+                    self.entries[index].keyRevision = keyRevision
+                    self.entries[index].keyVersion = checkedVersion
+                }
                 self.states[id] = saved ? .working : before
                 if !saved { self.states[id] = .blocked(.busy); self.failed = id }
                 if saved, purpose == .main {
