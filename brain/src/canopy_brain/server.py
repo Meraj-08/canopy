@@ -1453,6 +1453,8 @@ class BrainSession:
                               trace_context: dict[str, Any] | None = None,
                               live_turn: _LiveTurn | None = None,
                               defer_document_receipt: bool = False,
+                              document_proofs: list[BlanknessCheck] | None = None,
+                              retry_current: Callable[[], bool] | None = None,
                               edit_receipt: dict[str, str] | None = None, save_stamp: str | None = None,
                               repeated: bool = False, repeat_position: tuple[int, int] | None = None) -> dict[str, Any]:
         """Run a single Command through StreamGuard -> SafetyGate -> PermitIssuer -> Telemetry."""
@@ -1742,7 +1744,10 @@ class BrainSession:
                 return exclusion
             frozen = deepcopy(cmd.to_wire(""))
             review_deadline = time.monotonic() + self.review_timeout
-            decision, detail = await review_edit(self, task, cmd, target)
+            if retry_current:
+                decision, detail = await review_edit(self, task, cmd, target, require_generation=True)
+            else:
+                decision, detail = await review_edit(self, task, cmd, target)
             if decision != "approved":
                 record_outcome(pending_id, False, failed_reason=decision)
                 return {"ok": False, "status": decision, "reason": detail}
@@ -1790,6 +1795,9 @@ class BrainSession:
                 or proposed_revision != (self.observation_id, self.active_app, self.mode, self.scope_id, self.target_app)):
             record_outcome(cmd_id, False, failed_reason="stale")
             return {"ok": False, "status": "stale", "reason": "Observation changed before dispatch"}
+        if retry_current and (not review or not retry_current()):
+            record_outcome(cmd_id, False, failed_reason="stale")
+            return {"ok": False, "status": "stale", "reason": "Document retry no longer current"}
         if not cmd.is_read_only and self.vision.revision != proposed_picture:
             record_outcome(cmd_id, False, failed_reason="stale")
             return {"ok": False, "status": "stale", "reason": "The window image changed before dispatch",
@@ -2031,9 +2039,9 @@ class BrainSession:
                     expected = result["evidence"].replace("Mail selection", "Mail archive", 1)
                     self.mail_selection = (self.observation_id, expected)
                 if outcome == JournalStatus.NOT_SENT and effect and effect.blankness:
-                    # Validate and discard. Never upgrade a refusal, retry or export
-                    # the evidence to the planner.
-                    effect.blankness.consume(self, effect, result)
+                    # Call-local only. Never put native evidence in a wire result.
+                    if effect.blankness.consume(self, effect, result) and document_proofs is not None:
+                        document_proofs.append(effect.blankness)
                 self.pending_effect = None
             elif (self.pending_effect and not self.pending_effect.interrupted
                   and delivery_unknown and result.get("status") == "timeout"):

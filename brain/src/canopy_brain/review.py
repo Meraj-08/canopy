@@ -92,7 +92,8 @@ def reviewable_editor(session: BrainSession, cmd: Command, target: str) -> AXEle
     return editor
 
 
-async def review_edit(session: BrainSession, task: TaskRecord, cmd: Command, target: str) -> tuple[str, str]:
+async def review_edit(session: BrainSession, task: TaskRecord, cmd: Command, target: str,
+                      require_generation: bool = False) -> tuple[str, str]:
     """Never issue a permit before approval, never accept replacement command arguments."""
     editor = reviewable_editor(session, cmd, target)
     if editor is None:
@@ -138,6 +139,8 @@ async def review_edit(session: BrainSession, task: TaskRecord, cmd: Command, tar
         if session.voice_v1 and "command" in reply and reply["command"] != request.data["command"]:
             return "stale", "Reviewed payload changed"
         reply_gen = reply.get("capture_generation")
+        if require_generation and reply_gen is None:
+            return "stale", "Missing fresh review generation"
         if reply_gen is not None:
             if type(reply_gen) is not int or reply_gen <= session.capture_generation:
                 return "stale", "Stale capture generation in review reply"

@@ -473,6 +473,19 @@ def _retry_identity(session: BrainSession, editor: AXElement | None) -> tuple | 
             editor.ref, target_context(session.elements))
 
 
+def _remaining_document_edit(task: TaskRecord, goal: str, cursor: int, receipts: list[dict]) -> bool:
+    """Only an optional TextEdit activation, verified creation and one final literal."""
+    steps = task_steps(goal)
+    if (task.text != goal or cursor not in (1, 2) or len(steps) != cursor + 1
+            or len(task.steps) != len(steps)
+            or (cursor == 2 and requested_app(steps[0]["request"]) != "TextEdit")
+            or [row["action"] for row in receipts] != ["open", "new_document"][-cursor:]):
+        return False
+    return all(step["request"] == original["request"]
+               and step["state"] == ("verified" if index < cursor else "pending")
+               for index, (step, original) in enumerate(zip(task.steps, steps)))
+
+
 def _document_editor(session: BrainSession) -> tuple[int, int | None, str | None] | None:
     focused = [e for e in session.elements.values() if e.focused]
     if len(focused) == 1 and session.active_app == "com.apple.TextEdit":
@@ -2058,6 +2071,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     new_editor = None
     document_id = None
     document_edited = False
+    document_retried = False
     pending_dispatch = False
     goal_admission_ns = now_monotonic_ns() if admission_ns is None else admission_ns
     active_turn_ctx: dict | None = None
@@ -2916,8 +2930,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                if general and text_step and turn.plan and turn.node is not None else None)
                 is_return = cmd.kind == K.PRESS and cmd.args.get("keys") == "return"
                 editor_before_input = return_target() if is_return or cmd.kind == K.TYPE else ""
+                document_proofs = []
                 result = await session.process_command(
                     cmd, provider_name=used, task=task, trace_context=active_turn_ctx,
+                    document_proofs=document_proofs,
                     live_turn=turn if turn.risk else None,
                     defer_document_receipt=document_action,
                     edit_receipt=edit_receipt, save_stamp=save_stamp,
@@ -2925,6 +2941,45 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     gesture_frame=(frame_seq, frame) if cmd.kind in REVIEWED_GESTURES | MANIPULATION_IMAGE_STEPS else None,
                     repeated=repeated and not benign_next_round,
                 )
+                # Only a settled, correlated NOT_SENT can enter here. Never ask
+                # the planner for a replacement or carry proof across turns.
+                if bound_edit and document_proofs and not document_retried:
+                    proof, = document_proofs
+                    origin = proof.origin
+                    candidate = (proof.field_ref, origin.window, origin.scope)
+
+                    def retry_current() -> bool:
+                        return (proof.authority_current(session) and not session.pending_effect
+                                and session.tasks.get(origin.task_id) is task and task.status == "running"
+                                and not (task.redirected or task.resumed or task.saw_directives or redactions)
+                                and task.task_id == origin.task_id and cursor == insertion[0]
+                                and _remaining_document_edit(task, goal, cursor, receipts)
+                                and session.target_app == target and session.mode == mode
+                                and session.observation_id == origin.revision + 1
+                                and _document_editor(session) == candidate
+                                and not private_window(session) and not challenge_visible(session.elements))
+
+                    if (retry_current() and session.capture_generation == proof.generation
+                            and not rejected and not sent and not unproven and not resuming
+                            and result.get("cmd_id") == proof.reviewed_id
+                            and result.get("dispatch_certainty") == DispatchCertainty.NOT_SENT
+                            and cmd.args == {"expect": "new_document",
+                                             "text" if cmd.kind == K.TYPE else "value": insertion[1]}):
+                        turn.check_stream()
+                        document_retried = True
+                        task.resumable = False
+                        task.commands_dispatched += 1
+                        results.append(result)
+                        session.stream_guard.release(cmd)
+                        new_editor = candidate
+                        revision = session.observation_id
+                        binding = session.current_capture_binding()
+                        if cmd.kind == K.AX_SET:
+                            cmd = replace(cmd, element_ref=proof.field_ref,
+                                          raw=f"ax_set #{proof.field_ref} {shlex.quote(insertion[1])}")
+                        result = await session.process_command(
+                            cmd, provider_name=used, task=task, trace_context=active_turn_ctx,
+                            defer_document_receipt=True, retry_current=retry_current)
                 # While awaiting review or execution, pending_effect fences any
                 # possible write. After delivery, keep the checkpoint closed
                 # until a verified receipt advances the contiguous prefix.

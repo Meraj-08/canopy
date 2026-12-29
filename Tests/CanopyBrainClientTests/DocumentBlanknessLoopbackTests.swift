@@ -10,7 +10,7 @@ struct DocumentBlanknessLoopbackTests {
     private let app = "com.apple.TextEdit"
 
     @Test(.enabled(if: python != nil, "Requires the brain test environment"),
-          arguments: ["valid", "replay", "expired", "late", "moved", "resized"])
+          arguments: ["valid", "hi", "hinglish", "wrong", "changed", "replay", "expired", "late", "moved", "resized"])
     func reviewedRefusal(_ scenario: String) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -99,10 +99,16 @@ struct DocumentBlanknessLoopbackTests {
         var origin: DocumentBlankness.Origin?
         var lease: AXEditLease<Int>?
         var permits = LocalPermitGuard()
-        let binding = CaptureGrantBinding(captureGeneration: 6, windowID: 43)
+        var binding = CaptureGrantBinding(captureGeneration: 6, windowID: 43)
         let events = await client.eventStream()
         try await client.sendAXElements([], activeApp: "com.apple.finder")
-        try await client.sendTextRequest("Open TextEdit, create a new blank document, and type Canopy test.")
+        let (goal, literal) = switch scenario {
+        case "hi": ("TextEdit खोलो, नया खाली दस्तावेज़ बनाओ, फिर लिखो \"अंबर की छत\"।", "अंबर की छत")
+        case "hinglish": ("TextEdit kholo, create a new blank document, phir likho \"Canopy ka test\".", "Canopy ka test")
+        default: ("Open TextEdit, create a new blank document, and type Canopy test.", "Canopy test")
+        }
+        var reviews = Set<String>()
+        try await client.sendTextRequest(goal)
         var delayed: (DesktopObservation, String)?
         let fresh = CaptureGrantBinding(captureGeneration: 7, windowID: 43)
         func refuse(_ scan: DesktopObservation, _ command: String) async throws {
@@ -127,6 +133,12 @@ struct DocumentBlanknessLoopbackTests {
                                        : "Frontmost application verified: com.apple.TextEdit"
                 try await client.sendActionResult(id: action.id, result: .success(evidence))
             case .review(let review):
+                try #require(reviews.insert(review.reviewID).inserted)
+                try #require(reviews.count <= 2)
+                try #require(review.text.utf8.elementsEqual(literal.utf8))
+                let retry = reviews.count == 2
+                try #require(review.editorRef == (retry ? 3 : 2))
+                if retry { binding = .init(captureGeneration: 9, windowID: 43) }
                 let source = try #require(origin)
                 let resolved = WindowCaptureScope(pid: 101, bundle: app, windowID: 43,
                     bounds: CGRect(x: scenario == "moved" ? 1 : 0, y: 0,
@@ -134,10 +146,13 @@ struct DocumentBlanknessLoopbackTests {
                 var candidate = AXEditLease(review: review, identity: identity, expires: .now + .seconds(10))
                 let same = source.matchesReview(prior: prior, resolved: resolved, scope: scope,
                                                 task: task, revision: revision)
-                let approved = same && candidate.approve(review, current: identity)
-                #expect(approved == (scenario != "moved" && scenario != "resized"))
+                let changed = retry && scenario == "changed"
+                let current = changed ? AXEditorIdentity(pid: 101, scope: scope, window: 43, field: 9, focus: 9,
+                    selection: identity.selection, text: "Already edited") : identity
+                let approved = same && candidate.approve(review, current: current)
+                #expect(approved == (scenario != "moved" && scenario != "resized" && !changed))
                 if approved { lease = candidate }
-                try await client.replyToReview(review, approval: approved ? observation(2) : nil,
+                try await client.replyToReview(review, approval: approved ? observation(review.editorRef) : nil,
                                                binding: binding, revision: revision, deadline: candidate.expires)
             case .execute(let action):
                 let source = try #require(origin)
@@ -152,6 +167,17 @@ struct DocumentBlanknessLoopbackTests {
                 }
                 try #require(authorize())
                 #expect(!authorize())
+                if reviews.count == 2 {
+                    let text = try #require(action.args.text)
+                    let readback = scenario == "wrong" ? literal + "!" : literal
+                    let matches = text.utf8.elementsEqual(readback.utf8)
+                    let current = observation(3)
+                    try await client.sendAXElements(current.elements, activeApp: app, after: action.id,
+                        binding: .init(captureGeneration: 10, windowID: 43), observation: current)
+                    try await client.sendActionResult(id: action.id, result: matches
+                        ? .success("AX selection replacement matched") : .failure("Readback changed"))
+                    continue
+                }
                 let before = DocumentBlankness.Scan(origin: source, binding: UUID(), generation: 6, fieldRef: 2)
                 let after = DocumentBlankness.Scan(origin: source, binding: UUID(), generation: 7, fieldRef: 3)
                 let refusal = try #require(DocumentBlankness.Refusal(before: before, taskID: approved.review.taskID,
@@ -172,9 +198,10 @@ struct DocumentBlanknessLoopbackTests {
             case .taskUpdated(let status, _):
                 // Without a fresh scan recovery returns the original action failure.
                 let expected = switch scenario {
-                case "moved", "resized": "declined"
-                case "late": "failed"
-                default: "blocked"
+                case "moved", "resized", "changed": "declined"
+                case "late", "wrong": "failed"
+                case "expired": "blocked"
+                default: "completed"
                 }
                 #expect(status == expected)
                 guard let (scan, command) = delayed else { return }
