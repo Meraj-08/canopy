@@ -46,7 +46,18 @@ extension LiveSessionController {
     }
 
     func stopTask(stopTiming: ResponseTiming.StopTimingContext? = nil) {
+        // The first Stop already retired the writer. A repeat while replacing
+        // its socket must neither open another connection nor mute the device.
+        if voiceHandoff != nil, !isRunning, !taskStarted, pendingApproval == nil,
+           !screenCaptureEnabled, !nativeActionPending {
+            if pausedTask != nil { discardPausedTask() }
+            return
+        }
         emergencyStop(reason: "Stopped", stopTiming: stopTiming, keepListening: true)
+    }
+
+    func doubleEscape(inputMs: Double?) {
+        emergencyStop(reason: "Emergency Stop (Esc×2)", stopTiming: .init(inputMs: inputMs))
     }
 
     func emergencyStop(reason: String = "Stopped (Esc×2)", interrupted: Bool = false, takeover: Bool = false,
@@ -183,7 +194,7 @@ extension LiveSessionController {
         } else if activeMode == .drive && defaults === UserDefaults.standard {
             // The retiring Drive detector owned Esc×2. Cover the handshake gap.
             inputDriver.installDoubleEscapeMonitor { [weak self] inputMs in
-                self?.emergencyStop(stopTiming: .init(inputMs: inputMs))
+                self?.doubleEscape(inputMs: inputMs)
             }
         }
         // Only transient guidance belongs to this overlay. Never undo ink

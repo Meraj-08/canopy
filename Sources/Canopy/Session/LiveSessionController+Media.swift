@@ -87,7 +87,7 @@ extension LiveSessionController {
     // here: only a subsequent, admitted request may ask for a fresh observation.
     func handoffListening(to target: DesktopTarget?) {
         let epoch = generation
-        liveVoiceQueries.removeAll()
+        // Retain consumed request IDs across sockets until the physical mic is off.
         statusLine = pausedTask == nil ? "Stopped · Reconnecting microphone…" : "Paused · Reconnecting microphone…"
         voiceHandoff = Task { [weak self] in
             guard let self, generation == epoch, !Task.isCancelled else { return }
@@ -97,13 +97,14 @@ extension LiveSessionController {
             else { return emergencyStop(reason: "Listening ended. Check the window and microphone.") }
             requestedVoice = route
             do {
-                try await ensureConnected(mode: activeMode)
+                try await handoffConnect(self)
                 guard generation == epoch, !Task.isCancelled else { return }
                 guard let conn = connection, foreground() == target, hudVisible != false,
                       micEnabled, !isRunning, !taskStarted else { throw CancellationError() }
                 boundTarget = target
                 voiceStartupTarget = target
-                try await conn.setLive(true, route: route, liveCorrections: true, strokeRevisions: activeMode == .drive)
+                try await handoffStart(conn, route, activeMode == .drive)
+                guard generation == epoch, !Task.isCancelled else { return }
                 try await Task.sleep(for: .seconds(30))
                 if generation == epoch { stopVoiceStart(.confirmation) }
             } catch {
@@ -230,6 +231,12 @@ extension LiveSessionController {
         }
     }
 
+    func audioDestination(captured: ContinuousClock.Instant) -> BrainConnection? {
+        guard isLiveStreaming, micEnabled, voiceHandoff == nil,
+              acceptAudioAfter.map({ captured > $0 }) ?? true else { return nil }
+        return connection
+    }
+
     func activeVoiceGeneration(on conn: BrainConnection) -> Int? {
         connection === conn && isLiveStreaming && voiceHandoff == nil ? mediaGeneration : nil
     }
@@ -273,7 +280,7 @@ extension LiveSessionController {
             guard requestedVoice?.recording == route.recording else { return }
             guard isLiveStreaming, liveAudioIsCurrent(), voiceStartupTargetIsCurrent,
                   requestedVoice == route, voiceChoice.liveRoute(recording: route.recording) == route,
-                  authority?.isActive == true, inputMonitor.isCurrent, voiceAccessBlocker() == nil,
+                  authority?.isActive == true, captureDeviceCurrent(), voiceAccessBlocker() == nil,
                   hudVisible != false else { return stopVoiceStart(.confirmation) }
             voiceHandoff?.cancel()
             voiceHandoff = nil
@@ -337,7 +344,7 @@ extension LiveSessionController {
                     let captured = ContinuousClock.now
                     Task { @MainActor [weak self] in
                         guard let self, self.captureID == deviceSession, self.isLiveStreaming else { return }
-                        guard self.inputMonitor.isCurrent else {
+                        guard self.captureDeviceCurrent() else {
                             self.emergencyStop(reason: VoiceInputDeviceMonitor.interruptionMessage)
                             return
                         }
@@ -349,8 +356,7 @@ extension LiveSessionController {
                         }
                         let now = ContinuousClock.now
                         self.lastAudio = now
-                        guard self.voiceHandoff == nil, let conn = self.connection,
-                              self.acceptAudioAfter.map({ captured > $0 }) ?? true else { return }
+                        guard let conn = self.audioDestination(captured: captured) else { return }
                         let current = self.mediaGeneration
                         self.observeVoiceLevel(rms, samples: pcm.count / 2, seq: seq, now: now)
                         guard self.connection === conn, current == self.mediaGeneration else { return }

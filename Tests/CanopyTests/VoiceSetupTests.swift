@@ -1,5 +1,5 @@
 import ApplicationServices
-import CanopyBrainClient
+@testable import CanopyBrainClient
 import CryptoKit
 import Foundation
 import Testing
@@ -75,6 +75,126 @@ struct VoiceSetupTests {
         let choice = VoiceChoice(defaults: defaults, stores: [.base: store], environment: [:], helper: home,
                                  listMicrophones: { inputs.devices })
         return (choice, inputs, url, bytes)
+    }
+
+    @Test(arguments: ["nextRequest", "escapeDuring", "escapeAcross", "escapeAfter"])
+    func stopReconfirmsExistingCaptureOffline(_ ending: String) async throws {
+        let id = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: id))
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        defer {
+            try? FileManager.default.removeItem(at: home)
+            defaults.removePersistentDomain(forName: id)
+        }
+        let (choice, inputs, _, _) = try whisperFixture(defaults: defaults, home: home)
+        choice.prepare(.base, download: false)
+        for _ in 0..<200 where choice.busy { try await Task.sleep(for: .milliseconds(10)) }
+        let original = try #require(choice.liveRoute())
+        inputs.target = try #require(DesktopTarget(pid: 100001, bundle: "test.editor", window: nil))
+        let session = LiveSessionController(defaults: defaults, foreground: { inputs.target }, voiceChoice: choice)
+        defer { session.emergencyStop() }
+        session.setHUDVisible(true)
+        session.activeMode = .guide
+        session.microphoneAllowed = { true }
+        session.accessibilityAllowed = { true }
+        session.captureDeviceCurrent = { true }
+        let device = UUID()
+        session.captureID = device
+        session.micEnabled = true
+        session.isLiveStreaming = true
+        session.requestedVoice = original
+        session.lastAudio = .now
+        session.boundTarget = inputs.target
+
+        // The only transport is an unopened connection. The controller still
+        // performs route selection, target checks, confirmation and turn admission.
+        @MainActor func install(_ owner: LiveSessionController) throws -> BrainConnection {
+            let gate = LiveExecutionAuthority(mode: .guide)
+            try #require(gate.admit(detector: nil))
+            let conn = BrainConnection(authority: gate)
+            owner.connection = conn
+            owner.authority = gate
+            owner.connectedMode = .guide
+            return conn
+        }
+        let retired = try install(session)
+        try #require(session.beginLiveVoiceTurn(requestID: "prior", on: retired))
+        session.taskStarted = true
+        session.pendingApproval = "Old edit"
+        session.screenCaptureEnabled = true
+        session.livePartialTranscript = "Discard me"
+        let sampleBeforeStop = ContinuousClock.now
+        let oldMedia = session.mediaGeneration
+        var connections = 0
+        var starts = 0
+        session.handoffConnect = { owner in
+            connections += 1
+            _ = try install(owner)
+        }
+        session.handoffStart = { [weak session] conn, route, drive in
+            let owner = try #require(session)
+            starts += 1
+            #expect(!drive && conn !== retired && owner.captureID == device)
+            #expect(route.recording != original.recording && route.selection == original.selection)
+            #expect(owner.audioDestination(captured: .now) == nil)
+            #expect(!owner.beginLiveVoiceTurn(requestID: "too-early", on: conn))
+            owner.stopTask()
+            #expect(owner.connection === conn && owner.micEnabled)
+            await owner.handleServerEvent(.voiceReady(original))
+            #expect(owner.voiceHandoff != nil && owner.audioDestination(captured: .now) == nil)
+            // Model the idle Drive detector without installing any event taps.
+            let authority = try #require(owner.authority)
+            let detector = HumanTakeoverDetector(revoking: authority)
+            detector.arm()
+            detector.watch(.nothing)
+            @MainActor func escape(_ time: UInt64) {
+                if let event = detector.observeKeyDown(keyCode: 53, nowMs: time) {
+                    #expect(event.kind == .doubleEscape)
+                    owner.handleTakeover(event, gate: authority)
+                }
+            }
+            if ending == "escapeDuring" || ending == "escapeAcross" { escape(1000) }
+            if ending == "escapeDuring" { escape(1100) }
+            let payload: [String: Any] = ["type": "live.state", "session": "new", "data": [
+                "state": "listening", "provider": "whisper.cpp", "voice_route": route.wire,
+            ]]
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            let event = try #require(BrainServerEvent.parse(jsonString: String(decoding: data, as: UTF8.self),
+                                                           expectedSession: "new"))
+            var gate = VoiceGate.pending(route)
+            await owner.handleServerEvent(gate.receive(event))
+            if ending == "escapeAfter" || ending == "escapeAcross" {
+                #expect(owner.voiceHandoff == nil && owner.isLiveStreaming && owner.captureID == device)
+                if ending == "escapeAfter" { escape(1000) }
+                escape(1100)
+            }
+        }
+
+        session.stopTask()
+        let pending = try #require(session.voiceHandoff)
+        session.stopTask()
+        await pending.value
+        #expect(starts == 1 && connections == 1 && session.voiceHandoff == nil)
+        #expect(!session.screenCaptureEnabled && session.windowStream == nil && session.pendingApproval == nil)
+        #expect(session.currentTurn == nil && !session.isRunning && !session.taskStarted)
+        #expect(session.livePartialTranscript.isEmpty && session.mediaGeneration != oldMedia)
+        await session.forwardCapturedAudio(Data([0, 0]), seq: 1, generation: oldMedia, on: retired)
+        if ending != "nextRequest" {
+            #expect(!session.micEnabled && !session.isLiveStreaming && session.captureID == nil)
+            #expect(session.connection == nil && session.audioDestination(captured: .now) == nil)
+            return
+        }
+        let replacement = try #require(session.connection)
+        #expect(session.captureID == device && session.micEnabled && session.isLiveStreaming)
+        #expect(session.audioDestination(captured: sampleBeforeStop) == nil)
+        let cutoff = try #require(session.acceptAudioAfter)
+        #expect(session.audioDestination(captured: cutoff) == nil)
+        #expect(session.audioDestination(captured: cutoff + .milliseconds(1)) === replacement)
+        #expect(!session.beginLiveVoiceTurn(requestID: "late", on: retired))
+        #expect(!session.beginLiveVoiceTurn(requestID: "prior", on: replacement))
+        #expect(session.beginLiveVoiceTurn(requestID: "fresh", on: replacement))
+        #expect(!session.beginLiveVoiceTurn(requestID: "fresh", on: replacement))
+        #expect(!session.screenCaptureEnabled && session.pendingApproval == nil)
     }
 
     @Test func verifiedWhisperStillNeedsPermissionDeviceAndTarget() async throws {

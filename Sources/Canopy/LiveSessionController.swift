@@ -94,6 +94,13 @@ final class LiveSessionController: ObservableObject {
     // While replacing a stopped task's socket, keep the device open but discard every sample.
     var captureID: UUID?
     var voiceHandoff: Task<Void, Never>?
+    var handoffConnect: @MainActor (LiveSessionController) async throws -> Void = {
+        try await $0.ensureConnected(mode: $0.activeMode)
+    }
+    var handoffStart: @MainActor (BrainConnection, VoiceRoute, Bool) async throws -> Void = { conn, route, drive in
+        try await conn.setLive(true, route: route, liveCorrections: true, strokeRevisions: drive)
+    }
+    lazy var captureDeviceCurrent: @MainActor () -> Bool = { [weak self] in self?.inputMonitor.isCurrent == true }
     var acceptAudioAfter: ContinuousClock.Instant?
     var lastAudio = ContinuousClock.now
     var confirmedVoice: VoiceRoute? { isLiveStreaming ? requestedVoice : nil }
