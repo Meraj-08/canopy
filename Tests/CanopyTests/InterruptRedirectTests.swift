@@ -245,13 +245,8 @@ struct InterruptRedirectTests {
         #expect(status == 0)
     }
 
-    @Test(arguments: [false, true])
-    func delayedResumeHonorsSameConnectionStop(stop: Bool) async throws {
-        let authority = LiveExecutionAuthority(mode: .drive)
-        try #require(authority.admit { { true } })
-        let connection = BrainConnection(authority: authority)
-        await connection.beginEnvelopeLoopback(session: "current")
-        let checkpoint = UUID()
+    private func withDelayedResume(on connection: BrainConnection, checkpoint: UUID,
+                                   beforeDispatch: () async throws -> Void) async throws {
         let (ready, scheduled) = AsyncStream<Void>.makeStream()
         let (release, dispatch) = AsyncStream<Void>.makeStream()
         defer { scheduled.finish(); dispatch.finish() }
@@ -263,33 +258,80 @@ struct InterruptRedirectTests {
         }
         var started = ready.makeAsyncIterator()
         _ = await started.next()
-        let before = await connection.loopbackEnvelopes
-        #expect(before?.isEmpty == true && authority.isActive)
-
-        // The offline socket has no live mic handshake. Feed a confirmed voice
-        // gate's result to the same authority as the ordered socket reader.
-        let route = VoiceRoute(selection: UUID(), language: "en")
-        var voice = VoiceGate.listening(route)
-        let raw = #"{"type":"task.updated","session":"current","data":{"task":{"status":"stopped"},"control":"stop_task"}}"#
-        let expected = await connection.sessionID
-        if stop {
-            let event = try #require(BrainServerEvent.parse(jsonString: raw, expectedSession: expected))
-            let checked = voice.receive(event)
-            try #require(checked == .spokenTaskStop)
-            connection.authority?.received(checked)
-            #expect(!authority.isActive && voice == .endingAtTaskStop)
+        do { try await beforeDispatch() }
+        catch {
+            dispatch.finish()
+            _ = await pending.result
+            throw error
         }
         dispatch.yield(())
+        defer { #expect(!pending.isCancelled) }
+        try await pending.value
+    }
+
+    @Test(arguments: [false, true])
+    func delayedResumeHonorsSameConnectionStop(stop: Bool) async throws {
+        let authority = LiveExecutionAuthority(mode: .drive)
+        try #require(authority.admit { { true } })
+        let connection = BrainConnection(authority: authority)
+        await connection.beginEnvelopeLoopback(session: "current")
+        let checkpoint = UUID()
+        do {
+            try await withDelayedResume(on: connection, checkpoint: checkpoint) {
+                let before = await connection.loopbackEnvelopes
+                try #require(before?.isEmpty == true && authority.isActive)
+                if stop { authority.revoke() }
+            }
+            #expect(!stop)
+        } catch is CancellationError {
+            try #require(stop)
+        }
         if stop {
-            await #expect(throws: CancellationError.self) { try await pending.value }
             await #expect(throws: CancellationError.self) { try await connection.sendTextRequest("Resume") }
-            let after = await connection.loopbackEnvelopes
-            #expect(after == before && !pending.isCancelled)
-        } else {
-            try await pending.value
-            let sent = await connection.loopbackEnvelopes
-            let frames = try #require(sent)
-            try checkResume(frames, checkpoint: checkpoint, confirmed: true)
+        }
+        let sent = await connection.loopbackEnvelopes
+        let frames = try #require(sent)
+        if stop { #expect(frames.isEmpty) }
+        else { try checkResume(frames, checkpoint: checkpoint, confirmed: true) }
+    }
+
+    @Test(.enabled(if: brainPython != nil, "Requires the brain test environment"), .timeLimit(.minutes(1)))
+    func orderedSpokenStopFencesScheduledResume() async throws {
+        try await SharingSessionTests().withRecordedBrain(voice: true) { url, token, _ in
+            let authority = LiveExecutionAuthority(mode: .drive)
+            try #require(authority.admit { { true } })
+            let connection = BrainConnection(url: url, ownerToken: token, authority: authority)
+            try await connection.connect(mode: .drive, driveConsent: true, reportTaskStarts: true,
+                                         refreshVoice: true, localOnly: false,
+                                         expectedProviders: ["codex-acp:model", "antigravity-acp:model"])
+            let events = await connection.eventStream()
+            let route = VoiceRoute(selection: UUID(), language: "en")
+            try await connection.setLive(true, route: route)
+            var listening = false
+            for await event in events {
+                if event == .voiceReady(route) { listening = true; break }
+                if case .voiceUnavailable = event { break }
+                if case .disconnected = event { break }
+            }
+            try #require(listening && authority.isActive)
+            let current = await connection.sessionID
+            let sid = try #require(current)
+            var delivered = false
+            do {
+                try await withDelayedResume(on: connection, checkpoint: UUID()) {
+                    try #require(authority.isActive)
+                    let raw = #"{"type":"task.updated","session":"\#(sid)","data":{"task":{"status":"stopped"},"control":"stop_task"}}"#
+                    let event = try #require(BrainServerEvent.parse(jsonString: raw, expectedSession: sid))
+                    let checked = await connection.prepareForOrderedDelivery(event)
+                    try #require(checked == .spokenTaskStop && !authority.isActive)
+                    delivered = true
+                }
+                Issue.record("Resume escaped ordered Stop")
+            } catch is CancellationError {
+                #expect(delivered)
+            }
+            await #expect(throws: CancellationError.self) { try await connection.sendTextRequest("Resume") }
+            await connection.stopAndDisconnect()
         }
     }
 
