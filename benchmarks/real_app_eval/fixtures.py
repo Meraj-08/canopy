@@ -144,7 +144,7 @@ class ScopedWorkspace:
             return {
                 "attempted": True,
                 "verified": False,
-                "leftover_paths": [str(self.root)],
+                "leftover_paths": [self.root.name],
                 "decoy_intact_before_cleanup": decoy_intact,
                 "cleanup_ms": elapsed_ms,
             }
@@ -156,9 +156,9 @@ class ScopedWorkspace:
         leftovers: list[str] = []
         if self.root.exists() or self.root.is_symlink():
             if self.root.is_dir():
-                leftovers = sorted(str(p) for p in self.root.rglob("*"))
+                leftovers = sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*"))
             if not leftovers:
-                leftovers = [str(self.root)]
+                leftovers = [self.root.name]
         elapsed_ms = round(max(0.0, (time.monotonic() - start) * 1000.0), 2)
         return {
             "attempted": True,

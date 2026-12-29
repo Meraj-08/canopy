@@ -265,6 +265,58 @@ struct RealAppEvaluationTests {
 
 @MainActor
 struct RealAppEvaluationBridgeTests {
+    static func bridgeEnvironment(
+        mode: RealAppExecutionMode,
+        permissions: RealAppPermissionSnapshot,
+        snapshot: () -> RealAppEnvironment
+    ) -> RealAppEnvironment {
+        guard mode == .live else {
+            return RealAppEnvironment(permissions: permissions,
+                                      fixtureSignals: RealAppEnvironment.detectedEnvironmentFixtureSignals())
+        }
+        let observed = snapshot()
+        let actual = observed.permissions
+        return RealAppEnvironment(
+            permissions: RealAppPermissionSnapshot(
+                accessibility: permissions.accessibility && actual.accessibility,
+                screenRecording: permissions.screenRecording && actual.screenRecording,
+                inputMonitoring: permissions.inputMonitoring && actual.inputMonitoring,
+                automation: permissions.automation && actual.automation
+            ),
+            installedBundles: observed.installedBundles,
+            runningInstanceCounts: observed.runningInstanceCounts,
+            liveOptIn: observed.liveOptIn,
+            liveAuthorizationToken: observed.liveAuthorizationToken,
+            fixtureSignals: observed.fixtureSignals
+        )
+    }
+
+    @Test func isolationUsesObservedStateOnlyForLive() {
+        let granted = RealAppPermissionSnapshot(accessibility: true)
+        let observed = RealAppEnvironment(permissions: granted, installedBundles: [],
+                                          runningInstanceCounts: [MacApp.textEdit.bundle: 2])
+        let live = Self.bridgeEnvironment(mode: .live, permissions: granted) { observed }
+        #expect(live == observed)
+        let denied = Self.bridgeEnvironment(mode: .live, permissions: .init(accessibility: false)) { observed }
+        #expect(!denied.permissions.accessibility)
+        let dry = Self.bridgeEnvironment(mode: .dryRun, permissions: granted) {
+            Issue.record("Dry run queried host state")
+            return observed
+        }
+        #expect(dry.runningInstanceCounts.isEmpty)
+    }
+
+    @Test func replayProbeRequiresAnAlreadyAttemptedRunner() async throws {
+        let fresh = ExactDraftRunner()
+        let premature = await fresh.refusesReplayWithoutCallbacks()
+        #expect(!premature)
+        let runner = ExactDraftRunner()
+        try await runner.run(trusted: { true }, prepare: {}, open: {}, pause: { _ in },
+                             verify: { (true, .editorExact) })
+        let refused = await runner.refusesReplayWithoutCallbacks()
+        #expect(refused)
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_REAL_APP_EVAL_BRIDGE"] == "1"))
     func emitBridgeReport() async throws {
         let env = ProcessInfo.processInfo.environment
@@ -284,14 +336,9 @@ struct RealAppEvaluationBridgeTests {
         let liveOptIn = env["CANOPY_REAL_APP_EVAL_LIVE"] == "1"
         let token = env["CANOPY_REAL_APP_EVAL_TOKEN"]
 
-        let evalEnv = RealAppEnvironment(
-            permissions: perms,
-            installedBundles: [MacApp.textEdit.bundle],
-            runningInstanceCounts: [:],
-            liveOptIn: liveOptIn,
-            liveAuthorizationToken: token,
-            fixtureSignals: RealAppEnvironment.detectedEnvironmentFixtureSignals()
-        )
+        let evalEnv = Self.bridgeEnvironment(mode: mode, permissions: perms) {
+            RealAppEnvironment.currentReadOnly(liveOptIn: liveOptIn, liveAuthorizationToken: token)
+        }
         let report = await RealAppEvaluationRunner().run(
             mode: mode,
             appIDs: appIDs,

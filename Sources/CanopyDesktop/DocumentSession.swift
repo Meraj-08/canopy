@@ -2,10 +2,10 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-public enum DraftError: LocalizedError, Equatable, Sendable {
+enum DraftError: LocalizedError, Equatable, Sendable {
     case invalid, repeated, changed, storage, delivery, editorChanged
 
-    public var errorDescription: String? {
+    var errorDescription: String? {
         switch self {
         case .invalid: "Enter a nonempty plain-text draft of at most 64 KiB."
         case .repeated: "This draft session has already advanced. Inspect the existing draft."
@@ -18,17 +18,17 @@ public enum DraftError: LocalizedError, Equatable, Sendable {
 }
 
 /// Local delivery diagnostics. Only fixed categories survive each observation.
-public struct DraftDeliveryDiagnostics: Equatable, Sendable {
-    public enum ForegroundFailure: String, Equatable, Sendable {
+struct DraftDeliveryDiagnostics: Equatable, Sendable {
+    enum ForegroundFailure: String, Equatable, Sendable {
         case terminated, missingForeground, otherApp, differentTextEdit
     }
 
-    public enum Outcome: Equatable, Sendable {
+    enum Outcome: Equatable, Sendable {
         case noEditor, diskChanged, awaitingWindow, readbackUnavailable, editorChanged, editorExact, diskAndForegroundOnly
         case beforeReadback(ForegroundFailure)
         case lostDuringReadback(ForegroundFailure)
 
-        public var label: String {
+        var label: String {
             switch self {
             case .beforeReadback(let reason): "beforeReadback.\(reason.rawValue)"
             case .lostDuringReadback(let reason): "lostDuringReadback.\(reason.rawValue)"
@@ -40,9 +40,7 @@ public struct DraftDeliveryDiagnostics: Equatable, Sendable {
     private var outcomes: [Outcome] = []
     private var truncated = false
 
-    public init() {}
-
-    public mutating func record(_ outcome: Outcome) {
+    mutating func record(_ outcome: Outcome) {
         guard outcomes.count < 30 else {
             truncated = true
             return
@@ -51,7 +49,7 @@ public struct DraftDeliveryDiagnostics: Equatable, Sendable {
     }
 
     // Sample foreground once. A matching bundle never substitutes for instance equality.
-    public mutating func checkForeground<App: Equatable>(
+    mutating func checkForeground<App: Equatable>(
         editor: App, terminated: Bool, frontmost: @autoclosure () -> App?,
         afterReadback: Bool, isTextEdit: (App) -> Bool
     ) -> Bool {
@@ -68,11 +66,9 @@ public struct DraftDeliveryDiagnostics: Equatable, Sendable {
         return false
     }
 
-    public var lastOutcome: Outcome? { truncated ? nil : outcomes.last }
-    public var attemptCount: Int { outcomes.count }
-    public var isTruncated: Bool { truncated }
+    var lastOutcome: Outcome? { truncated ? nil : outcomes.last }
 
-    public var summary: String {
+    var summary: String {
         guard !outcomes.isEmpty else { return "Delivery attempts=0 transitions=0" }
         var runs: [String] = []
         var start = 0
@@ -119,17 +115,17 @@ public final class DocumentSession {
     private var requireWindow = false
     private var editorChanged = false
     private var delivery = DraftDeliveryDiagnostics()
-    public var deliverySummary: String { delivery.summary }
-    public var deliveryOutcome: DraftDeliveryDiagnostics.Outcome? { delivery.lastOutcome }
+    var deliverySummary: String { delivery.summary }
+    var deliveryOutcome: DraftDeliveryDiagnostics.Outcome? { delivery.lastOutcome }
     public var filename: String? { draft?.url.lastPathComponent }
-    public var draftURL: URL? { draft?.url }
+    var draftURL: URL? { draft?.url }
     public private(set) var evidence = "No draft prepared."
 
     public init() {
         support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
     }
 
-    public init(support: URL) { self.support = support }
+    init(support: URL) { self.support = support }
 
     public func prepare(text: String) throws {
         try Task.checkCancellation()

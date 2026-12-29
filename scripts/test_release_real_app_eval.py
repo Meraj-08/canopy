@@ -365,6 +365,144 @@ class ReleaseBenchmarkCLITests(unittest.TestCase):
             scored_data = json.loads(scored.stdout)
             self.assertEqual(scored_data["outcomes"]["blocked"]["blocked_by_permission"], 3)
 
+    def test_native_bridge_invokes_exact_swift_entry_point_and_rescores_independently(self):
+        from unittest import mock
+        from benchmarks.real_app_eval import runner as eval_runner
+
+        fake_bridge = {
+            "schema": SCHEMA,
+            "run_id": "bridge-run-1",
+            "requested_mode": "dry_run",
+            "live_authorized": False,
+            "registered_apps": ["textedit"],
+            "trials": [
+                {
+                    "run_id": "bridge-run-1",
+                    "scenario_id": "textedit.exact_draft",
+                    "app_id": "textedit",
+                    "bundle_id": "com.apple.TextEdit",
+                    "execution_mode": "dry_run",
+                    "outcome_bucket": "simulated",
+                    "verdict": "dry_run_verified",
+                    "passed": True,
+                    "claimed_completed": False,
+                    "independently_verified": True,
+                    "readback": {"disk_matches": True, "decoy_intact": True, "unexpected_files": []},
+                    "cleanup": {"attempted": True, "verified": True, "leftover_paths": []},
+                    "metrics": {"wrong_target_count": 0, "duplicate_count": 0, "actions_attempted": 0, "total_ms": 12.5},
+                    "fixture_signals": [],
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "bridge-out"
+            with mock.patch("benchmarks.mail_journey.run.run_native") as native_mock:
+                native_mock.return_value = mock.Mock(
+                    returncode=0, stdout=f"REAL_APP_EVAL {json.dumps(fake_bridge)}\n"
+                )
+                report = eval_runner.run_evaluation(
+                    mode="dry_run",
+                    permissions=PermissionSnapshot(accessibility=True),
+                    native_bridge=True,
+                    allow_live=True, live_authorization_token="offline",
+                    output_dir=out_dir,
+                )
+            native_mock.assert_called_once()
+            _, kwargs = native_mock.call_args
+            self.assertEqual(native_mock.call_args.args[1], "RealAppEvaluationBridgeTests/emitBridgeReport")
+            self.assertEqual(kwargs["jobs"], 2)
+            self.assertNotIn("CANOPY_REAL_APP_EVAL_LIVE", kwargs["environment"])
+            self.assertNotIn("CANOPY_REAL_APP_EVAL_TOKEN", kwargs["environment"])
+            self.assertEqual(kwargs["environment"]["CANOPY_REAL_APP_EVAL_BRIDGE"], "1")
+            self.assertEqual(kwargs["environment"]["CANOPY_REAL_APP_EVAL_MODE"], "dry_run")
+            self.assertEqual(report["outcomes"]["simulated"]["dry_run_verified"], 1)
+            self.assertEqual(report["outcomes"]["live"]["total"], 0)
+            self.assertTrue((out_dir / "report.json").is_file())
+
+            self.assertEqual(score_directory(out_dir), report)
+
+    def test_native_caller_blockers_prevent_delegation(self):
+        from unittest import mock
+
+        gate = "CANOPY_REAL_APP_EVAL_LIVE"
+        for env, token, verdict in [
+            ({}, "offline", "blocked_opt_in"),
+            ({gate: "1"}, "  ", "blocked_opt_in"),
+            ({gate: "1", "CANOPY_DOCUMENT_TEST": ""}, "offline", "blocked_untrusted"),
+        ]:
+            with self.subTest(verdict=verdict), mock.patch.dict("os.environ", {gate: "1"}), mock.patch(
+                "benchmarks.mail_journey.run.run_native", side_effect=AssertionError("delegated")
+            ):
+                report = run_evaluation(
+                    mode="live", native_bridge=True, allow_live=True, env=env,
+                    live_authorization_token=token, fixture_signals_override=[],
+                    permissions=PermissionSnapshot(accessibility=True),
+                    installed_override={"com.apple.TextEdit"}, running_override={},
+                )
+                self.assertFalse(report["live_authorized"])
+                self.assertEqual([t["verdict"] for t in report["trials"]], [verdict] * 3)
+
+    def test_native_mapping_cannot_hide_process_fixture(self):
+        from unittest import mock
+
+        gate = "CANOPY_REAL_APP_EVAL_LIVE"
+        with mock.patch.dict("os.environ", {gate: "1", "CANOPY_DOCUMENT_TEST": "1"}), mock.patch(
+            "benchmarks.mail_journey.run.run_native", side_effect=AssertionError("delegated")
+        ):
+            report = run_evaluation(
+                mode="live", native_bridge=True, allow_live=True, env={gate: "1"},
+                live_authorization_token="offline", permissions=PermissionSnapshot(accessibility=True),
+                installed_override={"com.apple.TextEdit"}, running_override={},
+            )
+            self.assertIn("environment:CANOPY_DOCUMENT_TEST", report["trials"][0]["fixture_signals"])
+            self.assertFalse(report["live_authorized"])
+
+    def test_filtered_run_ignores_old_trials_and_rejects_foreign_run_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = run_evaluation(output_dir=root, installed_override=set(), running_override={})
+            second = run_evaluation(output_dir=root, mode="simulated", installed_override=set(),
+                                    running_override={}, scenarios=["textedit.duplicate_guard"])
+            self.assertEqual(score_directory(root), second)
+            path = root / "trials/textedit.duplicate_guard.json"
+            trial = json.loads(path.read_text())
+            trial["run_id"] = first["run_id"]
+            path.write_text(json.dumps(trial))
+            with self.assertRaisesRegex(ValueError, "run_id"):
+                score_directory(root)
+
+    def test_evaluation_runner_never_ships_in_app_sources_and_logs_no_private_content(self):
+        # Test/evaluation runners must stay in Tests/ and benchmarks/, never Sources/ (Canopy.app).
+        self.assertFalse((ROOT / "Sources/CanopyDesktop/ExactDraftRunner.swift").exists())
+        self.assertFalse((ROOT / "Sources/CanopyDesktop/RealAppEvaluation.swift").exists())
+        self.assertTrue((ROOT / "Tests/CanopyDesktopTests/ExactDraftRunner.swift").is_file())
+        self.assertTrue((ROOT / "Tests/CanopyDesktopTests/RealAppEvaluationRunner.swift").is_file())
+
+        secret_payload = "TOP-SECRET-DRAFT-TOKEN-99182"
+        custom = TextEditAdapter(
+            scenarios=(
+                ScenarioSpec(
+                    id="textedit.privacy_check",
+                    app_id="textedit",
+                    bundle_id="com.apple.TextEdit",
+                    title="Privacy check",
+                    payload_text=secret_payload,
+                    decoy_text="DECOY-SECRET-4411",
+                    required_permissions=("accessibility",),
+                ),
+            )
+        )
+        report = run_evaluation(
+            mode="dry_run",
+            registry=AdapterRegistry([custom]),
+            permissions=PermissionSnapshot(accessibility=True),
+            installed_override={"com.apple.TextEdit"},
+        )
+        serialized = json.dumps(report, ensure_ascii=False)
+        self.assertNotIn(secret_payload, serialized)
+        self.assertNotIn("DECOY-SECRET-4411", serialized)
+        self.assertNotIn("/Users/", serialized)
+
 
 if __name__ == "__main__":
     unittest.main()

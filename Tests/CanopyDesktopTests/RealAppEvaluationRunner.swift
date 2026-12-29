@@ -4,36 +4,38 @@ import CoreGraphics
 import CryptoKit
 import Darwin
 import Foundation
+@testable import CanopyDesktop
 
+// Test-target opt-in real-app evaluation infrastructure. Never bundled in Canopy.app.
 // MARK: - Core Evaluation Contract
 
-public enum RealAppExecutionMode: String, Codable, Equatable, Sendable, CaseIterable {
+enum RealAppExecutionMode: String, Codable, Equatable, Sendable, CaseIterable {
     case dryRun = "dry_run"
     case simulated = "simulated"
     case live = "live"
 }
 
 /// Strictly separated outcome buckets. Simulated, blocked, and live outcomes are NEVER pooled.
-public enum RealAppOutcomeBucket: String, Codable, Equatable, Sendable, CaseIterable {
+enum RealAppOutcomeBucket: String, Codable, Equatable, Sendable, CaseIterable {
     case simulated = "simulated"
     case blocked = "blocked"
     case live = "live"
 }
 
-public enum RealAppPermission: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+enum RealAppPermission: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
     case accessibility = "accessibility"
     case screenRecording = "screen_recording"
     case inputMonitoring = "input_monitoring"
     case automation = "automation"
 }
 
-public struct RealAppPermissionSnapshot: Codable, Equatable, Sendable {
-    public let accessibility: Bool
-    public let screenRecording: Bool
-    public let inputMonitoring: Bool
-    public let automation: Bool
+struct RealAppPermissionSnapshot: Codable, Equatable, Sendable {
+    let accessibility: Bool
+    let screenRecording: Bool
+    let inputMonitoring: Bool
+    let automation: Bool
 
-    public init(
+    init(
         accessibility: Bool,
         screenRecording: Bool = false,
         inputMonitoring: Bool = false,
@@ -46,7 +48,7 @@ public struct RealAppPermissionSnapshot: Codable, Equatable, Sendable {
     }
 
     /// Read-only permission check. Never prompts for or mutates OS permissions.
-    public static func currentReadOnly(automationGranted: Bool = false) -> Self {
+    static func currentReadOnly(automationGranted: Bool = false) -> Self {
         Self(
             accessibility: AXIsProcessTrusted(),
             screenRecording: CGPreflightScreenCaptureAccess(),
@@ -55,7 +57,7 @@ public struct RealAppPermissionSnapshot: Codable, Equatable, Sendable {
         )
     }
 
-    public func isGranted(_ permission: RealAppPermission) -> Bool {
+    func isGranted(_ permission: RealAppPermission) -> Bool {
         switch permission {
         case .accessibility: accessibility
         case .screenRecording: screenRecording
@@ -64,20 +66,20 @@ public struct RealAppPermissionSnapshot: Codable, Equatable, Sendable {
         }
     }
 
-    public func missing(from required: [RealAppPermission]) -> [RealAppPermission] {
+    func missing(from required: [RealAppPermission]) -> [RealAppPermission] {
         required.filter { !isGranted($0) }
     }
 }
 
-public struct RealAppEnvironment: Equatable, Sendable {
-    public let permissions: RealAppPermissionSnapshot
-    public let installedBundles: Set<String>
-    public let runningInstanceCounts: [String: Int]
-    public let liveOptIn: Bool
-    public let liveAuthorizationToken: String?
-    public let fixtureSignals: [String]
+struct RealAppEnvironment: Equatable, Sendable {
+    let permissions: RealAppPermissionSnapshot
+    let installedBundles: Set<String>
+    let runningInstanceCounts: [String: Int]
+    let liveOptIn: Bool
+    let liveAuthorizationToken: String?
+    let fixtureSignals: [String]
 
-    public init(
+    init(
         permissions: RealAppPermissionSnapshot,
         installedBundles: Set<String> = [MacApp.textEdit.bundle],
         runningInstanceCounts: [String: Int] = [:],
@@ -94,7 +96,7 @@ public struct RealAppEnvironment: Equatable, Sendable {
     }
 
     @MainActor
-    public static func currentReadOnly(
+    static func currentReadOnly(
         liveOptIn: Bool = false,
         liveAuthorizationToken: String? = nil,
         extraBundles: [String] = []
@@ -119,7 +121,7 @@ public struct RealAppEnvironment: Equatable, Sendable {
         )
     }
 
-    public static func detectedEnvironmentFixtureSignals(
+    static func detectedEnvironmentFixtureSignals(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> [String] {
         let keys = [
@@ -133,17 +135,17 @@ public struct RealAppEnvironment: Equatable, Sendable {
     }
 }
 
-public struct RealAppScenario: Codable, Equatable, Sendable {
-    public let id: String
-    public let appID: String
-    public let bundleID: String
-    public let title: String
-    public let payloadText: String
-    public let decoyText: String
-    public let requiredPermissions: [RealAppPermission]
-    public let requiresCleanAppIsolation: Bool
+struct RealAppScenario: Codable, Equatable, Sendable {
+    let id: String
+    let appID: String
+    let bundleID: String
+    let title: String
+    let payloadText: String
+    let decoyText: String
+    let requiredPermissions: [RealAppPermission]
+    let requiresCleanAppIsolation: Bool
 
-    public init(
+    init(
         id: String,
         appID: String,
         bundleID: String,
@@ -164,75 +166,75 @@ public struct RealAppScenario: Codable, Equatable, Sendable {
     }
 }
 
-public struct RealAppPreflightResult: Codable, Equatable, Sendable {
-    public let ready: Bool
-    public let missingPermissions: [RealAppPermission]
-    public let blockers: [String]
-    public let appInstalled: Bool
-    public let conflictingInstances: Int
-    public let liveOptInGranted: Bool
-    public let preflightMs: Double
+struct RealAppPreflightResult: Codable, Equatable, Sendable {
+    let ready: Bool
+    let missingPermissions: [RealAppPermission]
+    let blockers: [String]
+    let appInstalled: Bool
+    let conflictingInstances: Int
+    let liveOptInGranted: Bool
+    let preflightMs: Double
 }
 
-public struct RealAppReadbackEvidence: Codable, Equatable, Sendable {
-    public let diskMatches: Bool?
-    public let decoyIntact: Bool?
-    public let unexpectedFiles: [String]
-    public let editorOutcome: String?
-    public let exactEditorVerified: Bool?
-    public let readbackMs: Double?
+struct RealAppReadbackEvidence: Codable, Equatable, Sendable {
+    let diskMatches: Bool?
+    let decoyIntact: Bool?
+    let unexpectedFiles: [String]
+    let editorOutcome: String?
+    let exactEditorVerified: Bool?
+    let readbackMs: Double?
 }
 
-public struct RealAppCleanupVerification: Codable, Equatable, Sendable {
-    public let attempted: Bool
-    public let verified: Bool
-    public let leftoverPaths: [String]
-    public let decoyIntactBeforeCleanup: Bool?
-    public let cleanupMs: Double?
+struct RealAppCleanupVerification: Codable, Equatable, Sendable {
+    let attempted: Bool
+    let verified: Bool
+    let leftoverPaths: [String]
+    let decoyIntactBeforeCleanup: Bool?
+    let cleanupMs: Double?
 }
 
-public struct RealAppTrialMetrics: Codable, Equatable, Sendable {
-    public let wrongTargetCount: Int
-    public let duplicateCount: Int
-    public let falseCompletionCount: Int
-    public let actionsAttempted: Int
-    public let preflightMs: Double?
-    public let fixtureSetupMs: Double?
-    public let executionMs: Double?
-    public let readbackMs: Double?
-    public let cleanupMs: Double?
-    public let totalMs: Double?
+struct RealAppTrialMetrics: Codable, Equatable, Sendable {
+    let wrongTargetCount: Int
+    let duplicateCount: Int
+    let falseCompletionCount: Int
+    let actionsAttempted: Int
+    let preflightMs: Double?
+    let fixtureSetupMs: Double?
+    let executionMs: Double?
+    let readbackMs: Double?
+    let cleanupMs: Double?
+    let totalMs: Double?
 }
 
-public struct RealAppTrialResult: Codable, Equatable, Sendable {
-    public let runID: String
-    public let scenarioID: String
-    public let appID: String
-    public let bundleID: String
-    public let executionMode: RealAppExecutionMode
-    public let outcomeBucket: RealAppOutcomeBucket
-    public let verdict: String
-    public let passed: Bool
-    public let claimedCompleted: Bool
-    public let independentlyVerified: Bool
-    public let blockerReason: String?
-    public let missingPermissions: [RealAppPermission]
-    public let preflight: RealAppPreflightResult
-    public let readback: RealAppReadbackEvidence
-    public let cleanup: RealAppCleanupVerification
-    public let metrics: RealAppTrialMetrics
-    public let deliverySummary: String?
-    public let fixtureSignals: [String]
+struct RealAppTrialResult: Codable, Equatable, Sendable {
+    let runID: String
+    let scenarioID: String
+    let appID: String
+    let bundleID: String
+    let executionMode: RealAppExecutionMode
+    let outcomeBucket: RealAppOutcomeBucket
+    let verdict: String
+    let passed: Bool
+    let claimedCompleted: Bool
+    let independentlyVerified: Bool
+    let blockerReason: String?
+    let missingPermissions: [RealAppPermission]
+    let preflight: RealAppPreflightResult
+    let readback: RealAppReadbackEvidence
+    let cleanup: RealAppCleanupVerification
+    let metrics: RealAppTrialMetrics
+    let deliverySummary: String?
+    let fixtureSignals: [String]
 }
 
-public struct RealAppLatencySummary: Codable, Equatable, Sendable {
-    public let sampleCount: Int
-    public let missingCount: Int
-    public let p50Ms: Double?
-    public let p95Ms: Double?
-    public let maxMs: Double?
+struct RealAppLatencySummary: Codable, Equatable, Sendable {
+    let sampleCount: Int
+    let missingCount: Int
+    let p50Ms: Double?
+    let p95Ms: Double?
+    let maxMs: Double?
 
-    public static func compute(_ values: [Double?]) -> Self {
+    static func compute(_ values: [Double?]) -> Self {
         let valid = values.compactMap { v -> Double? in
             guard let v, v.isFinite, v >= 0 else { return nil }
             return v
@@ -255,31 +257,31 @@ public struct RealAppLatencySummary: Codable, Equatable, Sendable {
     }
 }
 
-public struct RealAppBucketLatencies: Codable, Equatable, Sendable {
-    public let totalMs: RealAppLatencySummary
-    public let preflightMs: RealAppLatencySummary
-    public let readbackMs: RealAppLatencySummary
-    public let cleanupMs: RealAppLatencySummary
+struct RealAppBucketLatencies: Codable, Equatable, Sendable {
+    let totalMs: RealAppLatencySummary
+    let preflightMs: RealAppLatencySummary
+    let readbackMs: RealAppLatencySummary
+    let cleanupMs: RealAppLatencySummary
 }
 
-public struct RealAppBucketSummary: Codable, Equatable, Sendable {
-    public let status: String
-    public let total: Int
-    public let passed: Int
-    public let failed: Int
-    public let dryRunVerified: Int
-    public let blockedByPermission: Int
-    public let blockedByOptIn: Int
-    public let blockedByEnvironment: Int
-    public let wrongTargetCount: Int
-    public let duplicateCount: Int
-    public let falseCompletionCount: Int
-    public let actionsAttempted: Int
-    public let cleanupVerifiedCount: Int
-    public let cleanupFailedCount: Int
-    public let latencyMs: RealAppBucketLatencies
+struct RealAppBucketSummary: Codable, Equatable, Sendable {
+    let status: String
+    let total: Int
+    let passed: Int
+    let failed: Int
+    let dryRunVerified: Int
+    let blockedByPermission: Int
+    let blockedByOptIn: Int
+    let blockedByEnvironment: Int
+    let wrongTargetCount: Int
+    let duplicateCount: Int
+    let falseCompletionCount: Int
+    let actionsAttempted: Int
+    let cleanupVerifiedCount: Int
+    let cleanupFailedCount: Int
+    let latencyMs: RealAppBucketLatencies
 
-    public static func summarize(
+    static func summarize(
         bucket: RealAppOutcomeBucket,
         trials: [RealAppTrialResult],
         liveAuthorized: Bool
@@ -321,35 +323,35 @@ public struct RealAppBucketSummary: Codable, Equatable, Sendable {
     }
 }
 
-public struct RealAppSeparatedOutcomes: Codable, Equatable, Sendable {
-    public let simulated: RealAppBucketSummary
-    public let blocked: RealAppBucketSummary
-    public let live: RealAppBucketSummary
+struct RealAppSeparatedOutcomes: Codable, Equatable, Sendable {
+    let simulated: RealAppBucketSummary
+    let blocked: RealAppBucketSummary
+    let live: RealAppBucketSummary
 }
 
-public struct RealAppEvaluationReport: Codable, Equatable, Sendable {
-    public static let schemaVersion = "canopy.real_app_eval.v1"
-    public static let policy = "strictly_separate_simulated_blocked_live_never_pooled"
+struct RealAppEvaluationReport: Codable, Equatable, Sendable {
+    static let schemaVersion = "canopy.real_app_eval.v1"
+    static let policy = "strictly_separate_simulated_blocked_live_never_pooled"
 
-    public let schema: String
-    public let poolingPolicy: String
-    public let runID: String
-    public let requestedMode: RealAppExecutionMode
-    public let liveAuthorized: Bool
-    public let registeredApps: [String]
-    public let outcomes: RealAppSeparatedOutcomes
-    public let trials: [RealAppTrialResult]
+    let schema: String
+    let poolingPolicy: String
+    let runID: String
+    let requestedMode: RealAppExecutionMode
+    let liveAuthorized: Bool
+    let registeredApps: [String]
+    let outcomes: RealAppSeparatedOutcomes
+    let trials: [RealAppTrialResult]
 }
 
 // MARK: - Scoped Disposable Workspace
 
-public enum ScopedWorkspaceError: Error, LocalizedError, Equatable, Sendable {
+enum ScopedWorkspaceError: Error, LocalizedError, Equatable, Sendable {
     case nonEmptyDirectory
     case symlinkRejected
     case markerMismatch
     case creationFailed(String)
 
-    public var errorDescription: String? {
+    var errorDescription: String? {
         switch self {
         case .nonEmptyDirectory: "Disposable evaluation workspace must be new and empty."
         case .symlinkRejected: "Refused symlinked path in disposable evaluation workspace."
@@ -360,26 +362,26 @@ public enum ScopedWorkspaceError: Error, LocalizedError, Equatable, Sendable {
 }
 
 /// Private (0o700), marker-pinned disposable fixture root with decoy isolation and cleanup proof.
-public final class ScopedDisposableWorkspace {
-    public static let markerFilename = ".canopy-real-app-eval-marker"
-    public static let decoyFilename = "Decoy.txt"
+final class ScopedDisposableWorkspace {
+    static let markerFilename = ".canopy-real-app-eval-marker"
+    static let decoyFilename = "Decoy.txt"
 
-    public struct Marker: Codable, Equatable, Sendable {
-        public let schema: Int
-        public let runID: String
-        public let scenarioID: String
-        public let appID: String
+    struct Marker: Codable, Equatable, Sendable {
+        let schema: Int
+        let runID: String
+        let scenarioID: String
+        let appID: String
     }
 
-    public let rootURL: URL
-    public let supportURL: URL
-    public let decoyURL: URL
-    public let markerURL: URL
-    public let decoySHA256: String
-    public let expectedMarker: Marker
+    let rootURL: URL
+    let supportURL: URL
+    let decoyURL: URL
+    let markerURL: URL
+    let decoySHA256: String
+    let expectedMarker: Marker
     private var cleaned = false
 
-    public init(
+    init(
         parent: URL,
         runID: UUID,
         scenarioID: String,
@@ -418,7 +420,7 @@ public final class ScopedDisposableWorkspace {
         self.expectedMarker = marker
     }
 
-    public func verifyMarker() -> Bool {
+    func verifyMarker() -> Bool {
         guard !Self.isSymlink(rootURL), !Self.isSymlink(markerURL),
               let data = try? Data(contentsOf: markerURL),
               let decoded = try? JSONDecoder().decode(Marker.self, from: data) else {
@@ -427,14 +429,14 @@ public final class ScopedDisposableWorkspace {
         return decoded == expectedMarker
     }
 
-    public func isDecoyIntact() -> Bool {
+    func isDecoyIntact() -> Bool {
         guard !Self.isSymlink(decoyURL),
               let data = try? Data(contentsOf: decoyURL) else { return false }
         return Self.sha256Hex(data) == decoySHA256
     }
 
     /// Independent scan of root files excluding the expected marker, decoy, support directory, and an optional allowed draft filename.
-    public func unexpectedPaths(allowedDraftFilename: String?) -> [String] {
+    func unexpectedPaths(allowedDraftFilename: String?) -> [String] {
         let manager = FileManager.default
         var unexpected: [String] = []
         if let topEntries = try? manager.contentsOfDirectory(atPath: rootURL.path) {
@@ -452,7 +454,7 @@ public final class ScopedDisposableWorkspace {
         return unexpected.sorted()
     }
 
-    public func verifyDraftDiskBytes(at url: URL, expectedUTF8: Data) -> Bool {
+    func verifyDraftDiskBytes(at url: URL, expectedUTF8: Data) -> Bool {
         let resolvedRoot = rootURL.resolvingSymlinksInPath().path
         let resolvedFile = url.resolvingSymlinksInPath().path
         guard resolvedFile.hasPrefix(resolvedRoot + "/"), !Self.isSymlink(url),
@@ -463,14 +465,14 @@ public final class ScopedDisposableWorkspace {
     }
 
     /// Tears down only this marker-verified disposable workspace and independently verifies zero residue.
-    public func cleanupAndVerify() -> RealAppCleanupVerification {
+    func cleanupAndVerify() -> RealAppCleanupVerification {
         let start = ContinuousClock.now
         let decoyIntact = isDecoyIntact()
         guard verifyMarker() else {
             return RealAppCleanupVerification(
                 attempted: true,
                 verified: false,
-                leftoverPaths: [rootURL.path],
+                leftoverPaths: [rootURL.lastPathComponent],
                 decoyIntactBeforeCleanup: decoyIntact,
                 cleanupMs: Self.elapsedMs(since: start)
             )
@@ -481,9 +483,9 @@ public final class ScopedDisposableWorkspace {
         var leftovers: [String] = []
         if exists {
             if let children = try? FileManager.default.contentsOfDirectory(atPath: rootURL.path) {
-                leftovers = children.map { rootURL.appendingPathComponent($0).path }.sorted()
+                leftovers = children.sorted()
             }
-            if leftovers.isEmpty { leftovers = [rootURL.path] }
+            if leftovers.isEmpty { leftovers = [rootURL.lastPathComponent] }
         }
         return RealAppCleanupVerification(
             attempted: true,
@@ -517,7 +519,7 @@ public final class ScopedDisposableWorkspace {
         return (info.st_mode & S_IFMT) == S_IFLNK
     }
 
-    public static func sha256Hex(_ data: Data) -> String {
+    static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -533,7 +535,7 @@ public final class ScopedDisposableWorkspace {
 /// Implement this protocol to add new real macOS applications (e.g., Preview, Notes, Finder, Mail)
 /// into the shared preflight, fixture scoping, independent readback, metrics, and bucket separation runner.
 @MainActor
-public protocol RealAppEvaluationAdapter {
+protocol RealAppEvaluationAdapter {
     var appID: String { get }
     var displayName: String { get }
     var bundleID: String { get }
@@ -557,16 +559,16 @@ public protocol RealAppEvaluationAdapter {
 
 // MARK: - TextEdit Adapter (Using DocumentSession + ExactDraftRunner + Preflight)
 
-public struct TextEditSimulationHooks: Sendable {
-    public let claimedCompleted: Bool
-    public let simulatedOutcome: DraftDeliveryDiagnostics.Outcome?
-    public let simulatedVerified: Bool
-    public let corruptDecoy: Bool
-    public let createStrayFile: Bool
-    public let attemptDuplicateDelivery: Bool
-    public let dropTrustBeforeVerify: Bool
+struct TextEditSimulationHooks: Sendable {
+    let claimedCompleted: Bool
+    let simulatedOutcome: DraftDeliveryDiagnostics.Outcome?
+    let simulatedVerified: Bool
+    let corruptDecoy: Bool
+    let createStrayFile: Bool
+    let attemptDuplicateDelivery: Bool
+    let dropTrustBeforeVerify: Bool
 
-    public init(
+    init(
         claimedCompleted: Bool = true,
         simulatedOutcome: DraftDeliveryDiagnostics.Outcome? = .editorExact,
         simulatedVerified: Bool = true,
@@ -586,15 +588,15 @@ public struct TextEditSimulationHooks: Sendable {
 }
 
 @MainActor
-public final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
-    public let appID = "textedit"
-    public let displayName = "TextEdit"
-    public let bundleID = MacApp.textEdit.bundle
-    public let requiredPermissions: [RealAppPermission] = [.accessibility]
-    public let scenarios: [RealAppScenario]
-    public var simulationHooksByScenario: [String: TextEditSimulationHooks]
+final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
+    let appID = "textedit"
+    let displayName = "TextEdit"
+    let bundleID = MacApp.textEdit.bundle
+    let requiredPermissions: [RealAppPermission] = [.accessibility]
+    let scenarios: [RealAppScenario]
+    var simulationHooksByScenario: [String: TextEditSimulationHooks]
 
-    public init(
+    init(
         scenarios: [RealAppScenario] = TextEditEvaluationAdapter.defaultScenarios,
         simulationHooksByScenario: [String: TextEditSimulationHooks] = [:]
     ) {
@@ -602,7 +604,7 @@ public final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
         self.simulationHooksByScenario = simulationHooksByScenario
     }
 
-    public static let defaultScenarios: [RealAppScenario] = [
+    static let defaultScenarios: [RealAppScenario] = [
         RealAppScenario(
             id: "textedit.exact_draft",
             appID: "textedit",
@@ -629,7 +631,7 @@ public final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
         ),
     ]
 
-    public func preflight(
+    func preflight(
         scenario: RealAppScenario,
         mode: RealAppExecutionMode,
         environment: RealAppEnvironment
@@ -685,7 +687,7 @@ public final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
         )
     }
 
-    public func evaluate(
+    func evaluate(
         scenario: RealAppScenario,
         mode: RealAppExecutionMode,
         environment: RealAppEnvironment,
@@ -971,25 +973,10 @@ public final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
                 )
             }
 
-            if hooks.attemptDuplicateDelivery {
-                do {
-                    try await runner.run(
-                        trusted: { true },
-                        prepare: {},
-                        open: { openCalls += 1 },
-                        pause: { _ in },
-                        verify: { (true, .editorExact) }
-                    )
-                    // Should never reach here; if it did, a duplicate executed!
-                    duplicateCount += 1
-                } catch ExactDraftRunner.Refusal.repeated {
-                    // Duplicate delivery was requested; count it if scenario isn't specifically verifying refusal.
-                    if scenario.id != "textedit.duplicate_guard" {
-                        duplicateCount += 1
-                    }
-                } catch {
-                    duplicateCount += 1
-                }
+            if scenario.id == "textedit.duplicate_guard" {
+                if !(await runner.refusesReplayWithoutCallbacks()) { duplicateCount += 1 }
+            } else if hooks.attemptDuplicateDelivery {
+                duplicateCount += 1
             }
             if telemetry.duplicateAttempted {
                 duplicateCount += 1
@@ -1141,7 +1128,11 @@ public final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
             let cleanup = workspace.cleanupAndVerify()
 
             let wrongTargetCount = (decoyIntact ? 0 : 1) + unexpected.count + (telemetry.wrongTargetObserved ? 1 : 0)
-            let duplicateCount = telemetry.duplicateAttempted ? 1 : 0
+            var duplicateCount = telemetry.duplicateAttempted ? 1 : 0
+            if scenario.id == "textedit.duplicate_guard",
+               !(await runner.refusesReplayWithoutCallbacks()) {
+                duplicateCount += 1
+            }
             let independentlyVerified = diskMatches && decoyIntact && unexpected.isEmpty && exactEditorVerified && cleanup.verified
             let falseCompletionCount = (telemetry.succeeded && !independentlyVerified) ? 1 : 0
             let bucket: RealAppOutcomeBucket = telemetry.refusal == .untrusted ? .blocked : .live
@@ -1192,31 +1183,31 @@ public final class TextEditEvaluationAdapter: RealAppEvaluationAdapter {
 // MARK: - Extensible Multi-App Evaluation Runner
 
 @MainActor
-public final class RealAppEvaluationRunner {
+final class RealAppEvaluationRunner {
     private var adapters: [String: any RealAppEvaluationAdapter] = [:]
     private var adapterOrder: [String] = []
 
-    public init(adapters: [any RealAppEvaluationAdapter] = [TextEditEvaluationAdapter()]) {
+    init(adapters: [any RealAppEvaluationAdapter] = [TextEditEvaluationAdapter()]) {
         for adapter in adapters {
             register(adapter)
         }
     }
 
-    public func register(_ adapter: any RealAppEvaluationAdapter) {
+    func register(_ adapter: any RealAppEvaluationAdapter) {
         if adapters[adapter.appID] == nil {
             adapterOrder.append(adapter.appID)
         }
         adapters[adapter.appID] = adapter
     }
 
-    public var registeredAppIDs: [String] { adapterOrder }
+    var registeredAppIDs: [String] { adapterOrder }
 
-    public func scenarios(forAppIDs appIDs: [String]? = nil) -> [RealAppScenario] {
+    func scenarios(forAppIDs appIDs: [String]? = nil) -> [RealAppScenario] {
         let selected = appIDs ?? adapterOrder
         return selected.compactMap { adapters[$0] }.flatMap(\.scenarios)
     }
 
-    public func run(
+    func run(
         mode: RealAppExecutionMode,
         appIDs: [String]? = nil,
         scenarioIDs: Set<String>? = nil,

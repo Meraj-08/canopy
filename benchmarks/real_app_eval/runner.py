@@ -30,14 +30,14 @@ def plan_scenarios(
     }
 
 
-def run_native_bridge(
+def _run_native_bridge(
     *,
     mode: str,
     permissions: PermissionSnapshot,
     scratch_path: Path | None = None,
     apps: Sequence[str] | None = None,
     scenarios: Sequence[str] | None = None,
-    allow_live: bool = False,
+    caller_env: Mapping[str, str],
     live_authorization_token: str | None = None,
 ) -> dict[str, Any]:
     """Invoke Swift CanopyDesktop RealAppEvaluation bridge under the serialized build lock."""
@@ -52,8 +52,10 @@ def run_native_bridge(
         env["CANOPY_REAL_APP_EVAL_APPS"] = ",".join(apps)
     if scenarios:
         env["CANOPY_REAL_APP_EVAL_SCENARIOS"] = ",".join(scenarios)
-    if allow_live and live_authorization_token:
-        env[LIVE_ENV_VAR] = "1"
+    if mode == "live":
+        if caller_env.get(LIVE_ENV_VAR) != "1" or not live_authorization_token or not live_authorization_token.strip():
+            raise ValueError("Missing native live authorization")
+        env[LIVE_ENV_VAR] = caller_env[LIVE_ENV_VAR]
         env["CANOPY_REAL_APP_EVAL_TOKEN"] = live_authorization_token
 
     completed = run_native(
@@ -101,24 +103,15 @@ def run_evaluation(
 
     perms = permissions if permissions is not None else PermissionSnapshot.fail_closed_default()
 
-    if native_bridge:
-        return run_native_bridge(
-            mode=mode,
-            permissions=perms,
-            scratch_path=scratch_path,
-            apps=selected_apps,
-            scenarios=scenarios,
-            allow_live=allow_live,
-            live_authorization_token=live_authorization_token,
-        )
-
     run_id = str(uuid.uuid4())
-    source_env = os.environ if env is None else env
-    fixture_signals = (
-        sorted(fixture_signals_override)
-        if fixture_signals_override is not None
-        else detect_fixture_signals(source_env)
-    )
+    source_env = dict(os.environ if env is None else env)
+    signals = set(detect_fixture_signals(source_env))
+    if native_bridge and mode == "live":
+        # A synthetic test mapping cannot clear real process blockers or grant opt-in.
+        signals.update(detect_fixture_signals())
+        if os.environ.get(LIVE_ENV_VAR) != "1":
+            source_env.pop(LIVE_ENV_VAR, None)
+    fixture_signals = sorted(signals.union(fixture_signals_override or ()))
     live_authorized = bool(
         mode == "live"
         and allow_live
@@ -127,6 +120,27 @@ def run_evaluation(
         and bool(live_authorization_token.strip())
         and not fixture_signals
     )
+
+    if native_bridge and (mode != "live" or (live_authorized and perms.accessibility)):
+        bridge_raw = _run_native_bridge(
+            mode=mode,
+            permissions=perms,
+            scratch_path=scratch_path,
+            apps=selected_apps,
+            scenarios=scenarios,
+            caller_env=source_env,
+            live_authorization_token=live_authorization_token,
+        )
+        report = summarize_report(
+            bridge_raw.get("trials") or (),
+            run_id=str(bridge_raw.get("run_id", "")),
+            requested_mode=str(bridge_raw.get("requested_mode", mode)),
+            live_authorized=bool(bridge_raw.get("live_authorized", False)),
+            registered_apps=list(bridge_raw.get("registered_apps") or reg.app_ids),
+        )
+        if output_dir is not None:
+            _write_report_dir(output_dir, report)
+        return report
 
     scenario_filter = set(scenarios) if scenarios else None
     raw_trials: list[dict[str, Any]] = []
@@ -174,30 +188,40 @@ def run_evaluation(
     )
 
     if output_dir is not None:
-        out_root = Path(output_dir).expanduser().resolve()
-        out_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        meta = {
-            "schema": SCHEMA,
-            "run_id": run_id,
-            "requested_mode": mode,
-            "live_authorized": live_authorized,
-            "registered_apps": reg.app_ids,
-        }
-        (out_root / "run_meta.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        trials_dir = out_root / "trials"
-        trials_dir.mkdir(mode=0o700, exist_ok=True)
-        for trial in report["trials"]:
-            safe_name = trial["scenario_id"].replace("/", "_") + ".json"
-            (trials_dir / safe_name).write_text(
-                json.dumps(trial, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
-        (out_root / "report.json").write_text(
-            json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        _write_report_dir(output_dir, report)
 
     return report
+
+
+def _write_report_dir(output_dir: Path, report: dict[str, Any]) -> None:
+    out_root = Path(output_dir).expanduser().resolve()
+    out_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    meta = {
+        "schema": SCHEMA,
+        "run_id": report["run_id"],
+        "requested_mode": report["requested_mode"],
+        "live_authorized": report["live_authorized"],
+        "registered_apps": report["registered_apps"],
+    }
+    meta["trial_files"] = []
+    trials_dir = out_root / "trials"
+    trials_dir.mkdir(mode=0o700, exist_ok=True)
+    for trial in report["trials"]:
+        safe_name = trial["scenario_id"].replace("/", "_") + ".json"
+        if not report["run_id"] or trial.get("run_id") != report["run_id"]:
+            raise ValueError("Trial run_id differs from report")
+        if safe_name in meta["trial_files"]:
+            raise ValueError("Duplicate trial filename")
+        meta["trial_files"].append(safe_name)
+        (trials_dir / safe_name).write_text(
+            json.dumps(trial, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    (out_root / "run_meta.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    (out_root / "report.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
 
 
 def score_directory(root: Path) -> dict[str, Any]:
@@ -215,8 +239,18 @@ def score_directory(root: Path) -> dict[str, Any]:
 
     raw_trials: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
-    for path in sorted(trials_dir.glob("*.json")):
+    files = meta.get("trial_files")
+    if files is None:  # Legacy directories still require matching run IDs.
+        files = sorted(path.name for path in trials_dir.glob("*.json"))
+    if not isinstance(files, list) or not meta.get("run_id"):
+        raise ValueError("Invalid trial manifest or run_id")
+    for name in files:
+        if not isinstance(name, str) or Path(name).name != name or not name.endswith(".json"):
+            raise ValueError("Invalid trial filename")
+        path = trials_dir / name
         data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("run_id") != meta["run_id"]:
+            raise ValueError(f"Trial run_id differs from run_meta.json in {path.name}")
         scenario_id = str(data.get("scenario_id", ""))
         if not scenario_id or scenario_id in seen_ids:
             raise ValueError(f"Missing or duplicate scenario_id in {path.name}: {scenario_id!r}")

@@ -1,34 +1,36 @@
 import Foundation
+@testable import CanopyDesktop
 
-/// Single-attempt runner that requires exact, foreground-focused TextEdit readback
-/// and fails closed on trust loss, ambiguity, foreground drift, or replay.
+/// Single-attempt evaluation runner (test-target only; never bundled in Canopy.app)
+/// that requires exact, foreground-focused TextEdit readback and fails closed on
+/// trust loss, ambiguity, foreground drift, or replay.
 @MainActor
-public final class ExactDraftRunner {
-    public enum Refusal: Error, Equatable, Sendable {
+final class ExactDraftRunner {
+    enum Refusal: Error, Equatable, Sendable {
         case repeated, untrusted, unverified
     }
 
-    public typealias Proof = (verified: Bool, outcome: DraftDeliveryDiagnostics.Outcome?)
+    typealias Proof = (verified: Bool, outcome: DraftDeliveryDiagnostics.Outcome?)
 
-    public struct RunTelemetry: Equatable, Sendable {
-        public let succeeded: Bool
-        public let observations: Int
-        public let finalOutcome: DraftDeliveryDiagnostics.Outcome?
-        public let refusal: Refusal?
-        public let draftError: DraftError?
-        public let prepareMs: Double?
-        public let openMs: Double?
-        public let verifyMs: Double?
-        public let totalMs: Double
-        public let wrongTargetObserved: Bool
-        public let duplicateAttempted: Bool
+    struct RunTelemetry: Equatable, Sendable {
+        let succeeded: Bool
+        let observations: Int
+        let finalOutcome: DraftDeliveryDiagnostics.Outcome?
+        let refusal: Refusal?
+        let draftError: DraftError?
+        let prepareMs: Double?
+        let openMs: Double?
+        let verifyMs: Double?
+        let totalMs: Double
+        let wrongTargetObserved: Bool
+        let duplicateAttempted: Bool
     }
 
     private var attempted = false
 
-    public init() {}
+    init() {}
 
-    public static func startupForeground<App: Equatable>(
+    static func startupForeground<App: Equatable>(
         _ current: App?,
         previous: App?,
         isTextEdit: (App) -> Bool
@@ -39,7 +41,26 @@ public final class ExactDraftRunner {
         return current == previous || isTextEdit(current)
     }
 
-    public func run(
+    /// A replay must fail before even the trust callback runs.
+    func refusesReplayWithoutCallbacks() async -> Bool {
+        var called = false
+        do {
+            try await run(
+                trusted: { called = true; return false },
+                prepare: { called = true },
+                open: { called = true },
+                pause: { _ in called = true },
+                verify: { called = true; return (false, nil) }
+            )
+        } catch Refusal.repeated {
+            return !called
+        } catch {
+            return false
+        }
+        return false
+    }
+
+    func run(
         trusted: () -> Bool,
         prepare: () throws -> Void,
         open: () async throws -> Void,
@@ -78,7 +99,7 @@ public final class ExactDraftRunner {
 
     /// Executes `run(...)` while recording monotonic phase durations and final outcome
     /// without altering any safety or trust boundary check.
-    public func runWithTelemetry(
+    func runWithTelemetry(
         trusted: () -> Bool,
         prepare: () throws -> Void,
         open: () async throws -> Void,
