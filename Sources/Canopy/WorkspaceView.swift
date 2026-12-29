@@ -608,23 +608,22 @@ private struct WorkspaceComposer: View {
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }.font(.caption).frame(maxHeight: 140)
-                if session.pausedTask != nil {
+            }
+            if session.pausedTask != nil && session.progressInCurrentConversation {
+                if session.showsPausedTaskReview {
+                    PauseReview(session: session, includesSteps: false)
+                    Button("Continue") { session.confirmPausedTask() }
+                } else {
                     if let correction = session.pendingCorrection {
                         Text(verbatim: correction).font(.caption.bold())
                     }
-                    if session.drivePause.reviewing {
-                        Text("You paused at least five minutes ago. Continue with the remaining steps above?")
-                            .font(.caption)
-                        Button("Continue") { session.confirmPausedTask() }
-                    } else {
-                        Text("Paused for up to 30 minutes. Type “Actually, …” to change remaining steps or Resume to continue.")
-                            .font(.caption)
-                    }
-                    Button("Stop task") {
-                        session.stopTask(
-                            stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .workspace)
-                        )
-                    }
+                    Text("Paused for up to 30 minutes. Type “Actually, …” to change remaining steps or Resume to continue.")
+                        .font(.caption)
+                }
+                Button("Stop task") {
+                    session.stopTask(
+                        stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .workspace)
+                    )
                 }
             }
             if session.isRunning && session.activeEntryID == nil {

@@ -343,24 +343,30 @@ struct MenuBarTranscriptReview: View {
 /// Remaining steps and a staged correction, shown before an older pause can be confirmed.
 struct PauseReview: View {
     @ObservedObject var session: LiveSessionController
+    var includesSteps = true
 
     var body: some View {
-        if session.drivePause.reviewing, session.pausedTask != nil {
+        if session.showsPausedTaskReview {
             VStack(alignment: .leading, spacing: 4) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(session.taskSteps.indices.filter { !session.taskSteps[$0].done }, id: \.self) { index in
-                            Text(verbatim: session.taskSteps[index].request)
-                                .font(.caption)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                let remaining = session.taskSteps.indices.filter { !session.taskSteps[$0].done }
+                if includesSteps && !remaining.isEmpty {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(remaining, id: \.self) { index in
+                                Text(verbatim: session.taskSteps[index].request)
+                                    .font(.caption)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         }
                     }
+                    .frame(maxHeight: 140)
                 }
-                .frame(maxHeight: 140)
                 if let correction = session.pendingCorrection {
                     Text(verbatim: correction).font(.caption.bold())
                 }
-                Text("You paused at least five minutes ago. Continue with the remaining steps above?")
+                Text(remaining.isEmpty
+                     ? "You paused at least five minutes ago. Continue the paused task?"
+                     : "You paused at least five minutes ago. Continue with the remaining steps above?")
                     .font(.caption)
                     .fixedSize(horizontal: false, vertical: true)
             }
