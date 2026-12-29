@@ -297,7 +297,9 @@ struct InterruptRedirectTests {
 
     @Test(.enabled(if: brainPython != nil, "Requires the brain test environment"), .timeLimit(.minutes(1)))
     func orderedSpokenStopFencesScheduledResume() async throws {
-        try await SharingSessionTests().withRecordedBrain(voice: true) { url, token, _ in
+        try await SharingSessionTests().withRecordedBrain(voice: true) { url, token, requests in
+            let folder = requests.deletingLastPathComponent()
+            try Data().write(to: folder.appending(path: "ordered-stop"))
             let authority = LiveExecutionAuthority(mode: .drive)
             try #require(authority.admit { { true } })
             let connection = BrainConnection(url: url, ownerToken: token, authority: authority)
@@ -314,23 +316,40 @@ struct InterruptRedirectTests {
                 if case .disconnected = event { break }
             }
             try #require(listening && authority.isActive)
-            let current = await connection.sessionID
-            let sid = try #require(current)
             var delivered = false
             do {
                 try await withDelayedResume(on: connection, checkpoint: UUID()) {
                     try #require(authority.isActive)
-                    let raw = #"{"type":"task.updated","session":"\#(sid)","data":{"task":{"status":"stopped"},"control":"stop_task"}}"#
-                    let event = try #require(BrainServerEvent.parse(jsonString: raw, expectedSession: sid))
-                    let checked = await connection.prepareForOrderedDelivery(event)
-                    try #require(checked == .spokenTaskStop && !authority.isActive)
-                    delivered = true
+                    // The helper responds to this marker with task.updated on the
+                    // same socket. Only the production event reader closes the gate.
+                    try await connection.pauseTask()
+                    for await event in events {
+                        if event == .spokenTaskStop { delivered = true; break }
+                        if case .disconnected = event { break }
+                    }
+                    try #require(delivered && !authority.isActive)
                 }
                 Issue.record("Resume escaped ordered Stop")
             } catch is CancellationError {
                 #expect(delivered)
             }
             await #expect(throws: CancellationError.self) { try await connection.sendTextRequest("Resume") }
+            // Wait for the server to process an allowed message after both sends.
+            try await connection.setLive(false)
+            var acknowledged = false
+            for await event in events {
+                switch event {
+                case .voiceStopped, .liveState("stopped"): acknowledged = true
+                case .disconnected: break
+                default: continue
+                }
+                break
+            }
+            try #require(acknowledged)
+            func received(_ type: String) -> Bool {
+                FileManager.default.fileExists(atPath: folder.appending(path: type).path)
+            }
+            #expect(received("live.stop") && !received("task.resume") && !received("input.text.append"))
             await connection.stopAndDisconnect()
         }
     }

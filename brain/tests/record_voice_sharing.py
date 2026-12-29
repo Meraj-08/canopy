@@ -32,8 +32,36 @@ def recorded_voice_brain(token):
     server.route.prepare = AsyncMock(return_value=Mock(spec=LocalWhisperSTT))
 
     def start(voice, *args, **kwargs):
-        asyncio.create_task(voice.on_command("Find the weather widget"))
+        if not Path("ordered-stop").exists():
+            asyncio.create_task(voice.on_command("Find the weather widget"))
         return True
+
+    handle = brain.handle_connection
+
+    async def recorded_connection(socket):
+        if not Path("ordered-stop").exists():
+            return await handle(socket)
+
+        class OrderedSocket:
+            async def send(self, message):
+                await socket.send(message)
+
+            async def __aiter__(self):
+                async for raw in socket:
+                    event = Envelope.from_json(raw)
+                    if event.type == "task.pause":
+                        # The client has a queued Resume. Simulate the first
+                        # terminal frame sent for an interrupted voice task.
+                        data = {"task": {"status": "stopped"}, "control": "stop_task"}
+                        await socket.send(Envelope("task.updated", data, session=event.session).to_json())
+                        continue
+                    if event.type in ("task.resume", "input.text.append", "live.stop"):
+                        Path(event.type).touch()
+                    yield raw
+
+        await handle(OrderedSocket())
+
+    brain.handle_connection = recorded_connection
 
     server.VoiceInput.start = start
     parse = Envelope.from_json
