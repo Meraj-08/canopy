@@ -53,7 +53,7 @@ struct ContinuousVisionSessionTests {
         /// Digests of the pictures the stream published, in order.
         private(set) var shown: [String] = []
 
-        init(url: URL, token: String, received: URL, reservations: Bool, live: Bool) async throws {
+        init(url: URL, token: String, received: URL, reservations: Bool, live: Bool, textOnly: Bool) async throws {
             self.received = received
             folder = received.deletingLastPathComponent()
             defaults = try #require(UserDefaults(suiteName: domain))
@@ -83,7 +83,19 @@ struct ContinuousVisionSessionTests {
 
             session.recordConnectedProviders([live ? livePlanner : provider])
             let company = live ? "OpenAI" : "Anthropic"
-            for kind in SharingKind.allCases { session.setSharing(kind, company: company, enabled: true) }
+            if textOnly {
+                try #require(session.preferences.update { $0.providerChain = provider })
+                try #require(session.preferences.update { $0.localOnly = false })
+                var settings = SettingsContent(version: "Test", shortcuts: [], shortcut: nil,
+                                               language: .india, whisperSize: "", keyCompanies: [company])
+                settings.localOnly = session.plannerLocalOnly
+                settings.readSharing(session.sharingChoices, planners: [company])
+                var edited = settings
+                edited.shareText.insert(company)
+                try #require(edited.saveSharing(changedFrom: settings, session: session) == nil)
+            } else {
+                for kind in SharingKind.allCases { session.setSharing(kind, company: company, enabled: true) }
+            }
             session.activeMode = .drive
             let consented = session.preferences.update { $0.driveConsent = true }
             try #require(consented)
@@ -101,7 +113,7 @@ struct ContinuousVisionSessionTests {
             try #require(watching == live)
             session.liveViewUse = LiveViewUse(launched: live, connected: watching)
             session.beginSharingForTask()
-            try #require(session.picturesAllowed)
+            try #require(session.picturesAllowed == !textOnly)
 
             var permission: () -> Bool = { true }
             stream = session.makeWindowStream(for: target, windows: WindowFacts(
@@ -109,7 +121,10 @@ struct ContinuousVisionSessionTests {
                 focused: { _, _ in WindowCaptureScope(pid: pid, bundle: target.bundle, bounds: bounds, display: display) },
                 listed: { [[kCGWindowIsOnscreen as String: true, kCGWindowOwnerPID as String: pid,
                             kCGWindowNumber as String: $0, kCGWindowName as String: "Export"]] },
-                find: { _ in Issue.record("A test looked for a real window"); return nil }))
+                find: { _ in
+                    guard textOnly else { Issue.record("Unexpected window lookup"); return nil }
+                    return (scope.windowID, scope.display)
+                }))
             session.windowStream = stream
             session.screenCaptureEnabled = true
             let pinned = try #require(stream.pin(scope))
@@ -214,6 +229,7 @@ struct ContinuousVisionSessionTests {
             var type: String?, base: UInt32?, picture: String?, model: [String]?
             var seq: UInt32?
             var ok: Bool?, command: String?
+            var screenAuthorized: Bool?, windowShared: Bool?, grants: [String: [String: Bool]]?
             /// What the hosted conversation was asked, and how many pictures it could see.
             var said: String?, saw: Int?
         }
@@ -243,6 +259,30 @@ struct ContinuousVisionSessionTests {
 
         private static func digest(_ data: Data) -> String {
             SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+    }
+
+    @Test(.enabled(if: python != nil))
+    func verifiedWindowWithOnlyTextEnabledSendsNoPictures() async throws {
+        try await withFixture(textOnly: true) { f in
+            let session = f.session
+            let connection = try #require(session.connection)
+            try #require(session.textAllowed && !session.picturesAllowed)
+            session.isRunning = true
+            session.taskStarted = true
+            try await session.observeTarget(on: connection, target: f.target)
+            try await f.until("the verified text observation reaches the local brain") {
+                try f.log().contains { $0.type == "ax.elements" }
+            }
+            let entry = try #require(try f.log().first { $0.type == "ax.elements" })
+            #expect(entry.screenAuthorized == true && entry.windowShared == true)
+            #expect(entry.grants == ["anthropic": ["text": true]])
+            #expect(try f.pictures().isEmpty)
+            #expect(session.windowSharingStatus == "Text only")
+            f.stream.pause()
+            #expect(session.windowSharingStatus == "Paused")
+            session.stopTask()
+            #expect(session.windowSharingStatus == "Off")
         }
     }
 
@@ -1136,7 +1176,7 @@ struct ContinuousVisionSessionTests {
     }
 
     private func withFixture(replies: [String] = [], reservations: Bool = false, live: Bool = false,
-                             refuseOnce: String? = nil,
+                             refuseOnce: String? = nil, textOnly: Bool = false,
                              _ body: (Fixture) async throws -> Void) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -1242,7 +1282,10 @@ struct ContinuousVisionSessionTests {
                     if sent["type"] == "realtime.say":
                         self.question_id = sent["data"]["id"]
                     record(type=sent["type"], seq=sent["data"].get("seq"), base=sent["data"].get("base_seq"),
-                           ok=sent["data"].get("ok"), command=sent["data"].get("cmd_id"))
+                           ok=sent["data"].get("ok"), command=sent["data"].get("cmd_id"),
+                           screenAuthorized=sent["data"].get("screen_authorized"),
+                           windowShared=sent["data"].get("window_shared"),
+                           grants=sent["data"].get("sharing") if sent["type"] == "ax.elements" else None)
                 return message
             async def recv(self, *args, **kwargs):
                 return self.note(await self.socket.recv(*args, **kwargs))
@@ -1277,7 +1320,7 @@ struct ContinuousVisionSessionTests {
             try await Task.sleep(for: .milliseconds(25))
         }
         let url = try #require(URL(string: "ws://127.0.0.1:\(String(contentsOf: port, encoding: .utf8))/v1/session"))
-        let fixture = try await Fixture(url: url, token: token, received: received, reservations: reservations, live: live)
+        let fixture = try await Fixture(url: url, token: token, received: received, reservations: reservations, live: live, textOnly: textOnly)
         do { try await body(fixture) } catch {
             await fixture.end()
             throw error
