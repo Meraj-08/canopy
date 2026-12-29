@@ -1,3 +1,4 @@
+import AppKit
 import CanopyBrainClient
 import Foundation
 
@@ -11,6 +12,8 @@ struct TaskFollowUpReview {
     let revision: Data
     let mode: BrainExecutionMode
     let expires: ContinuousClock.Instant
+    /// Verified reviewable goal staged from a single live, grounded Guide annotation.
+    var groundedGuideGoal: String? = nil
 }
 
 extension LiveSessionController {
@@ -71,6 +74,9 @@ extension LiveSessionController {
               let latestEntryID = chat.entries.last?.id, let revision = try? conversations.taskRevision() else {
             return declineFollowUp("I need a saved chat and an idle session. Describe the next task explicitly.")
         }
+        if request == .proceed, !annotationStore.items.isEmpty {
+            return stageGroundedGuideFollowUp(request, chat: chat, latestEntryID: latestEntryID, revision: revision)
+        }
         switch request.resolve(in: chat.entries, now: historyQueryNow(), calendar: historyQueryCalendar ?? .current) {
         case .ask(let question): return declineFollowUp(question)
         case .review(let goal, let explanation):
@@ -89,13 +95,81 @@ extension LiveSessionController {
         }
     }
 
+    /// Outside a lesson, turn one current, user-visible, element-grounded Guide highlight into a
+    /// reviewable Act draft. Never clicks, switches modes, or escalates from stale/ambiguous targets.
+    private func stageGroundedGuideFollowUp(
+        _ request: TaskFollowUp,
+        chat: Conversation,
+        latestEntryID: UUID,
+        revision: Data
+    ) -> Bool {
+        annotationStore.pruneExpired(now: Date().timeIntervalSince1970)
+        guard !annotationStore.items.isEmpty else {
+            invalidateGuidance()
+            return declineFollowUp("The highlighted target expired. Focus the window and guide again.")
+        }
+        guard let target = foreground(), target.window != nil,
+              let bound = boundTarget, bound == target,
+              guidanceObservationIsCurrent(),
+              executor?.hasSensitiveContent != true,
+              executor == nil || executor?.observedTarget == bound else {
+            invalidateGuidance()
+            return declineFollowUp("The highlighted target changed or is no longer visible. Focus the window and guide again.")
+        }
+        let refs = Set(annotationStore.items.compactMap(\.elementRef))
+        guard !annotationStore.items.contains(where: { $0.elementRef == nil }),
+              refs.count == 1, let ref = refs.first else {
+            return declineFollowUp("More than one target or an ungrounded area is highlighted. Tell me which control to press.")
+        }
+        guard let label = guidanceTargetLabel(ref),
+              let cleanLabel = ApprovalText.line(label) else {
+            invalidateGuidance()
+            return declineFollowUp("The highlighted control moved, changed, or is unavailable. Focus the window and guide again.")
+        }
+        let appName = Self.groundedGuideAppName(for: target)
+        let goal = "Press \(ApprovalText.quoted(cleanLabel)) in \(appName)"
+        guard admitRequest(goal) else { return false }
+        draft.load(goal)
+        draft.followUpReview = TaskFollowUpReview(
+            request: request,
+            target: target,
+            conversationID: chat.id,
+            latestEntryID: latestEntryID,
+            revision: revision,
+            mode: .drive,
+            expires: .now.advanced(by: .seconds(120)),
+            groundedGuideGoal: goal
+        )
+        let stepHint = preferences.effective.driveConsent
+            ? "Switch to Act before pressing Start."
+            : "Switch to Act and turn on pointer and keyboard in Settings > Safety before pressing Start."
+        let notice = "Review this step for \(appName). \(stepHint) Nothing has been sent."
+        statusLine = notice
+        draft.notice = notice
+        return true
+    }
+
+    private static func groundedGuideAppName(for target: DesktopTarget) -> String {
+        if let name = NSRunningApplication(processIdentifier: target.pid)?.localizedName?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        let tail = target.bundle.split(separator: ".").last.map(String.init) ?? target.bundle
+        return tail.isEmpty ? "this app" : tail
+    }
+
     private func reviewedGoal(_ review: TaskFollowUpReview, target: DesktopTarget?, mode: BrainExecutionMode) -> String? {
         guard canReviewFollowUp, mode == review.mode, mode == activeMode,
               target == review.target, ContinuousClock.now < review.expires,
               let chat = conversations.selectedConversation, chat.id == review.conversationID,
-              chat.entries.last?.id == review.latestEntryID, (try? conversations.taskRevision()) == review.revision,
-              case .review(let goal, _) = review.request.resolve(in: chat.entries, now: historyQueryNow(),
-                                                               calendar: historyQueryCalendar ?? .current) else { return nil }
+              chat.entries.last?.id == review.latestEntryID, (try? conversations.taskRevision()) == review.revision else {
+            return nil
+        }
+        if let grounded = review.groundedGuideGoal { return grounded }
+        guard case .review(let goal, _) = review.request.resolve(in: chat.entries, now: historyQueryNow(),
+                                                                 calendar: historyQueryCalendar ?? .current) else {
+            return nil
+        }
         return goal
     }
 

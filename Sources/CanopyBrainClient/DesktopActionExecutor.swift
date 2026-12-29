@@ -1234,6 +1234,21 @@ public final class DesktopActionExecutor {
         return frame
     }
 
+    /// Verified control label for a live, enabled, non-sensitive Guide highlight.
+    /// Returns nil if the control moved, changed, is obscured/ambiguous, or cannot be read safely.
+    package func guidanceTargetLabel(ref: Int) -> String? {
+        guard guidanceFrame(ref: ref) != nil,
+              let handle = handles[ref], let snapshot = snapshots[ref],
+              snapshot.enabled, !snapshot.secure, snapshot.ambiguous != true,
+              snapshot.role != kAXStaticTextRole,
+              handle.bool(kAXEnabledAttribute) == true,
+              !ActionRisk.disguised(snapshot.label),
+              !AXControlPolicy.humanCheck(in: snapshot.label),
+              !ScreenSecrets.blocksLabel(snapshot.label, words: true) else { return nil }
+        let label = snapshot.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        return label.isEmpty ? nil : label
+    }
+
     package func lessonObservation(_ observation: DesktopObservation, workflow: LessonWorkflow?) -> DesktopObservation {
         guard workflow == .formField, !hasSecureControl, !requiresHuman else { return observation }
         let elements = observation.elements.filter { element in
