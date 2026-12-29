@@ -397,14 +397,14 @@ public final class FirstRunSetupModel: ObservableObject {
     private var setupStore: Preferences?
 
     public static func shouldPresentSetup(defaults: UserDefaults, hasPriorData: Bool) -> Bool {
-        if defaults.bool(forKey: completedKey) { return false }
         if defaults.object(forKey: Preferences.key) != nil {
             let store = Preferences(defaults: defaults)
             return !store.unreadable && store.value.step != .finished
         }
+        if defaults.bool(forKey: completedKey) { return false }
         if let data = defaults.data(forKey: resumeKey),
            let draft = try? JSONDecoder().decode(SetupDraft.self, from: data) { return draft.autoResume }
-        return !hasPriorData && !defaults.dictionaryRepresentation().keys.contains { $0.hasPrefix("canopy.") }
+        return !Preferences.hasLegacySetup(defaults)
     }
 
     // Keep an interrupted draft separate from the runtime. Changes made in Settings

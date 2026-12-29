@@ -28,6 +28,7 @@ final class OnboardingHost: ObservableObject {
     var close: () -> Void = {}
     var reopen: () -> Void = {}
     var openSettings: () -> Void = {}
+    var openVoice: () -> Void = {}
     var openURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
 
     private let session: LiveSessionController
@@ -169,6 +170,8 @@ final class OnboardingHost: ObservableObject {
         case .tryAnotherTask:
             pending = nil
             phase = .choosing
+        case .openVoice: openVoice()
+        case .fixModel: go(.model)
         case .fixAccessibility: go(.permissions)
         }
     }

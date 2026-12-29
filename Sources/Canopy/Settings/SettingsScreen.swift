@@ -262,6 +262,7 @@ struct SettingsScreen: View {
     @Binding var content: SettingsContent
     let send: (SettingsRequest) -> Void
     let saveKey: (String, String) -> Void
+    let voiceRequest: UUID?
     @KitState var page: Page? = .general
     @KitState var keyCompany: String?
     @KitState var backupDecision: ModelRow?
@@ -290,9 +291,10 @@ struct SettingsScreen: View {
     @KitState var signingOut: ModelAccountCheck?
     @Environment(\.accessibilityReduceTransparency) private var solid
 
-    init(content: Binding<SettingsContent>, page: Page = .general,
+    init(content: Binding<SettingsContent>, page: Page = .general, voiceRequest: UUID? = nil,
          send: @escaping (SettingsRequest) -> Void, saveKey: @escaping (String, String) -> Void) {
         _content = content
+        self.voiceRequest = voiceRequest
         _page = State(initialValue: page)
         self.send = send
         self.saveKey = saveKey
@@ -367,6 +369,9 @@ struct SettingsScreen: View {
         .foregroundStyle(.canopyText)
         .tint(.canopyAccent)
         .frame(minWidth: Theme.Size.settings.width, minHeight: Theme.Size.settings.height)
+        .onChange(of: voiceRequest, initial: true) {
+            if voiceRequest != nil { page = .voice }
+        }
         .onChange(of: page) {
             // Said once. It must not be waiting there on the next visit.
             if content.droppedBackup != nil { content.droppedBackup = nil }

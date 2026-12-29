@@ -27,6 +27,7 @@ final class SettingsHost: ObservableObject {
 
     @Published private(set) var content: SettingsContent
     @Published var sheet: Sheet?
+    @Published var voiceRequest: UUID?
     var actions = Actions()
 
     let session: LiveSessionController
@@ -499,7 +500,7 @@ struct SettingsHostView: View {
         if preferences.unreadable {
             UnreadableSettings(startFresh: startFresh)
         } else {
-            SettingsScreen(content: host.binding, send: host.send, saveKey: host.saveKey)
+            SettingsScreen(content: host.binding, voiceRequest: host.voiceRequest, send: host.send, saveKey: host.saveKey)
                 .sheet(item: $host.sheet) { sheet in
                     switch sheet {
                     case .notes: AppNotesSettings(notes: host.session.appNotes, conversations: host.session.conversations)

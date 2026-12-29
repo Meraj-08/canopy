@@ -26,7 +26,8 @@ struct OnboardingModelPage: View {
     private var text: String {
         if let checking = models.checking { return "Checking \(checking.modelName)…" }
         return switch models.visibleSearch {
-        case .found: "Pip needs an AI model. Here is what we found on this Mac."
+        case .found where models.working != nil: "Your model is ready. Finish here or continue to set up app access."
+        case .found: "Choose a model to check that it answers. Pip saves your choice only after a reply."
         case .nothingFound: "No model found yet. Add an API key, or install Ollama for a free model that stays on this Mac."
         case .looking, .couldNotLook: "Pip needs an AI model."
         }

@@ -183,7 +183,7 @@ struct OnboardingRequest: Equatable {
 
 /// Everything the user can do here. Nothing is decided by the screen itself.
 enum OnboardingAction: Equatable {
-    case next, back, skipSetup, finish
+    case next, back, skipSetup, finish, openVoice, fixModel
     // Model
     case lookAgain, getOllama
     case checkSignIn(String), signIn(String), howToGet(String), howToStart(String)
