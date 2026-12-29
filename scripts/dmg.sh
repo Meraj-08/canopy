@@ -17,6 +17,7 @@ DMG_MODE="build"         # build | verify-only | dry-run
 SIGN_MODE="release"      # release | ad-hoc
 PRE_NOTARY=0
 ALLOW_DEV_PATHS=0
+REQUIRE_WHISPER=0
 JSON_OUTPUT=0
 VOLUME_NAME="Canopy"
 BUNDLE_ID_PREFIX="${CANOPY_BUNDLE_ID_PREFIX:-dev.canopy}"
@@ -41,6 +42,7 @@ Options:
                         (still requires Developer ID, hardened runtime, and timestamp).
   --allow-dev-paths     Pass --allow-dev-paths to bundle.sh (local ad-hoc diagnostics only;
                         rejected in release mode).
+  --require-whisper    Require a bundled whisper-cli and its supporting artifacts.
   --verify-only         Non-destructively verify an existing .dmg and its .sha256 sidecar.
   --dry-run             Validate inputs, signing mode, and planned output without creating a DMG.
   --volume-name <name>  DMG volume name (default: Canopy).
@@ -81,6 +83,8 @@ while [[ $# -gt 0 ]]; do
             PRE_NOTARY=1; shift ;;
         --allow-dev-paths)
             ALLOW_DEV_PATHS=1; shift ;;
+        --require-whisper)
+            REQUIRE_WHISPER=1; shift ;;
         --verify-only)
             DMG_MODE="verify-only"; shift ;;
         --dry-run)
@@ -525,7 +529,12 @@ PY
     [[ -n "$whisper_status" ]] && record_check "${context}_whisper_mode" "$whisper_status" "$whisper_msg"
 
     # When whisper-cli is bundled, explicitly require manifest, license, and self-test fixture.
-    if [[ -e "$canopy_app/Contents/MacOS/whisper-cli" ]]; then
+    local whisper_cli="$canopy_app/Contents/MacOS/whisper-cli"
+    if [[ "$REQUIRE_WHISPER" -eq 1 && ( ! -f "$whisper_cli" || ! -x "$whisper_cli" ) ]]; then
+        record_check "${context}_whisper_artifacts" "fail" \
+            "Missing executable whisper-cli in Canopy.app." \
+            "Stage the helper with scripts/bundle.sh --whisper-helper-dir."
+    elif [[ -e "$whisper_cli" ]]; then
         local missing_w=()
         [[ -s "$res_dir/whisper-helper-manifest.json" ]] || missing_w+=("whisper-helper-manifest.json")
         [[ -s "$res_dir/whisper-license.txt" ]] || missing_w+=("whisper-license.txt")
@@ -803,10 +812,14 @@ Canopy Local Ad-Hoc Build
 This disk image contains a local ad-hoc build (signing_class=${SIGNING_CLASS:-adhoc}).
 It is NOT Developer ID signed or notarized by Apple.
 
-- Do not redistribute this disk image as an official or signed release.
-- Rebuilding changes the CDHash and may reset macOS TCC permissions
-  (Accessibility, Screen Recording, Microphone, Camera).
-- Install manually only if you trust this local build: drag Canopy.app to Applications.
+1. Quit Canopy. If you already have a copy in your home Applications folder,
+   move it to a backup folder outside Applications before installing here.
+2. Drag Canopy.app onto the Applications shortcut in this window.
+3. Eject the disk image. In Finder, open Applications and double-click the
+   Canopy.app you just copied.
+
+Use this image for local testing. macOS may ask again for Accessibility,
+Screen Recording, Microphone, or Camera permissions after an ad-hoc rebuild.
 EOF
 fi
 
