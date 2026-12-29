@@ -95,7 +95,7 @@ struct VoiceSetupTests {
     }
 
     @Test(arguments: ["nextRequest", "escapeDuring", "escapeAcross", "escapeAfter", "guideEscape",
-                      "takeover", "takeoverLost", "takeoverFailure", "takeoverLegacy", "failedReconnect"])
+                      "takeover", "takeoverResume", "takeoverLost", "takeoverFailure", "takeoverLegacy", "failedReconnect"])
     func stopReconfirmsExistingCaptureOffline(_ ending: String) async throws {
         let id = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: id))
@@ -109,10 +109,19 @@ struct VoiceSetupTests {
         for _ in 0..<200 where choice.busy { try await Task.sleep(for: .milliseconds(10)) }
         let original = try #require(choice.liveRoute())
         inputs.target = try #require(DesktopTarget(pid: 100001, bundle: "test.editor", window: nil))
-        let session = LiveSessionController(defaults: defaults, foreground: { inputs.target }, voiceChoice: choice)
+        let takeover = ending.hasPrefix("takeover")
+        let session = LiveSessionController(defaults: defaults, foreground: { inputs.target }, voiceChoice: choice,
+                                            isolatedWriter: try ExecutionBroker(directory: home))
+        if takeover {
+            try #require(session.preferences.update {
+                $0.driveConsent = true
+                $0.confirmations = true
+                $0.localOnly = true
+            })
+        }
         defer { session.emergencyStop() }
         session.setHUDVisible(true)
-        session.activeMode = .guide
+        session.activeMode = takeover ? .drive : .guide
         session.microphoneAllowed = { true }
         session.accessibilityAllowed = { true }
         session.captureDeviceCurrent = { true }
@@ -127,12 +136,12 @@ struct VoiceSetupTests {
         // The only transport is an unopened connection. The controller still
         // performs route selection, target checks, confirmation and turn admission.
         @MainActor func install(_ owner: LiveSessionController) throws -> BrainConnection {
-            let gate = LiveExecutionAuthority(mode: .guide)
-            try #require(gate.admit(detector: nil))
+            let gate = LiveExecutionAuthority(mode: owner.activeMode, controlsOnly: owner.listeningWhileTakenOver)
+            try #require(gate.admit { { true } })
             let conn = BrainConnection(authority: gate)
             owner.connection = conn
             owner.authority = gate
-            owner.connectedMode = .guide
+            owner.connectedMode = owner.activeMode
             return conn
         }
         var registrations = 0
@@ -145,8 +154,7 @@ struct VoiceSetupTests {
                 else { first = now }
             }
         }
-        session.configureSessionEscape(mode: .guide)
-        let takeover = ending.hasPrefix("takeover")
+        session.configureSessionEscape(mode: session.activeMode)
         let checkpoint = UUID()
         let retired = try install(session)
         try #require(session.beginLiveVoiceTurn(requestID: "prior", on: retired))
@@ -162,13 +170,13 @@ struct VoiceSetupTests {
             connections += 1
             if ending == "takeoverFailure" { throw CancellationError() }
             _ = try install(owner)
-            owner.configureSessionEscape(mode: .guide)
+            owner.configureSessionEscape(mode: owner.activeMode)
         }
         session.handoffStart = { [weak session] conn, route, drive, controlsOnly in
             let owner = try #require(session)
             starts += 1
             #expect(controlsOnly == takeover)
-            #expect(!drive && conn !== retired && owner.captureID == device)
+            #expect(drive == takeover && conn !== retired && owner.captureID == device)
             #expect(route.recording != original.recording && route.selection == original.selection)
             #expect(owner.audioDestination(captured: .now) == nil)
             #expect(!owner.beginLiveVoiceTurn(requestID: "too-early", on: conn))
@@ -183,9 +191,10 @@ struct VoiceSetupTests {
             if ending == "failedReconnect" { throw URLError(.cannotConnectToHost) }
             // Model the idle Drive detector without installing any event taps.
             let authority = try #require(owner.authority)
+            if controlsOnly { #expect(!authority.commitWrite()) }
             let detector = HumanTakeoverDetector(revoking: authority)
             detector.arm()
-            detector.watch(.nothing)
+            owner.configureHandoffInput(detector, mode: .drive)
             @MainActor func escape(_ time: UInt64) {
                 if let event = detector.observeKeyDown(keyCode: 53, nowMs: time) {
                     #expect(event.kind == .doubleEscape)
@@ -203,6 +212,12 @@ struct VoiceSetupTests {
                                                            expectedSession: "new"))
             var gate = controlsOnly ? VoiceGate.pendingControls(route) : VoiceGate.pending(route)
             await owner.handleServerEvent(gate.receive(event))
+            if controlsOnly && ending != "takeoverLegacy" {
+                // Click and scroll share observePointerAction under the idle scope.
+                #expect(detector.observeMouseClick(at: .zero, nowMs: 1200) == nil)
+                #expect(detector.observeMouseClick(at: .zero, nowMs: 1300) == nil)
+                #expect(detector.isArmed && authority.allowsLiveAudio)
+            }
             if ending == "escapeAfter" || ending == "escapeAcross" {
                 #expect(owner.voiceHandoff == nil && owner.isLiveStreaming && owner.captureID == device)
                 if ending == "escapeAfter" { escape(1000) }
@@ -228,7 +243,7 @@ struct VoiceSetupTests {
         if takeover {
             #expect(session.pausedTask == checkpoint && session.taskState == .ended(.takenOver))
             #expect(!session.isRunning && !session.taskStarted && !session.screenCaptureEnabled)
-            if ending == "takeover" {
+            if ending == "takeover" || ending == "takeoverResume" {
                 let conn = try #require(session.connection)
                 let authority = try #require(session.authority)
                 #expect(session.captureID == device && session.isLiveStreaming && authority.allowsLiveAudio)
@@ -239,6 +254,16 @@ struct VoiceSetupTests {
                 #expect(session.statusLine.contains("Type Resume"))
                 #expect(!session.beginLiveVoiceTurn(requestID: "resume", on: conn))
                 #expect(session.currentTurn == nil && session.pausedTask == checkpoint)
+                if ending == "takeoverResume" {
+                    session.draft.editorText.wrappedValue = "Resume"
+                    defer { session.emergencyStop() }
+                    #expect(session.submitDraft())
+                    #expect(session.isRunning && session.drivePause.isResuming)
+                    #expect(!session.micEnabled && !session.isLiveStreaming && session.connection == nil)
+                    #expect(!session.screenCaptureEnabled && !session.resumeLiveMicrophone)
+                    #expect(!authority.allowsLiveAudio && !authority.commitWrite())
+                    return
+                }
                 await session.handleServerEvent(.spokenMicOff)
             }
             #expect(!session.micEnabled && !session.isLiveStreaming && session.connection == nil)

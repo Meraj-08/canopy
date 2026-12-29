@@ -43,7 +43,8 @@ public final class LiveExecutionAuthority: Sendable {
         var monitorHealthy: (@Sendable () -> Bool)?
         var lessonWaiting = false
         var reviewWaiting = false
-        var inputAllowed: Bool { active && !lessonWaiting && !reviewWaiting }
+        var controlsOnly = false
+        var inputAllowed: Bool { active && !controlsOnly && !lessonWaiting && !reviewWaiting }
         var unresolved = false
         var lastWrite: Double?
         var lastWriteMonotonic: ContinuousClock.Instant?
@@ -66,6 +67,13 @@ public final class LiveExecutionAuthority: Sendable {
 
     public init(mode: BrainExecutionMode) {
         self.mode = mode
+    }
+
+    // The transport still needs a healthy monitor during negotiation. Never
+    // authorize desktop input, even before the voice route is confirmed.
+    package convenience init(mode: BrainExecutionMode, controlsOnly: Bool) {
+        self.init(mode: mode)
+        state.withLock { $0.controlsOnly = controlsOnly }
     }
 
     public func admit(detector: HumanTakeoverDetector?) -> Bool {

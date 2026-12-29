@@ -204,15 +204,25 @@ struct InterruptRedirectTests {
         }
     }
 
-    @Test(arguments: ["fresh", "review", "expired", "conversation", "privacy", "noWindow"])
-    func typedResumeAfterTakeoverWithoutVisibleSteps(_ scenario: String) async throws {
+    @Test(arguments: ["fresh", "steps", "review", "expired", "conversation", "privacy", "noWindow", "wrongScopeAtStop", "revoked"])
+    func typedResumeAfterTakeover(_ scenario: String) async throws {
         let target = try #require(DesktopTarget(pid: 100001, bundle: "test.editor", window: nil))
         try await running(foreground: { scenario == "noWindow" ? nil : target }) { session, gate, id in
             session.boundTarget = target
-            session.taskSteps = []
+            if scenario != "steps" { session.taskSteps = [] }
+            if scenario == "wrongScopeAtStop" { session.progressConversation = UUID() }
+            if scenario == "revoked" {
+                session.drivePause.hold(id)
+                session.drivePause.stop()
+            }
             session.pendingApproval = "Old approval"
             session.handleTakeover(.init(kind: .keyPress, timestampMs: 1000), gate: gate)
-            try #require(session.pausedTask == id && !session.showsTaskSteps)
+            if scenario == "wrongScopeAtStop" || scenario == "revoked" {
+                #expect(session.pausedTask == nil && !session.statusLine.contains("Type Resume"))
+                #expect(!session.isRunning && !gate.commitWrite())
+                return
+            }
+            try #require(session.pausedTask == id && session.showsTaskSteps == (scenario == "steps"))
             try #require(session.statusLine.contains("Type Resume"))
             if scenario == "conversation" { session.progressConversation = UUID() }
             if scenario == "privacy" { session.progressPrivate.toggle() }
@@ -225,9 +235,9 @@ struct InterruptRedirectTests {
             try #require(session.draft.isTypedSubmission("Resume"))
             // Cancel synchronously before the queued MainActor connection can start.
             defer { session.emergencyStop() }
-            let accepted = session.sendCommand("Resume", mode: .drive)
+            let accepted = session.submitDraft()
             switch scenario {
-            case "fresh":
+            case "fresh", "steps":
                 #expect(accepted && session.drivePause.isResuming && session.isRunning)
                 #expect(!session.drivePause.revoked.contains(id))
             case "review":

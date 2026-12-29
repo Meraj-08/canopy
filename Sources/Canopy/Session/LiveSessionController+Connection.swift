@@ -262,6 +262,12 @@ extension LiveSessionController {
         authority === gate && gate.isActive && !Task.isCancelled && grantsStillCurrent
     }
 
+    func configureHandoffInput(_ detector: HumanTakeoverDetector?, mode: BrainExecutionMode) {
+        // Keep Esc×2 and monitor health live without taking ordinary clicks or
+        // scrolls away from the user. A new task must explicitly reclaim input.
+        if mode == .drive && voiceHandoff != nil { detector?.watch(.nothing) }
+    }
+
     func configureSessionEscape(mode: BrainExecutionMode) {
         // Keep Guide's existing two-key sequence intact across a socket handoff.
         guard mode != .drive, voiceHandoff == nil else { return }
@@ -334,7 +340,8 @@ extension LiveSessionController {
         if mode == .drive && !driveConsent {
             throw BrainProtocolError.invalidEnvelope("Pip needs your OK to use your pointer and keyboard.")
         }
-        let gate = LiveExecutionAuthority(mode: mode)
+        let controlsOnly = listeningWhileTakenOver
+        let gate = LiveExecutionAuthority(mode: mode, controlsOnly: controlsOnly)
         let takeoverConfig = HumanTakeoverConfig(pointerTolerance: PointerTolerance(
             storedValue: defaults.object(forKey: PointerTolerance.defaultsKey)
         ))
@@ -345,9 +352,7 @@ extension LiveSessionController {
             }
         } : nil
         detector?.arm(initialCursor: CGEvent(source: nil)?.location)
-        // No task owns input while replacing a stopped recording's socket.
-        // Keep Esc×2 and monitor health live. Admission must reclaim full scope.
-        if mode == .drive && voiceHandoff != nil { detector?.watch(.nothing) }
+        configureHandoffInput(detector, mode: mode)
         if mode == .background { detector?.watch(backgroundSchedule.scope ?? .nothing) }
         guard gate.admit(detector: detector), !backgroundSchedule.running || detector?.isMonitoring == true else {
             gate.revoke()
@@ -513,13 +518,13 @@ extension LiveSessionController {
             connectionOffsetUSD = offset
             self.maxUSD = min(savedCap, previousSpendUSD + offset + (handshake?.maxSpendUSD ?? maxSpendUSD))
             if mode == .drive && !native.generalActions { explainLimitedDrive(mediaFirst: negotiation.mediaFirst) }
-            executor = native
-            continuousVision = vision && !external
+            executor = controlsOnly ? nil : native
+            continuousVision = !controlsOnly && vision && !external
             localPlannerConnected = localPlanner
             liveViewUse.launched = live
             liveViewUse.connected = liveGranted && continuousVision
             refreshNeedsPicture = false
-            native.connect(to: readGate)
+            if !controlsOnly { native.connect(to: readGate) }
             connectedMode = mode
             conn = candidate
             self.connection = conn

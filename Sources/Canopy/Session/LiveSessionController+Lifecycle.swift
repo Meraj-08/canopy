@@ -63,8 +63,10 @@ extension LiveSessionController {
                        preservingCorrection: Bool = false, unresolvedEffect: Bool = false,
                        transportLost: Bool = false, stopTiming: ResponseTiming.StopTimingContext? = nil,
                        keepListening: Bool = false) {
-        let canPark = taskStarted && progressID != nil && currentTurn?.usedAppNotes != true && boundTarget != nil
-        let retainAudio = keepListening && (!takeover || canPark) && liveAudioIsCurrent() && hudVisible != false &&
+        let canPark = activeMode == .drive && preferences.effective.driveConsent && !external &&
+            taskStarted && progressInCurrentConversation && currentTurn?.usedAppNotes != true &&
+            progressID.map { !drivePause.revoked.contains($0) } == true
+        let retainAudio = keepListening && (!takeover || (canPark && boundTarget != nil)) && liveAudioIsCurrent() && hudVisible != false &&
             !external && !conversations.isPrivate && !progressPrivate && !backgroundSchedule.running &&
             !unresolvedEffect && authority?.hasUnresolvedWrite != true && currentTurn?.uncertain != true &&
             historyCheck == nil && !unreportedReservation &&
@@ -112,7 +114,7 @@ extension LiveSessionController {
         let unresolved = unresolvedEffect || authority?.hasUnresolvedWrite == true || currentTurn?.uncertain == true
         let usedAppNotes = currentTurn?.usedAppNotes == true
         if !preservingCorrection { pauseExpiry?.cancel() }
-        if takeover, !usedAppNotes, !unresolved, taskStarted, let progressID {
+        if takeover, canPark, !unresolved, let progressID {
             drivePause.hold(progressID)
             pauseExpiry = Task { [weak self] in
                 do { try await Task.sleep(for: DrivePause.lifetime) } catch { return }
