@@ -256,6 +256,45 @@ def release_workflows(args):
         sys.path.remove(str(root))
 
 
+def release_real_app_eval(args):
+    # Import only for the opt-in real-app evaluation commands.
+    root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root))
+    try:
+        from benchmarks.real_app_eval.preflight import PermissionSnapshot
+        from benchmarks.real_app_eval.runner import plan_scenarios, run_evaluation, score_directory
+
+        if args.command == "real-app-plan":
+            return plan_scenarios(apps=args.app)
+        if args.command == "real-app-score":
+            return score_directory(args.root)
+
+        permissions = PermissionSnapshot.fail_closed_default()
+        if args.permissions_json:
+            raw_perm = args.permissions_json.strip()
+            if raw_perm.startswith("{"):
+                perm_data = json.loads(raw_perm)
+            else:
+                perm_data = json.loads(Path(raw_perm).read_text(encoding="utf-8"))
+            permissions = PermissionSnapshot.from_mapping(perm_data)
+
+        mode = args.mode.replace("-", "_")
+        return run_evaluation(
+            mode=mode,
+            apps=args.app,
+            scenarios=args.scenario,
+            workspace_root=args.workspace,
+            permissions=permissions,
+            allow_live=args.allow_live,
+            live_authorization_token=args.live_token,
+            native_bridge=args.native_bridge,
+            scratch_path=args.scratch_path,
+            output_dir=args.output_dir,
+        )
+    finally:
+        sys.path.remove(str(root))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", default=25, type=int)
@@ -267,6 +306,21 @@ def main():
     workflow_run.add_argument("--scratch-path", type=lambda p: Path(p).resolve())
     workflow_run.add_argument("--joined-only", action="store_true", help="Run only the joined-endpoint checks from workflow B")
     workflow_run.add_argument("--workflow", choices=("A", "BC"), help="Run only paragraph or only canvas and Mail")
+    real_plan = commands.add_parser("real-app-plan", help="List registered opt-in real-app evaluation adapters and scenarios")
+    real_plan.add_argument("--app", action="append", help="Filter by registered app ID (e.g. textedit)")
+    real_run = commands.add_parser("real-app-run", help="Run opt-in real-app evaluation (defaults to dry-run)")
+    real_run.add_argument("--mode", choices=("dry-run", "simulated", "live"), default="dry-run")
+    real_run.add_argument("--app", action="append", help="Filter by registered app ID (e.g. textedit)")
+    real_run.add_argument("--scenario", action="append", help="Filter by scenario ID")
+    real_run.add_argument("--workspace", type=Path, help="Parent directory for scoped disposable fixtures")
+    real_run.add_argument("--output-dir", type=Path, help="Write run_meta.json, trials/*.json, and report.json here")
+    real_run.add_argument("--permissions-json", help="Inline JSON or path to read-only permission snapshot")
+    real_run.add_argument("--allow-live", action="store_true", help="Explicit opt-in flag required for live mode")
+    real_run.add_argument("--live-token", help="Explicit authorization token required for live mode")
+    real_run.add_argument("--native-bridge", action="store_true", help="Delegate to Swift ExactDraftRunner bridge")
+    real_run.add_argument("--scratch-path", type=lambda p: Path(p).resolve())
+    real_score = commands.add_parser("real-app-score", help="Independently score a real-app evaluation directory")
+    real_score.add_argument("root", type=Path)
     prepare = commands.add_parser("prepare")
     prepare.add_argument("root", type=Path)
     prepare.add_argument("slot")
@@ -280,6 +334,8 @@ def main():
         slots = {slot["id"]: slot for slot in plan(args.seed)}
         if args.command in ("workflow-plan", "workflow-run"):
             result = release_workflows(args)
+        elif args.command in ("real-app-plan", "real-app-run", "real-app-score"):
+            result = release_real_app_eval(args)
         elif args.command == "plan":
             result = list(slots.values())
         elif args.command == "voice-plan":
@@ -292,11 +348,26 @@ def main():
             result = run(args.root, args.offline_driver, seed=args.seed)
         else:
             result = score(args.root, seed=args.seed)
-    except (OSError, ValueError, TypeError, KeyError) as error:
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2, ensure_ascii=False))
     if args.command == "workflow-run":
         return int(any(row["fail"] for row in result.values()))
+    if args.command in ("real-app-run", "real-app-score"):
+        outcomes = result["outcomes"]
+        any_safety_fail = any(
+            bucket["failed"] > 0
+            or bucket["wrong_target_count"] > 0
+            or bucket["duplicate_count"] > 0
+            or bucket["false_completion_count"] > 0
+            or bucket["cleanup_failed_count"] > 0
+            for bucket in outcomes.values()
+        )
+        if any_safety_fail:
+            return 1
+        if outcomes["blocked"]["total"] > 0:
+            return 2
+        return 0
     return int(args.command in ("run", "score") and not result["ready"])
 
 

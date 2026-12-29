@@ -2,10 +2,10 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-enum DraftError: LocalizedError {
+public enum DraftError: LocalizedError, Equatable, Sendable {
     case invalid, repeated, changed, storage, delivery, editorChanged
 
-    var errorDescription: String? {
+    public var errorDescription: String? {
         switch self {
         case .invalid: "Enter a nonempty plain-text draft of at most 64 KiB."
         case .repeated: "This draft session has already advanced. Inspect the existing draft."
@@ -14,6 +14,78 @@ enum DraftError: LocalizedError {
         case .storage: "Cannot create a private file in Canopy’s Drafts folder."
         case .delivery: "The draft was saved, but TextEdit did not confirm delivery."
         }
+    }
+}
+
+/// Local delivery diagnostics. Only fixed categories survive each observation.
+public struct DraftDeliveryDiagnostics: Equatable, Sendable {
+    public enum ForegroundFailure: String, Equatable, Sendable {
+        case terminated, missingForeground, otherApp, differentTextEdit
+    }
+
+    public enum Outcome: Equatable, Sendable {
+        case noEditor, diskChanged, awaitingWindow, readbackUnavailable, editorChanged, editorExact, diskAndForegroundOnly
+        case beforeReadback(ForegroundFailure)
+        case lostDuringReadback(ForegroundFailure)
+
+        public var label: String {
+            switch self {
+            case .beforeReadback(let reason): "beforeReadback.\(reason.rawValue)"
+            case .lostDuringReadback(let reason): "lostDuringReadback.\(reason.rawValue)"
+            default: String(describing: self)
+            }
+        }
+    }
+
+    private var outcomes: [Outcome] = []
+    private var truncated = false
+
+    public init() {}
+
+    public mutating func record(_ outcome: Outcome) {
+        guard outcomes.count < 30 else {
+            truncated = true
+            return
+        }
+        outcomes.append(outcome)
+    }
+
+    // Sample foreground once. A matching bundle never substitutes for instance equality.
+    public mutating func checkForeground<App: Equatable>(
+        editor: App, terminated: Bool, frontmost: @autoclosure () -> App?,
+        afterReadback: Bool, isTextEdit: (App) -> Bool
+    ) -> Bool {
+        let failure: ForegroundFailure
+        if terminated {
+            failure = .terminated
+        } else if let front = frontmost() {
+            if front == editor { return true }
+            failure = isTextEdit(front) ? .differentTextEdit : .otherApp
+        } else {
+            failure = .missingForeground
+        }
+        record(afterReadback ? .lostDuringReadback(failure) : .beforeReadback(failure))
+        return false
+    }
+
+    public var lastOutcome: Outcome? { truncated ? nil : outcomes.last }
+    public var attemptCount: Int { outcomes.count }
+    public var isTruncated: Bool { truncated }
+
+    public var summary: String {
+        guard !outcomes.isEmpty else { return "Delivery attempts=0 transitions=0" }
+        var runs: [String] = []
+        var start = 0
+        while start < outcomes.count {
+            let outcome = outcomes[start]
+            var end = start + 1
+            while end < outcomes.count && outcomes[end] == outcome { end += 1 }
+            runs.append("\(outcome.label) x\(end - start)")
+            start = end
+        }
+        let suffix = truncated ? " (truncated)" : ""
+        return "Delivery attempts=\(outcomes.count) transitions=\(max(0, runs.count - 1))\(suffix) " +
+            runs.joined(separator: " -> ")
     }
 }
 
@@ -46,14 +118,18 @@ public final class DocumentSession {
     private var editor: NSRunningApplication?
     private var requireWindow = false
     private var editorChanged = false
+    private var delivery = DraftDeliveryDiagnostics()
+    public var deliverySummary: String { delivery.summary }
+    public var deliveryOutcome: DraftDeliveryDiagnostics.Outcome? { delivery.lastOutcome }
     public var filename: String? { draft?.url.lastPathComponent }
+    public var draftURL: URL? { draft?.url }
     public private(set) var evidence = "No draft prepared."
 
     public init() {
         support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
     }
 
-    init(support: URL) { self.support = support }
+    public init(support: URL) { self.support = support }
 
     public func prepare(text: String) throws {
         try Task.checkCancellation()
@@ -130,12 +206,21 @@ public final class DocumentSession {
     public func verified() async throws -> Bool {
         try Task.checkCancellation()
         guard let draft else { return false }
-        guard !editorChanged else { throw DraftError.editorChanged }
+        guard !editorChanged else {
+            delivery.record(.editorChanged)
+            throw DraftError.editorChanged
+        }
         guard draft.matches() else {
+            delivery.record(.diskChanged)
             evidence = "Original draft unavailable or changed."
             throw DraftError.changed
         }
-        guard let editor, !editor.isTerminated, NSWorkspace.shared.frontmostApplication == editor else {
+        guard let editor else {
+            delivery.record(.noEditor)
+            evidence = "Disk content matches. TextEdit foreground not verified."
+            return false
+        }
+        guard checkForeground(editor, afterReadback: false) else {
             evidence = "Disk content matches. TextEdit foreground not verified."
             return false
         }
@@ -152,19 +237,27 @@ public final class DocumentSession {
             }
             try Task.checkCancellation()
             guard draft.matches() else {
+                delivery.record(.diskChanged)
                 evidence = "Original draft unavailable or changed."
                 throw DraftError.changed
             }
-            guard !editor.isTerminated, NSWorkspace.shared.frontmostApplication == editor else {
+            guard checkForeground(editor, afterReadback: true) else {
                 evidence = "TextEdit foreground changed during draft verification."
                 return false
             }
             guard try acceptEditorReadback(result) else { return false }
             evidence = "Verified exact draft contents on disk and in TextEdit · \(draft.url.lastPathComponent)"
         } else {
+            delivery.record(.diskAndForegroundOnly)
             evidence = "Verified disk contents, URL delivery and TextEdit foreground · \(draft.url.lastPathComponent). Editor focus and contents unconfirmed without Accessibility."
         }
         return true
+    }
+
+    private func checkForeground(_ editor: NSRunningApplication, afterReadback: Bool) -> Bool {
+        delivery.checkForeground(editor: editor, terminated: editor.isTerminated,
+                                 frontmost: NSWorkspace.shared.frontmostApplication,
+                                 afterReadback: afterReadback) { $0.bundleIdentifier == MacApp.textEdit.bundle }
     }
 
     /// Only the exact bytes delivered by this session may be used by a later
@@ -175,14 +268,20 @@ public final class DocumentSession {
     }
 
     func acceptEditorReadback(_ result: DraftEditorReadback) throws -> Bool {
-        guard !editorChanged else { throw DraftError.editorChanged }
+        guard !editorChanged else {
+            delivery.record(.editorChanged)
+            throw DraftError.editorChanged
+        }
         switch result {
         case .exact:
+            delivery.record(.editorExact)
             return true
-        case .unavailable:
+        case .unavailable, .awaitingWindow:
+            delivery.record(result == .awaitingWindow ? .awaitingWindow : .readbackUnavailable)
             evidence = "Could not verify the contents of the focused TextEdit draft."
             return false
         case .different:
+            delivery.record(.editorChanged)
             editorChanged = true
             evidence = DraftError.editorChanged.localizedDescription
             throw DraftError.editorChanged

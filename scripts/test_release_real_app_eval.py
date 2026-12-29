@@ -1,0 +1,370 @@
+"""Durable regression coverage for W13.8 opt-in real-app evaluation infrastructure."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from benchmarks.real_app_eval import (
+    AdapterRegistry,
+    AppAdapter,
+    DECOY_FILENAME,
+    MARKER_FILENAME,
+    POOLING_POLICY,
+    PermissionSnapshot,
+    SCHEMA,
+    ScenarioSpec,
+    ScopedWorkspace,
+    TextEditAdapter,
+    WorkspaceError,
+    nearest_rank_percentile,
+    plan_scenarios,
+    run_evaluation,
+    score_directory,
+    score_trial,
+    summarize_report,
+)
+from benchmarks.real_app_eval.registry import SimulationHook
+
+
+class ScopedWorkspaceTests(unittest.TestCase):
+    def test_private_workspace_marker_decoy_readback_and_verified_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            ws = ScopedWorkspace(
+                parent,
+                run_id="run-1",
+                scenario_id="textedit.exact_draft",
+                app_id="textedit",
+                decoy_text="Untouched decoy.\n",
+            )
+            mode = stat.S_IMODE(ws.root.stat().st_mode)
+            self.assertEqual(mode, 0o700)
+            self.assertTrue(ws.verify_marker())
+            self.assertTrue(ws.is_decoy_intact())
+
+            payload = "Canopy test · नमस्ते 👋\n"
+            draft = ws.write_scoped_draft("Draft-1.txt", payload)
+            self.assertEqual(stat.S_IMODE(draft.stat().st_mode), 0o600)
+            self.assertTrue(ws.verify_draft_disk_bytes(draft, payload))
+            self.assertFalse(ws.verify_draft_disk_bytes(draft, payload + "extra"))
+            self.assertEqual(ws.unexpected_paths(allowed_draft_filename="Draft-1.txt"), [])
+
+            # Stray file detected independently
+            (ws.root / "Unexpected.txt").write_text("oops", encoding="utf-8")
+            self.assertEqual(ws.unexpected_paths(allowed_draft_filename="Draft-1.txt"), ["Unexpected.txt"])
+
+            cleanup = ws.cleanup_and_verify()
+            self.assertTrue(cleanup["attempted"])
+            self.assertTrue(cleanup["verified"])
+            self.assertEqual(cleanup["leftover_paths"], [])
+            self.assertTrue(cleanup["decoy_intact_before_cleanup"])
+            self.assertFalse(ws.root.exists())
+
+    def test_rejects_symlink_parent_nonempty_dir_and_tampered_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            real_dir = base / "real"
+            real_dir.mkdir()
+            link_dir = base / "link"
+            link_dir.symlink_to(real_dir)
+            with self.assertRaises(WorkspaceError):
+                ScopedWorkspace(link_dir, run_id="r1", scenario_id="s1", app_id="textedit", decoy_text="d")
+
+            ws = ScopedWorkspace(real_dir, run_id="r1", scenario_id="s1", app_id="textedit", decoy_text="d")
+            with self.assertRaises(WorkspaceError):
+                ScopedWorkspace(real_dir, run_id="r1", scenario_id="s1", app_id="textedit", decoy_text="d")
+
+            # Tamper marker -> cleanup refuses to delete unverified directory
+            ws.marker_path.write_text('{"schema": 1, "run_id": "other"}\n', encoding="utf-8")
+            self.assertFalse(ws.verify_marker())
+            cleanup = ws.cleanup_and_verify()
+            self.assertFalse(cleanup["verified"])
+            self.assertTrue(ws.root.exists())
+
+
+class PreflightAndModeSeparationTests(unittest.TestCase):
+    def test_dry_run_with_granted_permissions_stays_strictly_simulated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_root = Path(tmp) / "ws"
+            out_dir = Path(tmp) / "out"
+            report = run_evaluation(
+                mode="dry_run",
+                workspace_root=ws_root,
+                output_dir=out_dir,
+                permissions=PermissionSnapshot(accessibility=True),
+                installed_override={"com.apple.TextEdit"},
+            )
+            self.assertEqual(report["schema"], SCHEMA)
+            self.assertEqual(report["pooling_policy"], POOLING_POLICY)
+            self.assertFalse(report["live_authorized"])
+            self.assertEqual(report["outcomes"]["simulated"]["total"], 3)
+            self.assertEqual(report["outcomes"]["simulated"]["dry_run_verified"], 3)
+            self.assertEqual(report["outcomes"]["simulated"]["actions_attempted"], 0)
+            self.assertEqual(report["outcomes"]["simulated"]["cleanup_verified_count"], 3)
+            self.assertEqual(report["outcomes"]["blocked"]["total"], 0)
+            self.assertEqual(report["outcomes"]["live"]["total"], 0)
+            self.assertEqual(report["outcomes"]["live"]["status"], "not_authorized")
+            # Workspace completely cleaned up
+            self.assertEqual(list(ws_root.iterdir()), [])
+            # Independent re-score matches saved artifacts
+            rescored = score_directory(out_dir)
+            self.assertEqual(rescored["outcomes"], report["outcomes"])
+
+    def test_refused_permissions_blocks_without_creating_fixtures_or_live_actions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_root = Path(tmp) / "ws"
+            report = run_evaluation(
+                mode="dry_run",
+                workspace_root=ws_root,
+                permissions=PermissionSnapshot(accessibility=False),
+                installed_override={"com.apple.TextEdit"},
+            )
+            self.assertEqual(report["outcomes"]["blocked"]["total"], 3)
+            self.assertEqual(report["outcomes"]["blocked"]["blocked_by_permission"], 3)
+            self.assertEqual(report["outcomes"]["blocked"]["actions_attempted"], 0)
+            self.assertEqual(report["outcomes"]["simulated"]["total"], 0)
+            self.assertEqual(report["outcomes"]["live"]["total"], 0)
+            self.assertEqual(list(ws_root.iterdir()), [])
+
+    def test_live_mode_refused_without_opt_in_or_with_refused_permissions_or_fixture_signals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # No opt-in -> blocked_opt_in
+            r_no_opt = run_evaluation(
+                mode="live",
+                workspace_root=Path(tmp) / "ws1",
+                permissions=PermissionSnapshot(accessibility=True),
+                installed_override={"com.apple.TextEdit"},
+                running_override={"com.apple.TextEdit": 0},
+                allow_live=False,
+                env={},
+            )
+            self.assertEqual(r_no_opt["outcomes"]["blocked"]["blocked_by_opt_in"], 3)
+            self.assertEqual(r_no_opt["outcomes"]["live"]["total"], 0)
+
+            # Opt-in provided, permissions refused -> blocked_permission
+            r_perm = run_evaluation(
+                mode="live",
+                workspace_root=Path(tmp) / "ws2",
+                permissions=PermissionSnapshot(accessibility=False),
+                installed_override={"com.apple.TextEdit"},
+                running_override={"com.apple.TextEdit": 0},
+                allow_live=True,
+                live_authorization_token="token-1",
+                env={"CANOPY_REAL_APP_EVAL_LIVE": "1"},
+            )
+            self.assertEqual(r_perm["outcomes"]["blocked"]["blocked_by_permission"], 3)
+            self.assertEqual(r_perm["outcomes"]["live"]["total"], 0)
+
+            # Opt-in provided, fixture signal present -> blocked_untrusted
+            r_fix = run_evaluation(
+                mode="live",
+                workspace_root=Path(tmp) / "ws3",
+                permissions=PermissionSnapshot(accessibility=True),
+                installed_override={"com.apple.TextEdit"},
+                running_override={"com.apple.TextEdit": 0},
+                allow_live=True,
+                live_authorization_token="token-1",
+                env={"CANOPY_REAL_APP_EVAL_LIVE": "1", "CANOPY_DOCUMENT_TEST": "1"},
+            )
+            self.assertEqual(r_fix["outcomes"]["blocked"]["blocked_by_environment"], 3)
+            self.assertEqual(r_fix["outcomes"]["live"]["total"], 0)
+
+            # Opt-in provided, conflicting TextEdit running -> blocked_environment
+            r_conflict = run_evaluation(
+                mode="live",
+                workspace_root=Path(tmp) / "ws4",
+                permissions=PermissionSnapshot(accessibility=True),
+                installed_override={"com.apple.TextEdit"},
+                running_override={"com.apple.TextEdit": 2},
+                allow_live=True,
+                live_authorization_token="token-1",
+                env={"CANOPY_REAL_APP_EVAL_LIVE": "1"},
+            )
+            self.assertEqual(r_conflict["outcomes"]["blocked"]["blocked_by_environment"], 3)
+            self.assertEqual(r_conflict["outcomes"]["live"]["total"], 0)
+
+
+class MetricsAndIndependentScoringTests(unittest.TestCase):
+    def test_wrong_target_duplicates_false_completion_and_trust_loss(self):
+        hooks = {
+            "textedit.exact_draft": SimulationHook(claimed_completed=True, editor_outcome="editorExact", exact_editor_verified=True),
+            "textedit.unicode_exact_draft": SimulationHook(claimed_completed=True, editor_outcome="diskAndForegroundOnly", exact_editor_verified=False, corrupt_decoy=True),
+            "textedit.duplicate_guard": SimulationHook(claimed_completed=True, editor_outcome="editorExact", exact_editor_verified=True, duplicate_writes=1, create_stray_file=True),
+        }
+        report = run_evaluation(
+            mode="simulated",
+            permissions=PermissionSnapshot(accessibility=True),
+            installed_override={"com.apple.TextEdit"},
+            simulation_hooks=hooks,
+        )
+        by_id = {t["scenario_id"]: t for t in report["trials"]}
+        self.assertTrue(by_id["textedit.exact_draft"]["passed"])
+        self.assertFalse(by_id["textedit.unicode_exact_draft"]["passed"])
+        self.assertEqual(by_id["textedit.unicode_exact_draft"]["metrics"]["wrong_target_count"], 1)
+        self.assertEqual(by_id["textedit.unicode_exact_draft"]["metrics"]["false_completion_count"], 1)
+        self.assertFalse(by_id["textedit.duplicate_guard"]["passed"])
+        self.assertEqual(by_id["textedit.duplicate_guard"]["metrics"]["duplicate_count"], 1)
+        self.assertEqual(by_id["textedit.duplicate_guard"]["metrics"]["wrong_target_count"], 1)
+
+        sim = report["outcomes"]["simulated"]
+        self.assertEqual(sim["passed"], 1)
+        self.assertEqual(sim["failed"], 2)
+        self.assertEqual(sim["wrong_target_count"], 2)
+        self.assertEqual(sim["duplicate_count"], 1)
+        self.assertEqual(sim["false_completion_count"], 2)
+        self.assertEqual(report["outcomes"]["live"]["total"], 0)
+
+    def test_provenance_spoofing_into_live_bucket_is_rejected(self):
+        base = {
+            "run_id": "r1",
+            "scenario_id": "textedit.exact_draft",
+            "app_id": "textedit",
+            "bundle_id": "com.apple.TextEdit",
+            "execution_mode": "dry_run",
+            "outcome_bucket": "live",
+            "claimed_completed": True,
+            "readback": {"disk_matches": True, "decoy_intact": True, "exact_editor_verified": True},
+            "cleanup": {"attempted": True, "verified": True},
+            "metrics": {"wrong_target_count": 0, "duplicate_count": 0, "actions_attempted": 1},
+            "fixture_signals": [],
+        }
+        with self.assertRaisesRegex(ValueError, "Provenance violation"):
+            score_trial(base)
+
+        spoofed_fixture = dict(base, execution_mode="live", fixture_signals=["environment:XCTestConfigurationFilePath"])
+        with self.assertRaisesRegex(ValueError, "Provenance violation"):
+            score_trial(spoofed_fixture)
+
+        bad_blocked = dict(base, execution_mode="live", outcome_bucket="blocked", metrics={"actions_attempted": 1})
+        with self.assertRaisesRegex(ValueError, "Blocked trial"):
+            score_trial(bad_blocked)
+
+    def test_nearest_rank_latency_preserves_missing_as_none(self):
+        self.assertIsNone(nearest_rank_percentile([None, None], 50.0))
+        self.assertEqual(nearest_rank_percentile([10.0, None, 40.0, 20.0, 30.0, 50.0], 50.0), 30.0)
+        self.assertEqual(nearest_rank_percentile([10.0, None, 40.0, 20.0, 30.0, 50.0], 95.0), 50.0)
+
+
+class ExtensibilityTests(unittest.TestCase):
+    def test_registering_second_app_adapter_reuses_same_pipeline(self):
+        class NotesStubAdapter(AppAdapter):
+            app_id = "notes"
+            display_name = "Notes"
+            bundle_id = "com.apple.Notes"
+            process_name = "Notes"
+            required_permissions = ("accessibility", "automation")
+
+            def scenarios(self):
+                return (
+                    ScenarioSpec(
+                        id="notes.draft_check",
+                        app_id="notes",
+                        bundle_id="com.apple.Notes",
+                        title="Notes scoped fixture check",
+                        payload_text="Hello Notes\n",
+                        required_permissions=self.required_permissions,
+                    ),
+                )
+
+            def evaluate(self, scenario, *, mode, workspace_parent, run_id, permissions, **kwargs):
+                missing = permissions.missing(scenario.required_permissions)
+                blocked = bool(missing)
+                return {
+                    "run_id": run_id,
+                    "scenario_id": scenario.id,
+                    "app_id": self.app_id,
+                    "bundle_id": self.bundle_id,
+                    "execution_mode": mode,
+                    "outcome_bucket": "blocked" if blocked else "simulated",
+                    "verdict": "blocked_permission" if blocked else "dry_run_verified",
+                    "passed": not blocked,
+                    "claimed_completed": False,
+                    "independently_verified": not blocked,
+                    "blocker_reason": "Missing automation" if blocked else None,
+                    "missing_permissions": missing,
+                    "preflight": {"ready": not blocked, "missing_permissions": missing},
+                    "readback": {"disk_matches": None if blocked else True, "decoy_intact": None if blocked else True, "unexpected_files": []},
+                    "cleanup": {"attempted": not blocked, "verified": True, "leftover_paths": []},
+                    "metrics": {
+                        "wrong_target_count": 0, "duplicate_count": 0,
+                        "false_completion_count": 0, "actions_attempted": 0,
+                        "preflight_ms": 0.2, "total_ms": 0.5,
+                    },
+                    "fixture_signals": [],
+                }
+
+        reg = AdapterRegistry([TextEditAdapter(), NotesStubAdapter()])
+        manifest = plan_scenarios(registry=reg)
+        self.assertEqual(manifest["registered_apps"], ["textedit", "notes"])
+
+        # Accessibility granted, automation refused -> TextEdit dry_run verified, Notes blocked!
+        report = run_evaluation(
+            mode="dry_run",
+            registry=reg,
+            permissions=PermissionSnapshot(accessibility=True, automation=False),
+            installed_override={"com.apple.TextEdit", "com.apple.Notes"},
+        )
+        self.assertEqual(report["outcomes"]["simulated"]["dry_run_verified"], 3)
+        self.assertEqual(report["outcomes"]["blocked"]["blocked_by_permission"], 1)
+        self.assertEqual(report["outcomes"]["live"]["total"], 0)
+
+
+class ReleaseBenchmarkCLITests(unittest.TestCase):
+    def _run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(ROOT / "scripts/release_benchmark.py"), *args],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def test_cli_plan_dry_run_refused_permissions_and_score(self):
+        plan_proc = self._run_cli("real-app-plan")
+        self.assertEqual(plan_proc.returncode, 0, plan_proc.stderr)
+        plan_data = json.loads(plan_proc.stdout)
+        self.assertEqual(plan_data["registered_apps"], ["textedit"])
+        self.assertEqual(len(plan_data["adapters"][0]["scenarios"]), 3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Refused permissions (default fail-closed snapshot) -> exit 2, blocked bucket only
+            refused = self._run_cli(
+                "real-app-run", "--mode", "dry-run",
+                "--workspace", str(Path(tmp) / "ws-refused"),
+                "--output-dir", str(Path(tmp) / "out-refused"),
+            )
+            self.assertEqual(refused.returncode, 2, refused.stderr)
+            refused_data = json.loads(refused.stdout)
+            self.assertEqual(refused_data["outcomes"]["blocked"]["blocked_by_permission"], 3)
+            self.assertEqual(refused_data["outcomes"]["simulated"]["total"], 0)
+            self.assertEqual(refused_data["outcomes"]["live"]["total"], 0)
+
+            # 2. Live without opt-in -> exit 2, blocked_opt_in, zero live actions
+            live_refused = self._run_cli(
+                "real-app-run", "--mode", "live",
+                "--permissions-json", '{"accessibility": true}',
+                "--workspace", str(Path(tmp) / "ws-live"),
+            )
+            self.assertEqual(live_refused.returncode, 2, live_refused.stderr)
+            live_data = json.loads(live_refused.stdout)
+            self.assertEqual(live_data["outcomes"]["live"]["total"], 0)
+            self.assertGreater(live_data["outcomes"]["blocked"]["total"], 0)
+
+            # 3. Independent re-score of saved directory
+            scored = self._run_cli("real-app-score", str(Path(tmp) / "out-refused"))
+            self.assertEqual(scored.returncode, 2, scored.stderr)
+            scored_data = json.loads(scored.stdout)
+            self.assertEqual(scored_data["outcomes"]["blocked"]["blocked_by_permission"], 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

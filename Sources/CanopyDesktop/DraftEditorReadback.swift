@@ -2,7 +2,7 @@ import ApplicationServices
 import Foundation
 
 enum DraftEditorReadback: Equatable {
-    case exact, different, unavailable
+    case exact, different, unavailable, awaitingWindow
 
     static func compare(_ text: String, expected: Data) -> Self {
         Data(text.utf8) == expected ? .exact : .different
@@ -30,6 +30,7 @@ enum DraftEditorReadback: Equatable {
             var value: CFTypeRef?
             switch AXUIElementCopyAttributeValue(element, key as CFString, &value) {
             case .success: return value
+            case .noValue where key == kAXFocusedWindowAttribute: throw InspectionError.noFocusedWindow
             case .noValue, .attributeUnsupported: return nil
             default: throw InspectionError.unavailable
             }
@@ -89,7 +90,11 @@ enum DraftEditorReadback: Equatable {
         }
 
         do {
-            let target = try focusedDraft()
+            // Only an absent window on the first lookup is a startup signal.
+            // Loss during confirmation remains an ambiguous readback.
+            let target: (window: AXUIElement, editor: AXUIElement, count: Int)
+            do { target = try focusedDraft() }
+            catch InspectionError.noFocusedWindow { return .awaitingWindow }
             var result: Self = .different
             if target.count == length {
                 var range = CFRange(location: 0, length: length)
@@ -113,5 +118,5 @@ enum DraftEditorReadback: Equatable {
         }
     }
 
-    private enum InspectionError: Error { case unavailable }
+    private enum InspectionError: Error { case unavailable, noFocusedWindow }
 }
