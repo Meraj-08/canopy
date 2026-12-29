@@ -19,10 +19,13 @@ struct ConversationalHandoffTests {
         store: ConversationStore,
         foreground: @escaping @MainActor () -> DesktopTarget?
     ) -> LiveSessionController {
+        let defaults = UserDefaults(suiteName: "ConversationalHandoffTests." + UUID().uuidString)!
+        defaults.set(false, forKey: "canopy.autoStartBrain")
         let session = LiveSessionController(
-            defaults: UserDefaults(suiteName: "ConversationalHandoffTests." + UUID().uuidString)!,
+            defaults: defaults,
             foreground: foreground,
-            conversations: store
+            conversations: store,
+            voiceChoice: VoiceChoice(defaults: defaults, environment: [:], helper: nil, listMicrophones: { [] })
         )
         session.setHUDVisible(true)
         session.selectMode(.guide)
@@ -163,7 +166,9 @@ struct ConversationalHandoffTests {
         let window = try makeTarget(pid: 100_053, bundle: "com.apple.finder")
         var focusedWindow: DesktopTarget? = window
         let session = makeSession(store: store, foreground: { focusedWindow })
-        session.setMicrophoneEnabled(true)
+        let voice = PipLiveVoiceControl(session: session, openSettings: {})
+        #expect(voice.issue == .helper)
+        voice.microphoneAction()
         #expect(!session.micEnabled && session.confirmedVoice == nil)
         #expect(!session.screenCaptureEnabled)
         try seedGuideTurn(store)

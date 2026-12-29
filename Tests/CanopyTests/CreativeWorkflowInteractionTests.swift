@@ -84,9 +84,10 @@ struct CreativeWorkflowInteractionTests {
         #expect(stopped.compactLabel?.title == "Stopped · Check window")
         #expect(stopped.accessibilityValue == stopped.compactLabel?.title)
 
+        let talk = PanelTalk()
         let panelBeforeNotice = try renderedSize(
             of: ConnectedCommandPanel(session: session, openPip: {}, openHistory: {},
-                                      openSettings: {}, hidePip: {}, closePanel: {})
+                                      openSettings: {}, hidePip: {}, closePanel: {}, talk: talk)
         )
         let menuBeforeNotice = try renderedSize(
             of: ConnectedMenuBar(session: session, openPip: {}, openHistory: {}, openSettings: {})
@@ -102,7 +103,7 @@ struct CreativeWorkflowInteractionTests {
         // inside their designed widths without expanding Pip horizontally.
         let panelWithNotice = try renderedSize(
             of: ConnectedCommandPanel(session: session, openPip: {}, openHistory: {},
-                                      openSettings: {}, hidePip: {}, closePanel: {})
+                                      openSettings: {}, hidePip: {}, closePanel: {}, talk: talk)
         )
         #expect(panelWithNotice.width <= Theme.Size.panelWidth + 1)
         #expect(panelWithNotice.height > panelBeforeNotice.height + 40)
@@ -132,7 +133,7 @@ struct CreativeWorkflowInteractionTests {
 
         let panelAfterRelease = try renderedSize(
             of: ConnectedCommandPanel(session: session, openPip: {}, openHistory: {},
-                                      openSettings: {}, hidePip: {}, closePanel: {})
+                                      openSettings: {}, hidePip: {}, closePanel: {}, talk: talk)
         )
         #expect(panelAfterRelease.height < panelWithNotice.height)
     }
