@@ -57,6 +57,14 @@ class PullRequestRuleTests(unittest.TestCase):
             self.assertEqual((jobs["python"], jobs["macos"]), ("true", "true"), path)
             self.assertIn("WindowUndoRequestTests", jobs["macos_filter"].split("|"), path)
 
+    def test_interrupt_redirect_selects_the_python_enabled_swift_job(self):
+        source = selected("Tests/CanopyTests/InterruptRedirectTests.swift")
+        self.assertEqual((source["macos"], source["macos_filter"]), ("true", ""))
+
+        helper = selected("brain/tests/composer_resume_loopback.py")
+        self.assertEqual((helper["python"], helper["macos"]), ("true", "true"))
+        self.assertIn("InterruptRedirectTests", helper["macos_filter"].split("|"))
+
     def test_isolated_python_tests_skip_macos_but_bridge_support_does_not(self):
         path = "brain/tests/test_cross_feature_heldout.py"
         isolated = selected(path)
