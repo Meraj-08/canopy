@@ -2,15 +2,10 @@ import CoreGraphics
 import CryptoKit
 import Foundation
 
-private let nullIdentity = UUID(uuid: (0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0))
+let nullIdentity = UUID(uuid: (0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0))
 
-/// Isolated, unwired volatile prototype modeling the native Swift task-bound handle lifecycle
-/// against A3 (`task_references.py` @ `dc51e56c`) and A4 (`task_correction.py` / PR #305 @ `d4f4469f`).
-///
-/// Strictly synthetic:
-/// - Zero live AX reads (`ApplicationServices` is intentionally not imported).
-/// - Zero persistence, zero logging, zero production importers, zero dispatch/input authority.
-/// - Fake anchors and synthetic consent snapshots only.
+/// Shared scope for native task references and the synthetic lineage model.
+/// Only this metadata crosses the connection. AX objects remain on the Mac.
 public struct VolatileLiveScope: Codable, Sendable, Equatable {
     public let appID: String
     public let windowID: UInt32?

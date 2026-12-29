@@ -82,6 +82,7 @@ extension LiveSessionController {
         case .liveReply(let reply): return receiveLiveReply(reply)
         case .liveView(let report): return noteLiveView(report)
         case .taskPausing:
+            executor?.dropTaskReference()
             clearStreamingReply()
             preliminarySpeech.cancel(reason: "task_pausing")
             responseTiming.finishSpeechUtterance()
@@ -288,7 +289,14 @@ extension LiveSessionController {
             }
             presentReview(review)
 
+        case .referenceRequest(let request):
+            guard let conn = connection else { return }
+            let valid = taskStarted && isRunning && activeMode == .drive && targetIsCurrent &&
+                executor?.consumeReference(request) == true
+            try? await conn.sendReferenceCheck(request, valid: valid)
+
         case .execute(let action):
+            executor?.dropTaskReference()
             clearStreamingReply()
             guard takeoverDetector?.reviewPending != true else {
                 return emergencyStop(reason: "Pip stopped because an action arrived before approval was complete.")
@@ -315,6 +323,7 @@ extension LiveSessionController {
             if generation == actionGeneration { nativeExecution = nil }
 
         case .taskStarted(let mode, let target):
+            executor?.dropTaskReference()
             guard hudVisible != false, isRunning, !taskStarted, mode == activeMode,
                   target == observedBundle, targetIsCurrent else {
                 emergencyStop(reason: "Execution mode or target changed")
@@ -342,6 +351,7 @@ extension LiveSessionController {
             taskSteps = steps
             taskView.steps = Self.visibleSteps(steps, running: true)
         case .taskUpdated(let reportedStatus, let reportedSummary):
+            executor?.dropTaskReference()
             let restoreCommand: String?
             if case .windowRestoreVerified(let command, _) = event {
                 // A late duplicate must not finish an unrelated turn.
@@ -563,6 +573,7 @@ extension LiveSessionController {
             isRunning = taskStarted
 
         case .disconnected:
+            executor?.dropTaskReference()
             emergencyStop(reason: "Disconnected from Canopy Brain", interrupted: true, transportLost: true)
             connectionState = .disconnected
         }

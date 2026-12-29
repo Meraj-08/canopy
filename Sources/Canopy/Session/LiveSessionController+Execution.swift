@@ -475,6 +475,18 @@ extension LiveSessionController {
                     self?.expireWindowRestore(expected)
                 }
             }
+            if let provider = connectedProviders.first {
+                let choices = taskSharing
+                let local = localPlannerConnected
+                let created = executor.issueReference(action, result: result) { [weak self] in
+                    guard let self, self.connectedProviders.first == provider, self.taskSharing == choices,
+                          self.localPlannerConnected == local else { return false }
+                    if local { return Preferences.PlannerRoutes.local(provider) }
+                    guard let company = SharingCompany(providerSpec: provider) else { return false }
+                    return choices.allows(.text, company)
+                }
+                if let created { try? await conn.sendCreation(created) }
+            }
             try await conn.sendActionResult(id: action.id, result: result)
             guard connection === conn, generation == actionGeneration, currentTurn === conversation,
                   authority === gate, gate?.activeRevision == revision,

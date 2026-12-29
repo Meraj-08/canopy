@@ -63,6 +63,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case voiceObservation(requestID: String, admittedText: String?)
     case editReadbackAcknowledged(Data)
     case execute(DesktopAction)
+    case referenceRequest(ReferenceRequest)
     case review(EditReview)
     case taskProgress(UUID, [TaskStep])
     case taskStarted(mode: BrainExecutionMode, target: String?)
@@ -249,6 +250,10 @@ public enum BrainServerEvent: Sendable, Equatable {
             guard let echo = try? JSONSerialization.data(withJSONObject: data, options: .sortedKeys)
             else { return nil }
             return .editReadbackAcknowledged(echo)
+        case "reference.resolve":
+            guard expectedSession != nil, let bytes = try? JSONSerialization.data(withJSONObject: data),
+                  let request = try? JSONDecoder().decode(ReferenceRequest.self, from: bytes) else { return nil }
+            return .referenceRequest(request)
         case "action.execute":
             guard let bytes = try? JSONSerialization.data(withJSONObject: data),
                   let action = try? JSONDecoder().decode(DesktopAction.self, from: bytes),
@@ -598,6 +603,7 @@ public actor BrainConnection {
             BrainProcessManager.isValidOwnerToken(ownerToken) && BrainProcessManager.isLoopbackHost(url.host ?? "")
         if requestGeneral, var features = payload["capabilities"] as? [String] {
             features.append(contentsOf: Self.generalFeatures)
+            features.append("task.references.v1")
             payload["capabilities"] = features
         }
         // Later pictures replace the one under an observation, so only a verified helper on this
@@ -1231,6 +1237,16 @@ public actor BrainConnection {
         guard state == .connected, sessionID == session, authority?.isRevoked == true,
               !Task.isCancelled else { throw CancellationError() }
         try await sendEnvelope(type: "action.readback", data: receipt.wire)
+    }
+
+    package func sendCreation(_ value: ReferenceCreation) async throws {
+        guard authority?.isActive == true, !Task.isCancelled else { return }
+        try await sendEnvelope(type: "reference.created", data: value.wire())
+    }
+
+    package func sendReferenceCheck(_ request: ReferenceRequest, valid: Bool) async throws {
+        let current = valid && authority?.isActive == true && !Task.isCancelled
+        try await sendEnvelope(type: "reference.checked", data: request.reply(valid: current))
     }
 
     public func sendActionResult(id: String, result: DesktopResult) async throws {

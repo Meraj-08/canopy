@@ -751,6 +751,65 @@ public final class DesktopActionExecutor {
             && canAdvance(to: frame, stream: stream, baseline: baseline)
     }
 
+    private let taskReference = NativeTaskReference()
+
+    package func dropTaskReference() { taskReference.revoke() }
+
+    package func consumeReference(_ request: ReferenceRequest) -> Bool {
+        taskReference.consume(request)
+    }
+
+    package func issueReference(_ action: DesktopAction, result: DesktopResult,
+                                sharingCurrent: @escaping @MainActor () -> Bool) -> ReferenceCreation? {
+        dropTaskReference()
+        guard result.ok, result.verified, !result.partialChange, result.dispatchCertainty == .observedEffect,
+              let owner = action.referenceOwner, let consent = generalConsent,
+              let authority, authority.mode == .drive, let revision = authority.activeRevision,
+              let scope = boundScope, let observation = lastObservation,
+              observation.bundleID == scope.bundle, observation.scanStatus == "complete",
+              !ActionRisk.isBrowser(scope.bundle) else { return nil }
+        authority.taskReference = taskReference
+        let surface = self.surface, app = self.app, window = self.window
+        let live = VolatileLiveScope(appID: scope.bundle, windowID: scope.windowID, taskID: owner.task_id,
+                                     scopeID: observation.scopeID, displayID: scope.display?.id, provider: owner.provider)
+        let ref = action.element
+        let element = ref.flatMap { handles[$0] }
+        let chain = ref.flatMap { ancestry[$0] }
+        let snapshot = ref.flatMap { snapshots[$0] }
+        return taskReference.issue(owner, command: action.id, scope: live) {
+            [weak self, binding, activeListTaskID, captureGeneration] in
+            guard let self, !Task.isCancelled, authority.activeRevision == revision,
+                  !authority.hasUnresolvedWrite, self.activeListTaskID == activeListTaskID,
+                  self.binding == binding, self.captureGeneration == captureGeneration,
+                  self.boundScope == scope, self.generalActions, consent(), sharingCurrent(),
+                  !self.captureHeld, !self.scopeRevoked, !self.hasSensitiveContent,
+                  !self.invalidated, !self.visualHold, !self.requiresHuman else { return false }
+            #if DEBUG
+            if let fixture = self.syntheticWindow {
+                return fixture.scope == scope && !fixture.sensitive &&
+                    Self.describesSameControls(observation, fixture.observation)
+            }
+            #endif
+            guard let surface, surface.webArea == nil, let app, let window,
+                  self.scopeID == live.scopeID, self.surface == surface,
+                  self.window == window, self.app == app, app.isActive, app.processIdentifier == scope.pid,
+                  app.bundleIdentifier == scope.bundle, AXIsProcessTrusted(),
+                  self.scanStatus == .complete, self.activeLayer == nil, VerifiedTarget.resolve(scope) == scope,
+                  self.bindingMatches(root: AXUIElementCreateApplication(scope.pid), window: window),
+                  let fresh = self.rescanForReidentification(target: app, window: window, bundle: scope.bundle),
+                  fresh.scope == scope, !fresh.sensitive, fresh.observation.scanStatus == "complete",
+                  authority.activeRevision == revision, !authority.hasUnresolvedWrite else { return false }
+            guard let ref else { return true }
+            guard let element, let chain, !chain.isEmpty, let snapshot, snapshot.enabled,
+                  !snapshot.secure, snapshot.ambiguous != true, !self.webFrames.contains(element),
+                  self.handles[ref] == element, fresh.ancestries[ref] == chain,
+                  fresh.unshaped[ref] == snapshot else { return false }
+            return fresh.observation.elements.filter {
+                $0.role == snapshot.role && $0.label == snapshot.label
+            }.map(\.ref) == [ref]
+        }
+    }
+
     private func currentControls() -> (observation: DesktopObservation, sensitive: Bool)? {
         #if DEBUG
         if let syntheticWindow { return (syntheticWindow.observation, syntheticWindow.sensitive) }
@@ -1049,6 +1108,7 @@ public final class DesktopActionExecutor {
         mediaRequirement: MediaRequirement = .axSufficient,
         hasSecureControl: Bool = false
     ) -> UInt64 {
+        dropTaskReference()
         captureGeneration &+= 1
         boundScope = scope
         self.mediaRequirement = mediaRequirement
@@ -1060,6 +1120,7 @@ public final class DesktopActionExecutor {
 
     @discardableResult
     public func holdCapture() -> UInt64 {
+        dropTaskReference()
         visualFrame = nil
         captureGeneration &+= 1
         captureHeld = true
@@ -1078,6 +1139,7 @@ public final class DesktopActionExecutor {
 
     @discardableResult
     public func revokeCaptureScope() -> UInt64 {
+        dropTaskReference()
         clearMailReview()
         requestedView.clear()
         visualFrame = nil
@@ -1251,6 +1313,7 @@ public final class DesktopActionExecutor {
         visualFrame = nil
         lessonStatusVerified = false
         requestedView.clear()
+        dropTaskReference()
         binding = UUID()
         captureGeneration &+= 1
         // A web reference belongs to this observation only, even if AX
@@ -2010,6 +2073,7 @@ public final class DesktopActionExecutor {
     }
 
     package func clearNewDocumentBinding() {
+        dropTaskReference()
         requestedView.clear()
         untitledEdit = nil
         createdDocument = nil

@@ -1,0 +1,30 @@
+{
+  "created": {
+    "owner": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+    "cmd_id": "c",
+    "handle": "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb",
+    "scope": {
+      "app_id": "com.example.app",
+      "window_id": 15,
+      "display_id": 1,
+      "scope_id": "CCCCCCCC-CCCC-4CCC-CCCC-CCCCCCCCCCCC",
+      "provider": "fixture",
+      "task_id": "task"
+    }
+  },
+  "resolve": {
+    "owner": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+    "cmd_id": "c",
+    "handle": "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb",
+    "challenge": "dddddddd-dddd-4ddd-dddd-dddddddddddd",
+    "provider": "fixture",
+    "task_id": "task"
+  },
+  "checked": {
+    "owner": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+    "cmd_id": "c",
+    "handle": "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb",
+    "challenge": "dddddddd-dddd-4ddd-dddd-dddddddddddd",
+    "valid": true
+  }
+}
