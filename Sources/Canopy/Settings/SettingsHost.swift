@@ -27,7 +27,6 @@ final class SettingsHost: ObservableObject {
 
     @Published private(set) var content: SettingsContent
     @Published var sheet: Sheet?
-    @Published var voiceRequest: UUID?
     var actions = Actions()
 
     let session: LiveSessionController
@@ -119,9 +118,10 @@ final class SettingsHost: ObservableObject {
         next.activeWhisper = voice.liveRoute() == nil ? nil : voice.selection.model
         next.permittedWhisper = Set(WhisperModel.allCases.filter { voice.permitted(.whisper, model: $0) })
         next.whisperSize = ByteCountFormatter.string(fromByteCount: WhisperModel.base.byteCount, countStyle: .file)
+        next.needsVoicePlanner = session.needsVoicePlanner
         next.whisperBusy = voice.busy
         next.canDownloadWhisper = voice.helper != nil
-        next.voiceNote = voice.helper == nil ? "This copy of Canopy came without the Whisper tool." : voice.status.isEmpty ? nil : voice.status
+        next.voiceNote = voice.helper == nil ? VoiceStartIssue.helper.message : voice.status.isEmpty ? nil : voice.status
         if voice.showsMicrophoneChoice {
             next.microphones = voice.availableMicrophones.map {
                 SettingsContent.MicrophoneOption(id: $0.id, name: $0.name)
@@ -485,12 +485,14 @@ extension SettingsContent.Language {
 
 struct SettingsHostView: View {
     @ObservedObject var host: SettingsHost
+    @ObservedObject private var session: LiveSessionController
     @ObservedObject var preferences: Preferences
     @ObservedObject var removal: DataRemovalService
     let startFresh: () -> Void
 
     init(host: SettingsHost, startFresh: @escaping () -> Void) {
         self.host = host
+        session = host.session
         preferences = host.session.preferences
         removal = host.removal
         self.startFresh = startFresh
@@ -500,7 +502,8 @@ struct SettingsHostView: View {
         if preferences.unreadable {
             UnreadableSettings(startFresh: startFresh)
         } else {
-            SettingsScreen(content: host.binding, voiceRequest: host.voiceRequest, send: host.send, saveKey: host.saveKey)
+            SettingsScreen(content: host.binding, requestedPage: $session.requestedSettingsPage,
+                           send: host.send, saveKey: host.saveKey)
                 .sheet(item: $host.sheet) { sheet in
                     switch sheet {
                     case .notes: AppNotesSettings(notes: host.session.appNotes, conversations: host.session.conversations)

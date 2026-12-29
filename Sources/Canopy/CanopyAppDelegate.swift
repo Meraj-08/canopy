@@ -211,8 +211,8 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         host.reopen = { [weak self] in self?.reopenCanopy() }
         host.openSettings = { [weak self] in self?.openSettings() }
         host.openVoice = { [weak self] in
+            self?.liveSession.requestVoiceSettings()
             self?.openSettings()
-            self?.settingsHost?.voiceRequest = UUID()
         }
         let window = makeWindow("Welcome to Canopy", content: OnboardingHostView(host: host))
         window.delegate = self

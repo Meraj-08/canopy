@@ -152,6 +152,7 @@ struct SettingsContent {
     var loginNote: String?
     var shortcutNote: String?
     var voiceNote: String?
+    var needsVoicePlanner = false
     var whisperBusy = false
     var canDownloadWhisper = true
     var installNotice: String?
@@ -260,9 +261,9 @@ struct SettingsScreen: View {
     }
 
     @Binding var content: SettingsContent
+    @Binding var requestedPage: Page?
     let send: (SettingsRequest) -> Void
     let saveKey: (String, String) -> Void
-    let voiceRequest: UUID?
     @KitState var page: Page? = .general
     @KitState var keyCompany: String?
     @KitState var backupDecision: ModelRow?
@@ -291,11 +292,11 @@ struct SettingsScreen: View {
     @KitState var signingOut: ModelAccountCheck?
     @Environment(\.accessibilityReduceTransparency) private var solid
 
-    init(content: Binding<SettingsContent>, page: Page = .general, voiceRequest: UUID? = nil,
+    init(content: Binding<SettingsContent>, page: Page = .general, requestedPage: Binding<Page?> = .constant(nil),
          send: @escaping (SettingsRequest) -> Void, saveKey: @escaping (String, String) -> Void) {
         _content = content
-        self.voiceRequest = voiceRequest
-        _page = State(initialValue: page)
+        _requestedPage = requestedPage
+        _page = State(initialValue: requestedPage.wrappedValue ?? page)
         self.send = send
         self.saveKey = saveKey
     }
@@ -369,8 +370,10 @@ struct SettingsScreen: View {
         .foregroundStyle(.canopyText)
         .tint(.canopyAccent)
         .frame(minWidth: Theme.Size.settings.width, minHeight: Theme.Size.settings.height)
-        .onChange(of: voiceRequest, initial: true) {
-            if voiceRequest != nil { page = .voice }
+        .onChange(of: requestedPage, initial: true) {
+            guard let requestedPage else { return }
+            page = requestedPage
+            self.requestedPage = nil
         }
         .onChange(of: page) {
             // Said once. It must not be waiting there on the next visit.

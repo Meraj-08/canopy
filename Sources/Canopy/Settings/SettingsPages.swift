@@ -140,52 +140,9 @@ extension SettingsScreen {
     }
 
     @ViewBuilder var voice: some View {
-        CardSection("Voice typing", footer: "Audio stays on this Mac. You can read the text before it’s sent.") {
-            SettingRow("Voice typing") {
-                Picker("Voice typing", selection: $content.speech) {
-                    Text("Off").tag(SettingsContent.Speech.off)
-                    Text("Apple (on this Mac)").tag(SettingsContent.Speech.apple)
-                        .disabled(!content.appleAvailable || content.language == .hinglish)
-                    Text("Whisper (on this Mac)").tag(SettingsContent.Speech.whisper).disabled(!content.whisperInstalled)
-                }.labelsHidden().fixedSize()
-            }
-            if content.whisperBusy {
-                RowDivider()
-                SettingRow("Preparing Whisper") {
-                    Button("Cancel") { send(.cancelWhisper) }.accessibilityLabel("Cancel Whisper")
-                }
-            } else if content.canDownloadWhisper {
-                RowDivider()
-                Text("Downloads come from Hugging Face. Canopy verifies and tests each model on this Mac before switching.")
-                    .font(.callout).foregroundStyle(.secondary)
-                ForEach(WhisperModel.allCases) { model in
-                    let size = model == .base ? content.whisperSize :
-                        ByteCountFormatter.string(fromByteCount: model.byteCount, countStyle: .file)
-                    SettingRow(model.title, detail: size) {
-                        if content.activeWhisper == model {
-                            Text("In use")
-                        } else if case let .prepareWhisper(selected, download)? = content.setupRequest(for: model) {
-                            let label = WhisperSetupLabel(model: selected, size: size, download: download)
-                            Button(label.action) {
-                                send(.prepareWhisper(selected, download: download))
-                            }.accessibilityLabel(label.accessibility)
-                        } else {
-                            Text("Blocked by launch settings")
-                        }
-                    }
-                }
-            }
-            RowDivider()
-            SettingRow("Language", detail: content.language == .hinglish ? "Hinglish uses Whisper." : nil) {
-                Picker("Language", selection: $content.language) {
-                    ForEach(SettingsContent.Language.allCases, id: \.self) {
-                        Text($0.rawValue).tag($0).disabled($0 == .hinglish && content.speech == .apple)
-                    }
-                }.labelsHidden().fixedSize()
-            }
-            RowDivider()
-            ToggleRow("Hold the shortcut to talk", isOn: $content.holdToTalk).disabled(content.speech == .off)
-        }
+        MessageCard("Live microphone", message: "Set up Whisper and allow the microphone below. If Pip is hidden, choose Show Assistant in the leaf menu. Focus another app, then turn on Live microphone in the leaf menu. Say “Canopy” before each request and “Stop” to finish.",
+                    symbol: "mic")
+        if content.canDownloadWhisper { whisperSetup }
         if let note = content.voiceNote { MessageCard(message: note, symbol: "info.circle") }
         CardSection("Microphone") {
             if !content.microphones.isEmpty {
@@ -203,7 +160,66 @@ extension SettingsScreen {
                 SettingRow(note) { EmptyView() }
                 RowDivider()
             }
-            permission(.microphone, "Needed only for voice typing")
+            permission(.microphone, "For live listening and reviewed voice typing")
+        }
+        if content.needsVoicePlanner {
+            MessageCard("Choose a model for answers", message: "Whisper turns speech into text. Pip needs a separate model for answers and planned tasks.", symbol: "cpu") {
+                Button("Model settings") { page = .model }
+            }
+        }
+        if content.permissions[.accessibility] != .allowed || content.needsInputMonitoring {
+            MessageCard("Using other apps", message: "Check Accessibility for the app you want to use. Act with pointer control also needs Input Monitoring.", symbol: "macwindow") {
+                Button("General settings") { page = .general }
+            }
+        }
+        CardSection("Review before sending", footer: "Use the panel mic or enable hold to talk to dictate a draft. Check the text and send it yourself. Apple Speech works only for drafts. Choosing Off or Apple also turns off live voice.") {
+            SettingRow("Voice typing") {
+                Picker("Voice typing", selection: $content.speech) {
+                    Text("Off").tag(SettingsContent.Speech.off)
+                    Text("Apple (on this Mac)").tag(SettingsContent.Speech.apple)
+                        .disabled(!content.appleAvailable || content.language == .hinglish)
+                    Text("Whisper (on this Mac)").tag(SettingsContent.Speech.whisper).disabled(!content.whisperInstalled)
+                }.labelsHidden().fixedSize()
+            }
+            RowDivider()
+            SettingRow("Language", detail: content.language == .hinglish ? "Hinglish uses Whisper." : nil) {
+                Picker("Language", selection: $content.language) {
+                    ForEach(SettingsContent.Language.allCases, id: \.self) {
+                        Text($0.rawValue).tag($0).disabled($0 == .hinglish && content.speech == .apple)
+                    }
+                }.labelsHidden().fixedSize()
+            }
+            RowDivider()
+            ToggleRow("Hold the shortcut to talk", isOn: $content.holdToTalk).disabled(content.speech == .off)
+        }
+    }
+
+    private var whisperSetup: some View {
+        CardSection("Speech recognition", footer: "Whisper runs on this Mac. Setup never starts listening.") {
+            if content.whisperBusy {
+                SettingRow("Preparing Whisper") {
+                    Button("Cancel") { send(.cancelWhisper) }.accessibilityLabel("Cancel Whisper")
+                }
+            } else {
+                Text("Start with Whisper Base. Verify an existing copy or download one from Hugging Face. Canopy checks and tests it before switching.")
+                    .font(.callout).foregroundStyle(.secondary)
+                ForEach(WhisperModel.allCases) { model in
+                    let size = model == .base ? content.whisperSize :
+                        ByteCountFormatter.string(fromByteCount: model.byteCount, countStyle: .file)
+                    SettingRow(model.title, detail: size) {
+                        if content.activeWhisper == model {
+                            Text("In use")
+                        } else if case let .prepareWhisper(selected, download)? = content.setupRequest(for: model) {
+                            let label = WhisperSetupLabel(model: selected, size: size, download: download)
+                            Button(label.action) {
+                                send(.prepareWhisper(selected, download: download))
+                            }.accessibilityLabel(label.accessibility)
+                        } else {
+                            Text("Check speech launch settings")
+                        }
+                    }
+                }
+            }
         }
     }
 

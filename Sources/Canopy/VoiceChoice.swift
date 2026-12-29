@@ -169,7 +169,11 @@ final class VoiceChoice: ObservableObject {
         defaults.set(data, forKey: Self.key)
         selection = next
         lease = candidate
-        status = next.provider == .typing ? "Typing selected." : "Ready. Click the mic to start."
+        status = switch next.provider {
+        case .typing: "Typing selected."
+        case .apple: "Apple Speech selected. Use the panel mic to dictate a draft."
+        case .whisper: "Whisper verified. Turn on Live microphone in the leaf menu or dictate a draft with the panel mic."
+        }
     }
 
     func inspect() async {
@@ -214,12 +218,17 @@ final class VoiceChoice: ObservableObject {
                           !saved.conflict(environment: environment, helper: helper, model: candidate.url)
                     else { throw WhisperBaseError.integrity }
                     lease = candidate
-                    status = "\(model.title) is ready. Click the mic to start."
+                    status = "\(model.title) is verified. Turn on Live microphone in the leaf menu or dictate a draft with the panel mic."
                 } else {
                     commit(VoiceSelection(.whisper, language: saved.language, revision: candidate.revision, model: model), candidate: candidate)
                 }
             } catch {
                 guard let self, operation == token, selection.id == saved.id else { return }
+                if error as? WhisperBaseError == .missingModel {
+                    installed.remove(model)
+                    status = "\(model.title) is missing. Choose Download and use to install it."
+                    return
+                }
                 status = error.localizedDescription + (saved.provider == .typing || restoring
                     ? " Voice setup is incomplete. You can keep typing." : " Your previous choice is unchanged.")
             }
