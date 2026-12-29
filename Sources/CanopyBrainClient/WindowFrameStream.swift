@@ -291,12 +291,11 @@ final class WindowFrameCache: Sendable {
             // Noise suppression needs neighbouring cells to agree, so it calls separated
             // changes static. It may not decide alone that the retained picture is still true.
             if signal.kind == .staticScene {
-                let changed = materialCellCount(
+                if let change = materialChange(
                     previous: $0.sample, current: sample,
                     previousGrid: $0.sampleGrid, currentGrid: motionGrid,
-                    maxFlicker: Int($0.motionDetector.config.maxGlobalFlickerLuma))
-                if changed >= minLocalizedChangedCells {
-                    signal = signal.reportingMaterialChange(changedSampleCells: changed)
+                    maxFlicker: Int($0.motionDetector.config.maxGlobalFlickerLuma)) {
+                    signal = signal.reportingMaterialChange(cells: change.cells, fraction: change.fraction)
                 }
             }
             $0.latestMotion = signal
@@ -363,43 +362,67 @@ final class WindowFrameCache: Sendable {
         }
     }
 
-    /// Sample cells that differ materially from the last admitted picture, after removing
-    /// a uniform brightness shift small enough to be flicker.
-    ///
-    /// A 2x2 average moves by the threshold when one of its cells moves by four times that.
-    /// Checking the cell itself finds the same change where noise would blur the average.
-    private func materialCellCount(
+    /// How much of the last admitted picture has materially changed, or nil when it still holds.
+    /// Uses the same two limits as `isDuplicateSample`, after removing a uniform brightness
+    /// shift small enough to be flicker:
+    /// - a few cells that each changed a lot. A 2x2 average moves by the threshold when one of
+    ///   its cells moves by four times that, so the native cell counts where noise blurs the average.
+    /// - many cells that each changed a little. Only cells beyond this frame's own noise add to
+    ///   the mean, so noise cannot reach the limit and cannot hide separated changes either.
+    private func materialChange(
         previous: [UInt8], current: [UInt8],
         previousGrid: [UInt8], currentGrid: [UInt8],
         maxFlicker: Int
-    ) -> Int {
-        guard previous.count == 256, current.count == 256 else { return 0 }
-        var histogram = [Int](repeating: 0, count: 511)
-        for i in 0..<256 { histogram[Int(current[i]) - Int(previous[i]) + 255] += 1 }
-        var median = -255
-        var seen = 0
-        for (bin, count) in histogram.enumerated() {
-            seen += count
-            if seen * 2 >= 256 {
-                median = bin - 255
-                break
-            }
-        }
-        let flicker = abs(median) <= maxFlicker ? median : 0
+    ) -> (cells: Int, fraction: Double)? {
+        guard previous.count == 256, current.count == 256 else { return nil }
         let hasGrids = previousGrid.count == 1024 && currentGrid.count == 1024
-        var changed = 0
+        let before = hasGrids ? previousGrid : previous
+        let after = hasGrids ? currentGrid : current
+        let total = before.count
+        let nativeThreshold = hasGrids ? 4 * localizedCellDeltaThreshold : localizedCellDeltaThreshold
+
+        var deltas = [Int](repeating: 0, count: 511)
+        for i in 0..<total { deltas[Int(after[i]) - Int(before[i]) + 255] += 1 }
+        func median(_ histogram: [Int]) -> Int {
+            var seen = 0
+            for (bin, count) in histogram.enumerated() {
+                seen += count
+                if seen * 2 >= total { return bin }
+            }
+            return 0
+        }
+        let shift = median(deltas) - 255
+        let flicker = abs(shift) <= maxFlicker ? shift : 0
+
+        var localized = 0
         for i in 0..<256 {
             if abs(Int(current[i]) - Int(previous[i]) - flicker) >= localizedCellDeltaThreshold {
-                changed += 1
+                localized += 1
             } else if hasGrids {
                 let corner = (i / 16) * 64 + (i % 16) * 2
                 func moved(_ cell: Int) -> Bool {
-                    abs(Int(currentGrid[cell]) - Int(previousGrid[cell]) - flicker) >= 4 * localizedCellDeltaThreshold
+                    abs(Int(currentGrid[cell]) - Int(previousGrid[cell]) - flicker) >= nativeThreshold
                 }
-                if moved(corner) || moved(corner + 1) || moved(corner + 32) || moved(corner + 33) { changed += 1 }
+                if moved(corner) || moved(corner + 1) || moved(corner + 32) || moved(corner + 33) { localized += 1 }
             }
         }
-        return changed
+        if localized >= minLocalizedChangedCells { return (localized, Double(localized) / 256) }
+
+        // Median deviation from the median: zero unless most cells vary, so separated changes
+        // never count as noise. Three standard deviations cover nearly all of real noise.
+        var deviations = [Int](repeating: 0, count: 511)
+        for (bin, count) in deltas.enumerated() { deviations[abs(bin - 255 - shift)] += count }
+        let noiseLimit = min(3 * 1.4826 * Double(median(deviations)), Double(nativeThreshold))
+        var sum = 0
+        var cells = 0
+        for (bin, count) in deltas.enumerated() where count > 0 {
+            let change = abs(bin - 255 - flicker)
+            guard change > 0, Double(change) >= noiseLimit else { continue }
+            sum += change * count
+            cells += count
+        }
+        guard dedupThreshold > 0, Double(sum) / Double(total * 255) >= dedupThreshold else { return nil }
+        return (cells, Double(cells) / Double(total))
     }
 
     private func isDuplicateSample(previous: [UInt8], current: [UInt8]) -> Bool {

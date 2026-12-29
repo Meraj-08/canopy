@@ -753,6 +753,144 @@ struct LocalMotionDetectorTests {
         }
     }
 
+    /// Many separated changes that are each too small to count alone.
+    private func raisingRows(_ grid: [UInt8], by delta: Int = 72) -> [UInt8] {
+        var changed = grid
+        for row in [4, 12] {
+            for col in stride(from: 0, through: 30, by: 2) {
+                changed[row * 32 + col] = UInt8(clamping: Int(changed[row * 32 + col]) + delta)
+            }
+        }
+        return changed
+    }
+
+    /// The first frame is published or still compressing when `after` arrives.
+    private func expectRetired(_ before: [UInt8], by after: [UInt8], step: Double) {
+        let published = productionCache()
+        #expect(admit(before, to: published, at: 10))
+        #expect(published.publish(capturedFrame(before, seq: 1, at: 10)))
+        #expect(admit(after, to: published, at: 10 + step))
+        #expect(published.latest(now: 10 + step) == nil)
+        #expect(published.latestMotionSignal?.motionDetected == true)
+        #expect(published.latestMotionSignal?.authorizesWrite == false)
+        #expect(published.publish(capturedFrame(after, seq: 2, at: 10 + step)))
+        #expect(!admit(after, to: published, at: 10 + 2 * step))
+        #expect(admit(before, to: published, at: 10 + 3 * step))
+
+        let delayed = productionCache()
+        #expect(admit(before, to: delayed, at: 10))
+        #expect(admit(after, to: delayed, at: 10 + step))
+        #expect(!delayed.publish(capturedFrame(before, seq: 1, at: 10)))
+        #expect(delayed.latest(now: 10 + step) == nil)
+        #expect(delayed.publish(capturedFrame(after, seq: 2, at: 10 + step)))
+    }
+
+    @Test(arguments: [15, 30, 60])
+    func aggregateSparseChangeRetiresThePreviousFrame(fps: Int) {
+        let before = flatGrid(40)
+        let step = 1.0 / Double(fps)
+        expectRetired(before, by: raisingRows(before), step: step)
+        // One raised cell in every 2x2 lifts all averages alike, which must not pass for flicker.
+        var everywhere = before
+        for row in stride(from: 0, to: 32, by: 2) {
+            for col in stride(from: 0, to: 32, by: 2) { everywhere[row * 32 + col] += 40 }
+        }
+        expectRetired(before, by: everywhere, step: step)
+        // Real uniform flicker and one-step dither stay suppressed.
+        for quiet in [before.map { $0 + 12 }, before.indices.map { UInt8(40 + $0 % 2) }] {
+            let cache = productionCache()
+            #expect(admit(before, to: cache, at: 10))
+            #expect(!admit(quiet, to: cache, at: 10 + step))
+        }
+    }
+
+    /// Whatever the previous gate admitted on a quiet window must still be admitted.
+    @Test func quietWindowNeverLosesAChangeThePreviousGateAdmitted() {
+        var rng = DeterministicRNG(seed: 312)
+        var compared = 0
+        var lost = 0
+        for _ in 0..<1_500 {
+            let before = flatGrid(120)
+            var after = before
+            let limit = 1 + Int(rng.nextUInt64() % 120)
+            for _ in 0..<(4 + Int(rng.nextUInt64() % 400)) {
+                let delta = Int(rng.nextUInt64() % UInt64(2 * limit + 1)) - limit
+                after[Int(rng.nextUInt64() % 1024)] = UInt8(120 + delta)
+            }
+            let legacy = productionCache()
+            let sample = LocalMotionGridExtractor.downsample16x16(from: before, width: 32, height: 32)
+            let changed = LocalMotionGridExtractor.downsample16x16(from: after, width: 32, height: 32)
+            #expect(legacy.admit(timestamp: 10, sample: sample, now: 10))
+            guard legacy.admit(timestamp: 10.03, sample: changed, now: 10.03) else { continue }
+            compared += 1
+            let cache = productionCache()
+            _ = admit(before, to: cache, at: 10)
+            if !admit(after, to: cache, at: 10.03) { lost += 1 }
+        }
+        print("W13.7 quiet window: previousGateAdmitted=\(compared) lost=\(lost)")
+        #expect(compared > 500)
+        #expect(lost == 0)
+    }
+
+    /// After a still there is no native grid to compare with, only its 16x16 sample.
+    @Test func aggregateChangeAfterAStillRetiresIt() {
+        let before = flatGrid(40)
+        let cache = productionCache()
+        #expect(admit(before, to: cache, at: 10))
+        #expect(cache.publishStill(capturedFrame(before, seq: 1, at: 10.01)))
+        #expect(!admit(before, to: cache, at: 10.02))
+        #expect(admit(raisingRows(before), to: cache, at: 10.04))
+        #expect(cache.latest(now: 10.04) == nil)
+    }
+
+    @Test(arguments: [15, 30, 60])
+    func aggregateSparseChangeIsAdmittedOverNoise(fps: Int) {
+        let frames = buildSequence(.noisy, fps: fps)
+        var misses = 0
+        for index in 1..<fps {
+            let cache = productionCache()
+            for frame in frames[..<index] { _ = admit(frame.grid32, to: cache, at: frame.timestamp) }
+            if !admit(raisingRows(frames[index].grid32), to: cache, at: frames[index].timestamp) { misses += 1 }
+        }
+        print("W13.7 cache aggregate +72 over noise \(fps)fps misses=\(misses)/\(fps - 1)")
+        #expect(misses == 0)
+    }
+
+    @MainActor @Test func directReadHidesMotionThatIsNoLongerCurrentButStillVetoes() async throws {
+        var allowed = true
+        let stream = try makeStream(authorized: { allowed })
+        #expect(stream.latestLocalMotionSignal == nil)
+        try await queueSignals(3, fps: 30, on: stream)
+        let live = try #require(stream.latestLocalMotionSignal)
+        #expect(live.motionDetected && live.normalizedBounds != nil)
+
+        // Nil would read as "nothing against moving", so an unusable reading stays a refusal.
+        func expectRefusal(_ signal: LocalMotionSignal?) throws {
+            let signal = try #require(signal)
+            #expect(signal.kind == .invalidated)
+            #expect(!signal.motionDetected && !signal.shouldAdmitFrame && !signal.authorizesWrite)
+            #expect(signal.normalizedBounds == nil && signal.motionVector == nil && signal.centroidWindowPt == nil)
+            #expect(signal.timestamp == live.timestamp && signal.windowID == live.windowID)
+            #expect(signal.captureGeneration == live.captureGeneration && signal.layoutRevision == live.layoutRevision)
+        }
+        allowed = false
+        try expectRefusal(stream.latestLocalMotionSignal)
+        allowed = true
+        #expect(stream.latestLocalMotionSignal == live)
+
+        try await Task.sleep(for: .seconds(WindowFrameCache.maxAge + 0.1))
+        try expectRefusal(stream.latestLocalMotionSignal)
+
+        // A retired source has no reading at all, and its successor starts clean.
+        stream.pause()
+        #expect(stream.latestLocalMotionSignal == nil)
+        try await queueSignals(2, fps: 30, on: stream)
+        #expect(stream.latestLocalMotionSignal?.captureGeneration == stream.currentGeneration)
+        #expect(stream.latestLocalMotionSignal?.motionDetected == true)
+        stream.close()
+        #expect(stream.latestLocalMotionSignal == nil)
+    }
+
     @MainActor private func makeStream(authorized: @escaping @MainActor () -> Bool = { true }) throws -> WindowFrameStream {
         let fixture = scope
         let target = try #require(DesktopTarget(pid: fixture.pid, bundle: fixture.bundle, window: AXUIElementCreateApplication(fixture.pid)))

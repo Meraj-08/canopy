@@ -233,9 +233,24 @@ public struct LocalMotionSignal: Codable, Sendable, Equatable {
         )
     }
 
+    /// The same source and moment with the reading withdrawn. It says nothing about motion,
+    /// but still counts against anything that needs a current one.
+    func withdrawn() -> LocalMotionSignal {
+        LocalMotionSignal(
+            kind: .invalidated,
+            motionDetected: false,
+            shouldAdmitFrame: false,
+            windowID: windowID,
+            captureGeneration: captureGeneration,
+            layoutRevision: layoutRevision,
+            frameSeq: frameSeq,
+            timestamp: timestamp
+        )
+    }
+
     /// The same reading, reported as a change the detector alone took for noise.
-    /// Counts 16x16 sample cells; there is no single region or direction to report.
-    func reportingMaterialChange(changedSampleCells: Int) -> LocalMotionSignal {
+    /// There is no single region or direction to report.
+    func reportingMaterialChange(cells: Int, fraction: Double) -> LocalMotionSignal {
         LocalMotionSignal(
             kind: .subtleChange,
             motionDetected: true,
@@ -246,8 +261,8 @@ public struct LocalMotionSignal: Codable, Sendable, Equatable {
             frameSeq: frameSeq,
             timestamp: timestamp,
             deltaTimeSeconds: deltaTimeSeconds,
-            activeCellCount: changedSampleCells,
-            activeFraction: Double(changedSampleCells) / 256,
+            activeCellCount: cells,
+            activeFraction: fraction,
             peakBlockDelta: peakBlockDelta,
             estimatedNoiseSigma: estimatedNoiseSigma,
             globalFlickerOffset: globalFlickerOffset,

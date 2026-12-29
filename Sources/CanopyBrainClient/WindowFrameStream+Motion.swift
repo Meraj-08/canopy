@@ -8,10 +8,14 @@ import Foundation
 /// - All emitted `LocalMotionSignal` values carry `authorizesWrite == false` and are fenced
 ///   to the active generation, layout revision, and consent revision.
 extension WindowFrameStream {
-    /// Latest local motion signal computed on the currently active authorized stream, if any.
+    /// Latest local motion signal from the connected source, if any.
+    ///
+    /// Passes the same check as queued signals. A reading that is no longer current, or whose
+    /// consent is gone, comes back as `.invalidated` without any motion rather than as nil:
+    /// a caller treats nil as "nothing against moving", so nil would lift a veto.
     package var latestLocalMotionSignal: LocalMotionSignal? {
-        guard !isStreamClosed else { return nil }
-        return activeMotionCache?.latestMotionSignal
+        guard !isStreamClosed, let signal = activeMotionCache?.latestMotionSignal else { return nil }
+        return isCurrentLocalMotion(signal) ? signal : signal.withdrawn()
     }
 
     /// Cumulative local motion processing metrics for the currently active stream lifetime.
