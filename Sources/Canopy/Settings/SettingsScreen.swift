@@ -11,6 +11,28 @@ struct SavedModel: Equatable {
     var recipient: Recipient
 }
 
+enum EscapeReadiness: Equatable {
+    case idle, monitoring, registered, unavailable
+
+    static func resolve(active: Bool, inputAllowed: Bool, accessibilityAllowed: Bool,
+                        tapHealthy: Bool, appKitInstalled: Bool) -> Self {
+        if !active && (inputAllowed || accessibilityAllowed) { return .idle }
+        if active && inputAllowed && tapHealthy { return .monitoring }
+        // Registration alone does not demonstrate delivery of global keystrokes.
+        if active && accessibilityAllowed && appKitInstalled { return .registered }
+        return .unavailable
+    }
+
+    var detail: String {
+        switch self {
+        case .idle: "Keyboard access granted. Canopy checks Esc twice monitoring when a session starts."
+        case .monitoring: "Keyboard monitor active. Press Esc twice to end work and listening."
+        case .registered: "Keyboard monitor registered. Global Esc twice is unconfirmed. Use Stop and switch off the mic."
+        case .unavailable: "Global Esc twice is unconfirmed. Use Stop and switch off the mic. Review Input Monitoring and Accessibility in Permissions."
+        }
+    }
+}
+
 struct SettingsContent {
     /// What takes control back from Canopy. Keep in step with `HumanTakeoverDetector`.
     /// When pointer movement takes over again: "Move the mouse or press a key to take over."
@@ -58,7 +80,7 @@ struct SettingsContent {
     var whisperSize: String
     var keyCompanies: [String]
     var permissions: [CanopyPermission: Access] = [:]
-    /// Listed only while Act is held up by it.
+    /// Only pointer tasks require it. The Permissions page always offers it.
     var needsInputMonitoring: Bool {
         guard pointer, let access = permissions[.inputMonitoring] else { return false }
         return access != .allowed
@@ -70,7 +92,10 @@ struct SettingsContent {
     var saveHistory = true
     var taskRunning = false
     var canRestartHelper = false
-    var escapeMonitorActive = false
+    var escapeReadiness: EscapeReadiness = .unavailable
+    var canChangeLaunchListening: Bool {
+        listenOnOpen || (permissions[.microphone] == .allowed && activeWhisper != nil)
+    }
     var pointer = false
     var showAgentCursor = true
     var speed = Speed.standard

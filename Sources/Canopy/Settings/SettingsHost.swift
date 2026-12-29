@@ -105,6 +105,26 @@ final class SettingsHost: ObservableObject {
             && session.voiceHandoff == nil
     }
 
+    private var escapeReadiness: EscapeReadiness {
+        .resolve(
+            active: session.isRunning || session.liveEnabled || session.isLiveStreaming || session.taskStarted
+                || session.connection != nil || session.connectionAttempt != nil,
+            inputAllowed: permissions.snapshot.inputMonitoring, accessibilityAllowed: permissions.snapshot.accessibility,
+            tapHealthy: session.takeoverDetector?.isMonitoring == true, appKitInstalled: session.inputDriver.escapeMonitorsInstalled
+        )
+    }
+
+    // Monitor health and connection attempts can change without publishing a new permission snapshot.
+    func watchAccess() async {
+        while !Task.isCancelled {
+            permissions.refresh()
+            if content.escapeReadiness != escapeReadiness || content.canRestartHelper != (!restarting && helperIdle) {
+                refresh()
+            }
+            try? await Task.sleep(for: PermissionWatcher.interval)
+        }
+    }
+
     private var canChangeAppHints: Bool {
         !session.isRunning && !session.liveEnabled && !session.nativeActionPending && !session.conversations.isPrivate
     }
@@ -124,8 +144,7 @@ final class SettingsHost: ObservableObject {
         next.saveHistory = choices.saveHistory
         next.taskRunning = session.isRunning
         next.canRestartHelper = !restarting && helperIdle
-        next.escapeMonitorActive = (session.takeoverDetector?.isMonitoring == true && permissions.snapshot.inputMonitoring)
-            || (session.inputDriver.escapeMonitorsInstalled && permissions.snapshot.accessibility)
+        next.escapeReadiness = escapeReadiness
         next.shortcuts = AssistantShortcut.allCases.map(\.title)
         next.shortcut = shortcut?.preferred.title
         next.shortcutNote = shortcut.flatMap { $0.preferred != .disabled && $0.active != $0.preferred ? $0.status : nil }
@@ -329,14 +348,6 @@ final class SettingsHost: ObservableObject {
             choices.setShowPip(next.showPip)
             actions.showPip(next.showPip)
         }
-        if next.listenOnOpen != old.listenOnOpen {
-            permissions.refresh()
-            if !next.listenOnOpen || (permissions.state(.microphone).isAllowed && session.voiceChoice.liveRoute() != nil) {
-                choices.setListenOnOpen(next.listenOnOpen)
-            } else {
-                notice = "Allow the microphone and verify a live speech model before turning on listening."
-            }
-        }
         if next.saveHistory != old.saveHistory, !choices.setSaveHistory(next.saveHistory) {
             notice = "A task is running. Change this when it has finished."
         }
@@ -363,6 +374,14 @@ final class SettingsHost: ObservableObject {
             defaults.set((next.steady ? PointerTolerance.assistive : .standard).rawValue, forKey: PointerTolerance.defaultsKey)
         }
         if next.speech != old.speech || next.language != old.language { applyVoice(next) }
+        if next.listenOnOpen != old.listenOnOpen {
+            if next.listenOnOpen { permissions.refresh() }
+            if !next.listenOnOpen || (permissions.state(.microphone).isAllowed && session.voiceChoice.liveRoute() != nil) {
+                choices.setListenOnOpen(next.listenOnOpen)
+            } else {
+                notice = "Allow microphone access and verify a Whisper model before enabling listening on open."
+            }
+        }
         if next.microphone != old.microphone, session.voiceChoice.showsMicrophoneChoice {
             session.voiceChoice.selectMicrophone(next.microphone)
         }
@@ -612,7 +631,7 @@ struct SettingsHostView: View {
                     Button(item.confirmButtonTitle, role: .destructive) { host.deleteUnresolved() }
                     Button(item.cancelButtonTitle, role: .cancel) {}
                 } message: { Text($0.message) }
-                .task { await host.permissions.watch() }
+                .task { await host.watchAccess() }
                 .onAppear { host.open() }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     host.refreshSystemAccess()

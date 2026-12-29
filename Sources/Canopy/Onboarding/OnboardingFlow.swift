@@ -253,8 +253,8 @@ private struct OnboardingActivation: View {
                 }
                 RowDivider()
                 ToggleRow("Listen when I open Canopy", detail: screen.listeningDetail, isOn: Binding(
-                    get: { screen.permissions.microphone.isAllowed && screen.listenOnOpen }, set: { send(.listenOnOpen($0)) }
-                )).disabled(!screen.permissions.microphone.isAllowed)
+                    get: { screen.listenOnOpen }, set: { send(.listenOnOpen($0)) }
+                )).disabled(!screen.canChangeLaunchListening)
                 RowDivider()
                 SettingRow("Microphone and speech recognition") {
                     Button("Voice settings") { send(.openVoice) }.buttonStyle(.canopySecondary)

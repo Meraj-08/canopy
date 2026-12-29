@@ -161,8 +161,10 @@ final class OnboardingHost: ObservableObject {
             shortcutController?.select(choice)
         case .listenOnOpen(let enabled):
             guard screen.showsActivation else { return }
-            permissions.refresh()
-            guard !enabled || permissions.state(.microphone).isAllowed else { return }
+            if enabled {
+                permissions.refresh()
+                guard permissions.state(.microphone).isAllowed, session.voiceChoice.liveRoute() != nil else { return }
+            }
             choices?.setListenOnOpen(enabled)
         case .back:
             guard !screen.task.isRunning else { return }

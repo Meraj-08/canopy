@@ -310,6 +310,39 @@ struct VoiceSetupTests {
         #expect(!session.screenCaptureEnabled && session.pendingApproval == nil)
     }
 
+    @Test func launchListeningRechecksAccessAndModelAndAlwaysAllowsOff() async throws {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let (choice, _, url, _) = try whisperFixture(defaults: mac.defaults, home: mac.folder)
+        choice.prepare(.base, download: false)
+        for _ in 0..<200 where choice.busy { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(choice.liveRoute() != nil)
+        mac.granted = [.microphone]
+        let run = mac.launch(voiceChoice: choice)
+        var requested = run.settings.content
+        #expect(requested.canChangeLaunchListening)
+        requested.listenOnOpen = true
+        mac.granted = []
+        run.settings.apply(requested)
+        #expect(!run.choices.listenOnOpen && !run.settings.content.canChangeLaunchListening)
+        mac.granted = [.microphone]
+        run.settings.refreshSystemAccess()
+        run.settings.apply(requested)
+        #expect(run.choices.listenOnOpen && !run.session.liveEnabled)
+        mac.granted = []
+        run.settings.refreshSystemAccess()
+        #expect(run.settings.content.canChangeLaunchListening)
+        var off = run.settings.content
+        off.listenOnOpen = false
+        run.settings.apply(off)
+        #expect(!run.choices.listenOnOpen)
+        mac.granted = [.microphone]
+        run.settings.refreshSystemAccess()
+        try FileManager.default.removeItem(at: url)
+        run.settings.apply(requested)
+        #expect(!run.choices.listenOnOpen && mac.asked.isEmpty)
+    }
+
     @Test func verifiedWhisperStillNeedsPermissionDeviceAndTarget() async throws {
         let id = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: id))

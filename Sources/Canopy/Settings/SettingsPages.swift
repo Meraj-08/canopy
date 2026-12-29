@@ -95,7 +95,7 @@ extension SettingsScreen {
             RowDivider()
             permission(.microphone, "Optional. Typing is available without access.")
             RowDivider()
-            permission(.inputMonitoring, "Detect when you take over during pointer tasks.")
+            permission(.inputMonitoring, "Detect when you take over during pointer tasks. Also supports Esc twice in Guide and voice sessions.")
             if let detail = content.speechAccess {
                 RowDivider()
                 SettingRow("Speech Recognition", detail: detail) {
@@ -183,9 +183,7 @@ extension SettingsScreen {
             }
         }
         CardSection {
-            SettingRow("Emergency stop", detail: content.escapeMonitorActive
-                       ? "Press Esc twice to end work and listening. Keyboard monitor active."
-                       : "Global Esc twice is unconfirmed. Use Stop and switch off the mic.", symbol: "stop.circle") {
+            SettingRow("Emergency stop", detail: content.escapeReadiness.detail, symbol: "stop.circle") {
                 Keycap("Esc")
                 Keycap("Esc")
             }
@@ -195,10 +193,8 @@ extension SettingsScreen {
     @ViewBuilder var voice: some View {
         MessageCard("Live microphone", message: "Choose a live model and allow microphone access to speak. Stop ends a task. Switch off the mic to end listening.", symbol: "mic")
         CardSection {
-            ToggleRow("Listen when I open Canopy",
-                      detail: "Allow the microphone and verify a live speech model to listen on a deliberate open. Apple Speech creates drafts for review.",
-                      isOn: $content.listenOnOpen)
-                .disabled(!content.listenOnOpen && (content.permissions[.microphone] != .allowed || content.activeWhisper == nil))
+            ToggleRow("Listen when I open Canopy", detail: "Requires microphone access, verified Whisper and a supported window. Apple Speech creates drafts for review.", isOn: $content.listenOnOpen)
+                .disabled(!content.canChangeLaunchListening)
         }
         if content.canDownloadWhisper { whisperSetup }
         if let note = content.voiceNote { MessageCard(message: note, symbol: "info.circle") }

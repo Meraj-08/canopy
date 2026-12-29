@@ -17,6 +17,7 @@ struct OnboardingScreen: Equatable {
     var savedModelName: String?
 
     var showsActivation: Bool { step == .firstTask && task.phase == .choosing }
+    var canChangeLaunchListening: Bool { !replay && (listenOnOpen || (permissions.microphone.isAllowed && whisperReady)) }
     var listeningDetail: String {
         if !permissions.microphone.isAllowed { return "Allow Microphone in Permissions to speak. You can keep typing." }
         if !whisperReady { return "Apple Speech creates drafts for review. Set up a verified live model in Voice or keep typing." }

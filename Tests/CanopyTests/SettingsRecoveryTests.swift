@@ -142,6 +142,60 @@ struct SettingsRecoveryTests {
         run.settings.send(.restart)
         #expect(!run.settings.content.canRestartHelper)
         #expect(run.settings.content.notice?.contains("idle") == true)
-        #expect(!run.settings.content.escapeMonitorActive)
+        #expect(run.settings.content.escapeReadiness == .unavailable)
+    }
+
+    @Test func escapeReadinessDistinguishesPermissionsFromDelivery() {
+        for active in [false, true] {
+            for access in [SettingsContent.Access.denied, .revoked, .allowed] {
+                let state = EscapeReadiness.resolve(active: active, inputAllowed: access == .allowed,
+                    accessibilityAllowed: false, tapHealthy: true, appKitInstalled: true)
+                let expected: EscapeReadiness = access == .allowed ? (active ? .monitoring : .idle) : .unavailable
+                #expect(state == expected)
+            }
+        }
+        #expect(EscapeReadiness.resolve(active: true, inputAllowed: true, accessibilityAllowed: true,
+                                        tapHealthy: false, appKitInstalled: false) == .unavailable)
+        #expect(EscapeReadiness.resolve(active: true, inputAllowed: false, accessibilityAllowed: true,
+                                        tapHealthy: false, appKitInstalled: true) == .registered)
+        #expect(EscapeReadiness.registered.detail.contains("unconfirmed"))
+        #expect(!EscapeReadiness.idle.detail.contains("active"))
+    }
+
+    @Test func pointerOffStillTracksInputMonitoringWithoutPrompting() {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let run = mac.launch()
+        #expect(run.session.preferences.update { $0.driveConsent = false })
+        mac.granted = [.inputMonitoring]
+        run.settings.refreshSystemAccess()
+        #expect(!run.settings.content.pointer)
+        #expect(run.settings.content.escapeReadiness == .idle)
+        run.session.taskStarted = true
+        run.settings.refresh()
+        #expect(run.settings.content.escapeReadiness == .unavailable)
+        mac.granted = []
+        run.settings.refreshSystemAccess()
+        #expect(run.settings.content.permissions[.inputMonitoring] == .revoked)
+        run.session.taskStarted = false
+        run.settings.refresh()
+        #expect(run.settings.content.escapeReadiness == .unavailable && mac.asked.isEmpty)
+    }
+
+    @Test func handshakeAndNativeDispatchPreventHelperRestart() {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let run = mac.launch()
+        run.session.connectionAttempt = Task<Void, Error> {}
+        run.settings.send(.restart)
+        #expect(!run.settings.content.canRestartHelper)
+        #expect(run.settings.content.notice?.contains("idle") == true)
+        run.session.connectionAttempt = nil
+        run.settings.refresh()
+        #expect(run.settings.content.canRestartHelper)
+        run.session.nativeActionPending = true
+        run.settings.send(.restart)
+        #expect(!run.settings.content.canRestartHelper)
+        #expect(run.settings.content.notice?.contains("idle") == true)
     }
 }
