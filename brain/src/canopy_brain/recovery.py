@@ -1021,6 +1021,7 @@ class _LiveTurn:
         self.search_candidate: AXElement | None = None
         self.search_focus = False
         self.advance = 0
+        self.structured_head = False
         self.plan: TaskPlan | None = None
         self.node: int | None = None
 
@@ -1050,6 +1051,7 @@ class _LiveTurn:
             self.search_focus = True
             return parse_command(f"focus #{cmd.element_ref}")
         if prefixed and cmd:
+            self.structured_head = True
             self.plan, self.node = proposal(number, payload, self.goal, self.plan, cmd.kind.value)
         if match:
             self.advance = int(match[1])
@@ -1200,6 +1202,11 @@ class _LiveTurn:
                             raise InterruptedPlannerReply("Invalid scoped proposal")
                     if self.first and self.first[1].kind in (K.SAY, K.ANSWER):
                         raise InterruptedPlannerReply("Unexpected content after written reply")
+                    # Match batch_head for structured replies. Validate every suffix
+                    # without releasing the head before a possible late cutoff.
+                    if self.first and self.structured_head:
+                        self.parse(line, suffix=True)
+                        continue
                     try:
                         cmd = self.parse(line, suffix=self.first is not None)
                     except CommandParseError:
@@ -1214,9 +1221,8 @@ class _LiveTurn:
                         self.received_ns = now_monotonic_ns()
                         await self.risk.submit(cmd)
                         self.first = name, cmd, elapsed
-                        # Scoped replies must finish cleanly before the head can
-                        # leave the producer. A truncated or second line fails closed.
-                        if not self.scoped and cmd.kind not in (K.SAY, K.ANSWER):
+                        # Only ordinary unscoped actions can start before EOF.
+                        if not self.scoped and not self.structured_head and cmd.kind not in (K.SAY, K.ANSWER):
                             self.ready.set()
                     else:
                         # Only look ahead one command. It can never reach dispatch.

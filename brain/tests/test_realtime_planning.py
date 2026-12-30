@@ -306,6 +306,16 @@ class HostedPlanning(PlanningFixture):
         self.assertEqual(asked(self.hosted_turns[0])["controls"][0]["label"], "")
         self.assertFalse(self.actions())
 
+    async def test_live_plan_prefix_declines_to_ordinary_planner_once(self):
+        await self.warm()
+        self.verdict = lambda turn: 'plan 1 [[],[["control","Next",[]]]] :: ax_press #1'
+        await self.ready()
+        await self.result()
+        self.assertNotIn("plan N [", self.hosted_turns[-1]["request"]["instructions"])
+        self.assertFalse(self.actions())
+        self.assertEqual(len(self.bodies), 2)
+        self.assertIn("plan N [", json.dumps(self.bodies[-1]))
+
     async def test_multiline_reply_is_never_executed(self):
         await self.warm()
         self.verdict = lambda turn: "ax_press #1\nax_press #1"
@@ -756,6 +766,14 @@ class LocalPlanning(PlanningFixture):
         self.assertFalse(self.actions() or self.hosts)
         self.assertEqual(len(self.bodies), 1)
         self.assertIsNone(self.session.local_scope)
+
+    async def test_local_node_prefix_cannot_dispatch_or_fall_back(self):
+        self.decide = lambda body: "node 1 :: ax_press #1"
+        await self.begin_local()
+        self.assertEqual((await self.result())["status"], "failed")
+        self.assertNotIn("plan N [", json.dumps(self.bodies))
+        self.assertEqual(len(self.bodies), 1)
+        self.assertFalse(self.actions())
 
     async def test_scoped_command_cannot_request_navigation_continuation(self):
         self.decide = lambda body: 'advance 1 open "Notes"'
