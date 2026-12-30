@@ -7,7 +7,7 @@ extension SettingsScreen {
         #if DEBUG
         CardSection("Local agent session") {
             if content.claudeSDKSelected {
-                SettingRow("Selected · Anthropic API billing", detail: "Checked on each task. Disconnect stops work and deselects Sonnet. Your key stays saved.") {
+                SettingRow("Selected · Anthropic API billing", detail: "Disconnect before switching models. This stops work and deselects Sonnet. Your key stays saved.") {
                     Button("Disconnect") { send(.claudeSDK(false)) }
                 }
             } else {

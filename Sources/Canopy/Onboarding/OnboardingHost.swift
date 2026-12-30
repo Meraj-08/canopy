@@ -189,12 +189,15 @@ final class OnboardingHost: ObservableObject {
         case .choose(let id):
             connections.failed = nil
             guard let entry = connections.entry(id), entry.canUse else { return }
-            if entry.company == nil { connections.use(id, agreed: false) } else { asking = id }
+            if connections.requiresClaudeSDKDisconnect(id) { problem = LiveSessionController.claudeSDKDisconnectMessage }
+            else if entry.company == nil { connections.use(id, agreed: false) }
+            else { asking = id }
         case .use(let id, _):
             // Only the model on the open sheet counts.
             guard asking == id else { return }
             asking = nil
-            connections.use(id, agreed: true)
+            if connections.requiresClaudeSDKDisconnect(id) { problem = LiveSessionController.claudeSDKDisconnectMessage }
+            else { connections.use(id, agreed: true) }
         case .cancelUse: asking = nil
         case .showProblem(let id): connections.failed = id
         case .tryAgain(let id):

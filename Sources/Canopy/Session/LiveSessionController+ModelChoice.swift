@@ -3,9 +3,16 @@ import Foundation
 
 /// Saving what the user picked on the introduction and Settings screens.
 extension LiveSessionController {
+    static let claudeSDKModel = "anthropic:claude-sonnet-5-6"
+    static let claudeSDKDisconnectMessage = "Disconnect Claude Code in Settings → Intelligence before switching models."
+
+    func allowsClaudeSDKSelection(_ model: PlannerModelSelection?, asBackup: Bool = false) -> Bool {
+        !claudeSDKSelected || (!asBackup && model?.providerSpec == Self.claudeSDKModel)
+    }
+
     var canSelectClaudeSDK: Bool {
         canApplySetup && pausedTask == nil && !plannerLocalOnly && plannerFallback == nil
-            && preferredPlannerModel?.providerSpec == "anthropic:claude-sonnet-5-6"
+            && preferredPlannerModel?.providerSpec == Self.claudeSDKModel
     }
 
     func selectClaudeSDK(_ enabled: Bool) {
@@ -15,8 +22,8 @@ extension LiveSessionController {
         guard enabled != claudeSDKSelected, !enabled || canSelectClaudeSDK else { return }
         retireModelSession()
         if !enabled {
-            forgetModels { $0.providerSpec == "anthropic:claude-sonnet-5-6" }
-            guard preferredPlannerModel?.providerSpec != "anthropic:claude-sonnet-5-6" else { return }
+            forgetModels { $0.providerSpec == Self.claudeSDKModel }
+            guard preferredPlannerModel?.providerSpec != Self.claudeSDKModel else { return }
         }
         defaults.set(enabled, forKey: "canopy.claudeSDKSelected")
         claudeSDKSelected = enabled
@@ -24,7 +31,8 @@ extension LiveSessionController {
 
     /// Call only after the user pressed Use for this exact model and it answered.
     func saveChosenModel(_ model: PlannerModelSelection, hosted: HostedModel? = nil, setupKeyVersion: String? = nil) -> Bool {
-        guard canApplySetup, !reviewedVoice.isActive, lesson == nil, lessonResume == nil else { return false }
+        guard allowsClaudeSDKSelection(model), canApplySetup, !reviewedVoice.isActive,
+              lesson == nil, lessonResume == nil else { return false }
         let special = ["compatible", "deepseek"].contains(model.routeID)
         guard special == (hosted != nil), hosted == nil || hosted?.selection == model else { return false }
         let changed = preferredPlannerModel != model || preferences.value.hostedModel != hosted
@@ -57,7 +65,8 @@ extension LiveSessionController {
     /// Nil means stop and tell the user.
     func saveBackupModel(_ model: PlannerModelSelection?) -> Bool {
         if let model {
-            guard let main = preferredPlannerModel, Self.canBackUp(main, with: model),
+            guard allowsClaudeSDKSelection(model, asBackup: true),
+                  let main = preferredPlannerModel, Self.canBackUp(main, with: model),
                   ModelIdentity.isLocal(model) || !plannerLocalOnly else { return false }
         }
         guard save({ $0.plannerFallback = model?.providerSpec }, agreeing: model), plannerFallback == model else { return false }

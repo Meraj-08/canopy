@@ -463,12 +463,18 @@ final class SettingsHost: ObservableObject {
         case .signIn(let row): connections.signIn(row.id)
         case .help(let row): actions.openURL(ModelHelp.page(for: row.id))
         case .getOllama: actions.openURL(ModelHelp.ollama)
-        case .use(let row, _, _): connections.use(row.id, agreed: true)
+        case .use(let row, _, _):
+            if connections.requiresClaudeSDKDisconnect(row.id) { notice = LiveSessionController.claudeSDKDisconnectMessage }
+            else { connections.use(row.id, agreed: true) }
         case .alternative(nil):
             connections.cancelBackupCheck()
             if !session.saveBackupModel(nil) { notice = "Canopy couldn’t save this. Nothing was changed. Try again." }
             session.applyModelChangeWhenIdle()
         case .alternative(let row?):
+            guard !connections.requiresClaudeSDKDisconnect(row.id, as: .backup) else {
+                notice = LiveSessionController.claudeSDKDisconnectMessage
+                return
+            }
             connections.droppedBackup = nil
             connections.use(row.id, agreed: true, as: .backup)
         case .localOnly(let on):

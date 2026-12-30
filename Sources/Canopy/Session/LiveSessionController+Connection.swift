@@ -199,9 +199,9 @@ extension LiveSessionController {
     }
 
     func ensureConnected(mode: BrainExecutionMode) async throws {
-        if claudeSDKSelected && (preferredPlannerModel?.providerSpec != "anthropic:claude-sonnet-5-6"
+        if claudeSDKSelected && (preferredPlannerModel?.providerSpec != Self.claudeSDKModel
             || plannerFallback != nil || external || plannerLocalOnly) {
-            throw BrainProtocolError.invalidEnvelope("Disconnect Claude Code in Models before switching routes.")
+            throw BrainProtocolError.invalidEnvelope(Self.claudeSDKDisconnectMessage)
         }
         if connection?.isHistoryOnly == true { closeSessionSocket() }
         if let refusal = localPlannerRefusal(for: mode) {
@@ -331,8 +331,8 @@ extension LiveSessionController {
         let providerChain = permittedChain(requested)
         let hosted = external || localOnly ? nil : preferences.effective.approvedHostedModel
         let sdk = claudeSDKSelected
-        if sdk && (external || providerChain != "anthropic:claude-sonnet-5-6" || localOnly) {
-            throw BrainProtocolError.invalidEnvelope("Disconnect Claude Code in Models before switching routes.")
+        if sdk && (external || providerChain != Self.claudeSDKModel || localOnly) {
+            throw BrainProtocolError.invalidEnvelope(Self.claudeSDKDisconnectMessage)
         }
         // The running helper holds a paused task's checkpoint. Turning live view on must not replace it.
         var resumingWithout = false
