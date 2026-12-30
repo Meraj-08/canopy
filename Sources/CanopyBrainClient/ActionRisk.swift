@@ -474,13 +474,18 @@ extension ActionRisk {
                 // Scope that reading to this verb so later instructions still count.
                 let question = helpQuestion(before)
                 let buyQuestion = question && ["buy", "purchase"].contains(terms[index])
-                if buyQuestion && terms[index] == "purchase" { questionTerms.insert(index) }
+                // In “how do I make a payment”, the question qualifies “make”.
+                // Carry only its noun into the second pass as informational.
+                let verbPrefix = ["a", "the", "my", "your", "this"].contains(previous) ? before.dropLast() : before
+                let makeQuestion = ["payment", "purchase"].contains(terms[index]) &&
+                    verbPrefix.last == "make" && helpQuestion(verbPrefix.dropLast())
+                if makeQuestion || (buyQuestion && terms[index] == "purchase") { questionTerms.insert(index) }
                 let payQuestion = question && terms[index] == "pay"
                 // A trailing “pay” can end a help question or “equal pay”.
                 // A separate /pay segment still starts its own command.
                 if terms[index] == "pay" && after.isEmpty && !payQuestion && previous != "equal" { return true }
                 if (!retailer && !buyQuestion && next.first?.isNumber == true) ||
-                    (!buyQuestion && !payQuestion && ["with", "via"].contains(next)) ||
+                    (!buyQuestion && !payQuestion && !makeQuestion && ["with", "via"].contains(next)) ||
                     ["now", "securely", "button", "here", "express"].contains(next) ||
                     ["confirm", "submit", "tap", "click", "complete", "proceed", "quick", "instant",
                      "please", "start", "express", "securely", "continue"].contains(previous) ||
