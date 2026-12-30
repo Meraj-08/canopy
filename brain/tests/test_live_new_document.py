@@ -10,6 +10,7 @@ else:
     from test_preliminary_voice import PairedOpenFixture, Socket
 
 from canopy_brain.protocol import Envelope, make_owner_proof
+from canopy_brain.safety import DispatchPermit, PermitIssuer
 
 OPEN = 'plan 1 [[],[["app","TextEdit",[]],["document","create a new document",[1]],["text","amber",[2]]]] :: open TextEdit'
 CREATE = 'node 2 :: new_document'
@@ -226,12 +227,42 @@ class DocumentFixture:
                        decision="draft_declined", message="Review ended.")
         self.result(edit, None, "", **dict(refusal, **changes))
 
+    async def test_creation_binds_task_before_review_without_progress(self):
+        self.assertIsNone(self.session.on_progress)
+        creation = await self.start_creation()
+        task_id = next(reversed(self.session.tasks))
+        self.assertRegex(task_id, r"^task_[0-9a-f]{8}$")
+        self.assertRegex(creation, rf"^draft-{task_id}-[0-9a-f]{{32}}-[0-9]{{4,}}$")
+        self.assertEqual(len(creation), 57)
+        action = self.actions[1]
+        permit = DispatchPermit(**action["permit"])
+        verifier = PermitIssuer(secret=b"test-owner")
+        self.assertEqual(verifier.action_proof(action, permit), action["action_proof"])
+        other = "task_00000000" if task_id != "task_00000000" else "task_11111111"
+        substituted = creation.replace(task_id, other)
+        self.assertEqual(verifier.consume(replace(permit, cmd_id=substituted)), (False, "permit_invalid"))
+        self.assertEqual(verifier.consume(permit), (True, None))
+        self.assertEqual(verifier.consume(permit), (False, "permit_replayed"))
+
+        self.result(creation, self.draft)
+        edit = (await self.read("action.execute")).data
+        for step in (self.actions[0], edit):
+            self.assertRegex(step["cmd_id"], r"^[0-9a-f]{32}-[0-9]{4,}$")
+        review = dict(review_id=REVIEW, creation_cmd_id=substituted, field_ref=2)
+        scan = dict(self.draft, capture_generation=self.session.capture_generation + 1, draft_review=review)
+        self.observation("ax.elements", scan, cmd_id=edit["cmd_id"])
+        self.refuse_draft(edit["cmd_id"])
+        data = (await self.read("task.updated")).data
+        self.assertEqual(data["task"]["status"], "declined")
+        self.assertNotIn("draft_decline", data)
+
     async def test_terminal_draft_receipt(self):
         edit, scan = await self.draft_scan()
         self.observation("ax.elements", scan, cmd_id=edit)
         self.refuse_draft(edit)
         data = (await self.read("task.updated")).data
         self.assertEqual(data["task"]["status"], "declined")
+        self.assertTrue(self.actions[1]["cmd_id"].startswith(f"draft-{data['task']['task_id']}-"))
         self.assertEqual(data.get("draft_decline"), dict(
             session_id=self.sid, task_id=data["task"]["task_id"], review_id=REVIEW,
             creation_cmd_id=self.actions[1]["cmd_id"], declined_cmd_id=edit))
