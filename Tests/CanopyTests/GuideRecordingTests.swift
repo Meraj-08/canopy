@@ -288,8 +288,13 @@ private func checkCompactWarning(_ session: LiveSessionController, warning: Stri
     session.isRunning = true
     session.voiceHandoff = Task {}
     session.screenCaptureEnabled = true
-    // A marked preview alone loses its bubble when statusLine changes. Retain
-    // its sanitized caption through the same independent reply as an instant answer.
+    // A marked preview alone loses its bubble when statusLine changes.
+    try #require(companion.state == .guiding && session.statusLine == warning)
+    try #require(session.panelReplyText != nil && session.panelReplyText != warning)
+    #expect(session.conversationBubbleText == nil)
+    #expect(session.compactConversationBubble(dismissed: nil) == nil)
+
+    // Retain its sanitized caption through the same independent reply as an instant answer.
     session.companion.displayReply(companion.statusText, listening: session.isLiveStreaming)
     let title = "Guiding · Mic on · Reconnecting · Window capture requested"
     try #require(session.hudPresentation().startupAwareTitle == title)
