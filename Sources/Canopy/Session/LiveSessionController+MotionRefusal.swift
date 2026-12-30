@@ -3,9 +3,10 @@ import Combine
 import Foundation
 
 extension LiveSessionController {
-    struct PendingMotion {
+    @MainActor struct PendingMotion {
         let refusal: MotionRefusal
         let grantID: UUID
+        var visibility = MotionVisibility { nil }
         let validate: @MainActor () async -> Bool
         let authorityCurrent: @MainActor () -> Bool
         let foregroundCurrent: @MainActor () -> Bool
@@ -15,7 +16,7 @@ extension LiveSessionController {
 
         // Privacy checks sample focus before walking the tree. Recheck the exact
         // window afterwards, with a local veto on either side of that AX read.
-        @MainActor func postConsentCurrent() -> Bool {
+        func postConsentCurrent() -> Bool {
             authorityCurrent() && foregroundCurrent() && authorityCurrent()
         }
     }
@@ -72,7 +73,11 @@ extension LiveSessionController {
                 authorityCurrent()
         }
         guard current() else { return false }
-        let pending = PendingMotion(refusal: refusal, grantID: grant.id, validate: { [weak conn] in
+        // Native cleanup clears the executor callback. Keep its live lookup across panel changes.
+        let visibility = MotionVisibility(passiveOverlayID: executor.passiveOverlayID ?? { [weak self] in
+            self?.overlayController.passiveWindowID
+        })
+        let pending = PendingMotion(refusal: refusal, grantID: grant.id, visibility: visibility, validate: { [weak conn] in
             guard let conn else { return false }
             return await validate(conn)
         }, authorityCurrent: authorityCurrent,
@@ -217,7 +222,7 @@ extension LiveSessionController {
         let question = MotionRefusal.confirmation(for: target)
         var declined = false
         let approved = await reviewPanel.confirmAction(question, deadline: deadline, onDecline: { declined = true }, pointer: { number in
-            ApprovalPointer(detector: detector, window: number, overlay: nil) { [weak self] in
+            ApprovalPointer(detector: detector, window: number, overlay: pending.visibility.passiveOverlayID()) { [weak self] in
                 self?.statusLine = "Keep the mouse still for the local target check."
             }
         }, current: current)
@@ -234,10 +239,10 @@ extension LiveSessionController {
             result = "Verified the same accessible target in the shared window. Nothing moved."
             guard let connection, let broker = localWriter, let gate = authority else { return }
             let outcome = await pending.refusal.reviewMove(connection: connection, broker: broker,
-                original: pending.grantID, gate: gate, current: current, decide: { question, placement in
+                original: pending.grantID, gate: gate, visibility: pending.visibility, current: current, decide: { question, placement in
                     guard !detector.reviewPending else { return false }
                     let allowed = await reviewPanel.confirmAction(question, deadline: deadline, motion: placement, pointer: { number in
-                        ApprovalPointer(detector: detector, window: number, overlay: nil) { [weak self] in
+                        ApprovalPointer(detector: detector, window: number, overlay: pending.visibility.passiveOverlayID()) { [weak self] in
                             self?.statusLine = "Keep the mouse still for the move."
                         }
                     }, current: current)

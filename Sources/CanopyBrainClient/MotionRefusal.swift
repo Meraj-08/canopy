@@ -183,7 +183,7 @@ package final class MotionRefusal {
     }
 
     package func reviewMove(connection: BrainConnection, broker: ExecutionBroker, original: UUID,
-                            gate: LiveExecutionAuthority, current: @MainActor () -> Bool,
+                            gate: LiveExecutionAuthority, visibility: MotionVisibility, current: @MainActor () -> Bool,
                             decide: @MainActor (ActionConfirmation, MotionPlacement) async -> Bool,
                             capture: @MainActor () async -> Bool, compare: @MainActor () -> Bool,
                             pointer: MotionPointer) async -> DraftCorrectionReview.Outcome? {
@@ -199,6 +199,8 @@ package final class MotionRefusal {
                     gate.motionComparisonCurrent(revision: revision, command: command) &&
                         broker.motionWriterCurrent(original) && cacheCurrent()
                 }
+                guard reader.available, visibility.unobscured(at: destination.goal, scope: destination.scope),
+                      reader.available else { return false }
                 return destination.sameHit(reader) && reader.available && current() && .now < limit
             }
         }

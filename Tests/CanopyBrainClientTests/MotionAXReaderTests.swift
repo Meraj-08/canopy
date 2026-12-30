@@ -5,6 +5,34 @@ import Testing
 
 @MainActor
 struct MotionAXReaderTests {
+    @Test func livePassivePanelOnly() {
+        let display = CGRect(x: -1440, y: 0, width: 1440, height: 900)
+        let scope = WindowCaptureScope(pid: 100, bundle: "com.example.fixture", windowID: 51,
+                                       bounds: display.insetBy(dx: 100, dy: 100))
+        let owner = ProcessInfo.processInfo.processIdentifier
+        func row(_ id: UInt32, _ pid: pid_t, _ frame: CGRect) -> [String: Any] {
+            [kCGWindowNumber as String: id, kCGWindowOwnerPID as String: pid,
+             kCGWindowBounds as String: frame.dictionaryRepresentation]
+        }
+        @MainActor final class PassivePanel { var id: UInt32? = 72 }
+        let panel = PassivePanel()
+        var visibility = MotionVisibility { panel.id }
+        func visible(_ covers: [[String: Any]]) -> Bool {
+            visibility.windows = { covers + [row(scope.windowID, scope.pid, scope.bounds)] }
+            return visibility.unobscured(at: CGPoint(x: -410, y: 200), scope: scope)
+        }
+        let old = row(72, owner, display), replacement = row(73, owner, display)
+        #expect(visible([old]))
+        panel.id = nil
+        #expect(!visible([old]))
+        panel.id = 73
+        #expect(!visible([old]))
+        #expect(visible([replacement]))
+        #expect(!visible([replacement, old]))
+        #expect(!visible([replacement, row(74, owner + 1, display)]))
+        #expect(!visible([row(73, owner + 1, display)]))
+    }
+
     @Test(arguments: ["valid", "stalled", "stop", "parent", "bounds", "unsupported", "canceled"])
     func hitHonorsRemainingBudget(_ scenario: String) async {
         let system = AXUIElementCreateApplication(.max)

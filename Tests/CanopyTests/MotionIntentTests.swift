@@ -336,6 +336,9 @@ struct MotionIntentTests {
                 return consent
             }, cacheCurrent: { cache.comparisonRevision == revision }) { true }
         var checked = false
+        @MainActor final class PassivePanel { var id: UInt32? = 70 }
+        let passivePanel = PassivePanel()
+        executor.passiveOverlayID = { passivePanel.id }
         let staged = session.stageMotionRefusal(refusal, command: action.id) { [weak session] connection in
             #expect(session?.connection === connection && !checked && prompts == 0 && captures == 0)
             checked = true
@@ -352,6 +355,23 @@ struct MotionIntentTests {
         }
         try #require(staged)
         session.finishNativeAction(executor)
+        if scenario == "approve" {
+            #expect(executor.passiveOverlayID == nil)
+            var visibility = try #require(session.pendingMotion?.visibility)
+            visibility.windows = {
+                let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
+                return [[kCGWindowNumber as String: UInt32(71), kCGWindowOwnerPID as String: getpid(),
+                         kCGWindowBounds as String: display.dictionaryRepresentation],
+                        [kCGWindowNumber as String: scope.windowID, kCGWindowOwnerPID as String: scope.pid,
+                         kCGWindowBounds as String: scope.bounds.dictionaryRepresentation]]
+            }
+            let point = CGPoint(x: 100, y: 100)
+            #expect(!visibility.unobscured(at: point, scope: scope))
+            passivePanel.id = 71
+            #expect(visibility.unobscured(at: point, scope: scope))
+            passivePanel.id = nil
+            #expect(!visibility.unobscured(at: point, scope: scope))
+        }
         session.motionComposerFocusChanged(true)
         await session.handleServerEvent(try receipt(includeID: scenario != "idless"))
         try #require(!session.nativeActionPending && executor.generalConsent == nil && session.currentTurn == nil)

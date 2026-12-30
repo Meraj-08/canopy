@@ -89,11 +89,26 @@ struct MotionLoopback {
                     }
                     defer { stream.syntheticStill = nil }
                     try #require(await stream.checkMotionStill(until: deadline, current: current) { _ in scan([1]) })
+                    @MainActor final class PassivePanel { var id: UInt32? = 72 }
+                    let panel = PassivePanel()
+                    var visibility = MotionVisibility { panel.id }
+                    var samples = 0
+                    visibility.windows = {
+                        samples += 1
+                        let display = CGRect(x: -1440, y: 0, width: 1440, height: 900)
+                        func row(_ id: UInt32, _ pid: pid_t) -> [String: Any] {
+                            [kCGWindowNumber as String: id, kCGWindowOwnerPID as String: pid,
+                             kCGWindowBounds as String: display.dictionaryRepresentation]
+                        }
+                        var rows = [row(decisions == 0 ? 72 : 73, getpid())]
+                        if scenario == "movePanelCover" && samples == 3 { rows.append(row(74, 101)) }
+                        return rows + [row(51, 100)]
+                    }
                     var deliveryTask: Task<Void, Never>?
                     var request: Task<DraftCorrectionReview.Outcome?, Never>?
                     func move() async -> DraftCorrectionReview.Outcome? {
                         await refusal.reviewMove(connection: client, broker: broker, original: grant.id,
-                            gate: authority, current: current, decide: { question, placement in
+                            gate: authority, visibility: visibility, current: current, decide: { question, placement in
                                 let button = CGRect(x: 20, y: 20, width: 100, height: 34)
                                 guard let origin = placement.origin(size: CGSize(width: 440, height: 300),
                                     button: button, visible: CGRect(x: -500, y: 0, width: 500, height: 400)) else {
@@ -123,6 +138,7 @@ struct MotionLoopback {
                                     }
                                 }
                                 decisions += 1
+                                if scenario != "movePanelStale" { panel.id = scenario == "movePanelNil" ? nil : 73 }
                                 #expect(question.title == MotionPointer.title && question.picture == nil)
                                 #expect(question.reason.contains("local screenshot"))
                                 return scenario != "moveCancel"
@@ -143,6 +159,7 @@ struct MotionLoopback {
                     let outcome = await request?.value
                     await deliveryTask?.value
                     request = nil
+                    if scenario == "ok" || scenario == "movePanelCover" { #expect(samples == 3) }
                     let verified = ["ok", "moveBoundary", "moveDelivery"].contains(scenario)
                     let uncertain = posted && !verified
                     #expect(outcome == (verified ? .verified : uncertain ? .uncertain : .notSent))
@@ -176,6 +193,7 @@ struct MotionLoopbackTests {
     @Test(.enabled(if: python != nil, "Requires the brain test environment"),
           arguments: ["ok", "moveBoundary", "moveUnknown", "moveDelivery", "moveDeliveryStop",
                       "moveDeliveryScope", "moveDeliveryCancel", "moveDeliveryLate",
+                      "movePanelCover", "movePanelStale", "movePanelNil",
                       "moveDeliveryTakeover", "moveDeliveryMissing", "moveFar", "movePeer", "moveLate", "moveTamper",
                       "moveReplay", "moveDisconnect", "moveCancel", "moveChanged", "moveFinal", "moveStop",
                       "moveTakeover", "moveWriter", "moveHitStop", "moveHitStall", "moveGeometry", "moveCovered", "moveRevoked", "peer", "invalid", "superseded", "legacy", "wrong", "session", "number",

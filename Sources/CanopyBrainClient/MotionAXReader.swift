@@ -193,16 +193,30 @@ final class MotionAXReader {
     }
 }
 
+@MainActor
+package struct MotionVisibility {
+    package let passiveOverlayID: @MainActor () -> UInt32?
+    var windows: () -> [[String: Any]]? = {
+        CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                   kCGNullWindowID) as? [[String: Any]]
+    }
+
+    package init(passiveOverlayID: @escaping @MainActor () -> UInt32?) {
+        self.passiveOverlayID = passiveOverlayID
+    }
+
+    func unobscured(at goal: CGPoint, scope: WindowCaptureScope) -> Bool {
+        guard scope.bounds.contains(goal), let rows = windows() else { return false }
+        return GesturePreview.unobscured(at: goal, rows: rows, scope: scope, passiveOverlayID: passiveOverlayID())
+    }
+}
+
 extension MotionAXReader {
     /// Never reuse the ordinary manipulation hit callback here. It may walk AX
     /// without a deadline. Only the already pinned path is eligible.
     func sameHit(_ target: ManipulationBoundary.MotionIdentity, goal: CGPoint,
                  scope: WindowCaptureScope) -> Bool {
-        guard available, scope.bounds.contains(goal),
-              let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                     kCGNullWindowID) as? [[String: Any]],
-              GesturePreview.unobscured(at: goal, rows: rows, scope: scope, passiveOverlayID: nil),
-              available else { return false }
+        guard available, scope.bounds.contains(goal) else { return false }
         let system = AXUIElementCreateSystemWide()
         // The system-wide handle changes the process default. Do not leave the
         // shortened timeout in force for unrelated AX clients after this check.
