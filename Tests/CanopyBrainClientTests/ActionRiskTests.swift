@@ -291,6 +291,8 @@ struct ActionRiskTests {
             ("item?do=buy_now", Outcome.refuse), ("item?do=search&q=buy_now", .ask),
             ("search?q=checkout", .ask), ("search?q=pay%26route%3Dcheckout", .ask),
             ("articles/equal-pay", .ask), ("articles/equal-pay/pay", .refuse),
+            ("articles/pay-transparency-report", .ask), ("articles/pay-equity", .ask),
+            ("articles/pay-equity/pay", .refuse), ("articles/pay-transparency-report/checkout", .refuse),
             ("articles/pay-gap-report", .ask), ("articles/pay-gap-report/pay", .refuse),
             ("articles/pay-gap-report/checkout", .refuse), ("?route=articles%2Fpay-gap-report", .ask),
             ("account/purchase-history?q=checkout", .ask), ("account/purchase-history/checkout", .refuse),
@@ -456,6 +458,9 @@ struct ActionRiskTests {
             ("Equal pay", "/articles/42"),
             ("A guide to equal pay", "/articles/42"),
             ("Pay gap report", "/articles/42"),
+            ("Pay transparency report", "/reports/2026"),
+            ("Pay equity", "/reports/2026"),
+            ("Benefits and pay parity research", "/reports/2026"),
             ("Best Buy 4K TVs", "/tvs"),
             ("Best Buy 65 inch TVs", "/tvs"),
             ("Check if an item is out of stock", "/availability"),
@@ -477,6 +482,13 @@ struct ActionRiskTests {
             #expect(link(title + " — Pay $500", path) == .refuse)
             #expect(link(title + " — Buy tickets now", path) == .refuse)
             #expect(link(title + ": Pay remaining balance", path) == .refuse)
+        }
+        for topic in ["pay-transparency-report", "pay-equity", "pay-parity-research"] {
+            let path = "/articles/" + topic
+            #expect(link("Read more", path) == .ask)
+            #expect(link("Pay Jordan", path) == .refuse)
+            #expect(link("Pay transparency report and pay Jordan", path) == .refuse)
+            #expect(link("Read more", path + "/pay-jordan") == .refuse)
         }
         #expect(link("Read more", "/articles/equal-pay") == .ask)
         #expect(link("Equal pay", "/") == .ask)

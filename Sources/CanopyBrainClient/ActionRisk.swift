@@ -438,7 +438,9 @@ extension ActionRisk {
                 let next = after.first ?? ""
                 // A conjunction can introduce the same imperative as a clause boundary.
                 if before.isEmpty || ["and", "or", "then"].contains(previous) {
-                    if terms[index] == "buy" || (terms[index] == "pay" && next != "gap") { return true }
+                    // “Pay” can modify a compensation topic. Keep checking the rest of the clause.
+                    let compensationTopic = ["gap", "transparency", "equity", "parity"].contains(next)
+                    if terms[index] == "buy" || (terms[index] == "pay" && !compensationTopic) { return true }
                 }
                 // A number after the retailer name can describe a product specification.
                 let retailer = previous == "best" && terms[index] == "buy"

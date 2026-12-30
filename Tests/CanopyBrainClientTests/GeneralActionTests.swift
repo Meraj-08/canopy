@@ -918,7 +918,8 @@ extension GeneralActionTests {
         cases.append(("Purchase query", "ax_press", .drivePress(buy)))
         for title in ["Summer festival - Buy tickets now", "Summer festival • Pay remaining balance",
                       "Summer festival, buy tickets now", "Select seats and buy tickets now",
-                      "Select seats then pay remaining balance", "Summer festival (Buy tickets now)"] {
+                      "Select seats then pay remaining balance", "Summer festival (Buy tickets now)",
+                      "Pay Jordan", "Pay equity report — Pay Jordan"] {
             let tickets = RiskControl(role: "AXLink", label: title, bundle: safari, web: true,
                                       url: "https://example.com/tickets", page: "https://example.com/")
             cases.append((title, "ax_press", .drivePress(tickets)))
@@ -960,7 +961,11 @@ extension GeneralActionTests {
                                  bundle: "com.apple.Safari", web: true, page: base + "/search", form: .search)
         let guide = RiskControl(role: "AXLink", label: "Check out our MacBook guide", bundle: "com.apple.Safari",
                                 web: true, url: base + "/blog", page: base)
-        for control in [history, search, guide] {
+        let report = RiskControl(role: "AXLink", label: "Pay transparency report", bundle: "com.apple.Safari",
+                                 web: true, url: base + "/reports/2026", page: base)
+        let article = RiskControl(role: "AXLink", label: "Read more", bundle: "com.apple.Safari",
+                                  web: true, url: base + "/articles/pay-transparency-report", page: base)
+        for control in [history, search, guide, report, article] {
             for checkout in [false, true] {
                 var target = control
                 if checkout { target.url = base + "/checkout" }
@@ -985,7 +990,7 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 34)
+        #expect(cases.count == 36)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()
