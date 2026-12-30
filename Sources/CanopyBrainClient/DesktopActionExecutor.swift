@@ -135,14 +135,22 @@ public struct DesktopTarget: Equatable {
     }
 
     @MainActor public static func foreground() -> Self? {
+        foreground { $0.element(kAXFocusedWindowAttribute) ?? $0.element(kAXMainWindowAttribute) }
+    }
+
+    /// Read exactly the requested window attribute, without substituting the main window.
+    @MainActor package static func foregroundWindow(_ attribute: String) -> Self? {
+        foreground { $0.element(attribute) }
+    }
+
+    @MainActor private static func foreground(window: (AXUIElement) -> AXUIElement?) -> Self? {
         guard let app = NSWorkspace.shared.frontmostApplication, app.isActive, !app.isTerminated,
               let bundle = app.bundleIdentifier,
               let identity = Self(pid: app.processIdentifier, bundle: bundle, window: nil) else { return nil }
         guard AXIsProcessTrusted() else { return identity }
         let root = AXUIElementCreateApplication(identity.pid)
         guard AXUIElementSetMessagingTimeout(root, 0.2) == .success else { return nil }
-        return Self(pid: identity.pid, bundle: bundle,
-                    window: root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute))
+        return Self(pid: identity.pid, bundle: bundle, window: window(root))
     }
 }
 

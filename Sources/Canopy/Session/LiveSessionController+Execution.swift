@@ -14,7 +14,8 @@ extension LiveSessionController {
     func pointerWithdrawalTarget() -> (@MainActor () -> Bool)? {
         guard activeMode == .drive, let target = boundTarget, target.window != nil,
               preferences.effective.agentCursorVisible else { return nil }
-        return { [foreground] in foreground() == target }
+        // The main window can outlive focus during takeover.
+        return { [foregroundWindow] in foregroundWindow(kAXFocusedWindowAttribute) == target }
     }
 
     func strokePointer(for gate: LiveExecutionAuthority, revision: UInt64, target: DesktopTarget)

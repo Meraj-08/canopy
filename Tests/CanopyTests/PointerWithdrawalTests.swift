@@ -10,7 +10,7 @@ import Testing
 @Suite(.serialized)
 struct PointerWithdrawalTests {
     @Test(arguments: ["retreat", "reduced", "detached", "switchBeforeFrame", "closeDuringFade",
-                      "otherDisplay", "stop", "replacement"])
+                      "otherDisplay", "stop", "replacement", "mainOnly", "mainDuringFade"])
     func takeoverReleasesBeforeAnyRetreat(_ scenario: String) async throws {
         let domain = "PointerWithdrawal." + UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))
@@ -21,8 +21,13 @@ struct PointerWithdrawalTests {
         let other = try #require(DesktopTarget(pid: pid, bundle: target.bundle,
                                               window: AXUIElementCreateApplication(pid - 1)))
         var focused: DesktopTarget? = target
-        let session = LiveSessionController(defaults: defaults, foreground: { focused },
+        let main = ["mainOnly", "mainDuringFade"].contains(scenario) ? target : nil
+        let session = LiveSessionController(defaults: defaults, foreground: { focused ?? main },
                                             conversations: ConversationStore(inMemory: true))
+        session.foregroundWindow = { attribute in
+            #expect(attribute == kAXFocusedWindowAttribute)
+            return attribute == kAXFocusedWindowAttribute ? focused : main
+        }
         let gate = LiveExecutionAuthority(mode: .drive)
         try #require(gate.admit { { true } })
         let revision = try #require(gate.activeRevision)
@@ -60,7 +65,7 @@ struct PointerWithdrawalTests {
         overlay.reduceMotion = { scenario == "reduced" }
         overlay.renderOffscreen = { placement, alpha in
             guard let placement else { removals += 1; return }
-            if scenario == "closeDuringFade", frames.count == 2 { focused = nil }
+            if ["closeDuringFade", "mainDuringFade"].contains(scenario), frames.count == 2 { focused = nil }
             frames.append((CGPoint(x: placement.frame.minX + placement.tip.x,
                                    y: placement.frame.minY + placement.tip.y), alpha))
         }
@@ -81,10 +86,10 @@ struct PointerWithdrawalTests {
                 pointer(point)
                 if !down {
                     #expect(overlay.isVisible)
-                    if scenario == "detached" { focused = nil }
+                    if scenario == "detached" || scenario == "mainOnly" { focused = nil }
                     session.handleTakeover(.init(kind: .mouseClick, timestampMs: 42), gate: gate)
                     #expect(session.boundTarget == nil)
-                    let immediate = ["reduced", "detached", "otherDisplay"].contains(scenario)
+                    let immediate = ["reduced", "detached", "mainOnly", "otherDisplay"].contains(scenario)
                     #expect(overlay.isWithdrawing == !immediate)
                     if scenario == "switchBeforeFrame" { focused = other }
                 }
@@ -103,7 +108,7 @@ struct PointerWithdrawalTests {
         #expect(frames.first?.0 == CGPoint(x: 220, y: 600))
         if scenario == "retreat" {
             #expect(frames.contains { $0.1 < 1 && $0.0.y > 660 })
-        } else if scenario == "closeDuringFade" {
+        } else if scenario == "closeDuringFade" || scenario == "mainDuringFade" {
             #expect(frames.count == 3)
         } else if scenario == "replacement" {
             #expect(overlay.isVisible && frames.last?.0 == CGPoint(x: 200, y: 700))
