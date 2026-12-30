@@ -552,7 +552,7 @@ struct LocalMotionDetectorTests {
 
     // MARK: - 5. Production Integration at Authorized Frame Source (WindowStreamOutput + WindowFrameCache + WindowFrameStream)
 
-    @MainActor @Test func authorizedWindowFrameStreamEmitsLocalMotionDropsNoisyFramesAndWipesOnClose() async throws {
+    @MainActor @Test(.timeLimit(.minutes(1))) func authorizedWindowFrameStreamEmitsLocalMotionDropsNoisyFramesAndWipesOnClose() async throws {
         let target = try #require(DesktopTarget(pid: scope.pid, bundle: scope.bundle, window: AXUIElementCreateApplication(scope.pid)))
         let facts = WindowFacts(
             permitted: { true },
@@ -576,15 +576,7 @@ struct LocalMotionDetectorTests {
         stream.deliver(from: sink, scope: scope)
 
         let updates = stream.localMotionUpdates()
-        let collector = Task { () -> [LocalMotionSignal] in
-            var collected: [LocalMotionSignal] = []
-            for await signal in updates {
-                collected.append(signal)
-            }
-            return collected
-        }
-        // Yield briefly so the subscriber task attaches before frames arrive.
-        await Task.yield()
+        defer { stream.close() }
 
         // 1. Baseline BGRA frame arrives -> admitted and baseline signal recorded.
         let baseBuf = try makeBGRA(width: 320, height: 200, background: 48, rect: (x: 40, y: 40, w: 40, h: 40, luma: 180))
@@ -636,18 +628,27 @@ struct LocalMotionDetectorTests {
         #expect(!movingSignal.authorizesWrite)
         #expect(sink.cache.metrics.admittedCount == 3)
 
-        // Allow MainActor motion dispatch tasks to deliver before closing stream.
-        try await Task.sleep(for: .milliseconds(30))
+        // A delayed reader still sees the change after the latest sample has settled.
+        // All six fit in both eight-entry queues. Wait for delivery before revoking access.
+        sink.receive(status: .complete, pixels: movedBuf, age: 0, now: t0 + 0.166,
+                     hostTimestamp: LocalWindowObservation.now)
+        #expect(stream.latestLocalMotionSignal?.kind == .staticScene)
+        var reader = updates.makeAsyncIterator()
+        var delivered: [LocalMotionSignal] = []
+        for _ in 0..<6 {
+            let next = await reader.next()
+            delivered.append(try #require(next))
+        }
+        #expect(delivered.map(\.kind) == [.baseline, .staticScene, .staticScene, subtleSignal.kind, .moving, .staticScene])
+        #expect(delivered[4] == movingSignal)
+        #expect(delivered.allSatisfy { !$0.authorizesWrite && $0.windowID == scope.windowID })
 
-        // 6. Close stream -> wipes detector pixel buffers, clears latest signal, and finishes subscribers.
         stream.close()
         #expect(stream.latestLocalMotionSignal == nil)
         #expect(sink.cache.stopped)
         #expect(!sink.cache.motionMetrics.hasRetainedFrameBytes)
-
-        let delivered = await collector.value
-        #expect(delivered.count >= 4)
-        #expect(delivered.allSatisfy { !$0.authorizesWrite && $0.windowID == scope.windowID })
+        let end = await reader.next()
+        #expect(end == nil)
     }
 
     // MARK: - 6. Material sparse changes, delivery-time revocation, and decoding invariants
@@ -939,7 +940,7 @@ struct LocalMotionDetectorTests {
         #expect(misses == 0)
     }
 
-    @MainActor @Test func directReadHidesMotionThatIsNoLongerCurrentButStillVetoes() async throws {
+    @MainActor @Test(.timeLimit(.minutes(1))) func directReadHidesMotionThatIsNoLongerCurrentButStillVetoes() async throws {
         var allowed = true
         let stream = try makeStream(authorized: { allowed })
         #expect(stream.latestLocalMotionSignal == nil)
@@ -1001,13 +1002,18 @@ struct LocalMotionDetectorTests {
     @MainActor private func queueSignals(_ count: Int, fps: Int, on stream: WindowFrameStream) async throws {
         let sink = stream.makeOutput(for: scope)
         stream.deliver(from: sink, scope: scope)
+        // A second subscriber witnesses delivery to both queues, leaving the test reader untouched.
+        var witness = stream.localMotionUpdates().makeAsyncIterator()
         let start = Date().timeIntervalSince1970 - Double(count) / Double(fps)
         for index in 0..<count {
             let pixels = try makeBGRA(rect: (x: 40 + index * 20, y: 40, w: 40, h: 40, luma: 180))
             sink.receive(status: .complete, pixels: pixels, age: 0, now: start + Double(index) / Double(fps),
                          hostTimestamp: LocalWindowObservation.now)
         }
-        try await Task.sleep(for: .milliseconds(30))
+        for _ in 0..<count {
+            let signal = await witness.next()
+            #expect(signal?.captureGeneration == stream.currentGeneration)
+        }
     }
 
     @MainActor private final class Received {
@@ -1020,26 +1026,27 @@ struct LocalMotionDetectorTests {
         }
     }
 
-    @MainActor @Test(arguments: [15, 30, 60])
+    @MainActor @Test(.timeLimit(.minutes(1)), arguments: [15, 30, 60])
     func pauseRevokesQueuedMotionAndANewSourceStillDelivers(fps: Int) async throws {
         let stream = try makeStream()
+        defer { stream.close() }
         let updates = stream.localMotionUpdates()
         try await queueSignals(4, fps: fps, on: stream)
         stream.pause()
-        let received = Received()
-        let reader = collect(updates, into: received)
-        try await Task.sleep(for: .milliseconds(30))
-        #expect(received.signals.isEmpty)
 
-        // The same subscription keeps working for the next authorized source.
+        // The first three readable signals must all come from the replacement source.
         try await queueSignals(3, fps: fps, on: stream)
-        #expect(received.signals.count == 3)
-        #expect(received.signals.allSatisfy { $0.captureGeneration == stream.currentGeneration })
+        var reader = updates.makeAsyncIterator()
+        for _ in 0..<3 {
+            let signal = await reader.next()
+            #expect(signal?.captureGeneration == stream.currentGeneration)
+        }
         stream.close()
-        await reader.value
+        let end = await reader.next()
+        #expect(end == nil)
     }
 
-    @MainActor @Test func closeLayoutChangeConsentLossAndAgeRevokeQueuedMotion() async throws {
+    @MainActor @Test(.timeLimit(.minutes(1))) func closeLayoutChangeConsentLossAndAgeRevokeQueuedMotion() async throws {
         let closed = try makeStream()
         let closedUpdates = closed.localMotionUpdates()
         try await queueSignals(4, fps: 30, on: closed)
@@ -1087,7 +1094,7 @@ struct LocalMotionDetectorTests {
     }
 
     /// The capture can keep running for a moment after its permission or window is gone.
-    @MainActor @Test(arguments: ["permission", "window", "moved"])
+    @MainActor @Test(.timeLimit(.minutes(1)), arguments: ["permission", "window", "moved"])
     func motionReadsRecheckTheLiveWindowBeforeTheStreamIsInterrupted(lost: String) async throws {
         var changed = false
         let fixture = scope
