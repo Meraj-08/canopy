@@ -378,7 +378,7 @@ struct ActionRiskTests {
         let base = "https://shop.example/"
         var recordRoutes: [(String, String)] = []
         for subject in ["purchase", "payment"] {
-            for record in ["history", "receipt", "receipts"] {
+            for record in ["history", "receipt", "receipts", "status"] {
                 for separator in ["-", "/"] {
                     recordRoutes.append((subject.capitalized + " " + record, "account/" + subject + separator + record))
                 }
@@ -788,7 +788,14 @@ struct ActionRiskTests {
         }
         #expect(link("Confirm payment receipt", "/receipts/42") == .refuse)
         #expect(link("View receipt", "/payment/confirm/receipt") == .refuse)
-        for record in ["payment history", "purchase history", "payment receipt", "purchase receipts"] {
+        let statusHelp = "/help/how-to-check-payment-status"
+        #expect(link("How to check payment status", "/help") == .ask)
+        #expect(link("Read more", statusHelp) == .ask)
+        #expect(link("Check payment status and make a payment", statusHelp) == .refuse)
+        #expect(link("Read more", statusHelp + "-and-confirm-payment") == .refuse)
+        #expect(link("Check payment status", "/payment/confirm/status") == .refuse)
+        for record in ["payment history", "purchase history", "payment receipt", "purchase receipts",
+                       "payment status", "purchase status"] {
             for title in ["View order details and " + record, "View " + record + " and order details"] {
                 let slug = "/account/" + title.lowercased().replacingOccurrences(of: " ", with: "-")
                 #expect(link(title, "/account/orders") == .ask)

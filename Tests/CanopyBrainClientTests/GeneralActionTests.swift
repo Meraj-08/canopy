@@ -1002,6 +1002,8 @@ extension GeneralActionTests {
         let gitDocs = RiskControl(role: "AXLink", label: "git checkout", bundle: "com.apple.Safari",
                                   web: true, url: "https://git-scm.com/docs/git-checkout", page: base)
         let navigationLinks = [
+            ("How to check payment status", "/help"),
+            ("Read more", "/help/how-to-check-payment-status"),
             ("PayScale Salary Calculator", "/salary-calculator"),
             ("PayPal Help Center", "/help"),
             ("View order details and payment history", "/account/orders"),

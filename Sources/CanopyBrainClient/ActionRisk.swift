@@ -447,6 +447,8 @@ extension ActionRisk {
         return starters.contains(starter)
     }
 
+    private static let transactionRecords: Set<String> = ["history", "receipt", "receipts", "status"]
+
     private static func paymentInstruction(_ name: String, context: RiskText) -> Bool {
         instructionClauses(name).lazy.flatMap { wordSequences(String($0)).enumerated() }.contains { spelling, terms in
             let tokens = Set(terms)
@@ -454,13 +456,10 @@ extension ActionRisk {
             // Match each instruction locally. A qualifier or price elsewhere in
             // the title may describe a product or an unrelated article.
             func isRecord(at index: Int) -> Bool {
-                let next = terms.dropFirst(index + 1).first
-                switch terms[index] {
-                case "payment", "purchase", "order":
-                    if next == "history" { return true }
-                    return (context == .link || context == .route) && (next == "receipt" || next == "receipts")
-                default: return false
-                }
+                guard ["payment", "purchase", "order"].contains(terms[index]),
+                      let next = terms.dropFirst(index + 1).first else { return false }
+                if context == .link || context == .route { return transactionRecords.contains(next) }
+                return next == "history" || (terms[index] == "order" && next == "status")
             }
             var hasIndependentPaymentWord = false
             var questionTerms = Set<Int>()
@@ -523,7 +522,6 @@ extension ActionRisk {
                 if questionTerms.contains(index) || isRecord(at: index) { continue }
                 if terms[index] == "order" {
                     let next = terms.dropFirst(index + 1).first
-                    if next == "status" { continue }
                     let prefix = terms.prefix(index)
                     let lookup = prefix.contains(where: ["track", "view", "find", "check"].contains) ||
                         next == "tracking" || next == "details" || next == "lookup"
@@ -728,7 +726,7 @@ extension ActionRisk {
                     var segments: [String] = []
                     for segment in route.components(separatedBy: "/") {
                         let part = segment.lowercased()
-                        if ["history", "receipt", "receipts"].contains(part),
+                        if transactionRecords.contains(part),
                            ["purchase", "payment"].contains(segments.last?.lowercased() ?? "") {
                             segments[segments.count - 1] += "-" + part
                             continue
