@@ -2326,25 +2326,53 @@ public final class DesktopActionExecutor {
         }
     }
 
-    // Only the terminal receipt may consult the settled command. The returned
-    // comparison holds local identities, never an edit lease or writer grant.
+    // The comparison owns the lifetime. Retiring its check closure drops
+    // the only strong reference until a fresh private review takes it.
+    private weak var correctionTarget: DraftCorrectionTarget?
+
     package func currentDraftDecline(_ review: DraftReview, turn: UUID,
                                      current: @escaping () -> Bool) -> DraftComparison? {
+        correctionTarget = nil
         guard let window, let focused, let scope = boundScope, review.turn == turn, review.current,
               blankDraftScan(review.fresh.origin, command: review.command, editor: (window, focused), current: current) == review.fresh,
-              review.current else { return nil }
-        return DraftComparison(review: review, window: window, field: focused) { [weak self] in
-            guard let self else { return nil }
-            return self.readDeclinedEditor(review, scope: scope)
+              review.current, let authority, let grant = inputTargets.grant,
+              let broker = isolatedBroker ?? ExecutionBroker.shared else { return nil }
+        let target = DraftCorrectionTarget(review: review, broker: broker, grant: grant, gate: authority,
+            window: window, field: focused, read: { [weak self] after in
+                guard let self, self.window == window, self.focused == focused,
+                      scope.windowID == review.fresh.origin.windowID, scope.display?.id == review.display,
+                      scope.pid == self.app?.processIdentifier, scope.bundle == "com.apple.TextEdit",
+                      after || focused.accepts(kAXSelectedTextAttribute) else { return nil }
+                return self.readDeclinedEditor(review, scope: scope, after: after)
+            }, write: { text in
+                AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFString) == .success
+            })
+        correctionTarget = target
+        return DraftComparison(review: review, window: window, field: focused) { [weak self, target] in
+            guard let self, self.correctionTarget === target,
+                  let (win, fields, _) = self.readDeclinedEditor(review, scope: scope, after: false) else { return nil }
+            return (win, fields)
         }
     }
 
-    private func readDeclinedEditor(_ review: DraftReview, scope: WindowCaptureScope) -> (AXUIElement, [AXUIElement])? {
+    // Future join only. The confirmed check request must come from the
+    // connection reader. A review acknowledgement is not an insert action.
+    func takeDraftCorrection(_ match: DraftComparison.Match, request: UUID, revision: UUID, replacement: String,
+                             current: @escaping @MainActor () -> Bool) -> DraftCorrectionApproval? {
+        guard let target = correctionTarget else { return nil }
+        return target.take(match, request: request, revision: revision, replacement: replacement) { [weak self, weak target] in
+            guard let self, let target, self.correctionTarget === target else { return false }
+            return current()
+        }
+    }
+
+    private func readDeclinedEditor(_ review: DraftReview, scope: WindowCaptureScope,
+                                    after: Bool) -> (AXUIElement, [AXUIElement], String)? {
         let scan = review.fresh
         guard let app, let window, let focused, let authority else { return nil }
         func current() -> Bool {
             review.current && authority.mode == .drive && authority.activeRevision == scan.origin.revision &&
-                !authority.hasUnresolvedWrite && authority.stopTimingSnapshot().stopRequestedAt == nil &&
+                authority.hasUnresolvedWrite == after && authority.stopTimingSnapshot().stopRequestedAt == nil &&
                 self.app === app && app.isActive && !app.isTerminated && app.bundleIdentifier == "com.apple.TextEdit" &&
                 self.boundScope == scope && self.scopeID == scan.origin.scopeID && self.captureGeneration == scan.generation &&
                 self.observationCurrent(scan.binding) && self.activeLayer == nil && !self.hasSensitiveContent &&
@@ -2369,10 +2397,22 @@ public final class DesktopActionExecutor {
             guard !role.isEmpty, budget.available else { return nil }
             if role == kAXTextAreaRole { fields.append(node) }
         }
-        guard fields == [focused], current(),
-              NewDocumentAction.blankDocument(window, field: focused, root: root, pid: app.processIdentifier),
+        guard fields == [focused], budget.available, current() else { return nil }
+        if after {
+            var path: CFTypeRef?
+            let status = AXUIElementCopyAttributeValue(window, kAXDocumentAttribute as CFString, &path)
+            guard NewDocumentPolicy.unsaved(result: status, path: path as? String),
+                  window.bool(kAXEditedAttribute) == true, window.bool(kAXModalAttribute) == false,
+                  window.string(kAXSubroleAttribute) == kAXStandardWindowSubrole,
+                  focused.bool(kAXEnabledAttribute) == true, !focused.sensitive,
+                  focused.element(kAXWindowAttribute) == window,
+                  let text = focused.editorText, root.element(kAXFocusedUIElementAttribute) == focused,
+                  root.element(kAXFocusedWindowAttribute) == window, budget.available, current() else { return nil }
+            return (window, fields, text)
+        }
+        guard NewDocumentAction.blankDocument(window, field: focused, root: root, pid: app.processIdentifier),
               budget.available, current() else { return nil }
-        return (window, fields)
+        return (window, fields, "")
     }
 
     private func blankDraftScan(_ origin: DocumentBlankness.Origin, command: String,
