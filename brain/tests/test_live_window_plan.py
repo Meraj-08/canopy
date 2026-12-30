@@ -141,6 +141,22 @@ class TestWindowRejections(WindowFixture):
     async def test_wrong_window_action(self):
         await self.rejected("node 2 :: minimize TextEdit")
 
+    async def reject_minimize(self, clause):
+        self.goal = f"open TextEdit, {clause}"
+        await self.rejected("node 2 :: minimize TextEdit", first=OPEN.replace("move TextEdit left", clause))
+
+    async def test_window_object(self):
+        await self.reject_minimize("put the TextEdit window on the right")
+
+    async def test_named_window_without_article(self):
+        await self.reject_minimize("move TextEdit window left")
+
+    async def test_pronoun_object(self):
+        await self.reject_minimize("place it on the right")
+
+    async def test_implicit_window(self):
+        await self.reject_minimize("snap to the left half")
+
     async def test_resize_rejects_minimize(self):
         await self.rejected("node 2 :: minimize TextEdit", first=self.placement("resize"))
 
@@ -211,6 +227,33 @@ class TestWindowRejections(WindowFixture):
         self.session.capability_execution_context = missing_window
         await self.rejected(MOVE, status="stale")
         self.assertEqual(self.validate.call_count, 2)
+
+
+class TestDirectionalFocus(WindowFixture):
+    preliminary_app = "Safari"
+    initial = dict(WindowFixture.initial, active_app="com.apple.finder")
+    opened = dict(WindowFixture.opened, active_app="com.apple.Safari",
+                  elements=[dict(ref=1, role="AXTextField", label="Search")])
+    rescanned = dict(opened, capture_generation=3)
+    goal = "open Safari, put focus in the search field on the right"
+    script = ('plan 1 [[],[["app","Safari",[]],["control","search field",[1]]]] :: open Safari',
+              "node 2 :: focus #1")
+
+    async def check_focus(self, spoken):
+        await self.begin(spoken)
+        focus = (await self.read("action.execute")).data
+        self.assertEqual((focus["kind"], focus["element"]), ("focus", 1))
+        self.assertIn("permit", focus)
+        self.validate.assert_not_called()
+        self.submit("action.result", cmd_id=focus["cmd_id"], ok=False, verified=False,
+                    dispatch_certainty="not_sent", reason="You did not approve this step.")
+        self.assertNotEqual((await self.read("task.updated")).data["task"]["status"], "completed")
+
+    async def test_typed_focus(self):
+        await self.check_focus(False)
+
+    async def test_spoken_focus(self):
+        await self.check_focus(True)
 
 
 class TestDirectionalClicks(WindowFixture):

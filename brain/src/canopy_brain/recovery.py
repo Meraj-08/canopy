@@ -1464,6 +1464,21 @@ def _masked_step_clauses(goal: str, steps: list[dict]) -> list[str] | None:
     return parts
 
 
+def _places_opened_window(clause: str, app: str) -> bool:
+    """A position must apply to the opened window, not describe a control."""
+    clause = " ".join(clause.lower().split())
+    if _POSITION.fullmatch(clause):
+        return True
+    name = re.escape(app.lower())
+    prefix = re.match(
+        r"(?:move|place|put|snap|tile|position|resize|arrange) "
+        rf"(?:(?:it|(?:the |its |this |that )?(?:{name}(?:['’]s)? )?window|{name}) )?"
+        r"(?:(?:to|on|in|into) )?(?:the )?",
+        clause,
+    )
+    return bool(prefix and _POSITION.fullmatch(clause, prefix.end()))
+
+
 def _step_scope_bundle(steps: list[dict], index: int) -> str | None:
     scope = None
     for step in steps[:index + 1]:
@@ -2064,13 +2079,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     # post-open target local to this worker, never a checkpoint or a permit.
     placement_app = None
     if not resuming and step_masks and len(step_masks) == 2:
-        clause = step_masks[1].strip().lower()
-        # A direction alone must describe the entire placement. A word
-        # boundary after "right" also matches "right-click the file".
-        if (_POSITION.fullmatch(clause)
-                or (re.match(r"^(?:move|place|put|snap|tile|position|resize|arrange)\s", clause)
-                    and _POSITION.search(clause))):
-            placement_app = requested_app(task.steps[0]["request"])
+        opened_app = requested_app(task.steps[0]["request"])
+        if opened_app and _places_opened_window(step_masks[1], opened_app):
+            placement_app = opened_app
     placement_target = None
 
     def placement_refusal(turn: _LiveTurn, cmd: Command, destination: str | None) -> tuple[str, str] | None:
