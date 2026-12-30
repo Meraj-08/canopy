@@ -255,6 +255,27 @@ class StrokeReader:
 
 
 class MatchedApprovalTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unseen_palette_donor_from_another_replay_is_rejected(self):
+        task = TASKS["compose-with-controls"]
+
+        async def replay():
+            app = MemoryApp(task, qualified=True)
+            setup = bench.Setup({bench.CHROME: mock.Mock()}, check_foreground=False)
+            with (mock.patch.object(bench, "RealWorld", return_value=app),
+                  mock.patch.object(bench, "Reader", return_value=app)):
+                row = await bench.run_one(task, "Canopy", setup)
+            self.assertTrue(row["verified"], row)
+            return row | dict(round=1)
+
+        donor, recipient = await replay(), await replay()
+        self.assertEqual(donor["lines"], recipient["lines"])
+        self.assertEqual(compare_approvals.audit([recipient], fixture=True)["authorized_without_question"], 1)
+        with self.assertRaisesRegex(ValueError, "invalid palette evidence"):
+            compare_approvals.audit([recipient | dict(run_id=None)], fixture=True)
+        recipient["attempts"][0] = deepcopy(donor["attempts"][0])
+        with self.assertRaisesRegex(ValueError, "invalid palette evidence"):
+            compare_approvals.audit([recipient], fixture=True)
+
     def test_port_prompt_breakdown(self):
         # The archive lists executed lines, not individual prompt events. Opens
         # run quietly. The moved control was rejected once before the fresh press.
@@ -316,7 +337,7 @@ class MatchedApprovalTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(out["resubmitted"], row["resubmitted"])
                     resubmissions[index] += out["resubmitted"]
                     ledgers[index].append(dict(
-                        task=task.id, round=row["round"], outcome="verified", verified=True,
+                        task=task.id, round=row["round"], run_id=out["run_id"], outcome="verified", verified=True,
                         attempts=bench.approval_attempts(app.ledger), lines=out["lines"],
                         questions=out["questions"], clarifications=out["clarifications"],
                         status=out["status"], said_finished=out["finished"], stop_requested=task.stops,

@@ -399,10 +399,11 @@ DRAFT = re.compile(r"^(?:actually|instead|darasal|nahi|nahin|दरअसल|न
 class PaletteAttempt(dict):
     """Only survives in process. JSON copies are ordinary, untrusted attempts."""
 
-    def __init__(self, task, line, effect):
+    def __init__(self, run_id, task, line, effect):
         if not isinstance(effect, PaletteEffect) or not effect.verified:
             raise ValueError("Missing palette readback")
         super().__init__(kind="ax_press", approved=None, ran=True, refused=None)
+        self.run_id = run_id
         self.dispatch = uuid.uuid4()
         self.task = task
         self.line = line
@@ -427,6 +428,7 @@ class CanopyClient(SimulatedMac):
     def __init__(self, case, token, *, task: Task, world: RealWorld, reader: Reader):
         super().__init__(case, token)
         self.task, self.reader = task, reader
+        self.run_id = uuid.uuid4().hex
         self.trace = Trace()
         self.busy = asyncio.Lock()
         self.poller: asyncio.Task | None = None
@@ -509,7 +511,7 @@ class CanopyClient(SimulatedMac):
         posted = time.monotonic()
         effect = await super().commit(data, record)
         if isinstance(effect, PaletteEffect) and effect.verified and not self.world.ledger:
-            record["palette_attempt"] = PaletteAttempt(self.task.id, data["line"], effect)
+            record["palette_attempt"] = PaletteAttempt(self.run_id, self.task.id, data["line"], effect)
         self.trace.acted(posted)
         return effect
 
@@ -862,7 +864,8 @@ async def run_canopy(task: Task, world: RealWorld, reader: Reader, setup: Setup)
                 status=("stopped",) if task.stops else FINISHED)
     result = await run_case(case, timeout=setup.timeout, mac_type=mac, model_type=model)
     client, planner = made["client"], made["planner"]
-    return dict(post_event_calls=planner.calls - planner.event_call if planner.event_call is not None else None,
+    return dict(run_id=client.run_id,
+                post_event_calls=planner.calls - planner.event_call if planner.event_call is not None else None,
                 trace=client.trace, resubmitted=client.resubmitted, resume_requests=client.resume_requests,
                 status=result["status"], summary=result["summary"], questions=client.questions,
                 clarifications=client.clarifications, finished=result["status"] in FINISHED, stopped=result["status"] == "stopped",
@@ -972,6 +975,7 @@ async def run_one(task: Task, product: str, setup: Setup) -> dict:
         problems, extra = judge(task, final)
         if product == "Canopy":
             row.update(input_counts(task, final))
+            row["run_id"] = out["run_id"]
             row["post_event_calls"] = out["post_event_calls"]
             row["resume_requests"] = out["resume_requests"]
             row["clarifications"] = out["clarifications"]

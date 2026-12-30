@@ -57,7 +57,7 @@ def audit(rows, *, fixture=False, seen=None):
             if isinstance(a, PaletteAttempt):
                 if (not fixture or index or not ran or answer is not None or kind != "ax_press"
                         or a.task != row["task"] or not row["lines"] or a.line != row["lines"][0]
-                        or a.dispatch in seen):
+                        or not a.run_id or a.run_id != row.get("run_id") or a.dispatch in seen):
                     raise ValueError(f"{trial}: invalid palette evidence")
                 seen.add(a.dispatch)
                 quiet["local_palette"] += 1
