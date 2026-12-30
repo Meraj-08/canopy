@@ -5,6 +5,89 @@ import Testing
 
 @MainActor
 struct MotionAXReaderTests {
+    @Test func livePassivePanelOnly() {
+        let display = CGRect(x: -1440, y: 0, width: 1440, height: 900)
+        let scope = WindowCaptureScope(pid: 100, bundle: "com.example.fixture", windowID: 51,
+                                       bounds: display.insetBy(dx: 100, dy: 100))
+        let owner = ProcessInfo.processInfo.processIdentifier
+        func row(_ id: UInt32, _ pid: pid_t, _ frame: CGRect) -> [String: Any] {
+            [kCGWindowNumber as String: id, kCGWindowOwnerPID as String: pid,
+             kCGWindowBounds as String: frame.dictionaryRepresentation]
+        }
+        @MainActor final class PassivePanel { var id: UInt32? = 72 }
+        let panel = PassivePanel()
+        var visibility = MotionVisibility { panel.id }
+        func visible(_ covers: [[String: Any]]) -> Bool {
+            visibility.windows = { covers + [row(scope.windowID, scope.pid, scope.bounds)] }
+            return visibility.unobscured(at: CGPoint(x: -410, y: 200), scope: scope)
+        }
+        let old = row(72, owner, display), replacement = row(73, owner, display)
+        #expect(visible([old]))
+        panel.id = nil
+        #expect(!visible([old]))
+        panel.id = 73
+        #expect(!visible([old]))
+        #expect(visible([replacement]))
+        #expect(!visible([replacement, old]))
+        #expect(!visible([replacement, row(74, owner + 1, display)]))
+        #expect(!visible([row(73, owner + 1, display)]))
+    }
+
+    @Test(arguments: ["valid", "stalled", "stop", "parent", "bounds", "unsupported", "canceled"])
+    func hitHonorsRemainingBudget(_ scenario: String) async {
+        let system = AXUIElementCreateApplication(.max)
+        let canvas = AXUIElementCreateApplication(.max - 1)
+        let window = AXUIElementCreateApplication(.max - 2)
+        let end = ContinuousClock.now + .seconds(1)
+        var time = end - .milliseconds(15)
+        var stopped = false, reads = 0
+        var timeouts = [Float]()
+        let reader = MotionAXReader(budget: .init(deadline: end), now: { time }, configure: { _, timeout in
+            #expect(!stopped && time < end && timeout > 0 && timeout <= 0.015)
+            timeouts.append(timeout)
+            return scenario != "unsupported"
+        }) { node, key in
+            #expect(!stopped && time < end)
+            reads += 1
+            switch key {
+            case kAXPositionAttribute:
+                var point = CGPoint.zero
+                return (.success, AXValueCreate(.cgPoint, &point))
+            case kAXSizeAttribute:
+                if scenario == "bounds" { return (.attributeUnsupported, nil) }
+                var size = CGSize(width: 100, height: 100)
+                return (.success, AXValueCreate(.cgSize, &size))
+            case kAXRoleAttribute:
+                return (.success, (node == canvas ? "AXCanvas" : "AXWindow") as CFString)
+            case kAXParentAttribute:
+                if scenario == "parent" { time = end }
+                if scenario == "stop" { stopped = true }
+                return (.success, window)
+            default: return (.attributeUnsupported, nil)
+            }
+        }
+        reader.permitted = { !stopped }
+        let bounds = CGRect(x: 0, y: 0, width: 100, height: 100)
+        let scope = WindowCaptureScope(pid: 100, bundle: "com.example.fixture", windowID: 51, bounds: bounds)
+        let target = ManipulationBoundary.MotionIdentity(element: AnyHashable(canvas), role: "AXCanvas",
+                                                        frame: bounds, parents: [AnyHashable(window)])
+        let matched = await Task { @MainActor in
+            if scenario == "canceled" { withUnsafeCurrentTask { $0?.cancel() } }
+            return reader.matchesHit(target, goal: CGPoint(x: 50, y: 50), scope: scope, system: system) { handle in
+                #expect(handle == system)
+                time += .milliseconds(scenario == "stalled" ? 20 : 10)
+                return canvas
+            }
+        }.value
+        #expect(matched == (scenario == "valid"))
+        if ["stalled", "unsupported", "canceled"].contains(scenario) {
+            #expect(reads == 0)
+            #expect(timeouts.count == (scenario == "canceled" ? 0 : 1))
+        } else {
+            #expect(timeouts.first == 0.015 && timeouts.dropFirst().allSatisfy { $0 == 0.005 })
+        }
+    }
+
     @Test(arguments: ["valid", "expired", "missing", "wrongType"])
     func freshBounds(_ scenario: String) {
         let node = AXUIElementCreateApplication(.max)

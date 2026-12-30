@@ -42,6 +42,8 @@ package final class MotionRefusal {
     private enum Phase { case awaiting, acknowledged(UUID, ContinuousClock.Instant), reviewing(ContinuousClock.Instant), spent }
     private var phase = Phase.awaiting
     private var receipt: MotionReceipt?
+    private var checked: MotionReceipt?
+    private var destination: MotionDestination?
     private var reference: MotionReference?
     private var pinCurrent: (@MainActor () -> Bool)?
     private let comparisonNow: () -> ContinuousClock.Instant
@@ -72,6 +74,18 @@ package final class MotionRefusal {
                   stream.activeMotionCache === cache else { return false }
             return cache.comparisonRevision == revision
         }) { pin.current }
+        let goal = pin.goal, scope = pin.frame.scope, target = pin.target
+        destination = MotionDestination(goal: goal, scope: scope, generation: generation) { [weak executor] reader in
+            guard let executor else { return false }
+            #if DEBUG
+            if let isolated = executor.isolatedManipulation {
+                guard reader.available, let source = isolated.source, source.current(), reader.available,
+                      let hit = source.hit(goal), reader.available else { return false }
+                return !hit.namedControl && hit.motionIdentity == target
+            }
+            #endif
+            return reader.sameHit(target, goal: goal, scope: scope)
+        }
     }
 
     init(target: ManipulationBoundary.MotionIdentity, session: String, command: String,
@@ -153,10 +167,80 @@ package final class MotionRefusal {
         guard let receipt, let deadline = reviewDeadline, cacheCurrent(), Date().timeIntervalSince1970 < expiry else { return false }
         self.receipt = nil
         guard await connection.checkMotion(receipt, until: deadline) else { return false }
-        return reviewDeadline == deadline && cacheCurrent() && .now < deadline && Date().timeIntervalSince1970 < expiry
+        guard reviewDeadline == deadline, cacheCurrent(), .now < deadline,
+              Date().timeIntervalSince1970 < expiry else { return false }
+        checked = receipt
+        return true
+    }
+
+    package private(set) var delivering: UUID?
+
+    package func writerCurrent(_ gate: LiveExecutionAuthority, revision: UInt64) -> Bool {
+        guard let delivering else { return gate.motionComparisonCurrent(revision: revision, command: command) }
+        return gate.activeRevision == revision && !gate.takeoverVetoed &&
+            gate.stopTimingSnapshot().stopRequestedAt == nil &&
+            gate.allowsCommittedWrite(revision: revision, commandID: delivering.uuidString)
+    }
+
+    package func reviewMove(connection: BrainConnection, broker: ExecutionBroker, original: UUID,
+                            gate: LiveExecutionAuthority, visibility: MotionVisibility, current: @MainActor () -> Bool,
+                            decide: @MainActor (ActionConfirmation, MotionPlacement) async -> Bool,
+                            capture: @MainActor () async -> Bool, compare: @MainActor () -> Bool,
+                            pointer: MotionPointer) async -> DraftCorrectionReview.Outcome? {
+        let prior = checked
+        checked = nil
+        guard let prior, let destination, let deadline = reviewDeadline,
+              let revision = gate.activeRevision else { return nil }
+        func hitCurrent(until expiry: ContinuousClock.Instant) -> Bool {
+            MotionComparison.bounded(until: expiry) {
+                guard let limit = MotionComparison.deadline, current(), .now < limit else { return false }
+                let reader = MotionAXReader(budget: .init(deadline: limit))
+                reader.permitted = { [self] in
+                    gate.motionComparisonCurrent(revision: revision, command: command) &&
+                        broker.motionWriterCurrent(original) && cacheCurrent()
+                }
+                guard reader.available, visibility.unobscured(at: destination.goal, scope: destination.scope),
+                      reader.available else { return false }
+                return destination.sameHit(reader) && reader.available && current() && .now < limit
+            }
+        }
+        guard hitCurrent(until: deadline) else { return nil }
+        let placement = MotionPlacement(goal: destination.goal, bounds: destination.scope.bounds)
+        guard await decide(destination.question, placement), current() else { return .notSent }
+        let end = min(deadline, ContinuousClock.now + .seconds(BoundedMotionPolicy.maxAllowedCrossModalSkewSeconds))
+        guard await capture(), .now < end, hitCurrent(until: end) else { return .notSent }
+        let evidence = MotionEvidence(window: destination.scope.windowID, generation: destination.generation,
+                                      deadline: end)
+        guard let signed = await connection.signMotion(prior, evidence: evidence), let id = signed.id,
+              current(), .now < end else { return .notSent }
+        defer { signed.invalidate() }
+        return await broker.moveOnce(original, command: command, request: evidence.id, approval: id) {
+            let start: CGPoint? = MotionComparison.bounded(until: end) {
+                guard current(), compare(), hitCurrent(until: end),
+                      let limit = MotionComparison.deadline, .now < limit,
+                      // A nonactivating panel can cover the goal during the AX walk without changing focus.
+                      visibility.unobscured(at: destination.goal, scope: destination.scope),
+                      .now < limit, !Task.isCancelled,
+                      gate.motionComparisonCurrent(revision: revision, command: command),
+                      broker.motionWriterCurrent(original), cacheCurrent() else { return nil }
+                return pointer.post(destination) {
+                    .now < limit && cacheCurrent() && signed.commit(id, gate: gate, revision: revision, original: command)
+                }
+            }
+            guard let start else { return .notSent }
+            delivering = id
+            defer { delivering = nil }
+            let arrived = await pointer.arrived(destination, from: start, until: end) {
+                writerCurrent(gate, revision: revision) && broker.motionWriterCurrent(original) && cacheCurrent()
+            }
+            let exact = arrived && MotionComparison.bounded(until: end) { current() && cacheCurrent() }
+            return gate.finishOnce(id, exact: exact, deadline: end) ? .verified : .uncertain
+        }
     }
 
     package func finishReview() {
+        checked = nil
+        destination = nil
         if case .reviewing = phase { phase = .spent }
     }
 
@@ -184,6 +268,7 @@ package final class MotionRefusal {
 final class MotionCheck {
     let receipt: MotionReceipt
     let completion: CheckedContinuation<Bool, Never>
+    var move: SignedMotion?
     var sent = false
     var matched = false
     var timeout: Task<Void, Never>?
@@ -193,15 +278,17 @@ final class MotionCheck {
         self.completion = completion
     }
 
-    func accepts(_ message: URLSessionWebSocketTask.Message) -> Bool {
+    func accepts(_ message: URLSessionWebSocketTask.Message, token: String) -> Bool {
         guard !matched, case .string(let text) = message,
               let envelope = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
               Set(envelope.keys) == ["type", "id", "session", "ts", "data"],
-              envelope["type"] as? String == "motion.checked",
+              envelope["type"] as? String == (move == nil ? "motion.checked" : "motion.signed"),
               envelope["session"] as? String == receipt.session,
               let frame = envelope["id"] as? String, frame.wholeMatch(of: /[0-9a-f]{16}/) != nil,
               let timestamp = envelope["ts"] as? NSNumber, CFGetTypeID(timestamp) != CFBooleanGetTypeID(),
-              let data = envelope["data"] as? [String: Any], data.count == 2,
+              let data = envelope["data"] as? [String: Any] else { return false }
+        if let move { return move.accept(data, receipt: receipt, token: token) }
+        guard data.count == 2,
               data["request_id"] as? String == receipt.request,
               let result = data["matched"] as? NSNumber, CFGetTypeID(result) == CFBooleanGetTypeID()
         else { return false }

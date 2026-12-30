@@ -1,3 +1,4 @@
+import CanopyBrainClient
 import Foundation
 
 /// The words of section 3.4. Other apps' names appear only inside quotes or
@@ -65,6 +66,7 @@ extension ApprovalCard {
         case .type: "Type this here"
         case .steps(let list): "Do these \(list.steps.count) steps"
         case .rename(let old, let new): "Rename \(named(old, "this")) to \(named(new, "an empty name"))"
+        case .everyday(MotionPointer.title, nil): MotionPointer.title
         case .everyday: "Allow this action"
         case .draftCorrection: "Review the correction"
         case .insertCorrection: "Insert this correction once"
@@ -219,6 +221,11 @@ extension ApprovalCard {
         return (facts.isEmpty ? [] : [.facts(facts)]) + rest
     }
 
+    var isPointerMove: Bool {
+        if case .everyday(MotionPointer.title, nil) = situation { return true }
+        return false
+    }
+
     var isDraftInsertion: Bool {
         if case .insertCorrection = situation { return true }
         return false
@@ -226,6 +233,7 @@ extension ApprovalCard {
 
     var yes: String {
         switch situation {
+        case .everyday(MotionPointer.title, nil): "Move once"
         case .draftCorrection: "Finish review"
         case .insertCorrection: "Insert once"
         case .mailUpdate: "Got it"
@@ -236,6 +244,7 @@ extension ApprovalCard {
     }
 
     var no: String {
+        if isPointerMove { return "Cancel" }
         if case .draftCorrection = situation { return "Cancel" }
         if isDraftInsertion { return "Cancel" }
         if case .mailUpdate = situation { return "Cancel" }

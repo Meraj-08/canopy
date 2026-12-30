@@ -36,6 +36,7 @@ final class MotionAXReader {
     private let configure: (AXUIElement, Float) -> Bool
     private let copy: (AXUIElement, String) -> (AXError, CFTypeRef?)
     private var failed = false
+    var permitted: () -> Bool = { true }
 
     init(budget: AXReadBudget, now: @escaping () -> ContinuousClock.Instant = { .now },
          configure: @escaping (AXUIElement, Float) -> Bool = { AXUIElementSetMessagingTimeout($0, $1) == .success },
@@ -50,10 +51,12 @@ final class MotionAXReader {
         self.copy = copy
     }
 
-    var available: Bool { !failed && !Task.isCancelled && budget.deadline.map { now() < $0 } == true }
+    var available: Bool { !failed && !Task.isCancelled && budget.deadline.map { now() < $0 } == true && permitted() }
 
     func call<T>(_ node: AXUIElement, _ body: (AXUIElement) -> T) -> T? {
-        guard available, let result = budget.motionRead(of: node, now: now, configure: configure, read: body)
+        guard available, let result = budget.motionRead(of: node, now: now, configure: {
+            configure($0, $1) && permitted()
+        }, read: body), available
         else { failed = true; return nil }
         return result
     }
@@ -187,5 +190,75 @@ final class MotionAXReader {
             guard !role.isEmpty, role == "AXTab" || text(node, kAXSubroleAttribute) == "AXTabButton" else { return false }
             return (flag(node, kAXSelectedAttribute) ?? flag(node, kAXValueAttribute)) == expected && available
         } && available
+    }
+}
+
+@MainActor
+package struct MotionVisibility {
+    package let passiveOverlayID: @MainActor () -> UInt32?
+    var windows: () -> [[String: Any]]? = {
+        CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                   kCGNullWindowID) as? [[String: Any]]
+    }
+
+    package init(passiveOverlayID: @escaping @MainActor () -> UInt32?) {
+        self.passiveOverlayID = passiveOverlayID
+    }
+
+    func unobscured(at goal: CGPoint, scope: WindowCaptureScope) -> Bool {
+        guard scope.bounds.contains(goal), let rows = windows() else { return false }
+        // A moved window can still contain the old goal. Check geometry and stacking in one snapshot.
+        let targets = rows.filter { $0[kCGWindowNumber as String] as? UInt32 == scope.windowID }
+        guard targets.count == 1, let target = targets.first,
+              target[kCGWindowOwnerPID as String] as? pid_t == scope.pid,
+              let bounds = target[kCGWindowBounds as String] as? NSDictionary,
+              CGRect(dictionaryRepresentation: bounds as CFDictionary) == scope.bounds else { return false }
+        return GesturePreview.unobscured(at: goal, rows: rows, scope: scope, passiveOverlayID: passiveOverlayID())
+    }
+}
+
+extension MotionAXReader {
+    /// Never reuse the ordinary manipulation hit callback here. It may walk AX
+    /// without a deadline. Only the already pinned path is eligible.
+    func sameHit(_ target: ManipulationBoundary.MotionIdentity, goal: CGPoint,
+                 scope: WindowCaptureScope) -> Bool {
+        guard available, scope.bounds.contains(goal) else { return false }
+        let system = AXUIElementCreateSystemWide()
+        // The system-wide handle changes the process default. Do not leave the
+        // shortened timeout in force for unrelated AX clients after this check.
+        defer { AXUIElementSetMessagingTimeout(system, 0) }
+        return matchesHit(target, goal: goal, scope: scope, system: system) { system in
+            var hit: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(system, Float(goal.x), Float(goal.y), &hit) == .success
+            else { return nil }
+            return hit
+        }
+    }
+
+    func matchesHit(_ target: ManipulationBoundary.MotionIdentity, goal: CGPoint, scope: WindowCaptureScope,
+                    system: AXUIElement, lookup: (AXUIElement) -> AXUIElement?) -> Bool {
+        guard target.frame.contains(goal), scope.bounds.contains(target.frame),
+              !target.parents.isEmpty, target.parents.count < AXAncestry.limit,
+              let result = call(system, lookup), var node = result,
+              AnyHashable(node) == target.element, frame(node) == target.frame else { return false }
+        for (index, expected) in target.parents.enumerated() {
+            guard let role = safeRole(node, bundle: scope.bundle),
+                  index != 0 || role == target.role else { return false }
+            let title = text(node, kAXTitleAttribute)
+            let label = title.isEmpty ? text(node, kAXDescriptionAttribute) : title
+            if !label.isEmpty && !["AXCanvas", "AXDrawingArea"].contains(role) {
+                guard !["AXLink", "AXSlider", "AXScrollBar", "AXMenuItem", "AXButton", "AXCheckBox",
+                        "AXRadioButton", "AXTextField", "AXTextArea", "AXComboBox", "AXPopUpButton",
+                        "AXTab"].contains(role),
+                      call(node, { handle in
+                          var names: CFArray?
+                          let status = AXUIElementCopyActionNames(handle, &names)
+                          return status == .success && (names as? [String])?.contains(kAXPressAction) == false
+                      }) == true else { return false }
+            }
+            guard let parent = element(node, kAXParentAttribute), AnyHashable(parent) == expected else { return false }
+            node = parent
+        }
+        return safeRole(node, bundle: scope.bundle) == kAXWindowRole && frame(node) == scope.bounds && available
     }
 }

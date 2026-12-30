@@ -475,12 +475,22 @@ public actor BrainConnection {
     private var settlingMotion: MotionReceipt?
     private var deferredMotion: MotionReceipt?
     private var motionCheck: MotionCheck?
+    private var motionScope: String?
+    private var checkedMotion: MotionReceipt?
+    private var signedMotion: SignedMotion?
 
     private func retireMotionCheck(matched: Bool = false) {
+        signedMotion?.invalidate()
+        signedMotion = nil
+        checkedMotion = nil
         settlingMotion = nil
         deferredMotion = nil
         guard let check = motionCheck else { return }
         motionCheck = nil
+        if matched {
+            if let move = check.move { signedMotion = move }
+            else { checkedMotion = check.receipt }
+        } else { check.move?.invalidate() }
         check.timeout?.cancel()
         check.completion.resume(returning: matched)
     }
@@ -488,6 +498,20 @@ public actor BrainConnection {
     package func checkMotion(_ receipt: MotionReceipt, until limit: ContinuousClock.Instant) async -> Bool {
         guard deferredMotion == receipt else { return false }
         deferredMotion = nil
+        return await exchangeMotion(receipt, until: limit, move: nil)
+    }
+
+    func signMotion(_ receipt: MotionReceipt, evidence: MotionEvidence) async -> SignedMotion? {
+        guard checkedMotion == receipt, let motionScope else { return nil }
+        checkedMotion = nil
+        let move = SignedMotion(evidence, scope: motionScope)
+        guard await exchangeMotion(receipt, until: evidence.deadline, move: move),
+              signedMotion === move else { return nil }
+        return move
+    }
+
+    private func exchangeMotion(_ receipt: MotionReceipt, until limit: ContinuousClock.Instant,
+                                move: SignedMotion?) async -> Bool {
         let deadline = min(limit, .now + .seconds(1))
         guard let revision = draftRevision, let request = receipt.request, deadline > .now,
               sessionID == receipt.session, voiceGate == .idle,
@@ -495,6 +519,7 @@ public actor BrainConnection {
         let matched = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 let check = MotionCheck(receipt: receipt, completion: continuation)
+                check.move = move
                 motionCheck = check
                 check.timeout = Task {
                     do { try await Task.sleep(until: deadline, clock: .continuous) }
@@ -507,9 +532,12 @@ public actor BrainConnection {
                           authority?.motionComparisonCurrent(revision: revision, command: receipt.command) == true
                     else { return retireMotionCheck() }
                     do {
-                        try await sendEnvelope(type: "motion.check", data: [
-                            "request_id": request, "task_id": receipt.task, "cmd_id": receipt.command
-                        ])
+                        var data = ["request_id": request, "task_id": receipt.task, "cmd_id": receipt.command]
+                        if let move {
+                            data["check_id"] = request
+                            data["request_id"] = move.evidence.id.uuidString.lowercased()
+                        }
+                        try await sendEnvelope(type: move == nil ? "motion.check" : "motion.move", data: data)
                         guard motionCheck === check else { return }
                         check.sent = true
                         if check.matched { retireMotionCheck(matched: true) }
@@ -1048,7 +1076,7 @@ public actor BrainConnection {
                     do {
                         let message = try await ws.receive()
                         guard self.task === ws, !Task.isCancelled else { break }
-                        if let check = motionCheck, check.accepts(message) {
+                        if let check = motionCheck, check.accepts(message, token: ownerToken ?? "") {
                             check.matched = true
                             if check.sent { retireMotionCheck(matched: true) }
                             continue
@@ -1306,6 +1334,7 @@ public actor BrainConnection {
         lesson?.add(to: &data)
         let compared = observation?.draftReview != nil && observation?.bundleID == activeApp && observation?.elements == elements
             && lesson == nil && !windowShared && windowText == nil ? observation : nil
+        motionScope = data["scope_id"] as? String
         try await sendEnvelope(type: "ax.elements", data: data, observation: compared, binding: binding)
     }
 
@@ -1595,7 +1624,7 @@ public actor BrainConnection {
     private func sendEnvelope(type: String, data: [String: Any], observation: DesktopObservation? = nil,
                               binding: CaptureGrantBinding? = nil, declined: DesktopAction? = nil) async throws {
         var data = data
-        if type != "motion.check" { retireMotionCheck() }
+        if type != "motion.check" && type != "motion.move" { retireMotionCheck() }
         if type != "draft.correction.check" { retireDraftCheck() }
         if draftExchange.pending {
             draftExchange.outgoing(type: type, data: &data, observation: observation, binding: binding,

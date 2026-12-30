@@ -23,6 +23,7 @@ async def run(case):
     actions = []
     terminals = []
     checks = []
+    moves = []
     offered = []
     planner = AsyncMock(return_value=("local:fixture", ['visual_act move 80 100 "Custom surface"'], 1.0))
 
@@ -51,10 +52,17 @@ async def run(case):
                     if isinstance(wire, str):
                         request = Envelope.from_json(wire)
                         if terminals:
-                            assert request.type == "motion.check"
-                            assert request.data == dict(request_id=offered[0], task_id=terminals[0], cmd_id=actions[0])
-                            checks.append(request.data)
-                            if case == "peer":
+                            expected = dict(request_id=offered[0], task_id=terminals[0], cmd_id=actions[0])
+                            if request.type == "motion.move":
+                                assert checks and not moves
+                                evidence = request.data["request_id"]
+                                assert UUID(evidence).version == 4 and evidence != offered[0]
+                                assert request.data == dict(expected, check_id=offered[0], request_id=evidence)
+                                moves.append(evidence)
+                            else:
+                                assert request.type == "motion.check" and request.data == expected
+                                checks.append(request.data)
+                            if case == "peer" or (moves and case == "movePeer"):
                                 await server.handle_connection(TransientPeer())
                                 assert set(server.sessions) == {request.session}
                         if request.type == "action.result":
@@ -88,6 +96,21 @@ async def run(case):
                         if case == "legacy":
                             del event.data["motion_check"]
                             wire = event.to_json()
+                if event.type == "motion.signed":
+                    if case == "movePeer":
+                        assert event.data == {}
+                    else:
+                        assert event.data.keys() == {"command", "until", "proof"}
+                    if case == "moveLate":
+                        await asyncio.sleep(1.1)
+                    if case == "moveDisconnect":
+                        await socket.close()
+                        return
+                    if case == "moveTamper":
+                        event.data["command"] = str(UUID(int=1))
+                        wire = event.to_json()
+                    if case == "moveReplay":
+                        await socket.send(Envelope(event.type, {}, session=event.session).to_json())
                 if event.type == "motion.checked":
                     assert event.data == dict(request_id=offered[0], matched=case != "peer")
                     if case in ("stop", "scope", "replacement"):
@@ -126,6 +149,12 @@ async def run(case):
             print(listener.sockets[0].getsockname()[1], flush=True)
             await asyncio.wait_for(done, 12)
     assert len(checks) == (0 if case in ("invalid", "superseded", "legacy", "target") else 1)
+    assert len(moves) == int(case.startswith("moveDelivery") or case in ("ok", "moveBoundary", "moveUnknown", "moveFar", "movePeer", "moveLate",
+                                      "moveTamper", "moveReplay", "moveDisconnect", "moveFinal",
+                                      "moveVisibilityMissing", "moveVisibilityInvalid",
+                                      "moveVisibilityShift", "moveVisibilityResize",
+                                      "moveVisibilityStop", "moveVisibilityCancel", "moveVisibilityLate",
+                                      "moveHitCover", "movePanelCover", "moveStop", "moveTakeover", "moveWriter", "moveHitStop", "moveHitStall"))
     planner.assert_awaited_once()
     assert len(actions) == len(terminals) == 1
     task = tasks[0][terminals[0]]

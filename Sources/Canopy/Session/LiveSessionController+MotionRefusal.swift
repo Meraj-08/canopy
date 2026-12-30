@@ -3,9 +3,10 @@ import Combine
 import Foundation
 
 extension LiveSessionController {
-    struct PendingMotion {
+    @MainActor struct PendingMotion {
         let refusal: MotionRefusal
         let grantID: UUID
+        var visibility = MotionVisibility { nil }
         let validate: @MainActor () async -> Bool
         let authorityCurrent: @MainActor () -> Bool
         let foregroundCurrent: @MainActor () -> Bool
@@ -15,7 +16,7 @@ extension LiveSessionController {
 
         // Privacy checks sample focus before walking the tree. Recheck the exact
         // window afterwards, with a local veto on either side of that AX read.
-        @MainActor func postConsentCurrent() -> Bool {
+        func postConsentCurrent() -> Bool {
             authorityCurrent() && foregroundCurrent() && authorityCurrent()
         }
     }
@@ -49,10 +50,10 @@ extension LiveSessionController {
         // to the local comparison and must remain valid through the entire AX read.
         let authorityCurrent: @MainActor () -> Bool = { [weak self, weak gate] in
             guard let self, let gate else { return false }
-            return self.authority === gate && self.takeoverDetector?.isArmed == true &&
+            return self.authority === gate && self.localWriter === broker && self.takeoverDetector?.isArmed == true &&
                 self.correctionPhase == .idle && !Task.isCancelled &&
-                gate.motionComparisonCurrent(revision: revision, command: command) &&
-                broker.motionRefusalCurrent(original, finished: self.grant == nil)
+                refusal.writerCurrent(gate, revision: revision) &&
+                (self.grant == nil ? broker.motionWriterCurrent(original) : broker.motionRefusalCurrent(original, finished: false))
         }
         let current: @MainActor () -> Bool = {
             [weak self, weak conn, weak stream, weak executor] in
@@ -72,7 +73,11 @@ extension LiveSessionController {
                 authorityCurrent()
         }
         guard current() else { return false }
-        let pending = PendingMotion(refusal: refusal, grantID: grant.id, validate: { [weak conn] in
+        // Native cleanup clears the executor callback. Keep its live lookup across panel changes.
+        let visibility = MotionVisibility(passiveOverlayID: executor.passiveOverlayID ?? { [weak self] in
+            self?.overlayController.passiveWindowID
+        })
+        let pending = PendingMotion(refusal: refusal, grantID: grant.id, visibility: visibility, validate: { [weak conn] in
             guard let conn else { return false }
             return await validate(conn)
         }, authorityCurrent: authorityCurrent,
@@ -102,7 +107,7 @@ extension LiveSessionController {
             guard let refusal, self?.pendingMotion?.refusal === refusal else { return }
             // Settlement replaces the short receipt timeout with one fixed editor deadline.
             if let review = refusal.reviewDeadline {
-                guard .now >= review else { return }
+                guard .now >= review, refusal.delivering == nil else { return }
                 self?.draft.notice = "Target recheck expired. Nothing moved."
                 self?.statusLine = "Target recheck expired. Nothing moved."
             } else if let editor = refusal.editorDeadline, editor > deadline { return }
@@ -217,19 +222,45 @@ extension LiveSessionController {
         let question = MotionRefusal.confirmation(for: target)
         var declined = false
         let approved = await reviewPanel.confirmAction(question, deadline: deadline, onDecline: { declined = true }, pointer: { number in
-            ApprovalPointer(detector: detector, window: number, overlay: nil) { [weak self] in
+            ApprovalPointer(detector: detector, window: number, overlay: pending.visibility.passiveOverlayID()) { [weak self] in
                 self?.statusLine = "Keep the mouse still for the local target check."
             }
         }, current: current)
         guard approved, current(), !detector.reviewPending else {
-            if declined { result = "Recheck declined. Nothing moved." }
+            // Pointer settlement and the editor timer may resume in either order.
+            if .now >= deadline { result = "Target recheck expired. Nothing moved." }
+            else if declined { result = "Recheck declined. Nothing moved." }
             return
         }
         let verified = await stream.checkMotionStill(until: deadline, current: current) { bounds in
             executor.compareMotion(reference, in: target, capturedBounds: bounds, readAllowed: current)
         }
         if verified && current() {
-            result = "Verified that the same accessible target was inside the shared window at the time of the check. Nothing moved. Moving still requires separate approval and a fresh check."
+            result = "Verified the same accessible target in the shared window. Nothing moved."
+            guard let connection, let broker = localWriter, let gate = authority else { return }
+            let outcome = await pending.refusal.reviewMove(connection: connection, broker: broker,
+                original: pending.grantID, gate: gate, visibility: pending.visibility, current: current, decide: { question, placement in
+                    guard !detector.reviewPending else { return false }
+                    let allowed = await reviewPanel.confirmAction(question, deadline: deadline, motion: placement, pointer: { number in
+                        ApprovalPointer(detector: detector, window: number, overlay: pending.visibility.passiveOverlayID()) { [weak self] in
+                            self?.statusLine = "Keep the mouse still for the move."
+                        }
+                    }, current: current)
+                    return allowed && !detector.reviewPending
+                }, capture: {
+                    await stream.checkMotionStill(until: deadline, current: current) { bounds in
+                        executor.compareMotion(reference, in: target, capturedBounds: bounds, readAllowed: current)
+                    }
+                }, compare: {
+                    executor.compareMotion(reference, in: target, capturedBounds: stream.currentScope?.bounds,
+                                           readAllowed: current)
+                }, pointer: MotionPointer())
+            switch outcome {
+            case .verified: result = "Verified the pointer moved to the rechecked target. No click."
+            case .uncertain: result = "The pointer may have moved. Check its position before continuing."
+            case .notSent: result = "Move canceled or unavailable. Nothing moved."
+            case nil: break
+            }
         }
     }
 }

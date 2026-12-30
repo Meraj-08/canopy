@@ -394,12 +394,18 @@ public final class LiveExecutionAuthority: Sendable {
     /// Stop under the same lock as the single commit, even before revocation.
     func commitDraftCorrection(_ id: UUID, revision: UInt64, deadline: ContinuousClock.Instant,
                                expiresAt: Double) -> Bool {
+        commitOnce(id, revision: revision, deadline: deadline, expiresAt: expiresAt, replacing: nil)
+    }
+
+    func commitOnce(_ id: UUID, revision: UInt64, deadline: ContinuousClock.Instant,
+                    expiresAt: Double, replacing original: String?) -> Bool {
         checkMonitor()
         return state.withLock {
             let now = Date().timeIntervalSince1970
             let instant = ContinuousClock.now
             guard mode == .drive, $0.inputAllowed, !$0.takeoverVeto, $0.stopRequestedAt == nil,
                   $0.revision == revision, $0.command == nil, !$0.unresolved, !Task.isCancelled,
+                  original == nil || $0.unwrittenCommand == original,
                   instant < deadline, now < expiresAt else { return false }
             $0.command = Command(id: id.uuidString, revision: revision, expiresAt: expiresAt, committed: true)
             $0.unresolved = true
@@ -410,7 +416,7 @@ public final class LiveExecutionAuthority: Sendable {
         }
     }
 
-    func finishDraftCorrection(_ id: UUID, exact: Bool, deadline: ContinuousClock.Instant) -> Bool {
+    func finishOnce(_ id: UUID, exact: Bool, deadline: ContinuousClock.Instant) -> Bool {
         checkMonitor()
         return state.withLock {
             guard let command = $0.command, command.id == id.uuidString else { return false }

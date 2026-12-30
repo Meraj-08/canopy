@@ -145,6 +145,59 @@ class MotionConnectionTests(ReviewFixture):
         self.assertFalse(task.resumable)
         self.session.router.stream_plan.assert_awaited_once()
 
+    async def test_move_once_requires_a_distinct_command_and_spends_request(self):
+        request = await self.stage_check()
+        await self.check(request, True)
+        move = dict(request, check_id=request["request_id"], request_id="00000000-0000-4000-8000-000000000001")
+        self.post("motion.move", **move)
+        signed = (await self.read("motion.signed")).data
+        self.assertNotEqual(signed["command"], request["cmd_id"])
+        self.assertTrue(signed["proof"])
+        self.post("motion.move", **move)
+        self.assertEqual((await self.read("motion.signed")).data, {})
+        self.session.router.stream_plan.assert_awaited_once()
+
+    async def rejected_move(self, *, change=None, **fields):
+        request = await self.stage_check()
+        await self.check(request, True)
+        move = dict(request, check_id=request["request_id"], request_id="00000000-0000-4000-8000-000000000001")
+        if change:
+            original = getattr(self.session, change)
+            setattr(self.session, change, None)
+        self.post("motion.move", **(move | fields))
+        self.assertEqual((await self.read("motion.signed")).data, {})
+        if change:
+            setattr(self.session, change, original)
+        self.post("motion.move", **move)
+        self.assertEqual((await self.read("motion.signed")).data, {})
+        await self.check(request, False)
+
+    async def test_move_scope_change(self):
+        await self.rejected_move(change="scope_id")
+
+    async def test_move_generation_change(self):
+        await self.rejected_move(change="capture_generation")
+
+    async def test_move_wrong_task(self):
+        await self.rejected_move(task_id="task_00000000")
+
+    async def test_move_wrong_command(self):
+        await self.rejected_move(cmd_id="move-task_00000000-other")
+
+    async def test_move_extra_operation(self):
+        await self.rejected_move(operation="click")
+
+    async def test_move_requires_fresh_evidence(self):
+        await self.rejected_move(request_id="")
+
+    async def test_move_expired_after_check(self):
+        request = await self.stage_check()
+        await self.check(request, True)
+        with patch("canopy_brain.server.time.time", return_value=10**12):
+            self.post("motion.move", **dict(request, check_id=request["request_id"],
+                                             request_id="00000000-0000-4000-8000-000000000001"))
+            self.assertEqual((await self.read("motion.signed")).data, {})
+
     async def test_motion_check_is_consumed_once(self):
         request = await self.stage_check()
         await self.check(request, True)
