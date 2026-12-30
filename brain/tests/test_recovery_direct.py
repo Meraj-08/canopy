@@ -142,9 +142,18 @@ class DirectTests(GeneralActFixture):
             if not result["ok"]:
                 self.assertTrue(result["retryable"])
 
+    async def test_contradictory_placement_cannot_claim_a_settled_inverse(self):
+        self.outcomes = [(dict(refused(retryable=True), partial_change=True), page(1))]
+        result = await self.s.desktop.execute({"cmd_id": "partial", "kind": "move_window"}, {})
+        self.assertEqual(result["status"], "unverified")
+        self.assertEqual(result["dispatch_certainty"], "possibly_sent")
+        self.assertFalse(result["retryable"])
+        self.assertNotIn("partial_change", result)
+        self.assertEqual(self.s.desktop.unresolved_command, "partial")
+
     async def test_private_partial_placement_preserves_uncertainty(self):
         message = "x" * 290 + " 4111 1111 1111 1111"
-        self.outcomes = [(dict(refused(message), partial_change=True), page(1))]
+        self.outcomes = [(dict(refused(message), partial_change=True, dispatch_certainty="possibly_sent"), page(1))]
         result = await self.s.desktop.execute({"cmd_id": "partial", "kind": "move_window"}, {})
         self.assertTrue(result["partial_change"])
         self.assertEqual(result["dispatch_certainty"], "possibly_sent")

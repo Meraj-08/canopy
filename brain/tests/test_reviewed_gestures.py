@@ -199,7 +199,7 @@ class GestureConnectionTests(ReviewFixture):
     async def test_decline_never_retries_even_if_client_suggests_retry(self):
         await self.start(CLICK)
         action = (await self.read("action.execute")).data
-        await self.resolve(action, ok=False, verified=False, retryable=True, dispatch_certainty="not_sent")
+        await self.resolve(action, ok=False, verified=False, retryable=True, evidence="", dispatch_certainty="not_sent")
         await self.status("failed")
         self.assertEqual(self.session.router.stream_plan.await_count, 1)
 

@@ -523,6 +523,25 @@ class DispatchCertainty(StrEnum):
     DISPATCHED = "dispatched"
 
 
+def contradictory_desktop_result(data: Mapping[str, Any]) -> bool:
+    """Check native delivery claims before privacy or observation fallback can erase them."""
+    certainty = data.get("dispatch_certainty")
+    # Legacy clients omit certainty. An explicit null is never legacy proof.
+    if "dispatch_certainty" in data and certainty is None:
+        return True
+    if data.get("partial_change", False) is not False:
+        return "dispatch_certainty" in data and certainty != DispatchCertainty.POSSIBLY_SENT
+    if data.get("ok") is True:
+        return (data.get("retryable", False) is not False
+                or (certainty == DispatchCertainty.NOT_SENT
+                    and data.get("change_observed", False) is not False))
+    if certainty == DispatchCertainty.NOT_SENT:
+        return (data.get("ok") is not False or data.get("verified") is not False
+                or data.get("change_observed", False) is not False or data.get("evidence", "") != ""
+                or any(key in data for key in ("edit_stamp", "appended_to", "app_response_ms")))
+    return False
+
+
 PREVIEW = "com.apple.Preview"
 THUMBNAILS_CHECKED = "AX Preview Thumbnails checked"
 THUMBNAILS_ALREADY_CHECKED = "AX Preview Thumbnails already checked"
@@ -979,6 +998,11 @@ class DesktopDispatch:
             self.pending = None
             self.drawing_command = None
 
+        if contradictory_desktop_result(data):
+            return self._note_unresolved(cmd_id, command["kind"], {
+                "ok": False, "status": "unverified", "reason": "Inconsistent desktop result",
+                "retryable": False, "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT,
+            })
         certainty = data.get("dispatch_certainty")
         evidence = data.get("evidence")
         partial = data.get("partial_change", False)
@@ -1471,8 +1495,13 @@ async def execute_capability_plan(
             after_ctx=after_ctx if isinstance(after_ctx, CapabilityExecutionContext) else None,
             require_observation_advance=require_observation_advance,
         )
-        if not was_dispatched and not verified:
-            # Pre-dispatch refusal inside the owner (e.g. SafetyGate or review denial).
+        # Owner preflight refusals (SafetyGate, review denial) may omit both
+        # fields. A missing dispatch counter cannot overrule delivery evidence.
+        if (not was_dispatched and not verified and "dispatch_certainty" not in result
+                and not result.get("_delivery_unknown") and not result.get("partial_change")
+                and status in ("blocked", "denied", "declined", "expired", "confirm_required", "rejected",
+                               "stale", "stopped", "suppressed", "unavailable", "undo_empty",
+                               "handoff", "preview", "message")):
             certainty = DispatchCertainty.NOT_SENT
             unresolved = bool(unresolved_provider() if unresolved_provider is not None else False) or (
                 isinstance(after_ctx, CapabilityExecutionContext) and after_ctx.has_unresolved_effect
