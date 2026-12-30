@@ -38,26 +38,46 @@ package final class MotionRefusal {
 
     private enum Phase { case awaiting, acknowledged(UUID), spent }
     private var phase = Phase.awaiting
-    private let pin: MotionVeto
+    private let target: ManipulationBoundary.MotionIdentity
+    private let goal: CGPoint
+    private let pinCurrent: @MainActor () -> Bool
+    package let frameDeadline: ContinuousClock.Instant
     private let session, command: String
     private let expiry: Double
 
-    package init?(executor: DesktopActionExecutor, action: DesktopAction, result: DesktopResult,
+    package convenience init?(executor: DesktopActionExecutor, action: DesktopAction, result: DesktopResult,
                   session: String, grant: ExecutionBroker.Grant) {
         guard action.kind == "visual_act", action.args.operation == "move", action.id.hasPrefix("move-task_"),
               let permit = action.permit, result.approved, !result.ok, !result.verified, !result.retryable,
               result.dispatchCertainty == .notSent, !result.partialChange, !result.changeObserved,
               result.evidence.isEmpty, let pin = executor.takeMotionVeto(action, sessionID: session, grant: grant)
         else { return nil }
-        self.pin = pin
+        self.init(target: pin.target, goal: pin.goal, session: session, command: action.id,
+                  expiry: permit.expiresAt, frameDeadline: pin.frame.boundAt + .seconds(WindowFrameCache.maxAge)) {
+            pin.current
+        }
+    }
+
+    init(target: ManipulationBoundary.MotionIdentity, goal: CGPoint, session: String, command: String,
+         expiry: Double, frameDeadline: ContinuousClock.Instant, pinCurrent: @escaping @MainActor () -> Bool) {
+        self.target = target
+        self.goal = goal
         self.session = session
-        command = action.id
-        expiry = permit.expiresAt
+        self.command = command
+        self.expiry = expiry
+        self.frameDeadline = frameDeadline
+        self.pinCurrent = pinCurrent
+    }
+
+    package var editorDeadline: ContinuousClock.Instant? {
+        guard case .acknowledged = phase, current else { return nil }
+        let remaining = expiry - Date().timeIntervalSince1970
+        return min(frameDeadline, ContinuousClock.now + .seconds(min(remaining, WindowFrameCache.maxAge)))
     }
 
     private var current: Bool {
         !Task.isCancelled && Date().timeIntervalSince1970 < expiry &&
-            pin.frame.boundAt.duration(to: .now) <= .seconds(WindowFrameCache.maxAge) && pin.current
+            .now < frameDeadline && pinCurrent()
     }
 
     package func acknowledge(_ event: BrainServerEvent, draft: UUID) -> Bool {
@@ -74,7 +94,7 @@ package final class MotionRefusal {
         phase = .spent
         guard case .acknowledged(let old) = previous, old != draft, typed,
               Self.matches(text), current else { return nil }
-        return Intent(id: draft, target: pin.target, goal: pin.goal)
+        return Intent(id: draft, target: target, goal: goal)
     }
 
     package static func matches(_ text: String) -> Bool {

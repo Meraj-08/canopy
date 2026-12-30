@@ -512,6 +512,8 @@ extension LiveSessionController {
             if !guided { overlayController.clearGuidance() }
             statusLine = unresolved ? "A desktop change may have occurred. Check the target before trying again." : message
             isRunning = false
+            if unresolved { pendingMotion = nil }
+            else { openMotionComposerIfFocused() }
             taskView.canUndo = canRequestUndo
             if atLimit { return }
             // Only answer text uses the reply filter. Preserve verification,

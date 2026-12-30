@@ -169,6 +169,7 @@ struct CanopyHUD: View {
             focusComposer()
         }
         .onDisappear {
+            liveSession.motionComposerFocusChanged(false)
             panelTalk.hudDidDisappear(liveSession)
             appNotesEditor.reset()
             liveSession.pipWatch.dismiss()
@@ -179,6 +180,15 @@ struct CanopyHUD: View {
             updateAppNotesTarget()
         }
         .onChange(of: appNotes.library) { _, _ in appNotesEditor.reset() }
+        .onChange(of: fieldFocused) { _, focused in
+            liveSession.motionComposerFocusChanged(focused && expanded && NSApp.keyWindow is AssistantPanel)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            if note.object is AssistantPanel { liveSession.motionComposerFocusChanged(false) }
+        }
+        .onChange(of: liveSession.isRunning) { _, running in
+            if !running, liveSession.pendingMotion != nil { focusComposer() }
+        }
         .onChange(of: draft.text) { _, _ in appNotesEditor.reset() }
         .onChange(of: canStop) { _, busy in
             if busy { liveSession.pipWatch.cancelPicker() }

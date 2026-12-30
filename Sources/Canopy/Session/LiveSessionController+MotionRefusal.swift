@@ -53,13 +53,28 @@ extension LiveSessionController {
         pendingMotion = pending
     }
 
+    func motionComposerFocusChanged(_ focused: Bool) {
+        guard focused != motionComposerFocused else { return }
+        motionComposerFocused = focused
+        if focused { openMotionComposerIfFocused() }
+        else { pendingMotion = nil }
+    }
+
+    func openMotionComposerIfFocused() {
+        guard motionComposerFocused, !isRunning, !taskStarted, grant == nil, currentTurn == nil,
+              !nativeActionPending, pendingApproval == nil, let pending = pendingMotion,
+              pending.current(), let deadline = pending.refusal.editorDeadline else { return }
+        takeoverDetector?.beginMotionComposer(until: deadline)
+    }
+
     /// Reserve the explicit local request even on expiry or duplicate submission.
     /// Never forward it to an unconstrained planner or restore an earlier action.
     func handleMotionRequest(_ text: String, typed: Bool) -> Bool {
         let pending = pendingMotion
+        let edited = takeoverDetector?.endMotionComposer() == true
         pendingMotion = nil
         guard MotionRefusal.matches(text) else { return false }
-        guard !taskStarted, !isRunning, currentTurn == nil, grant == nil, !nativeActionPending,
+        guard edited, motionComposerFocused, !taskStarted, !isRunning, currentTurn == nil, grant == nil, !nativeActionPending,
               pendingApproval == nil, let pending, pending.current(),
               pending.refusal.request(text, typed: typed && draft.isTypedSubmission(text),
                                       draft: draft.revision) != nil else {

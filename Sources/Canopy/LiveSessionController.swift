@@ -128,7 +128,10 @@ final class LiveSessionController: ObservableObject {
     }
     var paragraph: ParagraphHandoff?
     var paragraphReceipt: EditDestination<AXUIElement>?
-    var pendingMotion: PendingMotion?
+    var motionComposerFocused = false
+    var pendingMotion: PendingMotion? {
+        willSet { if pendingMotion != nil { takeoverDetector?.endMotionComposer() } }
+    }
     var continuity: (scope: ContinuityScope, retiredSource: DesktopTarget?)?
     var editReviews = EditReviewAdmission()
     @Published var textEditFirstFailure: String?
@@ -520,6 +523,7 @@ final class LiveSessionController: ObservableObject {
     @Published var isRunning: Bool = false {
         didSet {
             if isRunning {
+                pendingMotion = nil
                 restartRecoveryOffer = nil
                 writtenHints.cancel()
             } else { leavePlanOnly() }
@@ -900,7 +904,9 @@ final class LiveSessionController: ObservableObject {
     let readGate = ReadContentGate()
     let responseTiming: ResponseTiming
     var authority: LiveExecutionAuthority?
-    var takeoverDetector: HumanTakeoverDetector?
+    var takeoverDetector: HumanTakeoverDetector? {
+        willSet { if takeoverDetector !== newValue { pendingMotion = nil } }
+    }
     @Published var boundTarget: DesktopTarget? {
         didSet {
             if boundTarget == nil || oldValue != boundTarget {
@@ -1211,7 +1217,9 @@ final class LiveSessionController: ObservableObject {
     @Published var claudeSDKSelected = false
     var requiresFreshSetupPlan = false
 
-    var grant: ExecutionBroker.Grant?
+    var grant: ExecutionBroker.Grant? {
+        willSet { if newValue != nil { pendingMotion = nil } }
+    }
     var external = false
 
     func selectMode(_ mode: BrainExecutionMode) {
