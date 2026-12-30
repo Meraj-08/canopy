@@ -984,6 +984,8 @@ extension GeneralActionTests {
         let field = RiskControl(role: "AXSearchField", label: "Search", bundle: "com.apple.Safari",
                                 web: true, page: completeHistory.url, focusOnly: true)
         let navigationLinks = [
+            ("Where to pay", "/help"),
+            ("Read more", "/help/where-to-pay"),
             ("How to buy 4K TVs", "/help"),
             ("How to buy with a gift card", "/help"),
             ("Read more", "/help/how-to-buy-4k-tvs"),

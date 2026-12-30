@@ -461,6 +461,9 @@ extension ActionRisk {
                 let question = previous == "to" && ["how", "where"].contains(before.dropLast().last ?? "")
                 let buyQuestion = question && terms[index] == "buy"
                 let payQuestion = question && terms[index] == "pay"
+                // A trailing “pay” can end a help question or “equal pay”.
+                // A separate /pay segment still starts its own command.
+                if terms[index] == "pay" && after.isEmpty && !payQuestion && previous != "equal" { return true }
                 if (!retailer && !buyQuestion && next.first?.isNumber == true) ||
                     (!buyQuestion && !payQuestion && ["with", "via"].contains(next)) ||
                     ["now", "securely", "button", "here", "express"].contains(next) ||
@@ -489,10 +492,7 @@ extension ActionRisk {
                 }
                 return true
             }
-            // Informational phrases can span either edge of a title or slug.
-            // A separate /pay segment still stands on its own.
-            return terms.last == "pay" && terms.suffix(2) != ["equal", "pay"] &&
-                terms.suffix(3) != ["how", "to", "pay"]
+            return false
         }
     }
 
