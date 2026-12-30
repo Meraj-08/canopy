@@ -253,12 +253,17 @@ struct ActionRiskTests {
         var link = RiskControl(role: "AXLink", label: "Check out our blog", bundle: "com.apple.Safari",
                                web: true, url: "https://shop.example/blog", page: "https://shop.example/")
         #expect(outcome(.drivePress(link)) == .ask)
-        for path in ["/checkout", "/cart/check-out/start", "/#/checkout"] {
+        for url in ["https://shop.example/news", "https://blog.example/"] {
+            link.url = url
+            #expect(outcome(.drivePress(link)) == .ask)
+        }
+        for path in ["/checkout", "/cart/check-out/start", "/#/checkout", "/pay", "/news?do=buy_now"] {
             link.url = "https://shop.example" + path
             #expect(outcome(.drivePress(link)) == .refuse)
         }
         link.url = "https://shop.example/cart"
-        for label in ["Checkout", "Check out", "Proceed to check out", "Check out now", "Check out today", "Check out as guest"] {
+        for label in ["Checkout", "Check out", "Proceed to check out", "Check out now", "Check out today", "Check out as guest",
+                      "Check out the cart", "Check out our blog and pay now", "Check out our blog and check out"] {
             link.label = label
             #expect(outcome(.drivePress(link)) == .refuse)
         }
@@ -272,6 +277,7 @@ struct ActionRiskTests {
         for (route, expected) in [
             ("item?do=buy_now", Outcome.refuse), ("item?do=search&q=buy_now", .ask),
             ("search?q=checkout", .ask), ("search?q=pay%26route%3Dcheckout", .ask),
+            ("articles/equal-pay", .ask), ("articles/equal-pay/pay", .refuse),
             ("articles/pay-gap-report", .ask), ("articles/pay-gap-report/pay", .refuse),
             ("articles/pay-gap-report/checkout", .refuse), ("?route=articles%2Fpay-gap-report", .ask),
             ("account/purchase-history?q=checkout", .ask), ("account/purchase-history/checkout", .refuse),
@@ -382,6 +388,8 @@ struct ActionRiskTests {
         #expect(link("Where to buy", "/checkout") == .refuse)
         #expect(link("Guide to the gender pay gap", "/pay") == .refuse)
         for (title, path) in [
+            ("Equal pay", "/articles/42"),
+            ("A guide to equal pay", "/articles/42"),
             ("Pay gap report", "/articles/42"),
             ("Best Buy 4K TVs", "/tvs"),
             ("Best Buy 65 inch TVs", "/tvs"),
@@ -405,6 +413,11 @@ struct ActionRiskTests {
             #expect(link(title + " — Buy tickets now", path) == .refuse)
             #expect(link(title + ": Pay remaining balance", path) == .refuse)
         }
+        #expect(link("Read more", "/articles/equal-pay") == .ask)
+        #expect(link("Equal pay", "/") == .ask)
+        #expect(link("A guide to equal pay", "/articles/equal-pay") == .ask)
+        #expect(link("Equal pay", "/articles/equal-pay/pay") == .refuse)
+        #expect(link("Pay now — Equal pay", "/articles/equal-pay") == .refuse)
         let report = "/articles/pay-gap-report"
         #expect(link("Read more", report) == .ask)
         #expect(link("Pay gap report", report) == .ask)

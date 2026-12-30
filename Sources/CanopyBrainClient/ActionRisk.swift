@@ -457,17 +457,18 @@ extension ActionRisk {
                 }
                 return true
             }
-            // “Pay gap” and “how to pay” are informational at the edges of a
-            // title or slug. A separate /pay segment still stands on its own.
+            // Informational phrases can span either edge of a title or slug.
+            // A separate /pay segment still stands on its own.
             return terms.first == "buy" ||
                 (terms.first == "pay" && !terms.starts(with: ["pay", "gap"])) ||
-                (terms.last == "pay" && terms.suffix(3) != ["how", "to", "pay"])
+                (terms.last == "pay" && terms.suffix(2) != ["equal", "pay"] &&
+                    terms.suffix(3) != ["how", "to", "pay"])
         }
     }
 
     // AX names can require a handoff, never grant permission. Do not infer a
     // destructive action from a generic key or a file name in the Finder window.
-    static func requiresUser(_ name: String, bundle: String, linkPath: String? = nil, navigationRoute: Bool = false) -> Bool {
+    static func requiresUser(_ name: String, bundle: String, link: Bool = false, navigationRoute: Bool = false) -> Bool {
         let terms = words(name)
         let tokens = Set(terms)
         switch bundle.lowercased() {
@@ -477,19 +478,16 @@ extension ActionRisk {
                  !tokens.isDisjoint(with: ["immediately", "permanently", "permanent"]))
         case "com.apple.safari", "com.apple.safari.technologypreview":
             if !tokens.isDisjoint(with: paymentWords),
-               (linkPath == nil && !navigationRoute) || paymentInstruction(name) { return true }
+               (!link && !navigationRoute) || paymentInstruction(name) { return true }
             if tokens.contains("checkout") ||
                 (tokens.contains("order") && !tokens.isDisjoint(with: ["place", "confirm", "submit", "complete"])) { return true }
-            guard zip(terms, terms.dropFirst()).contains(where: { $0 == "check" && $1 == "out" }) else {
-                return false
-            }
-            // A link can invite someone to “check out” an article. Its destination
-            // is checked independently, including paths such as /check-out/start.
-            guard let linkPath, terms.count >= 4, terms.starts(with: ["check", "out"]),
-                  ["our", "this", "the", "these"].contains(terms[2]),
-                  tokens.isDisjoint(with: ["cart", "basket", "order", "guest"]),
-                  let subject = terms.last, words(linkPath).contains(subject) else { return true }
-            return false
+            // An invitation need not repeat its subject in the URL. Check the
+            // destination independently and never exempt a second instruction.
+            let invitation = link && terms.count >= 4 && terms.starts(with: ["check", "out"]) &&
+                ["our", "this", "the", "these"].contains(terms[2]) &&
+                tokens.isDisjoint(with: ["cart", "basket", "order", "guest"])
+            let remaining = terms.dropFirst(invitation ? 2 : 0)
+            return zip(remaining, remaining.dropFirst()).contains { $0 == "check" && $1 == "out" }
         default: return false
         }
     }
@@ -529,22 +527,22 @@ extension ActionRisk {
             (returning || control.focusOnly)
         // Selecting a proven native tab does not activate the page named by its title.
         let selectingTab = !returning && control.isNativeWindowTab
-        let linkPath: String? = {
-            guard !returning, let url = control.url, let parts = URLComponents(string: url) else { return nil }
-            if control.role == "AXLink" { return parts.path }
+        let link: Bool = {
+            guard !returning, let url = control.url, let parts = URLComponents(string: url) else { return false }
+            if control.role == "AXLink" { return true }
             // A native Safari bookmark navigates to its URL. Other menu commands
             // retain the strict name check, even if they expose a URL.
             guard !finder, !control.web, control.surface == .menu, control.role == "AXMenuItem",
                   control.menuBar == "Bookmarks", ["http", "https"].contains(parts.scheme?.lowercased() ?? ""),
-                  parts.host?.isEmpty == false else { return nil }
-            return parts.path
+                  parts.host?.isEmpty == false else { return false }
+            return true
         }()
         // A search placeholder can name a retailer. Check the field and its
         // page for payment instructions on both focus and Return.
         let search = !finder && (returning || control.focusOnly) && control.surface == .window &&
             control.isSearchField && ["AXSearchField", "AXTextField", "AXComboBox"].contains(control.role)
         if !renaming && !selectingTab && names.contains(where: {
-            requiresUser($0, bundle: bundle, linkPath: linkPath, navigationRoute: search)
+            requiresUser($0, bundle: bundle, link: link, navigationRoute: search)
         }) {
             return refusal
         }
@@ -579,7 +577,7 @@ extension ActionRisk {
             // An incomplete AX walk cannot rule out submission by a non-default web button.
             let formButton = control.role == "AXButton" &&
                 (control.form == .inside || (control.web && control.form == .unknown))
-            if checkout(control.url, navigationRoute: linkPath != nil) ||
+            if checkout(control.url, navigationRoute: link) ||
                 ((activates || search || formButton) && checkout(control.page, navigationRoute: true)) {
                 return refusal
             }
