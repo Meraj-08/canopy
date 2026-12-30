@@ -748,6 +748,7 @@ class PairedOpenFixture(VoiceSessionFixture):
     ]}
     pause_before_edit = False
     literal = "amber"
+    app_objective = "TextEdit"
     goal = "open TextEdit, type amber"
     initial = dict(active_app="com.apple.Safari", window_id=11, display_id=1, capture_generation=1,
                    scope_id="11111111-1111-1111-1111-111111111111", scan_status="complete", elements=[])
@@ -762,7 +763,7 @@ class PairedOpenFixture(VoiceSessionFixture):
         self.assertTrue(self.session.general_act)
         self.prompts = []
         self.waiting = asyncio.Event()
-        lines = iter(['plan 1 [[],[["app","TextEdit",[]],["text","amber",[1]]]] :: open TextEdit',
+        lines = iter(['plan 1 [[],[["app","{objective}",[]],["text","amber",[1]]]] :: open TextEdit',
                       'node 2 :: type amber', 'say "Check the field"'])
 
         async def respond(request):
@@ -771,7 +772,8 @@ class PairedOpenFixture(VoiceSessionFixture):
                 await asyncio.Future()
             content = json.loads(request.content)["messages"][-1]["content"]
             self.prompts.append(content[0]["text"] if isinstance(content, list) else content)
-            return httpx.Response(200, stream=Body(delta(next(lines).replace("amber", self.literal)), DONE))
+            line = next(lines).format(objective=self.app_objective).replace("amber", self.literal)
+            return httpx.Response(200, stream=Body(delta(line), DONE))
 
         self.session.router = AppNotesRouter([parse_provider_spec("ollama:fixture")], budget=self.session.budget,
                                               transport=httpx.MockTransport(respond))
@@ -937,8 +939,14 @@ class TestPairedOpen(PairedOpenFixture):
         self.assertEqual([step["state"] for step in task["steps"]], ["verified", "verified"], task)
         self.assertNotIn(key, str(self.prompts))
         self.assertNotIn(key, str(self.session.tasks[task["task_id"]].verified_prefix))
-        self.assertEqual(json.loads(self.prompts[1])["task_plan"]["registry_actions"], [[1, "open"]])
-        self.assertTrue(any(plan and [result.cmd_id for result in plan.results] == [key, edit["cmd_id"]]
+        prefix = json.loads(self.prompts[1])["task_plan"]
+        self.assertEqual(prefix["registry_actions"], [[1, "open"]])
+        self.assertEqual(prefix["steps"], [["app", self.app_objective, []], ["text", "amber", [1]]])
+        self.assertEqual(prefix["effects"], [[1, "app", 1]])
+        self.assertEqual(prefix["ready"], [2])
+        self.assertTrue(any(plan and plan.plan_revision == prefix["plan_revision"]
+                            and [[n.output, n.objective, list(n.needs)] for n in plan.steps] == prefix["steps"]
+                            and [result.cmd_id for result in plan.results] == [key, edit["cmd_id"]]
                             for (_, plan, _), _ in self.observe.call_args_list))
 
     async def assert_changed_target(self, **changes):
@@ -1047,6 +1055,14 @@ class TestPairedOpen(PairedOpenFixture):
         self.assertNotIn("task_plan", json.loads(self.prompts[1]))
         self.assertFalse(next(reversed(self.session.tasks.values())).verified_prefix)
         self.assertFalse(next(reversed(self.session.tasks.values())).verified_inputs)
+
+    async def test_typed_full_open_clause(self):
+        self.app_objective = "open TextEdit"
+        await self.check_open(False)
+
+    async def test_spoken_full_open_clause(self):
+        self.app_objective = "open TextEdit"
+        await self.check_open(True)
 
     async def test_typed_open(self):
         await self.check_open(False)

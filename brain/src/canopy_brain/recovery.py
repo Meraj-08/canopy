@@ -2501,7 +2501,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if (preliminary_open_id and plan is None and turn.plan and turn.node == 1
                             and cmd.kind == K.OPEN and destination == app and cursor == len(receipts) == 1
                             and task.steps[0]["state"] == "verified"):
-                        observed = turn.plan.observe(1, receipts, cmd_id=preliminary_open_id)
+                        observed = turn.plan.observe(
+                            1, receipts, task.steps[0]["request"], cmd_id=preliminary_open_id,
+                        )
                         if observed.results:
                             prefix = observed.project([(1, preliminary_open_id, cmd)])
                             if prefix:
