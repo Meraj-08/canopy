@@ -1,25 +1,6 @@
 import CanopyBrainClient
 import Foundation
 
-@MainActor
-final class PendingDraftCorrection {
-    var comparison: DraftComparison?
-    let entry: UUID
-    let revision: UUID
-    let deadline: ContinuousClock.Instant
-    let current: @MainActor () -> Bool
-    let compare: @MainActor (Substring) -> Bool
-
-    init(entry: UUID, revision: UUID, deadline: ContinuousClock.Instant,
-         current: @escaping @MainActor () -> Bool, compare: @escaping @MainActor (Substring) -> Bool) {
-        self.entry = entry
-        self.revision = revision
-        self.deadline = deadline
-        self.current = current
-        self.compare = compare
-    }
-}
-
 extension LiveSessionController {
     func stageDraftComparison(_ comparison: DraftComparison, turn: ConversationTurn) {
         guard turn.canCompareDraft, turn.confirmedDraftDecline, !turn.usedAppNotes, !liveEnabled, !isLiveStreaming,
