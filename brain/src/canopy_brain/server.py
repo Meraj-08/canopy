@@ -387,6 +387,16 @@ class PendingEffect:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class _PreliminaryOpen:
+    fingerprint: str
+    cmd_id: str
+    before: str
+    evidence: str
+    revision: int
+    binding: tuple
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class _PlanObservation:
     """One local recovery callback binding. Never checkpoint or send this."""
     task: TaskRecord
@@ -3542,6 +3552,7 @@ class CanopyBrainServer:
         voice_frame_gen: int | None = None
         voice_requires_editor = False
         last_observed_command = None
+        explicit_generation: int | None = None
         accept_screen = False
         accept_screen_gen: int | None = None
         # The one announced later picture whose bytes have not arrived yet.
@@ -3784,16 +3795,35 @@ class CanopyBrainServer:
                 "budget": session.budget.report(),
             })
 
+        def open_binding() -> tuple | None:
+            if (session.mode == ExecutionMode.DRIVE and session.general_act and session.scope_id
+                    and (session.observed_window_id or 0) > 0 and (session.observed_display_id or 0) > 0
+                    and explicit_generation == session.capture_generation > 0
+                    and session.scan_status == "complete" and not session.transient_layer
+                    and session.current_capture_binding().is_actionable and not session.observation_invalidated.is_set()
+                    and not session.stopped and not session.pending_effect):
+                return (session.active_app, session.scope_id, session.observed_window_id,
+                        session.observed_display_id, session.capture_generation, target_context(session.elements))
+            return None
+
         async def run(text: str | None, *, pointing=None, native_paragraph=False, reply_id=None, resuming=False, saved=None, app_notes: AppNotes | None = None,
                       app_notes_rejected=False, speech_start_ns: int | None = None,
-                      preliminary_receipts: list[dict] | None = None, early: bool = False) -> None:
+                      preliminary_receipts: list[dict] | None = None, early: bool = False) -> _PreliminaryOpen | None:
             nonlocal last_active_model
-            if early and session.local_command(text) is None:
+            before = session.active_app
+            initial = session.local_command(text) if early else None
+            if early and initial is None:
                 return  # The fresh window no longer fits. Say nothing and wait for the whole request.
             # Each new task starts at the primary on both ends of this connection.
             last_active_model = None
             if task_events:
                 await emit("task.started", {"mode": session.mode.value, "target_app": session.active_app})
+            if preliminary_receipts and (proof := preliminary_receipts[0].pop("_open_proof", None)):
+                if session.observation_id != proof.revision + 1 or open_binding() != proof.binding:
+                    await emit("task.updated", {"task": {"status": "stale", "summary":
+                        "The opened window changed. Check the target and repeat the request."}})
+                    return
+                preliminary_receipts[0]["_open_cmd_id"] = proof.cmd_id
             try:
                 if app_notes_rejected:
                     await notes_bypassed()
@@ -3858,7 +3888,26 @@ class CanopyBrainServer:
                     await emit("error", {"code": "task_failed", "message": "Planning or dispatch failed"})
                     return
                 outcome = {"task": {"status": "failed", "summary": "Planning or dispatch failed"}}
+            # Only the worker that sent this instant open can attest its ID.
+            # Capture before publishing the result (which can suspend).
+            opened = None
+            if (initial and before and [c.kind for c in initial.commands] == [CommandKind.OPEN, CommandKind.DONE]
+                    and outcome.get("route") == "instant" and outcome["task"]["status"] == "completed"
+                    and session.observation_id == observation + 1 and len(outcome["results"]) == 2
+                    and normalize_app(initial.commands[0]) == session.active_app
+                    and (binding := open_binding())):
+                result = outcome["results"][0]
+                evidence = result.get("evidence")
+                # DesktopAppLauncher.Verification only succeeds for a visible, non-minimized app.
+                expected = f"Frontmost application verified: {session.active_app} (current Space=visible, minimized="
+                if (result.get("cmd_id") and result.get("status") == "verified" and result.get("ok")
+                        and result.get("dispatch_certainty") == DispatchCertainty.OBSERVED_EFFECT
+                        and not result.get("partial_change")
+                        and evidence in (expected + "no)", expected + "unknown)")):
+                    opened = _PreliminaryOpen(initial.commands[0].fingerprint, result["cmd_id"], before, evidence,
+                                              session.observation_id, binding)
             await report_result(outcome)
+            return opened
 
         # A new utterance can arrive while the terminal sends are suspended.
         # Only a settled task can drain instead of entering correction pause.
@@ -4014,7 +4063,7 @@ class CanopyBrainServer:
 
         async def run_speech(text: str, dictation_context: VoiceContext | None = None,
                              *, speech_ns: int | None = None,
-                             preliminary_receipts: list[dict] | None = None, early: bool = False) -> None:
+                             preliminary_receipts: list[dict] | None = None, early: bool = False) -> _PreliminaryOpen | None:
             # An early scan never stands in for this one. The Mac reports window changes only
             # while a task runs, so nothing would say that the scan had gone stale.
             evidence = {"admitted_request": text} if production_e2e_evidence else {}
@@ -4041,7 +4090,7 @@ class CanopyBrainServer:
                         "No fresh voice target. Check the intended app and repeat the request."}})
             elif voice and session.mic_authorized and not session.stopped:
                 if dictation_context is None:
-                    await run(text, reply_id=query_id, speech_start_ns=speech_ns, preliminary_receipts=preliminary_receipts, early=early)
+                    return await run(text, reply_id=query_id, speech_start_ns=speech_ns, preliminary_receipts=preliminary_receipts, early=early)
                 else:
                     await run_dictation(text, dictation_context)
 
@@ -4447,6 +4496,15 @@ class CanopyBrainServer:
                     )
                     row["fingerprint"] = action.command.fingerprint
                     row["app_before"] = before_app
+                    if (action.kind == PreliminaryKind.OPEN_APP and session.general_act
+                            and session.mode == ExecutionMode.DRIVE):
+                        opened = None if step[0].cancelled() or step[0].exception() else step[0].result()
+                        if not opened or opened.fingerprint != action.command.fingerprint:
+                            await voice_error("Could not verify the opened window. Check it before continuing.")
+                            return
+                        row["before"] = row["app_before"] = opened.before
+                        row["evidence"] = opened.evidence
+                        row["_open_proof"] = opened
                     prelim_receipts = [row]
             await start(text, speech=True, speech_ns=turn_speech_ns, preliminary_receipts=prelim_receipts)
 
@@ -5229,6 +5287,7 @@ class CanopyBrainServer:
                     session.scan_status = scan if scan in ("complete", "truncated", "unavailable", "ambiguous") else None
                     layer = env.data.get("transient_layer")
                     session.transient_layer = layer if isinstance(layer, str) and layer.startswith("AX") else None
+                    explicit_generation = obs_gen
                     session.update_elements(
                         [
                             AXElement(
