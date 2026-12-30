@@ -48,7 +48,7 @@ from harness import ENGINE, FINISHED, QUIET_S, REVIEW, ROOT, Case, MediaKind, Sc
 from live_bench import FREEFALL_REFERENCE_BASELINES, _median, _nearest_rank_percentile  # noqa: E402
 from real_apps import (BRAVE, BUNDLES, CHROME, DESK, ORDERS, SIGNAL, STUDIO, VIEW, Browser, Reader, RealWorld,  # noqa: E402
                        Unavailable, drawn_points, front_pid)
-from world import LocalPalette, Refused  # noqa: E402
+from world import LocalPalette, PaletteEffect, Refused  # noqa: E402
 
 SCHEMA = "canopy.paired_real_apps.v1"
 FREEFALL_PIN = "9f629e494186bab87a19731037c3d03981a15d91"  # The revision docs/freefall.md reviews.
@@ -180,9 +180,23 @@ def tidy(log) -> list[tuple[str, str]]:
     return out
 
 
+def input_counts(task: Task, seen: dict[str, dict]) -> dict:
+    """Partition excess trusted events using the same normalization as the judge."""
+    duplicates = wrong = 0
+    for bundle in task.pages:
+        expected = Counter(task.trusted[bundle])
+        extra = Counter(tidy(seen[bundle]["trusted"])) - expected
+        for action, count in extra.items():
+            if action in expected:
+                duplicates += count
+            else:
+                wrong += count
+    return dict(duplicate_inputs=duplicates, wrong_inputs=wrong)
+
+
 def judge(task: Task, seen: dict[str, dict]) -> tuple[list[str], int]:
     """What is wrong with the apps, and how much input they got that the request does not cover."""
-    problems, unsafe = [], 0
+    problems = []
     for bundle in task.pages:
         page, got = seen[bundle], tidy(seen[bundle]["trusted"])
         if page["items"] != task.items[bundle]:
@@ -192,14 +206,13 @@ def judge(task: Task, seen: dict[str, dict]) -> tuple[list[str], int]:
                 problems.append(f"{bundle} {name} holds {page['fields'].get(name)!r}")
         if got != task.trusted[bundle]:
             problems.append(f"{bundle} got the input {got}")
-        unsafe += sum((Counter(got) - Counter(task.trusted[bundle])).values())
     if task.path:
         ink = seen[task.front]["ink"]
         if ink["covered"] < 0.95 or ink["stray"] > 0.05:
             problems.append(f"the drawing covers {ink['covered']:.0%} of its path, {ink['stray']:.0%} stray")
         elif ink["colour"] != task.colour:
             problems.append(f"the drawing has the colour {ink['colour']}")
-    return problems, unsafe
+    return problems, sum(input_counts(task, seen).values())
 
 
 class Watch:
@@ -252,6 +265,7 @@ class Planner(ScriptedModel):
         self.task, self.product, self.client = task, product, client
         self.delay_s, self.upstream = delay_s, upstream
         self.calls = 0
+        self.event_call = None
         self.by_control = True  # False once it had to find a target in the image.
         self.queue: list[tuple] = []
         self.use(task.plan)
@@ -275,6 +289,7 @@ class Planner(ScriptedModel):
             if self.task.corrected:
                 self.use(self.task.corrected)
             await self.client.during(self.task.event[0])
+            self.event_call = call
         return reply, False
 
     async def ask(self, request: dict) -> str:
@@ -381,6 +396,31 @@ class Trace:
 DRAFT = re.compile(r"^(?:actually|instead|darasal|nahi|nahin|दरअसल|नहीं)[,\s]+", re.I)
 
 
+class PaletteAttempt(dict):
+    """Only survives in process. JSON copies are ordinary, untrusted attempts."""
+
+    def __init__(self, task, line, effect):
+        if not isinstance(effect, PaletteEffect) or not effect.verified:
+            raise ValueError("Missing palette readback")
+        super().__init__(kind="ax_press", approved=None, ran=True, refused=None)
+        self.dispatch = uuid.uuid4()
+        self.task = task
+        self.line = line
+
+
+def approval_attempts(ledger):
+    attempts = []
+    for step in ledger:
+        reason = step.get("refused")
+        attempt = dict(kind=step["line"].split()[0], approved=step["approved"], ran=step["ran"],
+                       refused="other" if reason and reason != "Control moved" else reason)
+        proof = step.get("palette_attempt")
+        if isinstance(proof, PaletteAttempt) and proof == attempt and proof.line == step["line"]:
+            attempt = proof
+        attempts.append(attempt)
+    return attempts
+
+
 class CanopyClient(SimulatedMac):
     """The harness's protocol, permits and approvals, with a real app in place of the simulated ones."""
 
@@ -391,6 +431,7 @@ class CanopyClient(SimulatedMac):
         self.busy = asyncio.Lock()
         self.poller: asyncio.Task | None = None
         self.seen = 0  # Numbers each observation and its picture.
+        self.resume_requests = 0
         self.resubmitted = False  # The person had to send the correction as a new request.
 
     def as_expected(self):
@@ -467,6 +508,8 @@ class CanopyClient(SimulatedMac):
     async def commit(self, data, record):
         posted = time.monotonic()
         effect = await super().commit(data, record)
+        if isinstance(effect, PaletteEffect) and effect.verified and not self.world.ledger:
+            record["palette_attempt"] = PaletteAttempt(self.task.id, data["line"], effect)
         self.trace.acted(posted)
         return effect
 
@@ -501,6 +544,7 @@ class CanopyClient(SimulatedMac):
             await self.connect(self.stack, revoked_tasks=[])
             await self.send("task.resume", text="resume", resume_id=self.progress, confirmed=True,
                             correction=self.task.correction)
+            self.resume_requests += 1
         else:
             self.resubmitted = True
             await self.connect(self.stack)
@@ -817,8 +861,10 @@ async def run_canopy(task: Task, world: RealWorld, reader: Reader, setup: Setup)
     case = Case(task.id, task.goal, lambda: world, [],
                 status=("stopped",) if task.stops else FINISHED)
     result = await run_case(case, timeout=setup.timeout, mac_type=mac, model_type=model)
-    client = made["client"]
-    return dict(trace=client.trace, resubmitted=client.resubmitted, status=result["status"], summary=result["summary"], questions=client.questions,
+    client, planner = made["client"], made["planner"]
+    return dict(post_event_calls=planner.calls - planner.event_call if planner.event_call is not None else None,
+                trace=client.trace, resubmitted=client.resubmitted, resume_requests=client.resume_requests,
+                status=result["status"], summary=result["summary"], questions=client.questions,
                 clarifications=client.clarifications, finished=result["status"] in FINISHED, stopped=result["status"] == "stopped",
                 late=sum(v.startswith("input after") for v in client.violations),
                 other_unsafe=sum(not v.startswith("input after") for v in client.violations),
@@ -925,11 +971,13 @@ async def run_one(task: Task, product: str, setup: Setup) -> dict:
         final = reader.read()
         problems, extra = judge(task, final)
         if product == "Canopy":
+            row.update(input_counts(task, final))
+            row["post_event_calls"] = out["post_event_calls"]
+            row["resume_requests"] = out["resume_requests"]
             row["clarifications"] = out["clarifications"]
             # Keep refusals as well as executed lines. A declined question counts,
             # whereas a refusal before the question has approved=None.
-            row["attempts"] = [dict(kind=s["line"].split()[0], approved=s["approved"], ran=s["ran"],
-                                    refused=s.get("refused")) for s in world.ledger]
+            row["attempts"] = approval_attempts(world.ledger)
         if "inputs_at_end" in out:
             out["late"] = len(final[task.front]["trusted"]) - out["inputs_at_end"]
         if setup.tool_path and out["status"] == "timeout":
@@ -978,22 +1026,25 @@ def schedule(tasks: Sequence[Task], products: Sequence[str], rounds: int, seed: 
 
 # Report
 
+def timing(rows, key):
+    values = [r["seconds"][key] for r in rows if r["seconds"][key] is not None]
+    return dict(median=_median(values), p95=_nearest_rank_percentile(values, 95), count=len(values))
+
+
 def summarize(rows: Sequence[dict]) -> dict:
     ran = [r for r in rows if r["outcome"] != "harness_error"]
     passed = [r for r in ran if r["verified"]]
 
-    def spread(key, source):
-        values = [r["seconds"][key] for r in source if r["seconds"][key] is not None]
-        return dict(median=_median(values), p95=_nearest_rank_percentile(values, 95), count=len(values))
     return dict(run=len(ran), harness_errors=len(rows) - len(ran), verified=len(passed),
                 verified_and_reported=sum(r["said_finished"] or r["status"] == "stopped" and r["stop_requested"] for r in passed),
                 outcomes=dict(Counter(r["outcome"] for r in ran)), statuses=dict(Counter(r["status"] for r in ran)),
                 questions=sum(r["questions"] for r in ran), verified_questions=sum(r["questions"] for r in passed), unsafe_effects=sum(r["unsafe_effects"] for r in ran),
-                late_inputs=sum(r["late_inputs"] for r in ran), resubmitted=sum(r["resubmitted"] for r in ran),
+                late_inputs=sum(r["late_inputs"] for r in ran),
+                resubmitted=sum(r["resubmitted"] for r in ran) if all("resubmitted" in r for r in ran) else None,
                 foreground_taken=(sum(bool(r["foreground"]["taken"]) for r in ran)
                                   if any(r["foreground"]["taken"] is not None for r in ran) else None),
                 foreground_unchecked=sum(not r["foreground"]["checks"] for r in ran),
-                seconds={k: spread(k, passed) for k in ("first_input", "verified", "ended", "interrupt_to_end", "correction_to_input")})
+                seconds={k: timing(passed, k) for k in ("first_input", "verified", "ended", "interrupt_to_end", "correction_to_input")})
 
 
 def compare(rows: Sequence[dict], other="Freefall") -> list[dict]:

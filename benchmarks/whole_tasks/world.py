@@ -86,6 +86,10 @@ def sent(changed=True) -> Effect:
         "The app changed. The result is not verified." if changed else "No visible change."), changed=changed)
 
 
+class PaletteEffect(Effect):
+    """In-process result of the fixture's bound dispatch and ink readback."""
+
+
 class LocalPalette:
     """The in-memory drawing host owns these slots and their only effect.
 
@@ -149,7 +153,15 @@ class LocalPalette:
                 raise Refused("Palette binding changed", retryable=False)
 
         recheck(command)
-        return name, recheck
+
+        def dispatch(current, apply):
+            recheck(current)
+            apply(current)
+            if self.ink != name.lower():
+                raise RuntimeError("Local palette change was not verified")
+            return PaletteEffect("Local palette selection matched", verified=True)
+
+        return dispatch
 
 
 class App:
