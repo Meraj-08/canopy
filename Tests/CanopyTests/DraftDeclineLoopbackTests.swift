@@ -14,6 +14,12 @@ struct DraftDeclineLoopbackTests {
     @Test(.enabled(if: python != nil, "Requires the brain test environment"),
           arguments: ["typed", "voice", "legacy", "stale", "absent", "malformed", "wrongTask",
                       "ambiguous", "intervening", "duplicate",
+                      "check-insert-ok", "check-insert-cancel", "check-insert-expiry", "check-insert-stop",
+                      "check-insert-revoke", "check-insert-takeover", "check-insert-scope", "check-insert-edit",
+                      "check-insert-window", "check-insert-field", "check-insert-filled", "check-insert-replay",
+                      "check-insert-lost", "check-insert-normalized", "check-insert-post-stop",
+                      "check-insert-return", "check-insert-settling", "check-insert-repin",
+                      "check-insert-status", "check-insert-notice", "check-insert-generation", "check-insert-outbound",
                       "check-ok", "check-card-window", "check-card-field", "check-card-filled", "check-card-stop",
                       "check-card-revoke", "check-card-scope", "check-card-cancel", "check-card-edit",
                       "check-card-expiry", "check-card-mic", "check-card-takeover", "check-card-supersede",
@@ -51,7 +57,8 @@ struct DraftDeclineLoopbackTests {
         try await client.connect(mode: .drive, driveConsent: true, reportTaskStarts: true, refreshVoice: true,
                                  generalActions: true, localOnly: true, integrationMode: .canopyUsesPlanner)
         try await exercise(client, gate, token, scenario, scratch)
-        #expect(gate.lastWriteTimestamp == nil)
+        let attempted = ["check-insert-ok", "check-insert-lost", "check-insert-normalized", "check-insert-post-stop"].contains(scenario)
+        #expect((gate.lastWriteTimestamp != nil) == attempted)
         await client.stopAndDisconnect(preservingTask: true)
         server.waitUntilExit()
         #expect(server.terminationStatus == 0)
@@ -81,11 +88,12 @@ struct DraftDeclineLoopbackTests {
                           _ token: String, _ scenario: String, _ scratch: URL) async throws {
         let revision = try #require(gate.activeRevision)
         let sid = try #require(await client.sessionID)
+        let broker = try ExecutionBroker(directory: scratch.appending(path: "journal"))
         let domain = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))
         defer { defaults.removePersistentDomain(forName: domain) }
         let session = LiveSessionController(defaults: defaults, foreground: { nil },
-                                            conversations: ConversationStore(inMemory: true))
+                                            conversations: ConversationStore(inMemory: true), isolatedWriter: broker)
         session.activeMode = .drive
         session.setHUDVisible(true)
         let detector = HumanTakeoverDetector(revoking: gate, probe: .init(frontmostPID: { 501 }, windows: { [] }))
@@ -102,11 +110,17 @@ struct DraftDeclineLoopbackTests {
         session.taskStarted = true
         let turn = original.entryID, card = UUID(), scope = UUID(), opened = UUID()
         let checking = scenario.hasPrefix("check-")
-        let reviewing = scenario == "check-ok" || scenario.hasPrefix("check-card-")
+        let inserting = scenario.hasPrefix("check-insert-")
+        let reviewing = inserting || scenario == "check-ok" || scenario.hasPrefix("check-card-")
+        let executor = DesktopActionExecutor(ownerToken: token, authority: gate)
+        session.executor = executor
+        let grant = try broker.local("original")
+        if inserting { session.grant = grant }
+        var writes = 0
         var shown: ApprovalSession?
         var expires: ContinuousClock.Instant?
         session.draftReviewPanel.syntheticHost = { question in
-            #expect(shown == nil)
+            #expect(shown == nil || inserting)
             shown = question
             return 500
         }
@@ -116,12 +130,41 @@ struct DraftDeclineLoopbackTests {
         var originalFieldValue = ""
         var reads = 0
         var accepted = 0
+        var pinnedReview: DraftReview?
         await client.onDraftDecline { review in
             #expect(review.turn == turn && review.id == card && review.fresh.fieldRef == 7)
             accepted += 1
+            pinnedReview = review
             guard checking else { return }
             original.confirmDraftDecline()
-            let comparison = DraftComparison(review: review, window: 11, field: 22) {
+            var target: DraftCorrectionTarget?
+            if inserting {
+                do {
+                    try broker.consume(grant, command: review.command, body: Data("original".utf8))
+                    broker.returned(grant, result: .refused("Declined"))
+                    target = DraftCorrectionTarget(review: review, broker: broker, grant: grant, gate: gate,
+                        window: 11, field: 22, read: { after in
+                            switch scenario {
+                            case "check-insert-window": return (12, [22], "")
+                            case "check-insert-field": return (11, [23], "")
+                            case "check-insert-filled": return (11, [22], "Occupied")
+                            case "check-insert-stop": gate.recordStopRequested()
+                            case "check-insert-revoke": gate.revoke()
+                            case "check-insert-takeover": detector.observeMouseClick(at: .zero)
+                            case "check-insert-scope": scopeCurrent = false
+                            case "check-insert-post-stop" where after: gate.recordStopRequested()
+                            default: break
+                            }
+                            return (11, [22], originalFieldValue)
+                        }, write: { text in
+                            writes += 1
+                            originalFieldValue = scenario == "check-insert-normalized" ? text.precomposedStringWithCanonicalMapping : text
+                            return scenario != "check-insert-lost"
+                        })
+                    try #require(target != nil)
+                } catch { Issue.record(error) }
+            }
+            let comparison = executor.pinDraftCorrection(target, review: review, window: 11, field: 22) {
                 reads += 1
                 guard originalFieldValue.isEmpty else { return nil }
                 if scenario == "check-reload-read" {
@@ -216,7 +259,7 @@ struct DraftDeclineLoopbackTests {
                 try #require(began)
                 let decision = await GeneralAction.perform(action, authority: gate, risk: .run, confirm: { _ in
                     draft.decline(review: card, turn: turn, action: action, displayed: "amber", scan: before,
-                                  now: ["check-late", "check-missing", "check-card-expiry"].contains(scenario) ? .now - .seconds(9) : .now)
+                                  now: ["check-late", "check-missing", "check-card-expiry", "check-insert-expiry"].contains(scenario) ? .now - .seconds(9) : .now)
                     return false
                 }, current: { true }, recheck: { .run }, write: {
                     Issue.record("Declined action reached the write boundary")
@@ -353,8 +396,79 @@ struct DraftDeclineLoopbackTests {
                     }
                     question.sayYes(.realClick)
                     question.sayYes(.realClick)
+                    if inserting {
+                        #expect(writes == 0)
+                        let insert = try #require(shown)
+                        try #require(insert !== question)
+                        #expect(insert.card.isDraftInsertion && insert.card.yesAnswer == .allowed)
+                        #expect(insert.card.yes == "Insert once" && insert.card.no == "Cancel")
+                        #expect(insert.card.place == question.card.place && insert.deadline == deadline)
+                        guard case .text(let exact, _) = insert.card.details.first else {
+                            Issue.record("Missing insert text")
+                            return
+                        }
+                        #expect(exact.utf8.elementsEqual(literal.utf8))
+                        insert.sayYes(.realClick)
+                        insert.read(length: 100, seenTo: 100, visible: 100)
+                        insert.sayYes()
+                        insert.respond("yes", for: UUID())
+                        #expect(insert.answer == nil && writes == 0)
+                        let key = try String(contentsOf: scratch.appending(path: "checked-id"), encoding: .utf8)
+                        let requestID = try #require(UUID(uuidString: key)).uuidString
+                        switch scenario {
+                        case "check-insert-cancel": insert.sayNo()
+                        case "check-insert-return": detector.observeKeyDown(keyCode: 36)
+                        case "check-insert-repin":
+                            _ = executor.pinDraftCorrection(nil, review: try #require(pinnedReview), window: 12, field: 23) { nil }
+                        case "check-insert-expiry": try await Task.sleep(until: deadline, clock: .continuous)
+                        case "check-insert-edit": session.draft.editorText.wrappedValue = request.precomposedStringWithCanonicalMapping
+                        case "check-insert-generation": session.generation += 1
+                        case "check-insert-outbound": try await client.invalidateAXObservation()
+                        case "check-insert-status": session.statusLine = "New status"
+                        case "check-insert-notice": session.draft.notice = "New notice"
+                        case "check-insert-replay":
+                            guard case .accepted(let prior) = try broker.admit(caller: "draft-correction",
+                                request: requestID, body: grant.id.uuidString) else {
+                                Issue.record("Missing replay fixture")
+                                return
+                            }
+                            broker.finish(prior)
+                        default: break
+                        }
+                        insert.sayYes(.realClick)
+                        insert.sayYes(.realClick)
+                        let waiter = session.draftPointer?.waiter
+                        if scenario == "check-insert-settling" {
+                            try #require(waiter != nil)
+                            session.observationGeneration += 1
+                        }
+                        await waiter?.value
+                        let uncertain = ["check-insert-normalized", "check-insert-lost", "check-insert-post-stop"].contains(scenario)
+                        let verified = scenario == "check-insert-ok"
+                        #expect(session.draftQuestion == nil && !detector.reviewPending)
+                        #expect(gate.hasUnresolvedWrite == uncertain && broker.hasBlockingReceipts == uncertain)
+                        #expect((session.statusLine == "Correction inserted and verified in TextEdit.") == verified)
+                        #expect(session.statusLine.contains("may have changed") == uncertain)
+                        if scenario == "check-insert-status" { #expect(session.statusLine == "New status") }
+                        if scenario == "check-insert-notice" { #expect(session.draft.notice == "New notice") }
+                        if verified || uncertain {
+                            if verified { #expect(originalFieldValue.utf8.elementsEqual(literal.utf8)) }
+                            guard case .existing(let receipt) = try broker.admit(caller: "draft-correction",
+                                request: requestID, body: grant.id.uuidString, available: false) else {
+                                Issue.record("Missing confirmed request receipt")
+                                return
+                            }
+                            #expect(receipt.state == (verified ? .finished : .unresolved))
+                        }
+                        #expect(!session.submitDraft())
+                        insert.sayYes(.realClick)
+                        #expect(writes == (verified || uncertain ? 1 : 0))
+                        #expect(session.grant == nil && session.currentTurn == nil && reads == 3)
+                        return
+                    }
                     #expect(session.draftQuestion == nil)
-                    #expect(!continuation.consume(current: { true }))
+                    let replayed = continuation.finishReview(on: executor, revision: session.draft.revision, current: { true })
+                    #expect(!replayed)
                     #expect(!session.isRunning && session.currentTurn == nil)
                 }
                 #expect((session.statusLine == observed) == (scenario == "check-ok"))

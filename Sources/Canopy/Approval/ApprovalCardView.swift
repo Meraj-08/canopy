@@ -38,7 +38,9 @@ struct ApprovalCardView: View {
                                : card.yesAnswer == .allowed ? "Needs a mouse or trackpad click." : "")
             .opacity(pressing ? 0.7 : 1)
             .overlay {
-                ApprovalClickSurface(isEnabled: session.canSayYes, pressing: { pressing = $0 },
+                // A double-click on Finish review must not carry into Insert once.
+                ApprovalClickSurface(isEnabled: session.canSayYes, singleClickOnly: card.isDraftInsertion,
+                                     pressing: { pressing = $0 },
                                      click: { session.sayYes(.realClick, phase: phase) })
             }
     }

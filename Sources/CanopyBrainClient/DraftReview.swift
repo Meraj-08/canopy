@@ -202,7 +202,8 @@ final class DraftRequest: Sendable {
     func invalidate() { live.withLock { $0 = false } }
 }
 
-/// A private read-only continuation. The historical receipt is never a permit.
+/// Only the authenticated check can create this continuation. Finishing
+/// review can offer a separate question, but cannot submit an answer.
 @MainActor
 package final class DraftCorrectionReview {
     private let match: DraftComparison.Match
@@ -211,7 +212,9 @@ package final class DraftCorrectionReview {
     package let literal: String
     package var windowID: UInt32 { match.review.fresh.origin.windowID }
     package var deadline: ContinuousClock.Instant { match.deadline }
-    package var current: Bool { check != nil && match.isCurrent(for: gate) }
+    private var approval: DraftCorrectionApproval?
+    package var insertionID: UUID? { approval?.id }
+    package var current: Bool { (check != nil || approval != nil) && match.isCurrent(for: gate) }
 
     fileprivate init(_ match: DraftComparison.Match, _ gate: LiveExecutionAuthority,
                      _ literal: String, _ check: @escaping () -> Bool) {
@@ -223,14 +226,37 @@ package final class DraftCorrectionReview {
 
     package func invalidate() {
         check = nil
+        approval?.cancel()
+        approval = nil
         match.request.invalidate()
     }
 
-    package func consume(current: () -> Bool) -> Bool {
+    package func finishReview(on executor: DesktopActionExecutor?, revision: UUID,
+                              current: @escaping @MainActor () -> Bool) -> Bool {
         guard let check else { return false }
         self.check = nil
+        guard current(), match.isCurrent(for: gate), check(), current(), match.isCurrent(for: gate) else {
+            invalidate()
+            return false
+        }
+        // Keep the comparison's original target alive until the executor
+        // takes it. Never derive a new request ID from the approval card.
+        if let executor, let request = UUID(uuidString: match.request.id) {
+            approval = withExtendedLifetime(check) {
+                executor.takeDraftCorrection(match, request: request, revision: revision,
+                                             replacement: literal, current: current)
+            }
+        }
+        if approval == nil { invalidate() }
+        return true
+    }
+
+    package enum Outcome { case notSent, verified, uncertain }
+
+    package func insertOnce(id: UUID, revision: UUID, displayed: String) -> Outcome {
         defer { invalidate() }
-        return current() && match.isCurrent(for: gate) && check() && current() && match.isCurrent(for: gate)
+        guard let approval, let request = UUID(uuidString: match.request.id), current else { return .notSent }
+        return approval.answer(id: id, request: request, revision: revision, replacement: displayed, approved: true)
     }
 }
 

@@ -109,7 +109,8 @@ extension LiveSessionController {
             let reviewing = "Review the proposed correction in the private card. Nothing will be typed."
             let current: @MainActor () -> Bool = { [weak self] in
                 guard let self else { return false }
-                let notice = self.draftQuestion == nil ? unavailable : reviewing
+                let notice = self.draftQuestion?.insertionID != nil ? Self.insertionNotice :
+                    (self.draftQuestion == nil ? unavailable : reviewing)
                 return !Task.isCancelled && self.connection === conn && self.authority === gate && !conn.isHistoryOnly &&
                     self.draft.revision == revision && self.draft.isTypedSubmission(text) &&
                     self.draft.text.utf8.elementsEqual(text.utf8) && self.draft.followUpReview == nil &&
@@ -137,7 +138,7 @@ extension LiveSessionController {
             self.draftQuestion = question
             self.draft.notice = reviewing
             self.statusLine = reviewing
-            self.presentDraftReview(question, detector: detector, current: current) { [weak self] reviewed in
+            self.presentDraftReview(question, detector: detector, revision: revision, current: current) { [weak self] reviewed in
                 guard let self else { return }
                 let line = reviewed ? "Correction reviewed. Nothing was sent or changed." : unavailable
                 if self.draft.notice == reviewing { self.draft.notice = line }
@@ -148,13 +149,14 @@ extension LiveSessionController {
     }
 
     private func presentDraftReview(_ question: DraftCorrectionReview, detector: HumanTakeoverDetector,
-                                    current: @escaping @MainActor () -> Bool,
+                                    revision: UUID, current: @escaping @MainActor () -> Bool,
                                     completion: @escaping @MainActor (Bool) -> Void) {
         let card = ApprovalCard(situation: .draftCorrection(question.literal), app: "TextEdit",
                                 window: "Original unsaved document (window \(question.windowID))")
         var registration: UUID?
-        let valid: @MainActor () -> Bool = { [weak self] in
-            current() && self?.draftQuestion === question && self?.takeoverDetector === detector
+        let valid: @MainActor () -> Bool = { [weak self, weak question] in
+            question != nil && current() && self?.draftQuestion === question &&
+                self?.takeoverDetector === detector && detector.isArmed
         }
         draftReviewPanel.present(card, deadline: question.deadline, editCurrent: {
             valid() && question.current
@@ -163,13 +165,60 @@ extension LiveSessionController {
             registration = detector.openReview(window: window, overlay: nil)
             return true
         }) { [weak self] answer in
-            defer { if let registration { detector.cancelReview(registration) } }
+            if let registration { detector.cancelReview(registration) }
             guard let self, self.draftQuestion === question else { return }
             // Acknowledgment only. This answer must never authorize insertion.
-            let reviewed = answer == .checked && question.consume(current: valid)
+            let reviewed = answer == .checked && question.finishReview(on: self.executor, revision: revision, current: valid)
             guard self.draftQuestion === question else { return }
-            self.draftQuestion = nil
-            completion(reviewed)
+            if reviewed, let id = question.insertionID, registration != nil {
+                self.presentDraftInsertion(question, id: id, detector: detector, current: valid)
+            } else {
+                self.draftQuestion = nil
+                completion(reviewed)
+            }
         }
+    }
+
+    private static let insertionNotice = "Choose Insert once or Cancel in the private TextEdit card."
+
+    private func presentDraftInsertion(_ question: DraftCorrectionReview, id: UUID, detector: HumanTakeoverDetector,
+                                       current: @escaping @MainActor () -> Bool) {
+        let card = ApprovalCard(situation: .insertCorrection(question.literal), app: "TextEdit",
+                                window: "Original unsaved document (window \(question.windowID))")
+        let valid = { current() && question.current && question.insertionID == id }
+        draft.notice = Self.insertionNotice
+        statusLine = Self.insertionNotice
+        draftReviewPanel.present(card, deadline: question.deadline, editCurrent: valid, beforeShowing: { window in
+            guard valid(), self.draftPointer == nil else { return false }
+            self.draftPointer = ApprovalPointer(detector: detector, window: window, overlay: nil) {}
+            return true
+        }) { [weak self] answer in
+            guard let self, self.draftQuestion === question else { return }
+            guard answer == .allowed, valid(), let pointer = self.draftPointer,
+                  case .insertCorrection(let displayed) = card.situation else {
+                return self.finishDraftInsertion(question, outcome: .notSent)
+            }
+            pointer.allow(deadline: question.deadline) { [weak self, weak pointer] ready in
+                guard let self, let pointer, self.draftPointer === pointer, self.draftQuestion === question else { return }
+                let result = ready && valid()
+                    ? question.insertOnce(id: id, revision: self.draft.revision, displayed: displayed)
+                    : .notSent
+                self.finishDraftInsertion(question, outcome: result)
+            }
+        }
+    }
+
+    func finishDraftInsertion(_ question: DraftCorrectionReview, outcome: DraftCorrectionReview.Outcome) {
+        guard draftQuestion === question else { return }
+        draftPointer?.cancel()
+        draftPointer = nil
+        draftQuestion = nil
+        let line = switch outcome {
+        case .notSent: "Correction not inserted."
+        case .verified: "Correction inserted and verified in TextEdit."
+        case .uncertain: "TextEdit may have changed. Check the document. Pip won’t retry."
+        }
+        if draft.notice == Self.insertionNotice { draft.notice = line }
+        if statusLine == Self.insertionNotice { statusLine = line }
     }
 }

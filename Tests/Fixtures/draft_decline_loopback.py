@@ -50,7 +50,7 @@ async def run(case):
                         request = Envelope.from_json(wire)
                         data = request.data
                         if checked and receipts:
-                            if case in ("check-outbound", "check-card-outbound") and request.type == "ax.invalidated":
+                            if case in ("check-outbound", "check-card-outbound", "check-insert-outbound") and request.type == "ax.invalidated":
                                 yield wire
                                 continue
                             assert request.type == "draft.correction.check"
@@ -60,6 +60,8 @@ async def run(case):
                             assert key.version == 4 and key != UUID(receipts[0]["review_id"])
                             assert data["draft_decline"] == receipts[0]
                             checks.append(data["request_id"])
+                            if case.startswith("check-insert-"):
+                                Path("checked-id").write_text(str(key))
                         if "draft_review" in data:
                             reviews.append(data["draft_review"])
                     yield wire
