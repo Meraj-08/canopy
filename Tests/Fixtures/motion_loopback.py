@@ -9,7 +9,7 @@ from uuid import UUID
 
 import websockets
 
-from canopy_brain.protocol import Envelope
+from canopy_brain.protocol import Envelope, make_owner_proof
 from canopy_brain.providers import parse_provider_spec
 from canopy_brain.server import CanopyBrainServer
 
@@ -32,6 +32,17 @@ async def run(case):
         session.router.stream_plan = planner
         return session, reply
 
+    class TransientPeer:
+        async def __aiter__(self):
+            nonce = "motion-peer"
+            proof = make_owner_proof(server.owner_token, nonce)
+            yield Envelope("session.create", dict(mode="drive", drive_consent=True,
+                                                   owner_nonce=nonce, owner_proof=proof)).to_json()
+
+        async def send(self, wire):
+            assert Envelope.from_json(wire).type == "session.created"
+            assert len(server.sessions) == 2
+
     async def handle(socket):
         class Trace:
             async def __aiter__(self):
@@ -43,6 +54,9 @@ async def run(case):
                             assert request.type == "motion.check"
                             assert request.data == dict(request_id=offered[0], task_id=terminals[0], cmd_id=actions[0])
                             checks.append(request.data)
+                            if case == "peer":
+                                await server.handle_connection(TransientPeer())
+                                assert set(server.sessions) == {request.session}
                         if request.type == "action.result":
                             assert request.data.keys() == {"cmd_id", "ok", "verified", "message", "evidence",
                                                            "approved", "retryable", "partial_change", "dispatch_certainty"}
@@ -75,7 +89,7 @@ async def run(case):
                             del event.data["motion_check"]
                             wire = event.to_json()
                 if event.type == "motion.checked":
-                    assert event.data == dict(request_id=offered[0], matched=True)
+                    assert event.data == dict(request_id=offered[0], matched=case != "peer")
                     if case in ("stop", "scope", "replacement"):
                         Path("pending").touch()
                         async with asyncio.timeout(3):

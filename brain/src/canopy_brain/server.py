@@ -5115,6 +5115,7 @@ class CanopyBrainServer:
                         reply["revocations_processed"] = True
                     session.on_mail_settled = self._retire_history_offers
                     for peer in self.sessions.values():
+                        peer.take_motion_check()
                         peer.take_deferred_draft()
                     self.sessions[session.session_id] = session
                     task_events = "task.started" in reply["capabilities"]

@@ -72,7 +72,7 @@ struct MotionLoopbackTests {
     private nonisolated static let python = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"]
 
     @Test(.enabled(if: python != nil, "Requires the brain test environment"),
-          arguments: ["ok", "invalid", "superseded", "legacy", "wrong", "session", "number",
+          arguments: ["ok", "peer", "invalid", "superseded", "legacy", "wrong", "session", "number",
                       "extra", "replay", "disconnect", "missing", "target", "stop", "scope", "replacement"])
     func joined(_ scenario: String) async throws {
         let tests = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()

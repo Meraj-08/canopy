@@ -4,12 +4,14 @@ from contextlib import AsyncExitStack
 from unittest.mock import AsyncMock, patch
 
 if __package__:
+    from .test_preliminary_voice import Socket
     from .test_general_act import GeneralActFixture, MediaRequirement, ReviewFixture, refused
 else:
+    from test_preliminary_voice import Socket
     from test_general_act import GeneralActFixture, MediaRequirement, ReviewFixture, refused
 
 
-from canopy_brain.protocol import Envelope, MediaKind, encode_media_frame
+from canopy_brain.protocol import Envelope, MediaKind, encode_media_frame, make_owner_proof
 from canopy_brain.server import CanopyBrainServer
 
 
@@ -146,6 +148,24 @@ class MotionConnectionTests(ReviewFixture):
     async def test_motion_check_is_consumed_once(self):
         request = await self.stage_check()
         await self.check(request, True)
+        await self.check(request, False)
+
+    async def test_peer_join_and_disconnect_spends_motion_check(self):
+        request = await self.stage_check()
+        peer = Socket()
+        handler = asyncio.create_task(self.server.handle_connection(peer))
+        try:
+            nonce = "second-motion-owner"
+            options = dict(self.options, owner_nonce=nonce, owner_proof=make_owner_proof(self.owner_token, nonce))
+            peer.inbox.put_nowait(Envelope("session.create", options).to_json())
+            created = await asyncio.wait_for(peer.sent.get(), 1)
+            self.assertEqual(created.type, "session.created")
+            self.assertEqual(set(self.server.sessions), {self.sid, created.session})
+        finally:
+            peer.inbox.put_nowait(None)
+            await asyncio.wait_for(handler, 1)
+        self.assertEqual(set(self.server.sessions), {self.sid})
+        await self.check(request, False)
         await self.check(request, False)
 
     async def test_wrong_command_spends_check(self):
