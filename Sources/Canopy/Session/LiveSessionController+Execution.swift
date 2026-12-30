@@ -229,6 +229,9 @@ extension LiveSessionController {
             }
         }
         var declinedDraft: DesktopAction?
+        let comparison = action.args.expect == "new_document" ? DeclinedDraft<AXUIElement>() : nil
+        var declinedReview: UUID?
+        defer { comparison?.invalidate() }
         nativeActionPending = true
         defer {
             executor.generalConsent = nil
@@ -334,14 +337,21 @@ extension LiveSessionController {
                 self.companion.transition(to: .confirming, text: line)
                 defer { if self.connection === conn { self.pendingApproval = nil } }
                 let notice = ParagraphHandoff.formattingNotice(for: action.kind, transfer: transfer)
+                let review = UUID()
                 let approved = await self.reviewPanel.confirmAction(request, notice: notice, onDecline: {
-                    if action.args.expect == "new_document" { declinedDraft = action }
+                    if let comparison {
+                        declinedDraft = action
+                        declinedReview = review
+                        executor.recordDraftDecline(comparison, review: review, turn: conversation.entryID,
+                                                    action: action, displayed: request.text)
+                    }
                 }, pointer: {
                     self.approvalPointer(detector, window: $0)
                 }) {
                     executor.generalConsent?() == true && valid() &&
                         (action.kind != "type" || transfer?.reviewCurrent != false)
                 }
+                if approved { comparison?.invalidate() }
                 conversation.recordReview(id: action.id, decision: approved ? .approved : .notApproved)
                 if approved, !self.validateActiveGroundedGuide(target: executor.observedTarget, action: action) {
                     return false
@@ -441,7 +451,7 @@ extension LiveSessionController {
         let cutoff = lastWrite == previousWrite ? completed : (lastWrite ?? completed)
         if localGoal && handoffRunID == runID && generation == actionGeneration {
             if canKeepHandoffProgress { recordExecutedAction(action, result: result) }
-            if !result.verified {
+            if !result.verified, declinedDraft == nil || !result.isCleanUnsentResult {
                 noteTextEditFailure(result.newDocumentFailureCode ?? "dispatch." + Self.editStage(action.kind))
             }
         }
@@ -525,9 +535,15 @@ extension LiveSessionController {
             let displayFocus = result.verified && action.kind == "display_focus"
             let canCapture = action.kind != "inspect" && result.ok && (!displayFocus || target == windowStream?.target)
             let lookAgain = refreshPicture || (hadPicture && result.canLookAgain && !executor.captureHeld)
+            if let comparison, let declinedReview, let conversation {
+                if canCapture || lookAgain || recovery != nil { comparison.invalidate() }
+                executor.settleDraftDecline(comparison, review: declinedReview, turn: conversation.entryID,
+                                            action: action, result: result)
+            }
             try await observeTarget(on: conn, target: target,
                                     allowWindowChange: result.verified && (action.kind == "minimize" || displayFocus),
-                                    after: action.id, actionSession: sid, capture: canCapture || lookAgain, frameSince: cutoff, recovering: recovery)
+                                    after: action.id, actionSession: sid, capture: canCapture || lookAgain, frameSince: cutoff,
+                                    recovering: recovery, declinedDraft: declinedReview == nil ? nil : comparison)
             guard connection === conn, generation == actionGeneration, currentTurn === conversation,
                   authority === gate, gate?.activeRevision == revision,
                   !Task.isCancelled else { return await reconcile() }
