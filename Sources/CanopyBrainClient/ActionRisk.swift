@@ -656,11 +656,13 @@ extension ActionRisk {
 
         func matches(_ current: Self?) -> Bool { current == self }
 
-        // Destination and editor reads can block while focus moves. The old
-        // field may still match, so read the live Return recipient last.
+        // Editor reads can block while a sheet replaces its default without
+        // moving focus. Recheck the binding, then read live focus last.
         func matchesForDispatch(stillCurrent: () -> Bool, readBinding: () -> Self?,
                                 editorMatches: () -> Bool, readFocus: () -> Element?) -> Bool {
-            stillCurrent() && matches(readBinding()) && editorMatches() && readFocus() == focus
+            guard stillCurrent(), matches(readBinding()), editorMatches() else { return false }
+            let finalBinding = readBinding()
+            return readFocus() == focus && matches(finalBinding)
         }
     }
 

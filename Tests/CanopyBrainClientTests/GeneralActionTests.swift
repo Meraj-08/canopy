@@ -1091,6 +1091,7 @@ extension GeneralActionTests {
     }
 
     @Test(arguments: ["lost", "focus", "owner", "default", "facts", "stop", "expired", "uncertain",
+                      "rename", "defaultDuringDestination", "defaultDuringIdentity", "factsDuringIdentity",
                       "focusDuringDestination", "focusDuringIdentity", "missingFinalFocus", "stopDuringFocus"])
     func returnAfterFinalWindowRead(scenario: String) async throws {
         try await exerciseReturn(role: "AXTextField", scenario: scenario, search: false)
@@ -1162,9 +1163,12 @@ extension GeneralActionTests {
         func finalEditorMatches() -> Bool {
             // The old field still reports the reviewed destination, text and selection.
             finalReads.append("destination")
+            if scenario == "defaultDuringDestination" { live = binding("default") }
             if scenario == "focusDuringDestination" { liveFocus = 4 }
             guard liveDestination == destination else { return false }
             finalReads.append("identity")
+            if scenario == "defaultDuringIdentity" { live = binding("default") }
+            if scenario == "factsDuringIdentity" { live = binding("facts") }
             if scenario == "focusDuringIdentity" { liveFocus = 4 }
             if scenario == "missingFinalFocus" { liveFocus = nil }
             return liveEditor == reviewedEditor
@@ -1175,6 +1179,7 @@ extension GeneralActionTests {
             return liveFocus
         }
         func returnBinding() -> Binding? {
+            finalReads.append("binding")
             if scenario == "selection" { liveEditor = editor("cats", caret: 2) }
             if scenario == "missingEditor" { liveEditor = nil }
             if scenario == "destination" {
@@ -1190,7 +1195,7 @@ extension GeneralActionTests {
                 return true
             }, current: editorMatches, recheck: risk,
             grounded: {
-                if covered { live = binding(scenario) }
+                if covered && live == original { live = binding(scenario) }
                 return true
             }, precommit: { covered = true; return nil },
             finalTargetMatches: {
@@ -1199,18 +1204,23 @@ extension GeneralActionTests {
                                                     editorMatches: finalEditorMatches, readFocus: readFocus) == true
             },
             write: { writes += 1; return .delivered },
-            effect: { effects += 1; return search ? .changed : .none },
+            effect: { effects += 1; return search || scenario == "rename" ? .changed : .none },
             evidence: "Synthetic Return", timing: .init(settle: .zero))
         let ended = authority.endCommand(result)
         #expect(approvals == 1)
         if scenario != "autocomplete" { #expect(covered) }
+        if ["defaultDuringDestination", "defaultDuringIdentity", "factsDuringIdentity"].contains(scenario) {
+            #expect(liveFocus == original?.focus && editorMatches())
+            #expect(live != original)
+        }
         if ["focusDuringDestination", "focusDuringIdentity", "missingFinalFocus"].contains(scenario) {
             #expect(liveFocus != original?.focus)
         }
-        if ["search", "focusDuringDestination", "focusDuringIdentity", "missingFinalFocus", "stopDuringFocus"].contains(scenario) {
-            #expect(finalReads == ["destination", "identity", "focus"])
+        if ["search", "rename", "focusDuringDestination", "focusDuringIdentity", "missingFinalFocus",
+            "stopDuringFocus", "defaultDuringDestination", "defaultDuringIdentity", "factsDuringIdentity"].contains(scenario) {
+            #expect(finalReads == ["binding", "destination", "identity", "binding", "focus"])
         }
-        if scenario == "search" {
+        if scenario == "search" || scenario == "rename" {
             #expect(ended.ok && writes == 1 && effects > 0)
         } else if scenario == "uncertain" {
             #expect(ended.dispatchCertainty == .possiblySent && writes == 1)
