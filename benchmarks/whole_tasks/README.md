@@ -218,6 +218,33 @@ four historical Canopy campaigns with the original schedule. This starts no
 browser. The files predate the ledger, so only aggregate questions are known.
 They cannot pass the before/after approval audit.
 
+Read `comparison` alongside the engine scores. The shared browser harness
+uses one fixed policy in these archives. `matched` counts task and round
+slots with results on both sides, including failures. Missing trials and
+harness errors leave gaps against `scheduled_per_product`. Duplicate slots,
+reused run IDs and explicit reruns invalidate a single-attempt schedule.
+Each timing metric uses only jointly verified pairs with both timestamps.
+Correction resubmission stays within the original trial.
+
+In `62b7a4a2` both engines verified 44/44 and Canopy recorded 80 questions.
+In `9169f46b` Canopy verified 44/44 and Freefall 43/44. Canopy recorded
+79 questions on those 43 joint successes and 80 across all 44. Four of
+eight correction trials required a fresh submission, all four during
+midway correction. Approval and clarification counts remain unknown.
+
+The scorecard keeps scripted replies, injected transports, configured
+providers and imported everyday summaries separate. A provider name,
+call count or successful outcome cannot authenticate a live model. The
+simulated first-try rate requires complete coverage and failed-attempt
+counts. A pass after a failed provider attempt still counts toward passes.
+
+These schemas cannot establish whole-product equivalence. A separate
+authorized Mac campaign would need both native clients with permissions,
+recorded builds, independently observed live model requests and responses
+for each side, matched tasks, initial state, model settings, correction
+opportunities and time budgets. Retain the full schedule, attempts and
+independent destination checks, including failures and unavailable trials.
+
 | Revision | Verified / scheduled | Questions across 44 | Midway corrections verified | Fresh submissions | Planner calls |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | e67ca0f6 | 24/44 | 56 | 0/4 | unknown | 120 |

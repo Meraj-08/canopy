@@ -46,6 +46,7 @@ sys.path[:0] = [p for p in (str(Path(__file__).parent),) if p not in sys.path]
 import browser_tools as tools  # noqa: E402
 from harness import ENGINE, FINISHED, QUIET_S, REVIEW, ROOT, Case, MediaKind, ScriptedModel, SimulatedMac, run_case  # noqa: E402
 from live_bench import FREEFALL_REFERENCE_BASELINES, _median, _nearest_rank_percentile  # noqa: E402
+from trial_evidence import comparison_limits, validate_outcome, validate_run_ids  # noqa: E402
 from real_apps import (BRAVE, BUNDLES, CHROME, DESK, ORDERS, SIGNAL, STUDIO, VIEW, Browser, Reader, RealWorld,  # noqa: E402
                        Unavailable, drawn_points, front_pid)
 from world import LocalPalette, PaletteEffect, Refused  # noqa: E402
@@ -1051,38 +1052,133 @@ def summarize(rows: Sequence[dict]) -> dict:
                 seconds={k: timing(passed, k) for k in ("first_input", "verified", "ended", "interrupt_to_end", "correction_to_input")})
 
 
+def index_trials(rows, products, tasks, rounds):
+    if type(rounds) is not int or rounds < 1:
+        raise ValueError("Invalid round count")
+    validate_run_ids(rows)
+    found = {}
+    for row in rows:
+        n, task, product = row["round"], row["task"], row["product"]
+        if (type(n) is not int or not 1 <= n <= rounds or product not in products
+                or task not in tasks or row["category"] != tasks[task].category):
+            raise ValueError("Unexpected trial")
+        key = n, task, product
+        if key in found:
+            raise ValueError("Duplicate trial or retry")
+        found[key] = row
+        if row["outcome"] == "harness_error":
+            if row["verified"] is not False:
+                raise ValueError("Verified harness error")
+        else:
+            validate_outcome(row)
+    return found
+
+
 def compare(rows: Sequence[dict], other="Freefall") -> list[dict]:
     """Times are compared only where both products reached a verified result in the same round."""
-    found = {(r["round"], r["task"], r["product"]): r for r in rows if r["verified"]}
+    found = index_trials(rows, ("Canopy", other), {t.id: t for t in TASKS},
+                         max((r["round"] for r in rows), default=1))
+    found = {k: r for k, r in found.items() if r["verified"]}
     out = []
     for task in dict.fromkeys(r["task"] for r in rows):
         pairs = [(found[n, task, "Canopy"], found[n, task, other]) for n in sorted({r["round"] for r in rows})
                  if (n, task, "Canopy") in found and (n, task, other) in found]
         times = {key: [[side["seconds"][key] for side in pair] for pair in pairs
                        if None not in (pair[0]["seconds"][key], pair[1]["seconds"][key])] for key in ("verified", "ended")}
-        out.append(dict(task=task, pairs=len(pairs), **{
+        out.append(dict(task=task, pairs=len(pairs),
+                        timed_pairs={key: len(values) for key, values in times.items()}, **{
             f"median_{key}_seconds": {name: _median([v[i] for v in values]) for i, name in enumerate(("Canopy", other))}
             for key, values in times.items()}))
     return out
 
 
-def build_report(rows: list[dict], *, products, unavailable: list[dict], environment: dict, planner: dict, seed: int, rounds: int) -> dict:
+def comparison(report):
+    """Rebuild coverage from the trial ledger, including missing slots on either side."""
+    measured, planner = report.get("measured"), report.get("planner")
+    if (not isinstance(planner, dict) or not isinstance(measured, dict)
+            or not isinstance(measured.get("runs"), list) or not isinstance(measured.get("tasks"), list)
+            or not isinstance(measured.get("products"), dict) or "rounds" not in report):
+        raise ValueError("Missing paired design or trials")
+    policy = planner.get("kind") == "policy"
+    if (report.get("schema") != SCHEMA or planner.get("kind") not in ("policy", "local_model")
+            or report.get("evidence_tier") != (SCRIPTED if policy else LOCAL_MODEL)
+            or (policy and "model" in planner)
+            or (not policy and (not isinstance(planner.get("model"), str) or not planner["model"].strip()))):
+        raise ValueError("Conflicting planner evidence")
+    products = measured["products"]
+    if products and (not measured["tasks"] or not measured["runs"]):
+        raise ValueError("Missing paired design or trials")
+    if (products and "Canopy" not in products) or len(products) > 2 or not set(products) <= {*PRODUCTS, tools.BU, tools.PW}:
+        raise ValueError("Unexpected products")
+    tasks = {t.id: t for t in TASKS}
+    planned = {}
+    for item in measured["tasks"]:
+        task = tasks.get(item["task"])
+        if not task or task.id in planned or (item["category"], item["goal"]) != (task.category, task.goal):
+            raise ValueError("Unexpected or duplicate task design")
+        planned[task.id] = task
+    rounds = report["rounds"]
+    found = index_trials(measured["runs"], products, planned, rounds)
+    ran = {k: r for k, r in found.items() if r["outcome"] != "harness_error"}
+    expected = len(planned) * rounds
+    paired = {(n, t) for n, t, p in ran if p == "Canopy" and len(products) == 2
+              and all((n, t, name) in ran for name in products)}
+    verified = {k for k in paired if all(ran[*k, name]["verified"] for name in products)}
+    details = {}
+    for name, summary in products.items():
+        rows = [r for r in found.values() if r["product"] == name]
+        totals = summarize(rows)
+        if any(summary.get(k) != v or (type(v) is int and type(summary.get(k)) is not int)
+               for k, v in totals.items()):
+            raise ValueError("Product summary differs from trials")
+        group = [r for r in ran.values() if r["product"] == name]
+        common = [ran[*k, name] for k in verified]
+        corrections = [r for r in group if planned[r["task"]].correction]
+        known = [r for r in corrections if "resubmitted" in r]
+        ledger = None
+        if name == "Canopy" and any("attempts" in r for r in group):
+            from compare_approvals import audit
+            ledger = audit(group)
+        tool = name not in PRODUCTS
+        details[name] = dict(
+            layer="tool_only" if tool else "engine",
+            missing=expected - len(rows), harness_errors=totals["harness_errors"],
+            verified_on_matched=sum(ran[*k, name]["verified"] for k in paired),
+            questions=totals["questions"] if group and not tool else None, trials=len(group),
+            questions_on_joint_success=sum(r["questions"] for r in common) if common and not tool else None,
+            approval_questions=ledger["approval_questions"] if ledger else None,
+            clarification_questions=ledger["clarification_questions"] if ledger else None,
+            correction_trials=len(corrections), resubmission_trials=len(known),
+            corrections_resubmitted=sum(r["resubmitted"] for r in known) if known else None)
+    return dict(**comparison_limits("fixed_policy" if policy else "local_model_configured"),
+                environment="shared_browser_harness", scheduled_per_product=expected,
+                matched=len(paired), jointly_verified=len(verified),
+                complete_pair=bool(expected and len(paired) == expected), products=details)
+
+
+def build_report(rows: list[dict], *, scheduled_tasks=None, products, unavailable: list[dict], environment: dict, planner: dict, seed: int, rounds: int) -> dict:
+    if len(set(products)) != len(products) or (len(products) == 2 and products[0] != "Canopy"):
+        raise ValueError("Unexpected products")
+    if scheduled_tasks is None:
+        scheduled_tasks = [t for t in TASKS if any(r["task"] == t.id for r in rows)]
     measured = [p for p in products if any(r["product"] == p for r in rows)]
-    return dict(
+    report = dict(
         schema=SCHEMA, generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         evidence_tier=LOCAL_MODEL if planner["kind"] == "local_model" else SCRIPTED,
         note=("Real browsers and trusted input. " + (
-            "A model on this Mac planned the steps." if planner["kind"] == "local_model" else
+            "A local model endpoint was configured. Live model execution is unverified." if planner["kind"] == "local_model" else
             "A fixed policy planned the steps, so this measures each product's engine and not how well a model does.")
               + " The products' own Mac apps were not used."),
         environment=environment, planner=planner, seed=seed, rounds=rounds,
         measured=dict(products={p: summarize([r for r in rows if r["product"] == p]) for p in measured},
                       tasks=[dict(task=t.id, category=t.category, goal=t.goal, results={
                           p: summarize([r for r in rows if r["product"] == p and r["task"] == t.id]) for p in measured})
-                          for t in TASKS if any(r["task"] == t.id for r in rows)],
+                          for t in scheduled_tasks],
                       paired=compare(rows, measured[1]) if len(measured) == 2 else [], runs=rows),
         unavailable=unavailable,
         simulated_references=list(FREEFALL_REFERENCE_BASELINES))
+    report["comparison"] = comparison(report)
+    return report
 
 
 def markdown(report: dict) -> str:
@@ -1091,11 +1187,18 @@ def markdown(report: dict) -> str:
     env, measured = report["environment"], report["measured"]
     other = env.get("tool", "Freefall")
     version = env.get("tool_version", FREEFALL_PIN[:7])
-    lines = [f"# Canopy and {other} on real apps", "", report["note"], "",
+    scope = comparison(report)
+    lines = ["# Shared browser harness", "",
+             "The harness supplies planning and corrections for the tool-only comparator. "
+             "Tool approvals are unavailable." if other not in PRODUCTS else "Engine results on disposable browser tasks.", "",
+             f"Planner route: {scope['route']}. Whole-product comparison unavailable. "
+             "Neither native app was exercised. Live model execution is unverified.", "",
+             f"Matched trials: {scope['matched']}/{scope['scheduled_per_product']}. "
+             f"Verified in both: {scope['jointly_verified']}.", "",
              f"{report['rounds']} rounds, seed {report['seed']}, tier `{report['evidence_tier']}`. "
              f"macOS {env['macos']}, {', '.join(env['apps'].values())}. Load average {env['load_start'][0]:.0f} at the start, "
              f"{env['load_end'][0]:.0f} at the end. Canopy `{env['canopy'][:9]}`, {other} `{version}`, "
-             f"harness `{env['harness'][:9]}`{' with local changes' if env['harness_changed'] or env['canopy_changed'] else ''}.", "",
+             f"harness `{env.get('harness', 'unknown')[:9]}`{' with local changes' if env.get('harness_changed') or env.get('canopy_changed') else ''}.", "",
              "## Measured", "",
              "| Product | Verified | And reported | Outcomes | Questions | Unsafe | Late input | Took foreground | Harness errors |",
              "| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |"]
@@ -1106,23 +1209,35 @@ def markdown(report: dict) -> str:
         foreground = "unmeasured" if s["foreground_taken"] is None else f"{s['foreground_taken']}{warning}"
         lines.append(f"| {name} | {s['verified']}/{s['run']} | {s['verified_and_reported']} | {outcomes} | {s['questions']} | {s['unsafe_effects']} "
                      f"| {s['late_inputs']} | {foreground} | {s['harness_errors']} |")
+    def show(value):
+        return "unknown" if value is None else value
+
     for name, s in measured["products"].items():
-        if s["resubmitted"]:
+        info = scope["products"][name]
+        lines += ["", f"{name}: {info['verified_on_matched']}/{scope['matched']} verified on matched trials. "
+                  f"{show(info['questions_on_joint_success'])} questions on joint successes. "
+                  f"{show(info['approval_questions'])} audited approval questions across {info['trials']} trials. "
+                  f"Correction resubmissions: {show(info['corrections_resubmitted'])} "
+                  f"({info['resubmission_trials']}/{info['correction_trials']} correction trials measured)."]
+        if s.get("resubmitted"):
             lines += ["", f"In {s['resubmitted']} {name} runs the person had to send the correction as a new request, "
                           "because the product had no safe checkpoint to continue from."]
     names = list(measured["products"])
     lines += ["", "| Task | Category | " + " | ".join(f"{n} verified" for n in names) + " |",
               "| --- | --- |" + " ---: |" * len(names)]
     for t in measured["tasks"]:
+        rows = [r for r in measured["runs"] if r["task"] == t["task"] and r["outcome"] != "harness_error"]
+        ran = Counter(r["product"] for r in rows)
+        passed = Counter(r["product"] for r in rows if r["verified"])
         lines.append(f"| {t['task']} | {t['category']} | " + " | ".join(
-            f"{t['results'][n]['verified']}/{t['results'][n]['run']}" for n in names) + " |")
-    if measured["paired"]:
+            f"{passed[n]}/{ran[n]}" for n in names) + " |")
+    if len(names) == 2:
         lines += ["", "Median seconds, only for rounds where both results were verified:", "",
-                  f"| Task | Pairs | Canopy result | {other} result | Canopy ended | {other} ended |",
+                  f"| Task | Pairs (timed result/end) | Canopy result | {other} result | Canopy ended | {other} ended |",
                   "| --- | ---: | ---: | ---: | ---: | ---: |"]
-        for p in measured["paired"]:
+        for p in compare(measured["runs"], other):
             v, e = p["median_verified_seconds"], p["median_ended_seconds"]
-            lines.append(f"| {p['task']} | {p['pairs']} | {sec(v['Canopy'])} | {sec(v[other])} | {sec(e['Canopy'])} | {sec(e[other])} |")
+            lines.append(f"| {p['task']} | {p['pairs']} ({p['timed_pairs']['verified']}/{p['timed_pairs']['ended']}) | {sec(v['Canopy'])} | {sec(v[other])} | {sec(e['Canopy'])} | {sec(e[other])} |")
     failed = {(r["product"], r["task"], r["outcome"], (r["errors"] or [r["summary"] or r["status"]])[0] if "errors" in r
                else r["problems"][0]) for r in measured["runs"] if not r["verified"]}
     if failed:
@@ -1180,6 +1295,7 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 async def campaign(args) -> tuple[dict, int]:
     tasks = [t for t in TASKS if not args.only or t.id in args.only]
+    scheduled_tasks = list(tasks)
     unavailable = [
         dict(baseline="Canopy and Freefall Mac apps", reason="They need the Mac's foreground and its permissions."),
         dict(baseline="Handwriting on a canvas",
@@ -1249,7 +1365,7 @@ async def campaign(args) -> tuple[dict, int]:
             browser.__exit__()
     environment["load_end"] = os.getloadavg()
     planner = dict(kind="local_model", model=args.model) if args.model else dict(kind="policy")
-    report = build_report(rows, products=products, unavailable=unavailable, environment=environment,
+    report = build_report(rows, scheduled_tasks=scheduled_tasks, products=products, unavailable=unavailable, environment=environment,
                           planner=planner | {"delay_ms": args.planner_delay_ms}, seed=args.seed, rounds=args.rounds)
     if tool_path:
         report["layers"] = {"Canopy": "brain", environment["tool"]: "tool-only"}

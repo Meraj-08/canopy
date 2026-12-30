@@ -434,15 +434,15 @@ class MetricsAndScorecardTests(unittest.TestCase):
         scorecard = live_bench.build_matched_scorecard(report, [live_trial_report])
         self.assertEqual(scorecard["schema"], "canopy.matched_scorecard.v1")
         self.assertEqual(len(scorecard["rows"]), 2)
-        self.assertEqual(scorecard["rows"][1]["environment"], "matched_live_apps")
-        self.assertEqual(scorecard["rows"][1]["evidence_tier"], "live_app_verified")
+        self.assertEqual(scorecard["rows"][1]["environment"], "everyday_import")
+        self.assertEqual(scorecard["rows"][1]["evidence_tier"], "summary_only")
         self.assertEqual(scorecard["rows"][1]["passed"], 54)
         self.assertAlmostEqual(scorecard["rows"][1]["cost_usd"], 0.12, places=6)
 
         md = live_bench.render_markdown_report(report, matched_scorecard=scorecard)
-        self.assertIn("## Matched-Application Scorecard (Simulated + Live App Trials)", md)
-        self.assertIn("matched_live_apps", md)
-        self.assertIn("live_app_verified", md)
+        self.assertIn("## Scorecard by evidence source", md)
+        self.assertIn("everyday_import", md)
+        self.assertIn("summary_only", md)
         self.assertIn("54/60", md)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -452,7 +452,7 @@ class MetricsAndScorecardTests(unittest.TestCase):
             out_md.write_text(md, encoding="utf8")
             loaded = json.loads(out_json.read_text(encoding="utf8"))
             self.assertEqual(loaded["schema"], "canopy.live_bench.v1")
-            self.assertTrue(out_md.read_text(encoding="utf8").startswith("# Canopy Live-Model Benchmark Leaderboard"))
+            self.assertTrue(out_md.read_text(encoding="utf8").startswith("# Canopy simulated-app benchmarks"))
 
 
 if __name__ == "__main__":
