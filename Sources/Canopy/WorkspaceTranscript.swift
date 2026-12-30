@@ -411,6 +411,7 @@ struct WorkspaceTaskHistory: View {
     @ObservedObject var store: ConversationStore
     let navigationLocked: Bool
     let stop: (() -> Void)?
+    let stopLabel: String
     let openChat: (UUID, UUID) -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -419,7 +420,7 @@ struct WorkspaceTaskHistory: View {
             HStack {
                 Text("Task history").font(.title2.bold())
                 Spacer()
-                if let stop { Button("Stop", role: .destructive, action: stop) }
+                if let stop { Button(stopLabel, role: .destructive, action: stop) }
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             if store.isPrivate {
