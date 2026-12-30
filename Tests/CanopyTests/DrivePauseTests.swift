@@ -1,20 +1,72 @@
-import CanopyBrainClient
+@testable import CanopyBrainClient
 import Foundation
 import Testing
 @testable import Canopy
 
 struct DrivePauseTests {
-    @Test func correctedPlacementNeedsContinueForThisWindowAndRevision() throws {
-        let checkpoint = UUID()
-        let json = """
+    #if DEBUG
+    @MainActor
+    @Test(arguments: [false, true])
+    func correctionAfterAgeReviewRequiresAnotherContinue(fromPanel: Bool) throws {
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(domain)
+        defer {
+            defaults.removePersistentDomain(forName: domain)
+            try? FileManager.default.removeItem(at: home)
+        }
+        let target = try #require(DesktopTarget(pid: 100001, bundle: "com.apple.TextEdit", window: nil))
+        let choice = VoiceChoice(defaults: defaults, environment: [:], helper: nil, listMicrophones: { [] })
+        let session = LiveSessionController(defaults: defaults, foreground: { target }, voiceChoice: choice,
+                                            isolatedWriter: try ExecutionBroker(directory: home))
+        // Cancel synchronously before the queued connection can start.
+        defer { session.emergencyStop() }
+        session.registerEscapeMonitor = { _ in }
+        session.activeMode = .drive
+        try #require(session.preferences.update {
+            $0.driveConsent = true
+            $0.confirmations = true
+            $0.localOnly = true
+        })
+        let id = UUID()
+        let steps = try JSONDecoder().decode([TaskStep].self, from: Data(placementJSON.utf8))
+        session.seedPausedRequestForTesting(id, steps: steps, correction: nil)
+        var aged = DrivePause()
+        aged.hold(id, now: .now - .seconds(301))
+        session.drivePause = aged
+        try #require(session.sendCommand("Resume", mode: .drive))
+        try #require(session.showsPausedTaskReview && session.drivePause.placementReview == nil)
+
+        let panel = PanelConnection(session: session, stopPending: false, mode: .act,
+                                    openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+        func clickContinue() {
+            if fromPanel { _ = panel.perform(.continueTask) }
+            else { session.confirmPausedTask() } // Workspace button
+        }
+        for change in ["Actually, move TextEdit right", "Actually, move TextEdit center"] {
+            try #require(session.sendCommand(change, mode: .drive))
+            clickContinue()
+            let review = try #require(session.drivePause.placementReview)
+            #expect(review.request == change && review.target.app == "TextEdit" && review.target.window == 22)
+            #expect(session.showsPausedTaskReview && session.pausedTask == id && !session.isRunning)
+        }
+        clickContinue()
+        #expect(session.drivePause.isResuming && session.isRunning)
+    }
+    #endif
+
+    private let placementJSON = """
         [
           {"request":"open TextEdit","condition":"frontmost","state":"verified","done":true},
           {"request":"move TextEdit left","condition":"position","state":"pending","done":false,
            "placement":{"app":"TextEdit","window":22,"redirected":false}}
         ]
         """
+
+    @Test func correctedPlacementNeedsContinueForThisWindowAndRevision() throws {
+        let checkpoint = UUID()
         func review(_ correction: String?, window: Int = 22) throws -> DrivePause.PlacementReview? {
-            let payload = json.replacingOccurrences(of: "22", with: String(window))
+            let payload = placementJSON.replacingOccurrences(of: "22", with: String(window))
             let steps = try JSONDecoder().decode([TaskStep].self, from: Data(payload.utf8))
             return DrivePause.PlacementReview(checkpoint: checkpoint, steps: steps, correction: correction)
         }

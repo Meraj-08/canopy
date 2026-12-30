@@ -369,7 +369,7 @@ struct PauseReview: View {
                         Text(verbatim: placement.request).font(.caption.bold())
                         Text("Continue with this window placement?").font(.caption)
                     } else {
-                        Text("The change was revised. Type Resume to review it.").font(.caption)
+                        Text("The change was revised. Select Continue to review it.").font(.caption)
                     }
                 } else {
                     if includesSteps && !remaining.isEmpty {

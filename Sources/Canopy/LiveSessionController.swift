@@ -660,9 +660,10 @@ final class LiveSessionController: ObservableObject {
     }
 
     func confirmPausedTask() {
-        guard showsPausedTaskReview, activeMode == .drive,
-              drivePause.placementReview == pendingPlacementReview else { return }
-        _ = submitCommand("Resume", mode: .drive, notes: nil, confirmedResume: true)
+        guard showsPausedTaskReview, activeMode == .drive else { return }
+        // A click on an older prompt can present the revised placement, never approve it.
+        let current = drivePause.placementReview == pendingPlacementReview
+        _ = submitCommand("Resume", mode: .drive, notes: nil, confirmedResume: current)
     }
 
     @Published var pendingCorrectionDraft: LiveCorrectionDraft?
