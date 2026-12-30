@@ -546,7 +546,7 @@ extension ActionRisk {
             let formButton = control.role == "AXButton" &&
                 (control.form == .inside || (control.web && control.form == .unknown))
             if checkout(control.url, navigationRoute: linkPath != nil) ||
-                ((activates || search || formButton) && checkout(control.page, navigationRoute: search)) {
+                ((activates || search || formButton) && checkout(control.page, navigationRoute: true)) {
                 return refusal
             }
         }

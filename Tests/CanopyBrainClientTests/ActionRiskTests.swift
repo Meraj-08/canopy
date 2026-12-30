@@ -220,6 +220,10 @@ struct ActionRiskTests {
         field = search
         field.page = nil
         #expect(outcome(.shortcut("return", bundle: safari, field: field)) == .refuse)
+        field.page = "https://shop.example/account/purchase-history"
+        check(field, .ask)
+        field.page = "https://shop.example/account/purchase-history/checkout"
+        check(field, .refuse)
         field.page = "https://shop.example/search?q=checkout"
         check(field, .ask)
         for path in ["/checkout", "/pay", "/search#/checkout", "/?route=search&route=%2Fpay"] {
@@ -276,6 +280,30 @@ struct ActionRiskTests {
                 button.form = form
                 let result = form == .inside || form == .unknown ? expected : .ask
                 #expect(outcome(.drivePress(button)) == result, "\(query) / \(form)")
+            }
+        }
+    }
+
+    @Test func safariPurchaseHistoryFiltersKeepReview() {
+        let base = "https://shop.example/"
+        for form in [RiskControl.Form.inside, .unknown] {
+            var button = RiskControl(role: "AXButton", label: "Apply filters", bundle: "com.apple.Safari",
+                                     web: true, form: form)
+            for route in ["account/purchase-history", "#/account/purchase-history", "?route=account%2Fpurchase-history"] {
+                button.page = base + route
+                #expect(outcome(.drivePress(button)) == .ask)
+                for action in ["/checkout", "/pay", "/buy", "/purchase"] {
+                    button.page = base + route + action
+                    #expect(outcome(.drivePress(button)) == .refuse)
+                }
+            }
+            button.page = base + "account/purchase-history"
+            button.url = base + "checkout"
+            #expect(outcome(.drivePress(button)) == .refuse)
+            button.url = nil
+            for label in ["Purchase", "Complete order", "Buy now", "Pay"] {
+                button.label = label
+                #expect(outcome(.drivePress(button)) == .refuse)
             }
         }
     }
