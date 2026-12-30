@@ -231,11 +231,19 @@ struct ActionRiskTests {
         #expect(link("The gender pay gap", article) == .ask)
         #expect(link("The gender pay gap", "/articles/42") == .ask)
         #expect(link("Read more", article) == .ask)
-        for label in ["Pay", "Pay now", "Pay ₹500", "Click to pay now", "Make a payment", "Buy now",
+        let datedArticle = "/articles/gender-pay-gap-2025"
+        #expect(link("The gender pay gap 2025", "/articles/42") == .ask)
+        #expect(link("Read more", datedArticle) == .ask)
+        #expect(link("The gender pay gap 2025", datedArticle) == .ask)
+        #expect(link("Equal pay report, edition 3", "/articles/42") == .ask)
+        #expect(link("The 12% pay gap", "/articles/42") == .ask)
+        #expect(link("Read more", "/articles/17-equal-pay-studies") == .ask)
+        for label in ["Pay", "Pay now", "Pay ₹500", "Continue: pay 500", "Continue: pay ₹500",
+                      "Click to pay now", "Make a payment", "Buy now",
                       "Apple Pay Express", "Tap Pay here"] {
             #expect(link(label, article) == .refuse, "\(label)")
         }
-        for path in ["/pay", "/pay-now", "/account/payment/start", "/account/pay/start", "/checkout",
+        for path in ["/pay", "/pay-now", "/continue-pay-500", "/account/payment/start", "/account/pay/start", "/checkout",
                      "/#/pay", "/orders/confirm-payment", "/apple-pay-express"] {
             #expect(link("Read more", path) == .refuse, "\(path)")
         }

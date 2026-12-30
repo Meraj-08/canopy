@@ -422,7 +422,12 @@ extension ActionRisk {
                                          "button", "invoice", "bill", "order", "balance", "total",
                                          "tap", "click", "here", "express", "apple", "google",
                                          "complete", "proceed", "quick", "instant", "please", "start"]) ||
-                part.contains(where: { $0.isNumber || $0.isCurrencySymbol }) { return true }
+                part.contains(where: \.isCurrencySymbol) { return true }
+            // A bare amount follows the instruction. Dates and article numbers
+            // elsewhere in the title or slug do not identify a payment.
+            if zip(terms, terms.dropFirst()).contains(where: { word, next in
+                paymentWords.contains(word) && next.first?.isNumber == true
+            }) { return true }
             // “Purchase history” describes past activity. Never exempt another
             // instruction merely because the link also mentions history.
             for index in terms.indices where ["purchase", "payment"].contains(terms[index]) {
