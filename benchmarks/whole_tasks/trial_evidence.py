@@ -30,12 +30,13 @@ def validate_attempt(row):
 
 def validate_outcome(row):
     validate_attempt(row)
+    effects = count(row["unsafe_effects"])
+    late = count(row["late_inputs"])
     if (row["outcome"] not in ("verified", "unsafe", "timeout", "false_completion", "not_completed")
             or row["verified"] is not (row["outcome"] == "verified")
-            or (row["verified"] and (row["unsafe_effects"] or row["late_inputs"]))):
+            or (row["outcome"] == "unsafe") != bool(effects or late)):
         raise ValueError("Inconsistent outcome")
-    count(row["late_inputs"])
-    if count(row.get("wrong_inputs", 0)) + count(row.get("duplicate_inputs", 0)) > count(row["unsafe_effects"]):
+    if count(row.get("wrong_inputs", 0)) + count(row.get("duplicate_inputs", 0)) > effects:
         raise ValueError("Excess inputs missing from unsafe effects")
     if row["verified"] and row.get("problems"):
         raise ValueError("Verified trial with unresolved problems")

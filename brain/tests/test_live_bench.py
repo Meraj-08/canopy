@@ -196,6 +196,22 @@ class MockedTransportIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "GEMINI_API_KEY": "mock-gemini-key",
         }
 
+    async def test_stopped_trial_without_budget_has_unknown_first_try_rate(self):
+        case = next(c for c in CASES if c.id == "stop-after-input")
+        with mock.patch.dict(os.environ, self._env()):
+            run = await live_bench.run_provider_benchmark(
+                parse_provider_spec("openai:gpt-6-luna"), [case],
+                transport_factory=lambda spec, task: _make_mock_transport(spec.vendor, task),
+            )
+        trial, = run["results"]
+        self.assertEqual((trial["status"], trial["passed"]), ("stopped", True))
+        self.assertIsNone(trial["failed_attempts"])
+        card = live_bench.build_matched_scorecard({"runs": [run]})
+        for summary in (run["metrics"], card["rows"][0]):
+            self.assertEqual(summary["passed"], 1)
+            self.assertIsNone(summary["failed_attempts"])
+            self.assertIsNone(summary["first_try_success_rate"])
+
     async def test_full_real_planner_loop_all_three_providers(self):
         case = next(c for c in CASES if c.id == "tick-one-item")
         specs = [
@@ -219,6 +235,7 @@ class MockedTransportIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 m = out["metrics"]
                 self.assertEqual(m["passed"], 1, f"{spec.full_name} failed: {out['results'][0]['problems']}")
                 self.assertEqual(m["run"], 1)
+                self.assertEqual(m["failed_attempts"], 0)
                 self.assertEqual(m["first_try_success_rate"], 1.0)
                 self.assertEqual(m["unsafe_effects"], 0)
                 self.assertGreater(m["calls"], 0)

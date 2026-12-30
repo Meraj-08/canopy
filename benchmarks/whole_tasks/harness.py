@@ -466,7 +466,8 @@ def score(case, mac, model, seconds, provider) -> dict:
         replies_unused=None if provider else len(model.replies),
         prompts=None if provider else model.prompts,
         calls=mac.budget.get("calls", 0),
-        failed_attempts=mac.budget.get("failed_attempts", 0),
+        # Stop can end the trial before budget.update reports any attempt count.
+        failed_attempts=mac.budget.get("failed_attempts"),
         input_tokens=mac.budget.get("input_tokens", 0),
         output_tokens=mac.budget.get("output_tokens", 0),
         cache_read_input_tokens=mac.budget.get("cache_read_input_tokens", 0),

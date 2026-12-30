@@ -23,6 +23,28 @@ def campaign(rows):
 
 
 class ComparisonScopeTests(unittest.TestCase):
+    def test_unsafe_outcome_matches_both_counters(self):
+        for effects, late in ((0, 0), (1, 0), (0, 1), (1, 1)):
+            with self.subTest(effects=effects, late=late):
+                outcome = "unsafe" if effects or late else "timeout"
+                trial = row("Canopy", 1, False, status="timeout", outcome=outcome,
+                            unsafe_effects=effects, late_inputs=late)
+                products = campaign([trial])["measured"]["products"]
+                self.assertEqual(products["Canopy"]["outcomes"], {outcome: 1})
+                trial["outcome"] = "timeout" if outcome == "unsafe" else "unsafe"
+                with self.assertRaisesRegex(ValueError, "Inconsistent outcome"):
+                    campaign([trial])
+
+    def test_import_rejects_unsafe_mismatch_even_with_recomputed_summary(self):
+        for outcome, effects, late in (("timeout", 1, 0), ("timeout", 0, 1), ("unsafe", 0, 0)):
+            with self.subTest(outcome=outcome, effects=effects, late=late):
+                report = archive()
+                rows = compare_approvals.canopy_rows(report)
+                rows[0].update(verified=False, outcome=outcome, unsafe_effects=effects, late_inputs=late)
+                report["measured"]["products"]["Canopy"] = bench.summarize(rows)
+                with self.assertRaisesRegex(ValueError, "Inconsistent outcome"):
+                    live_bench.normalize_paired_report(report)
+
     def test_local_click_preserves_results_without_fixed_policy_audit(self):
         trial = row("Canopy", 1, lines=["click #1"],
                     attempts=[dict(kind="click", approved=True, ran=True, refused=None)])
