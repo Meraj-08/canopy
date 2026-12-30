@@ -46,7 +46,8 @@ extension LiveSessionController {
                                after actionID: String? = nil, actionSession: String? = nil, voiceQuery: String? = nil,
                                capture: Bool = true, frameSince: Double = 0, routed: Bool = false,
                                continuity: ContinuityScope.Observation = .ordinary,
-                               recovering: InspectionIdentity? = nil, replacingExpired: Bool = false) async throws {
+                               recovering: InspectionIdentity? = nil, replacingExpired: Bool = false,
+                               declinedDraft: DeclinedDraft<AXUIElement>? = nil) async throws {
         guard hudVisible != false, connection === conn, let executor,
               let gate = conn.authority, let turn = gate.activeRevision else { throw CancellationError() }
         guard !stopIfSharingWithdrawn() else { throw CancellationError() }
@@ -116,6 +117,7 @@ extension LiveSessionController {
                                                  sessionID: actionSession, after: actionID),
               let observed = executor.observedTarget, pinnedBackground || foreground() == observed
         else {
+            declinedDraft?.invalidate()
             if let localRead { stream?.discardLocalAXRead(localRead) }
             if mediaRequirement == .imageRequired || sharesText {
                 emergencyStop(reason: "Shared window unavailable", interrupted: true)
@@ -135,6 +137,15 @@ extension LiveSessionController {
             return
         }
         guard gate.activeRevision == turn else { throw CancellationError() }
+        // Diagnostic only. The terminal reply has no correlated correction
+        // receipt, so no identity or approval can cross the task boundary.
+        if let declinedDraft {
+            defer { declinedDraft.invalidate() }
+            if let entry = currentTurn?.entryID, let actionSession, let actionID,
+               !executor.compareDeclinedDraft(declinedDraft, turn: entry, session: actionSession, command: actionID) {
+                noteTextEditFailure("new_document.declined_identity")
+            }
+        }
         if let recovering, rawObservation.scopeID != recovering.surface || observed != target {
             handOffUnverifiedWindow(after: actionID)
             throw CancellationError()

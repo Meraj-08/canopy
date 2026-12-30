@@ -2291,6 +2291,54 @@ public final class DesktopActionExecutor {
         return .init(origin: origin, binding: binding, generation: captureGeneration, fieldRef: editor.ref)
     }
 
+    // General Drive asks on the action card, without an approved EditLease.
+    // Capture metadata while the verified creation is still bound. The text
+    // route retires createdDocument before endCommand settles delivery.
+    package func recordDraftDecline(_ draft: DeclinedDraft<AXUIElement>, review: UUID, turn: UUID,
+                                    action: DesktopAction, displayed: String?) {
+        guard let origin = documentOrigin, origin.sessionID == action.permit?.sessionID,
+              let createdDocument, let made = madeDocument,
+              made.window == createdDocument.window, made.field == createdDocument.field,
+              paragraphWrite == nil, generalConsent?() == true else { return draft.invalidate() }
+        draft.decline(review: review, turn: turn, action: action, displayed: displayed,
+                      scan: documentScan(origin, editor: createdDocument))
+    }
+
+    package func settleDraftDecline(_ draft: DeclinedDraft<AXUIElement>, review: UUID, turn: UUID,
+                                    action: DesktopAction, result: DesktopResult) {
+        // Never carry the task's quiet-edit eligibility through a decline.
+        defer { madeDocument = nil }
+        guard result.isCleanUnsentResult, let origin = draft.reviewedOrigin, let made = madeDocument,
+              let permit = action.permit, permit.expiresAt > Date().timeIntervalSince1970,
+              made.pid == app?.processIdentifier, generalConsent?() == true else { return draft.invalidate() }
+        draft.settle(review: review, turn: turn, action: action, result: result,
+                     scan: blankDraftScan(origin, command: action.id, editor: (made.window, made.field)),
+                     window: made.window, field: made.field)
+    }
+
+    package func compareDeclinedDraft(_ draft: DeclinedDraft<AXUIElement>, turn: UUID,
+                                      session: String, command: String) -> Bool {
+        draft.compare(turn: turn, session: session, command: command, window: window, field: focused) { origin in
+            guard let window, let focused else { return nil }
+            return blankDraftScan(origin, command: command, editor: (window, focused))
+        }
+    }
+
+    private func blankDraftScan(_ origin: DocumentBlankness.Origin, command: String,
+                                editor: DocumentEditor) -> DocumentBlankness.Scan? {
+        guard let authority, let grant = inputTargets.grant, let broker = isolatedBroker ?? ExecutionBroker.shared,
+              let app, authority.stopTimingSnapshot().stopRequestedAt == nil,
+              broker.lastCommandSettled(grant, command: command), generalConsent?() == true, let scan = documentScan(origin, editor: editor),
+              handles.values.filter({ $0 == editor.field }).count == 1 else { return nil }
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.04)
+        guard NewDocumentAction.blankDocument(editor.window, field: editor.field, root: root, pid: app.processIdentifier),
+              observationCurrent(scan.binding), generalConsent?() == true, !Task.isCancelled,
+              broker.lastCommandSettled(grant, command: command), authority.activeRevision == origin.revision,
+              !authority.hasUnresolvedWrite, authority.stopTimingSnapshot().stopRequestedAt == nil else { return nil }
+        return scan
+    }
+
     private typealias EditLease = AXEditLease<AXUIElement>
     private var editLease: EditLease?
 
