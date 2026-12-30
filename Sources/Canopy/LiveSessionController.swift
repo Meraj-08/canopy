@@ -115,7 +115,26 @@ final class LiveSessionController: ObservableObject {
     var confirmedVoice: VoiceRoute? { isLiveStreaming ? requestedVoice : nil }
     var workspaceRecording = false
     let inputMonitor = VoiceInputDeviceMonitor()
-    var pendingDraftCorrection: PendingDraftCorrection?
+    private var correctionEditWatch: AnyCancellable?
+    var pendingDraftCorrection: PendingDraftCorrection? {
+        willSet {
+            if let pendingDraftCorrection { takeoverDetector?.endComposer(.draft(pendingDraftCorrection.entry)) }
+            if newValue != nil { pendingMotion = nil }
+        }
+        didSet {
+            correctionEditWatch = nil
+            guard let pending = pendingDraftCorrection else { return }
+            correctionEditWatch = draft.$text.dropFirst().sink { [weak self, weak pending] next in
+                guard let self, let pending, self.pendingDraftCorrection === pending else { return }
+                // Published emits before assignment. A replacement cannot inherit an earlier edit.
+                if next.isEmpty || !self.composerFocused ||
+                    self.takeoverDetector?.editedComposer(.draft(pending.entry)) != true ||
+                    (!self.draft.text.isEmpty && !self.draft.isTypedSubmission(self.draft.text)) {
+                    self.pendingDraftCorrection = nil
+                }
+            }
+        }
+    }
     var currentTurn: ConversationTurn?
     var clarifyingParagraph = false
     var paragraphEdit: ParagraphEdit?
@@ -129,9 +148,18 @@ final class LiveSessionController: ObservableObject {
     }
     var paragraph: ParagraphHandoff?
     var paragraphReceipt: EditDestination<AXUIElement>?
-    var motionComposerFocused = false
+    var composerFocus: (@MainActor () -> Bool)?
+    var composerFocused: Bool { composerFocus?() == true }
     var pendingMotion: PendingMotion? {
-        willSet { if pendingMotion != nil { takeoverDetector?.endMotionComposer() } }
+        willSet {
+            if let pendingMotion { takeoverDetector?.endComposer(.motion(pendingMotion.grantID)) }
+            if newValue != nil { pendingDraftCorrection = nil }
+        }
+    }
+
+    func retireComposer() {
+        pendingMotion = nil
+        pendingDraftCorrection = nil
     }
     var continuity: (scope: ContinuityScope, retiredSource: DesktopTarget?)?
     var editReviews = EditReviewAdmission()
@@ -141,7 +169,7 @@ final class LiveSessionController: ObservableObject {
     @Published var activeEntryID: UUID? {
         didSet {
             if activeEntryID != oldValue {
-                pendingMotion = nil
+                retireComposer()
                 instantReplyEntryID = nil
             }
         }
@@ -556,7 +584,7 @@ final class LiveSessionController: ObservableObject {
     @Published var micEnabled = false {
         didSet {
             if micEnabled {
-                pendingDraftCorrection = nil
+                retireComposer()
                 currentTurn?.invalidateDraftComparison()
             } else {
                 captureID = nil
@@ -826,7 +854,7 @@ final class LiveSessionController: ObservableObject {
     var windowStream: WindowFrameStream? {
         didSet {
             guard oldValue !== windowStream else { return }
-            pendingMotion = nil
+            retireComposer()
             oldValue?.publicationChanged = nil
             let confirmed = windowStream?.hasPublishedFrame == true
             if pipCaptureConfirmed != confirmed { pipCaptureConfirmed = confirmed }
@@ -917,12 +945,12 @@ final class LiveSessionController: ObservableObject {
     let responseTiming: ResponseTiming
     var authority: LiveExecutionAuthority?
     var takeoverDetector: HumanTakeoverDetector? {
-        willSet { if takeoverDetector !== newValue { pendingMotion = nil } }
+        willSet { if takeoverDetector !== newValue { retireComposer() } }
     }
     @Published var boundTarget: DesktopTarget? {
         didSet {
             if boundTarget == nil || oldValue != boundTarget {
-                pendingMotion = nil
+                retireComposer()
                 continuity = nil
             }
             if boundTarget != nil { pairedObservationAllowsWindowlessTask = false }
@@ -1036,7 +1064,7 @@ final class LiveSessionController: ObservableObject {
     @Published var taskStarted = false
     var mediaGeneration = 0
     var screenGeneration = 0
-    var observationGeneration = 0
+    var observationGeneration = 0 { didSet { pendingDraftCorrection = nil } }
     var observationWatch: Task<Void, Never>?
     @Published var nativeActionPending = false
     var handoffRunID = UUID()
@@ -1233,7 +1261,7 @@ final class LiveSessionController: ObservableObject {
     var requiresFreshSetupPlan = false
 
     var grant: ExecutionBroker.Grant? {
-        willSet { if newValue != nil { pendingMotion = nil } }
+        willSet { if newValue != nil { retireComposer() } }
     }
     var external = false
 

@@ -104,8 +104,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             return hypot(movement.dx, movement.dy)
         }
 
-        var composerDeadline: ContinuousClock.Instant?
-        var composerEdited = false
+        var composer: Composer?
         var scope = TakeoverScope.everything
         var lastInputMs: UInt64?
         // A press that began outside the target. It can only touch it by being dropped there.
@@ -157,6 +156,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         lock.withLock { state in
             let id = UUID()
             state.authority?.setReviewWaiting(true)
+            state.composer = nil
             state.reviewID = id
             state.reviewWindow = window.flatMap { $0 > 0 ? Int64($0) : nil }
             state.overlayIDs = Set([overlay, outline].compactMap { $0 }.filter { $0 > 0 })
@@ -275,7 +275,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
     /// Arms takeover detection (typically when Drive mode starts executing).
     public func arm(initialCursor: CGPoint? = nil) {
         lock.withLock { state in
-            state.composerDeadline = nil
+            state.composer = nil
             state.armed = true
             state.lastCursorPoint = initialCursor
             state.resetMotion()
@@ -292,6 +292,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
     package func watch(_ scope: TakeoverScope) {
         lock.withLock {
             guard $0.scope != scope else { return }
+            $0.composer = nil
             $0.scope = scope
             $0.pressElsewhere = false
             $0.resetMotion()
@@ -329,7 +330,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
     /// Disarms takeover detection (when Canopy is idle or in Guide/Preview mode).
     public func disarm() {
         lock.withLock { state in
-            state.composerDeadline = nil
+            state.composer = nil
             state.armed = false
             state.lastCursorPoint = nil
             state.resetMotion()
@@ -464,22 +465,40 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         return triggered
     }
 
+    package enum ComposerOwner: Equatable {
+        case motion(UUID)
+        case draft(UUID)
+    }
+
+    private struct Composer {
+        let owner: ComposerOwner
+        let openedMs = HumanTakeoverDetector.monotonicMs()
+        let deadline: ContinuousClock.Instant
+        var edited = false
+    }
+
     /// Only while the old writer is retired and the HUD request field has focus.
-    /// Leave scope, pointer handling, quiet time and the global kill switch intact.
-    package func beginMotionComposer(until deadline: ContinuousClock.Instant) {
+    package func beginComposer(_ owner: ComposerOwner, until deadline: ContinuousClock.Instant) {
         lock.withLock { state in
-            guard state.armed, state.scope == .everything, !state.reviewing else { return }
-            state.composerDeadline = deadline
-            state.composerEdited = false
+            guard state.armed, state.scope == .everything, !state.reviewing,
+                  state.composer == nil, ContinuousClock.now < deadline else { return }
+            state.composer = Composer(owner: owner, deadline: deadline)
+        }
+    }
+
+    package func editedComposer(_ owner: ComposerOwner) -> Bool {
+        lock.withLock { state in
+            guard let composer = state.composer, composer.owner == owner else { return false }
+            return state.armed && composer.edited && ContinuousClock.now < composer.deadline
         }
     }
 
     @discardableResult
-    package func endMotionComposer() -> Bool {
+    package func endComposer(_ owner: ComposerOwner) -> Bool {
         lock.withLock { state in
-            defer { state.composerDeadline = nil }
-            guard let deadline = state.composerDeadline else { return false }
-            return state.armed && state.composerEdited && ContinuousClock.now < deadline
+            guard let composer = state.composer, composer.owner == owner else { return false }
+            state.composer = nil
+            return state.armed && composer.edited && ContinuousClock.now < composer.deadline
         }
     }
 
@@ -543,13 +562,13 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             }
             guard state.observesInput else { return nil }
             if let spared, state.scope == spared { return nil }
-            if let deadline = state.composerDeadline, ContinuousClock.now < deadline,
+            if let composer = state.composer, eventMs >= composer.openedMs, ContinuousClock.now < composer.deadline,
                state.scope == .everything, !state.reviewing, destination == Int64(getpid()) {
                 if Self.composerKey(keyCode, flags: flags) {
-                    state.composerEdited = true
+                    state.composer?.edited = true
                     return nil
                 }
-                if keyCode == 36, state.composerEdited,
+                if keyCode == 36, composer.edited,
                    flags.isDisjoint(with: [.maskCommand, .maskAlternate, .maskControl, .maskShift]) { return nil }
             }
             var event = TakeoverEvent(

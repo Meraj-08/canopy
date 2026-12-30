@@ -36,7 +36,10 @@ struct DeclinedDraftCorrectionTests {
             let parsed = try #require(LiveSessionController.draftReplacement(request))
             #expect(parsed.utf8.elementsEqual(literal.utf8))
             var reads = 0
+            let detector = try arm(session)
             try stage(session) { reads += 1; return true }
+            session.composerFocusChanged { true }
+            try key(detector, 9, flags: .maskCommand)
             session.draft.editorText.wrappedValue = request
             #expect(!session.submitDraft())
             #expect(session.statusLine.contains("still blank"))
@@ -48,13 +51,16 @@ struct DeclinedDraftCorrectionTests {
         }
     }
 
-    private func stage(_ session: LiveSessionController, compare: @escaping @MainActor () -> Bool) throws {
+    private func stage(_ session: LiveSessionController, deadline: ContinuousClock.Instant = .now + .seconds(10),
+                       current: @escaping @MainActor () -> Bool = { true },
+                       compare: @escaping @MainActor () -> Bool) throws {
         let turn = try #require(ConversationTurn(store: session.conversations, requestID: UUID(), goal: "Create a draft",
                                                   target: "com.apple.TextEdit", mode: .drive, typed: true))
         session.currentTurn = turn
         session.activeEntryID = turn.entryID
         turn.confirmDraftDecline()
-        turn.draftComparison = .init(entry: turn.entryID, revision: session.draft.revision, compare: compare)
+        turn.draftComparison = .init(entry: turn.entryID, revision: session.draft.revision,
+                                     deadline: deadline, current: current, compare: compare)
         session.finishTurn(.refused, summary: "Declined")
         try #require(session.pendingDraftCorrection != nil)
     }
@@ -63,7 +69,10 @@ struct DeclinedDraftCorrectionTests {
     func invalidation(_ scenario: String) throws {
         try fixture { session in
             var reads = 0
+            let detector = try arm(session)
             try stage(session) { reads += 1; return false }
+            session.composerFocusChanged { true }
+            try key(detector, 8)
             let request = "Correct declined draft to Blue"
             switch scenario {
             case "mic": session.micEnabled = true; session.micEnabled = false
@@ -88,6 +97,131 @@ struct DeclinedDraftCorrectionTests {
             #expect(session.statusLine == "Draft correction unavailable. Nothing was sent.")
             #expect(session.pendingDraftCorrection == nil)
             #expect(reads == (scenario == "changed" ? 1 : 0))
+        }
+    }
+
+    private func key(_ detector: HumanTakeoverDetector, _ code: UInt16, pid: pid_t = getpid(),
+                     flags: CGEventFlags = []) throws {
+        let event = try #require(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true))
+        event.flags = flags
+        event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
+        detector.receive(.keyDown, event)
+    }
+
+    private func arm(_ session: LiveSessionController) throws -> HumanTakeoverDetector {
+        let gate = LiveExecutionAuthority(mode: .drive)
+        let detector = HumanTakeoverDetector(revoking: gate, probe: .init(frontmostPID: { 501 }, windows: { [] }))
+        detector.arm(initialCursor: .zero)
+        let admitted = gate.admit(startMonitor: { { detector.isArmed } })
+        try #require(admitted)
+        session.authority = gate
+        session.takeoverDetector = detector
+        return detector
+    }
+
+    @Test(arguments: [false, true])
+    func focusedCorrection(_ paste: Bool) throws {
+        try fixture { session in
+            let detector = try arm(session)
+            let gate = try #require(session.authority)
+            var reads = 0
+            try stage(session) { reads += 1; return gate.isActive }
+            session.composerFocusChanged { true }
+            let request = "Correct declined draft to Blue"
+            if paste {
+                try key(detector, 9, flags: .maskCommand)
+                session.draft.editorText.wrappedValue = request
+            } else {
+                let codes: [UInt16] = [8,31,15,15,14,8,17,49,2,14,8,37,34,45,14,2,49,2,15,0,3,17,49,17,31,49,11,37,32,14]
+                for (letter, code) in zip(request, codes) {
+                    try key(detector, code, flags: letter.isUppercase ? .maskShift : [])
+                    session.draft.editorText.wrappedValue.append(letter)
+                }
+            }
+            try #require(detector.isArmed && gate.isActive && session.draft.text == request)
+            try key(detector, 36)
+            let sent = paste ? session.sendCommand(request, mode: .drive) : session.submitDraft()
+            #expect(!sent && session.statusLine.contains("still blank"))
+            #expect(!session.submitDraft())
+            #expect(reads == 1 && gate.lastWriteTimestamp == nil)
+            #expect(session.currentTurn == nil && session.grant == nil && session.pendingApproval == nil)
+            try key(detector, 8)
+            #expect(!detector.isArmed && gate.isRevoked)
+        }
+    }
+
+    enum Interruption: CaseIterable {
+        case blur, staleFocus, staleKey, unknown, otherApp, escape, pointer, shortcut, digit, returnOnly
+        case noEvent, scope, disconnect, mic, stop, expired, replacement, cleared, motion
+    }
+
+    @Test(arguments: Interruption.allCases)
+    func physicalEditRequiresCurrentOwner(_ interruption: Interruption) throws {
+        try fixture { session in
+            let detector = try arm(session)
+            var reads = 0
+            var focused = true
+            var current = true
+            let deadline = ContinuousClock.now + .seconds(interruption == .expired ? -1 : 10)
+            try stage(session, deadline: deadline, current: { current }) { reads += 1; return true }
+            session.composerFocusChanged { focused }
+            let request = "Correct declined draft to Blue"
+            if ![.noEvent, .returnOnly, .expired].contains(interruption) {
+                try key(detector, 8)
+                try #require(detector.isArmed)
+                session.draft.editorText.wrappedValue = "C"
+            }
+            switch interruption {
+            case .blur:
+                session.composerFocusChanged(nil)
+                session.composerFocusChanged { true }
+                try key(detector, 8)
+            case .staleFocus: focused = false
+            case .staleKey:
+                let delayed = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 8, keyDown: true))
+                delayed.timestamp = 1_000_000
+                delayed.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(getpid()))
+                detector.receive(.keyDown, delayed)
+            case .unknown: try key(detector, 9, pid: 0, flags: .maskCommand)
+            case .otherApp: try key(detector, 8, pid: 501)
+            case .escape: try key(detector, 53)
+            case .pointer: detector.observeMouseClick(at: .zero)
+            case .shortcut: try key(detector, 8, flags: .maskCommand)
+            case .digit: try key(detector, 18)
+            case .returnOnly: try key(detector, 36)
+            case .noEvent: break
+            case .scope: current = false
+            case .disconnect: session.generation += 1
+            case .mic: session.micEnabled = true; session.micEnabled = false
+            case .stop: session.stopTask()
+            case .expired: try key(detector, 8)
+            case .replacement: session.activeEntryID = UUID()
+            case .cleared: session.draft.editorText.wrappedValue = ""
+            case .motion: stageMotion(session)
+            }
+            if [.blur, .staleKey, .unknown, .otherApp, .escape, .pointer, .shortcut, .digit, .returnOnly, .expired].contains(interruption) {
+                #expect(!detector.isArmed && session.authority?.isRevoked == true)
+            }
+            session.draft.editorText.wrappedValue = request
+            #expect(!session.submitDraft())
+            #expect(session.statusLine == "Draft correction unavailable. Nothing was sent.")
+            #expect(reads == 0 && session.pendingDraftCorrection == nil && session.pendingMotion == nil)
+            #expect(session.currentTurn == nil && session.grant == nil && session.pendingApproval == nil)
+        }
+    }
+
+    @Test func staleOwnerCannotConsumeOrSupplyAnEdit() throws {
+        try fixture { session in
+            let detector = try arm(session)
+            let motion = HumanTakeoverDetector.ComposerOwner.motion(UUID())
+            let draft = HumanTakeoverDetector.ComposerOwner.draft(UUID())
+            detector.beginComposer(motion, until: .now + .seconds(1))
+            try key(detector, 9, flags: .maskCommand)
+            #expect(!detector.endComposer(draft))
+            #expect(detector.endComposer(motion))
+            detector.beginComposer(draft, until: .now + .seconds(1))
+            #expect(!detector.endComposer(motion))
+            #expect(!detector.endComposer(draft))
         }
     }
 
@@ -129,14 +263,17 @@ struct DeclinedDraftCorrectionTests {
         try fixture { session in
             var reads = 0
             let detector = HumanTakeoverDetector(probe: .init(frontmostPID: { getpid() }, windows: { [] })) { _ in }
+            detector.arm()
+            session.takeoverDetector = detector
             if motion {
-                detector.arm()
-                session.takeoverDetector = detector
                 stageMotion(session)
-                detector.beginMotionComposer(until: .now + .seconds(10))
+                detector.beginComposer(.motion(try #require(session.pendingMotion).grantID), until: .now + .seconds(10))
             } else {
                 try stage(session) { reads += 1; return true }
+                session.composerFocusChanged { true }
             }
+            try key(detector, 9, flags: .maskCommand)
+            try #require(detector.isArmed)
 
             let blocked = "Correct declined draft to OTP 123456"
             session.draft.editorText.wrappedValue = blocked
@@ -150,12 +287,8 @@ struct DeclinedDraftCorrectionTests {
             #expect(refusal == RequestGuard.refusal)
             #expect(session.pendingDraftCorrection == nil && session.pendingMotion == nil)
             #expect(reads == 0 && session.draft.text == blocked)
-            if motion {
-                let event = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true))
-                event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(getpid()))
-                detector.receive(.keyDown, event)
-                #expect(!detector.isArmed)
-            }
+            try key(detector, 0)
+            #expect(!detector.isArmed)
             session.draft.editorText.wrappedValue = "Correct declined draft to Blue"
             #expect(!session.submitDraft())
             #expect(session.statusLine == "Draft correction unavailable. Nothing was sent.")
@@ -187,7 +320,8 @@ struct DeclinedDraftCorrectionTests {
         }
     }
 
-    @Test func duplicateTerminalInvalidatesComparison() async throws {
+    @Test(arguments: ["same", "different", "duplicate", "expiredPermit"])
+    func terminalSettlementAndPanelSubmission(_ scenario: String) async throws {
         let domain = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))
         defer { defaults.removePersistentDomain(forName: domain) }
@@ -200,15 +334,38 @@ struct DeclinedDraftCorrectionTests {
         session.activeEntryID = turn.entryID
         session.isRunning = true
         session.taskStarted = true
+        let detector = try arm(session)
+        session.composerFocusChanged { true }
         turn.confirmDraftDecline()
-        turn.draftComparison = .init(entry: turn.entryID, revision: session.draft.revision) {
-            Issue.record("Replayed terminal")
-            return false
+        let origin = DocumentBlankness.Origin(sessionID: "session", localTaskID: UUID(), revision: 4,
+                                              creationID: "create", scopeID: UUID(), windowID: 33)
+        let review = DraftReview(id: UUID(), turn: turn.entryID, task: "task", command: "declined",
+                                 fresh: .init(origin: origin, binding: UUID(), generation: 5, fieldRef: 7),
+                                 display: 1, expires: .now + .seconds(10),
+                                 permitExpiry: Date().timeIntervalSince1970 + (scenario == "expiredPermit" ? -1 : 20))
+        var reads = 0
+        let comparison = DraftComparison(review: review, window: 33, field: 7) {
+            reads += 1
+            return (scenario == "different" ? 34 : 33, [7])
         }
+        turn.draftComparison = .init(entry: turn.entryID, revision: session.draft.revision,
+                                     deadline: comparison.expires, current: { true }, compare: comparison.consume)
         let terminal = BrainServerEvent.taskUpdated(status: "declined", summary: "Declined")
         await session.handleServerEvent(terminal)
         try #require(session.pendingDraftCorrection != nil && session.currentTurn == nil && !session.isRunning)
-        await session.handleServerEvent(terminal)
-        #expect(session.pendingDraftCorrection == nil)
+        if scenario == "duplicate" {
+            await session.handleServerEvent(terminal)
+            #expect(session.pendingDraftCorrection == nil)
+        }
+        try key(detector, 9, flags: .maskCommand)
+        let valid = scenario == "same" || scenario == "different"
+        #expect(detector.isArmed == valid)
+        let text = "Correct declined draft to Blue"
+        session.draft.editorText.wrappedValue = text
+        let sent = PanelDraftGate.submit(text, draft: session.draft, isPrivate: false) { session.submitDraft() }
+        #expect(!sent && session.statusLine.contains("still blank") == (scenario == "same"))
+        #expect(!session.submitDraft() && session.draft.text == text)
+        #expect(reads == (valid ? 1 : 0))
+        #expect(session.grant == nil && session.currentTurn == nil && !session.nativeActionPending)
     }
 }
