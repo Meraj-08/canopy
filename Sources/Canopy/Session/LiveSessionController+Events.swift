@@ -493,11 +493,11 @@ extension LiveSessionController {
             do {
                 try await beginCapture(route)
             } catch {
-                emergencyStop(reason: "Could not start voice. Try again or keep typing.")
+                stopVoiceStart(.capture)
             }
 
         case .liveState("listening"):
-            emergencyStop(reason: "Brain did not confirm the selected voice model.")
+            stopVoiceStart(.confirmation)
 
         case .voiceStopped(let message):
             preliminarySpeech.cancel(reason: "voice_stopped")
@@ -510,7 +510,7 @@ extension LiveSessionController {
             emergencyStop(reason: "Live voice and screen stopped")
 
         case .liveState:
-            emergencyStop(reason: "Unexpected live voice state.")
+            stopVoiceStart(.confirmation)
 
         case .observationHeld:
             clearStreamingReply()
@@ -522,7 +522,7 @@ extension LiveSessionController {
             windowStream?.pause()
 
         case .voiceUnavailable:
-            emergencyStop(reason: "Voice unavailable. Check the local model and launch settings or keep typing.")
+            stopVoiceStart(.confirmation)
 
         case .voiceOut:
             // Live replies are text only. PCM neither plays nor drives the face.

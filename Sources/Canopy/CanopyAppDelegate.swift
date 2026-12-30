@@ -7,8 +7,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     // The same session backs the assistant, Workspace, Settings and menu extra.
     private lazy var preferences: Preferences? = {
         guard Self.isInstalledApp else { return nil }
-        let prior = FileManager.default.fileExists(atPath: URL.applicationSupportDirectory.appending(path: "Canopy").path)
-        return Preferences(defaults: .standard, hasPriorData: prior, modelExists: RetiredModels.exists)
+        return Preferences(defaults: .standard, modelExists: RetiredModels.exists)
     }()
     private(set) lazy var liveSession = LiveSessionController(preferences: preferences, modelExists: RetiredModels.exists)
     private let telemetry = TelemetryDashboardModel()
@@ -157,6 +156,8 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         panel.target = self
         let workspace = menu.addItem(withTitle: "Open Workspace", action: #selector(openWorkspace), keyEquivalent: "")
         workspace.target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Open Setup", action: #selector(openSetup), keyEquivalent: "").target = self
         return menu
     }
 
@@ -195,7 +196,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     /// Settings > General > Show the introduction again. It changes nothing that is saved.
-    func openSetup() {
+    @objc func openSetup() {
         present(onboardingWindow(startingAt: nil))
     }
 
@@ -209,6 +210,10 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         host.close = { [weak self] in self?.setupWindow?.close() }
         host.reopen = { [weak self] in self?.reopenCanopy() }
         host.openSettings = { [weak self] in self?.openSettings() }
+        host.openVoice = { [weak self] in
+            self?.liveSession.requestVoiceSettings()
+            self?.openSettings()
+        }
         let window = makeWindow("Welcome to Canopy", content: OnboardingHostView(host: host))
         window.delegate = self
         window.styleMask.remove(.resizable)

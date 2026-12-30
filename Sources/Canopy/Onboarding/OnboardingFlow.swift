@@ -50,7 +50,7 @@ struct OnboardingFlow: View {
 
     @ViewBuilder private var page: some View {
         switch screen.step {
-        case .welcome: OnboardingWelcome()
+        case .welcome: OnboardingWelcome(send: send)
         case .model: OnboardingModelPage(models: screen.models, send: send)
         case .permissions: OnboardingPermissionPage(permissions: screen.permissions, send: send)
         case .firstTask: OnboardingTaskPage(task: screen.task, draft: $draft, send: send)
@@ -116,6 +116,7 @@ struct OnboardingPage<Content: View>: View {
 }
 
 struct OnboardingWelcome: View {
+    let send: (OnboardingAction) -> Void
     @AccessibilityFocusState private var titleFocused: Bool
 
     var body: some View {
@@ -128,13 +129,15 @@ struct OnboardingWelcome: View {
                         Text(OnboardingStep.welcome.title).font(.canopyLargeTitle).foregroundStyle(.canopyText)
                             .accessibilityAddTraits(.isHeader)
                             .accessibilityFocused($titleFocused)
-                        Text("Tell me what you need, and I’ll do it in the apps on your Mac.")
+                        Text("Choose a model and check that it answers. Then try a task on your Mac.")
                             .font(.canopyBody).foregroundStyle(.canopyTextSecondary)
                     }
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                     CardSection {
-                        SettingRow("Things you can undo, I just do.", symbol: "arrow.uturn.backward") { EmptyView() }
+                        SettingRow("Type a request or set up Voice", detail: "Voice is optional. You can set it up later in Settings.", symbol: "mic") {
+                            Button("Set up Voice") { send(.openVoice) }.buttonStyle(.canopySecondary)
+                        }
                         RowDivider(inset: 60)
                         SettingRow("Before I send, delete, pay or use a password, I ask.", symbol: "hand.raised") { EmptyView() }
                         RowDivider(inset: 60)
@@ -163,7 +166,9 @@ struct OnboardingFooter: View {
             if screen.step != .welcome && !isRunning {
                 Button("Back") { send(.back) }.buttonStyle(.canopyQuiet)
             }
-            if screen.step != .firstTask {
+            if screen.step == .model, screen.models.working != nil, screen.models.checking == nil {
+                Button("Finish setup") { send(.finish) }.buttonStyle(.canopyQuiet)
+            } else if screen.step != .firstTask {
                 Button("Skip setup") { send(.skipSetup) }.buttonStyle(.canopyQuiet)
                     .help("Canopy won’t show this again by itself. Everything is in Settings.")
             }
@@ -184,19 +189,21 @@ struct OnboardingFooter: View {
 
     @ViewBuilder private var main: some View {
         switch screen.step {
-        case .welcome: primary("Get started", .next)
+        case .welcome: primary("Choose a model", .next)
         case .model:
-            if screen.models.working != nil {
+            if screen.models.checking != nil {
+                Text("Waiting for a reply…").font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
+            } else if screen.models.working != nil {
                 primary(screen.models.continueTitle, .next)
             } else {
                 Button(screen.models.continueTitle) { send(.next) }.buttonStyle(.canopySecondary)
                     .help("Without a model, Pip can still follow direct commands, like “open Safari”.")
             }
         case .permissions:
-            if screen.permissions.all.allSatisfy({ $0.1 == .allowed }) {
+            if screen.permissions.accessibility.isAllowed {
                 primary("Continue", .next)
             } else {
-                Button("Continue") { send(.next) }.buttonStyle(.canopySecondary)
+                Button("Continue without access") { send(.next) }.buttonStyle(.canopySecondary)
             }
         case .firstTask: task
         }

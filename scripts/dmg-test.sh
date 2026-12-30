@@ -132,6 +132,12 @@ assert_ok "dry-run succeeds on valid ad-hoc bundle" \
     "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_DRY" --mode ad-hoc --dry-run --json
 assert_ok "dry-run did not create DMG file" test ! -e "$DMG_DRY"
 
+B_NO_WHISPER="$TMP_ROOT/bundle-no-whisper"
+make_stub_bundle_dir "$B_NO_WHISPER"
+assert_fail "required Whisper helper missing from bundle fails closed" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" \
+    "$DMG_SCRIPT" --bundle-dir "$B_NO_WHISPER" --output "$DMG_DRY" --mode ad-hoc --require-whisper --dry-run
+
 assert_fail "Developer ID cannot be labeled ad-hoc" \
     env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=developer-id \
     "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_DRY" --mode ad-hoc --dry-run
@@ -215,7 +221,17 @@ assert_ok "real hdiutil builds and verifies ad-hoc DMG" \
 assert_ok "ad-hoc DMG and .sha256 sidecar created" test -s "$DMG_ADHOC" -a -s "${DMG_ADHOC}.sha256"
 assert_ok "verify-only passes on valid ad-hoc DMG" \
     env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc STUB_WHISPER_MODE=helper-only \
-    "$DMG_SCRIPT" --verify-only --output "$DMG_ADHOC" --mode ad-hoc --json
+    "$DMG_SCRIPT" --verify-only --output "$DMG_ADHOC" --mode ad-hoc --require-whisper --json
+
+DMG_USER="$TMP_ROOT/Canopy-user-adhoc.dmg"
+assert_ok "user Applications image verifies without a system shortcut" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_WHISPER_MODE=helper-only \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_USER" --mode ad-hoc --user-applications --require-whisper
+assert_fail "user Applications mode rejects a system Applications image" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_WHISPER_MODE=helper-only \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_ADHOC" --mode ad-hoc --user-applications
+assert_fail "release mode rejects the ad-hoc user Applications layout" \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/Canopy-release.dmg" --mode release --user-applications --dry-run
 
 # Simulate two busy detach attempts, then let the exit trap retry.
 cat > "$TMP_ROOT/hdiutil" <<'STUB'

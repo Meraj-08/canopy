@@ -118,9 +118,10 @@ final class SettingsHost: ObservableObject {
         next.activeWhisper = voice.liveRoute() == nil ? nil : voice.selection.model
         next.permittedWhisper = Set(WhisperModel.allCases.filter { voice.permitted(.whisper, model: $0) })
         next.whisperSize = ByteCountFormatter.string(fromByteCount: WhisperModel.base.byteCount, countStyle: .file)
+        next.needsVoicePlanner = session.needsVoicePlanner
         next.whisperBusy = voice.busy
         next.canDownloadWhisper = voice.helper != nil
-        next.voiceNote = voice.helper == nil ? "This copy of Canopy came without the Whisper tool." : voice.status.isEmpty ? nil : voice.status
+        next.voiceNote = voice.helper == nil ? VoiceStartIssue.helper.message : voice.status.isEmpty ? nil : voice.status
         if voice.showsMicrophoneChoice {
             next.microphones = voice.availableMicrophones.map {
                 SettingsContent.MicrophoneOption(id: $0.id, name: $0.name)
@@ -408,6 +409,21 @@ final class SettingsHost: ObservableObject {
             session.applyModelChangeWhenIdle()
         case let .prepareWhisper(model, download):
             session.voiceChoice.prepare(model, download: download)
+        case .importWhisperBase:
+            guard content.canImportWhisperBase else { return }
+            let panel = NSOpenPanel()
+            panel.title = "Import Whisper Base"
+            panel.message = "Choose ggml-base.bin. Canopy will verify and test a copy before using it."
+            panel.prompt = "Import and use"
+            panel.canChooseDirectories = false
+            panel.allowsMultipleSelection = false
+            panel.resolvesAliases = false
+            let selection = session.voiceChoice.selection.id
+            panel.begin { [weak self] result in
+                guard let self, result == .OK, let source = panel.url,
+                      session.voiceChoice.selection.id == selection, content.canImportWhisperBase else { return }
+                session.voiceChoice.prepare(.base, download: false, importing: source)
+            }
         case .cancelWhisper: session.voiceChoice.cancel()
         case .configureTools: sheet = .tools
         case .setObservation(let id, let allowed):
@@ -484,12 +500,14 @@ extension SettingsContent.Language {
 
 struct SettingsHostView: View {
     @ObservedObject var host: SettingsHost
+    @ObservedObject private var session: LiveSessionController
     @ObservedObject var preferences: Preferences
     @ObservedObject var removal: DataRemovalService
     let startFresh: () -> Void
 
     init(host: SettingsHost, startFresh: @escaping () -> Void) {
         self.host = host
+        session = host.session
         preferences = host.session.preferences
         removal = host.removal
         self.startFresh = startFresh
@@ -499,7 +517,8 @@ struct SettingsHostView: View {
         if preferences.unreadable {
             UnreadableSettings(startFresh: startFresh)
         } else {
-            SettingsScreen(content: host.binding, send: host.send, saveKey: host.saveKey)
+            SettingsScreen(content: host.binding, requestedPage: $session.requestedSettingsPage,
+                           send: host.send, saveKey: host.saveKey)
                 .sheet(item: $host.sheet) { sheet in
                     switch sheet {
                     case .notes: AppNotesSettings(notes: host.session.appNotes, conversations: host.session.conversations)

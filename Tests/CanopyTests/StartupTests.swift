@@ -126,13 +126,14 @@ final class TestMac {
 
     private weak var previousStore: ConversationStore?
 
-    func launch(signature: String = "one") -> Run {
-        let preferences = Preferences(defaults: UserDefaults(suiteName: suite)!, modelExists: RetiredModels.exists)
+    func launch(signature: String = "one", voiceChoice: VoiceChoice? = nil) -> Run {
+        let preferences = Preferences(defaults: UserDefaults(suiteName: suite)!, hasPriorData: FileManager.default.fileExists(atPath: folder.path), modelExists: RetiredModels.exists)
         previousStore?.close()
         let directory = folder.appendingPathComponent("Conversations")
         let conversations = ConversationStore(fileURL: directory.appendingPathComponent("history.json"))
         previousStore = conversations
-        let session = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: conversations, preferences: preferences)
+        let session = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: conversations,
+                                            preferences: preferences, voiceChoice: voiceChoice)
         let connections = ModelConnections(session: session, checks: checks)
         let permissions = PermissionWatcher(history: PermissionGrantHistory(defaults: defaults, signature: signature), read: { [unowned self] in
             PermissionSnapshot(screenRecording: granted.contains(.screenRecording), accessibility: granted.contains(.accessibility),
@@ -198,12 +199,102 @@ struct StartupTests {
     }
 
     @Test func finishedOrEarlierUseNeverOpensAfterAnUpgrade() async throws {
-        for old in [["canopy.setup.completed": true], ["canopy.maxSpendUSD": 3.0]] as [[String: Any]] {
+        for old in [["canopy.setup.completed": true], ["canopy.providerChain": "ollama:qwen3-vl:8b"]] as [[String: Any]] {
             await mac { mac in
                 old.forEach { mac.defaults.set($1, forKey: $0) }
                 #expect(mac.launch().introduction == nil)
                 #expect(mac.launch().introduction == nil)
             }
+        }
+    }
+
+    @Test func oldFolderAndUnrelatedPreferencesDoNotSkipSetup() async {
+        await mac { mac in
+            mac.defaults.set(3.0, forKey: "canopy.maxSpendUSD")
+            let run = mac.launch()
+            #expect(run.introduction?.screen.step == .welcome)
+            #expect(run.session.preferences.value.maxSpendUSD == 3)
+            #expect(!run.session.hasPlannerModel && mac.asked.isEmpty)
+        }
+    }
+
+    @Test func recoversEmptyFirstMigrationThenResumesAndHonorsSkip() async throws {
+        try await mac { mac in
+            var empty = Preferences.Record()
+            empty.step = .finished
+            var json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(empty)) as? [String: Any])
+            json["revision"] = 1
+            mac.defaults.set(try JSONSerialization.data(withJSONObject: json), forKey: Preferences.key)
+            mac.defaults.set(true, forKey: "canopy.setup.completed")
+            let host = try #require(mac.launch().introduction)
+            #expect(host.screen.step == .welcome)
+            #expect(!mac.defaults.bool(forKey: "canopy.setup.completed"))
+            host.send(.next)
+            let resumed = try #require(mac.launch().introduction)
+            #expect(resumed.screen.step == .model)
+            resumed.send(.skipSetup)
+            #expect(mac.launch().introduction == nil)
+            #expect(mac.asked.isEmpty)
+        }
+    }
+
+    @Test func verifiedReplyCanFinishWithoutPermissionsOrVoice() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+            host.send(.next)
+            try #require(await until { !host.screen.models.choices.isEmpty })
+            host.send(.choose("ollama:qwen3-vl:8b"))
+            try #require(await until { host.screen.models.working != nil })
+            host.send(.finish)
+            let reopened = mac.launch()
+            #expect(reopened.introduction == nil && reopened.session.hasPlannerModel)
+            #expect(mac.asked.isEmpty && !reopened.session.preferences.value.driveConsent)
+        }
+    }
+
+    @Test func voiceSetupRequiresAnExplicitRequestAndKeepsProgress() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+            let before = run.session.voiceChoice.selection
+            var opened = 0
+            host.openVoice = { opened += 1 }
+            host.send(.next)
+            host.send(.back)
+            #expect(opened == 0)
+            host.send(.openVoice)
+            #expect(opened == 1 && host.screen.step == .welcome)
+            #expect(run.session.voiceChoice.selection == before && mac.asked.isEmpty)
+            host.send(.fixModel)
+            #expect(host.screen.step == .model && !run.session.hasPlannerModel)
+            #expect(mac.launch().introduction?.screen.step == .model)
+        }
+    }
+
+    @Test func dockSetupEntryTargetsTheIntroduction() throws {
+        let delegate = CanopyAppDelegate()
+        let item = try #require(delegate.applicationDockMenu(NSApplication.shared)?.item(withTitle: "Open Setup"))
+        #expect(item.target === delegate)
+        #expect(item.action == #selector(CanopyAppDelegate.openSetup))
+    }
+
+    @Test func oldIntroductionPreservesSkipAndImportsPartialProgressOnlyOnce() async throws {
+        await mac { mac in
+            var state = OnboardingState()
+            state.skip()
+            OnboardingStore(defaults: mac.defaults).save(state)
+            #expect(mac.launch().introduction == nil)
+            #expect(mac.launch().introduction == nil)
+        }
+        try await mac { mac in
+            var state = OnboardingState()
+            state.go(to: .model)
+            OnboardingStore(defaults: mac.defaults).save(state)
+            let host = try #require(mac.launch().introduction)
+            #expect(host.screen.step == .model)
+            host.send(.back)
+            #expect(mac.launch().introduction?.screen.step == .welcome)
         }
     }
 

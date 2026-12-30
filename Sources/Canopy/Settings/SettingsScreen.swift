@@ -78,6 +78,11 @@ struct SettingsContent {
     var activeWhisper: WhisperModel?
     var permittedWhisper: Set<WhisperModel> = []
 
+    var canImportWhisperBase: Bool {
+        if case .prepareWhisper(.base, download: true)? = setupRequest(for: .base) { return true }
+        return false
+    }
+
     func setupRequest(for model: WhisperModel) -> SettingsRequest? {
         guard canDownloadWhisper, !whisperBusy, activeWhisper != model,
               permittedWhisper.contains(model) else { return nil }
@@ -152,6 +157,7 @@ struct SettingsContent {
     var loginNote: String?
     var shortcutNote: String?
     var voiceNote: String?
+    var needsVoicePlanner = false
     var whisperBusy = false
     var canDownloadWhisper = true
     var installNotice: String?
@@ -243,7 +249,7 @@ enum SettingsRequest {
     case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String), signOut(ModelAccountCheck)
     case refresh, check(ModelRow), signIn(ModelRow), help(ModelRow), getOllama, stopPlan, chooseAnotherModel
     case use(ModelRow, shareText: Bool, creditNotice: String?), alternative(ModelRow?)
-    case localOnly(Bool), goOnline(LiveSessionController.OnlineConfirmation), prepareWhisper(WhisperModel, download: Bool), cancelWhisper, configureTools, previewReport, activity, restart
+    case localOnly(Bool), goOnline(LiveSessionController.OnlineConfirmation), prepareWhisper(WhisperModel, download: Bool), importWhisperBase, cancelWhisper, configureTools, previewReport, activity, restart
     case setObservation(UUID, Bool), revokeObservation(UUID)
     case openPermission(CanopyPermission), revokeScreenPermission, openHelp, checkUpdates, openRelease, dismissInstallNotice
 }
@@ -260,6 +266,7 @@ struct SettingsScreen: View {
     }
 
     @Binding var content: SettingsContent
+    @Binding var requestedPage: Page?
     let send: (SettingsRequest) -> Void
     let saveKey: (String, String) -> Void
     @KitState var page: Page? = .general
@@ -290,10 +297,11 @@ struct SettingsScreen: View {
     @KitState var signingOut: ModelAccountCheck?
     @Environment(\.accessibilityReduceTransparency) private var solid
 
-    init(content: Binding<SettingsContent>, page: Page = .general,
+    init(content: Binding<SettingsContent>, page: Page = .general, requestedPage: Binding<Page?> = .constant(nil),
          send: @escaping (SettingsRequest) -> Void, saveKey: @escaping (String, String) -> Void) {
         _content = content
-        _page = State(initialValue: page)
+        _requestedPage = requestedPage
+        _page = State(initialValue: requestedPage.wrappedValue ?? page)
         self.send = send
         self.saveKey = saveKey
     }
@@ -367,6 +375,11 @@ struct SettingsScreen: View {
         .foregroundStyle(.canopyText)
         .tint(.canopyAccent)
         .frame(minWidth: Theme.Size.settings.width, minHeight: Theme.Size.settings.height)
+        .onChange(of: requestedPage, initial: true) {
+            guard let requestedPage else { return }
+            page = requestedPage
+            self.requestedPage = nil
+        }
         .onChange(of: page) {
             // Said once. It must not be waiting there on the next visit.
             if content.droppedBackup != nil { content.droppedBackup = nil }

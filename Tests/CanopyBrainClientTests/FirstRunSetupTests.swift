@@ -498,7 +498,7 @@ struct FirstRunSetupTests {
         let (defaults, suite) = Self.makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         #expect(FirstRunSetupModel.shouldPresentSetup(defaults: defaults, hasPriorData: false))
-        #expect(!FirstRunSetupModel.shouldPresentSetup(defaults: defaults, hasPriorData: true))
+        #expect(FirstRunSetupModel.shouldPresentSetup(defaults: defaults, hasPriorData: true))
         let model = Self.makeModel(defaults: defaults)
         model.beginSetup(autoResume: true)
         #expect(defaults.data(forKey: Preferences.key) != nil)

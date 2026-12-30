@@ -169,7 +169,11 @@ final class VoiceChoice: ObservableObject {
         defaults.set(data, forKey: Self.key)
         selection = next
         lease = candidate
-        status = next.provider == .typing ? "Typing selected." : "Ready. Click the mic to start."
+        status = switch next.provider {
+        case .typing: "Typing selected."
+        case .apple: "Apple Speech selected. Use the panel mic to dictate a draft."
+        case .whisper: "Whisper verified. Turn on Live microphone in the leaf menu or dictate a draft with the panel mic."
+        }
     }
 
     func inspect() async {
@@ -183,23 +187,32 @@ final class VoiceChoice: ObservableObject {
         }
     }
 
-    func prepare(_ model: WhisperModel = .base, download: Bool, restoring: Bool = false) {
+    func prepare(_ model: WhisperModel = .base, download: Bool, restoring: Bool = false, importing source: URL? = nil) {
+        if source != nil && (model != .base || download || restoring) { return }
         guard !busy, helper != nil, let store = stores[model] else { return }
         guard permitted(.whisper, model: model) else {
             status = "Launch speech settings conflict with \(model.title). Check CANOPY_STT and Whisper overrides."
             return
         }
+        // A deleted managed file can leave its stale lease holding the directory read lock.
+        if let lease, lease.id == model.id, !lease.isCurrent { self.lease = nil }
         let saved = selection
         let token = UUID()
         operation = token
         busy = true
         preparing = model
-        status = "Checking \(model.title)…"
+        status = source == nil ? "Checking \(model.title)…" : "Copying Whisper Base…"
         job = Task { [weak self, store] in
             defer { self?.finish(token) }
             do {
-                let candidate = try await store.prepare(allowDownload: download) { [weak self] progress in
+                let report: @Sendable (WhisperBaseProgress) -> Void = { [weak self] progress in
                     Task { @MainActor in self?.update(progress, token: token, selectionID: saved.id) }
+                }
+                let candidate: WhisperBaseLease
+                if let source {
+                    candidate = try await store.importBase(from: source, progress: report)
+                } else {
+                    candidate = try await store.prepare(allowDownload: download, progress: report)
                 }
                 guard let self, operation == token, !Task.isCancelled else { return }
                 installed.insert(model)
@@ -214,12 +227,20 @@ final class VoiceChoice: ObservableObject {
                           !saved.conflict(environment: environment, helper: helper, model: candidate.url)
                     else { throw WhisperBaseError.integrity }
                     lease = candidate
-                    status = "\(model.title) is ready. Click the mic to start."
+                    status = "\(model.title) is verified. Turn on Live microphone in the leaf menu or dictate a draft with the panel mic."
                 } else {
                     commit(VoiceSelection(.whisper, language: saved.language, revision: candidate.revision, model: model), candidate: candidate)
                 }
             } catch {
                 guard let self, operation == token, selection.id == saved.id else { return }
+                if error as? WhisperBaseError == .missingModel {
+                    installed.remove(model)
+                    status = model == .base
+                        ? "Whisper Base is missing. Import a local file or choose Download and use."
+                        : "\(model.title) is missing. Choose Download and use to install it."
+                    return
+                }
+                if error as? WhisperBaseError == .alreadyInstalled { installed.insert(model) }
                 status = error.localizedDescription + (saved.provider == .typing || restoring
                     ? " Voice setup is incomplete. You can keep typing." : " Your previous choice is unchanged.")
             }

@@ -135,6 +135,7 @@ extension LiveSessionController {
         release(stopped: true)
         generation += 1
         voiceWatch?.cancel()
+        voiceStartFailure = nil
         requestedVoice = nil
         micEnabled = false
         endSharing(revokeVoiceDraft: false)

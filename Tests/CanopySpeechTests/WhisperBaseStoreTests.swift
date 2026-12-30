@@ -15,6 +15,63 @@ struct WhisperBaseStoreTests {
 
     private static let bytes = Data("offline Base fixture".utf8)
 
+    @Test func explicitImportVerifiesACopyWithoutDownloadingOrMovingTheOriginal() async throws {
+        let setup = try Fixture()
+        let source = setup.home.appendingPathComponent("recovered.bin")
+        try Self.bytes.write(to: source)
+        let queue = ResponseQueue([])
+        let store = setup.store(queue)
+        let lease = try await store.importBase(from: source)
+        #expect(lease.url == setup.model && lease.isCurrent)
+        #expect(try Data(contentsOf: source) == Self.bytes)
+        try Data("different".utf8).write(to: source)
+        #expect(try Data(contentsOf: lease.url) == Self.bytes)
+        #expect(lease.isCurrent)
+        #expect(await queue.requests.isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: setup.directory.path) == ["ggml-base.bin"])
+    }
+
+    @Test func importRejectsBadFilesAndLeavesResumableDownloadUntouched() async throws {
+        let setup = try Fixture()
+        let source = setup.home.appendingPathComponent("recovered.bin")
+        let queue = ResponseQueue([.init(body: Self.bytes.prefix(4), status: 200)])
+        let store = setup.store(queue)
+        await #expect(throws: WhisperBaseError.incompleteDownload) { try await store.prepare() }
+        try Data("short".utf8).write(to: source)
+        await #expect(throws: WhisperBaseError.integrity) { try await store.importBase(from: source) }
+        try Data(repeating: 0, count: Self.bytes.count).write(to: source)
+        await #expect(throws: WhisperBaseError.integrity) { try await store.importBase(from: source) }
+        try Self.bytes.write(to: source)
+        let link = setup.home.appendingPathComponent("link.bin")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: source)
+        await #expect(throws: WhisperBaseError.invalidImport) { try await store.importBase(from: link) }
+        await #expect(throws: WhisperBaseError.invalidImport) { try await store.importBase(from: setup.home) }
+        let remote = try #require(URL(string: "https://example.invalid/ggml-base.bin"))
+        await #expect(throws: WhisperBaseError.invalidImport) { try await store.importBase(from: remote) }
+        let failing = setup.store(queue, selfTest: SelfTest(error: .selfTest))
+        await #expect(throws: WhisperBaseError.selfTest) { try await failing.importBase(from: source) }
+        #expect(try Data(contentsOf: source) == Self.bytes)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: setup.directory.path) == [setup.pin.partialName])
+        #expect(try Data(contentsOf: setup.directory.appendingPathComponent(setup.pin.partialName)) == Self.bytes.prefix(4))
+        #expect(await queue.requests.count == 1)
+    }
+
+    @Test func importNeverReplacesAnExistingManagedFile() async throws {
+        let setup = try Fixture()
+        let source = setup.home.appendingPathComponent("recovered.bin")
+        try Self.bytes.write(to: source)
+        let queue = ResponseQueue([])
+        let store = setup.store(queue)
+        try FileManager.default.createDirectory(at: setup.directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let original = Data("already here".utf8)
+        try original.write(to: setup.model)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: setup.model.path)
+        await #expect(throws: WhisperBaseError.alreadyInstalled) { try await store.importBase(from: source) }
+        #expect(try Data(contentsOf: setup.model) == original)
+        #expect(await queue.requests.isEmpty)
+    }
+
     @Test func independentLeasesAndDownloads() async throws {
         let setup = try Fixture()
         let base = setup.store(ResponseQueue([.init(body: Self.bytes, status: 200)]))

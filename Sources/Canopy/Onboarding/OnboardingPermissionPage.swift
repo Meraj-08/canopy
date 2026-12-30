@@ -10,7 +10,7 @@ struct OnboardingPermissionPage: View {
 
     var body: some View {
         OnboardingPage(look: look, title: OnboardingStep.permissions.title,
-                       text: "macOS asks you to allow two things. You can change both later in System Settings.") {
+                       text: "Allow Accessibility to try a task. Screen Recording is optional for apps Pip can read directly.") {
             let nextPermission = permissions.all.allSatisfy { $0.1 == .missing || $0.1 == .allowed }
                 ? permissions.all.first { $0.1 == .missing }?.0 : nil
             CardSection {

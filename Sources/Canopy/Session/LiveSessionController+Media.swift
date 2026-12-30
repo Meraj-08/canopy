@@ -13,21 +13,33 @@ extension LiveSessionController {
     func setMicrophoneEnabled(_ enabled: Bool) {
         guard enabled != micEnabled else { return }
         guard enabled else { return emergencyStop(reason: "Microphone stopped") }
-        guard !backgroundSchedule.running, hudVisible != false, !reviewedVoice.isActive,
-              draft.pendingTranscript == nil, correctionPhase == .idle else { return }
+        voiceStartFailure = nil
+        guard voiceStartIssue == nil else { return }
         let joiningTask = isRunning
-        if joiningTask {
-            guard taskStarted, !external, lesson == nil, boundTarget != nil, connection != nil else { return }
-        }
         guard let route = voiceChoice.liveRoute() else {
-            statusLine = "Continuous listening requires a verified Whisper model. Choose Voice in Settings or keep typing."
+            voiceStartFailure = .whisper
             return
         }
         followPointerChoice()
+        voiceStartFailure = voiceAccessBlocker()
+        guard voiceStartIssue == nil else { return }
+        if voiceChoice.showsMicrophoneChoice {
+            voiceChoice.refreshMicrophones()
+            guard !voiceChoice.selectedMicrophoneMissing, !voiceChoice.availableMicrophones.isEmpty else {
+                voiceStartFailure = .device
+                return
+            }
+        }
         let target = foreground()
-        guard canStart(activeMode, target: target) else { return }
+        guard canStart(activeMode, target: target) else {
+            voiceStartFailure = routeRefusal != nil || localPlannerRefusal(for: activeMode) != nil ? .planner : .target
+            return
+        }
         if joiningTask {
-            guard target == boundTarget else { return }
+            guard target == boundTarget else {
+                voiceStartFailure = .target
+                return
+            }
         } else {
             if !liveEnabled { selectMode(activeMode) }
             discardPausedTask()
@@ -41,25 +53,28 @@ extension LiveSessionController {
         voiceWatch = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(30)) } catch { return }
             guard let self, self.requestedVoice == route else { return }
-            self.emergencyStop(reason: "Voice confirmation timed out. Try again or keep typing.")
+            self.stopVoiceStart(.confirmation)
         }
         let current = generation
         let currentMedia = mediaGeneration
         Task { @MainActor in
             guard current == generation, currentMedia == mediaGeneration else { return }
+            var failure = VoiceStartIssue.connection
             do {
                 if !joiningTask { try await ensureConnected(mode: activeMode) }
                 guard current == generation, currentMedia == mediaGeneration, let conn = connection else { return }
+                failure = .target
                 if !joiningTask { try await observeTarget(on: conn, target: target) }
                 guard current == generation, currentMedia == mediaGeneration else { return }
                 let verifiedLocal = await conn.routeHandshake?.localOnly == true
                 guard current == generation, currentMedia == mediaGeneration, connection === conn else { return }
                 let reviewDraft = !joiningTask && verifiedLocal && prepareVoiceDraftRecovery(route: route, target: boundTarget)
+                failure = .confirmation
                 try await conn.setLive(true, route: route, reviewDraft: reviewDraft,
                                        liveCorrections: true, strokeRevisions: activeMode == .drive)
             } catch {
                 guard current == generation, currentMedia == mediaGeneration else { return }
-                emergencyStop(reason: "Microphone unavailable. Check Voice settings or keep typing.")
+                stopVoiceStart(failure)
             }
         }
     }
@@ -194,19 +209,22 @@ extension LiveSessionController {
     func beginCapture(_ route: VoiceRoute) async throws {
         guard micEnabled, !isLiveStreaming, requestedVoice == route,
               voiceChoice.liveRoute(recording: route.recording) == route, let conn = connection else {
-            return emergencyStop(reason: "Voice confirmation changed. Microphone off.")
+            return stopVoiceStart(.confirmation)
         }
         let current = mediaGeneration
-        companion.transition(to: .listening, text: "Local \(route.modelTitle) · Listening")
-        overlayController.show()
-        overlayController.update(annotations: [], companion: companion)
-
         do {
-            if !isRunning { try await observeTarget(on: conn, target: boundTarget) }
+            if !isRunning {
+                do { try await observeTarget(on: conn, target: boundTarget) }
+                catch {
+                    guard connection === conn, current == mediaGeneration else { return }
+                    return stopVoiceStart(.target)
+                }
+            }
             guard connection === conn, current == mediaGeneration, micEnabled, !Task.isCancelled else { return }
             guard authority?.isActive == true, voiceChoice.liveRoute(recording: route.recording) == route else {
-                return emergencyStop(reason: "Voice model no longer available.")
+                return stopVoiceStart(.confirmation)
             }
+            guard microphoneAllowed() else { return stopVoiceStart(.microphone) }
             let selectedUID = voiceChoice.selectedMicrophoneUID
             let selectedDeviceID: AudioDeviceID?
             if let selectedUID {
@@ -231,27 +249,11 @@ extension LiveSessionController {
                     throw BrainProtocolError.invalidEnvelope(VoiceInputDeviceMonitor.interruptionMessage)
                 }
             }
-            localVoicePause.startRecording()
-            isLiveStreaming = true
-            statusLine = "Listening · Local \(route.modelTitle) · \(VoiceRoute.revision.prefix(8))"
-            voiceWatch?.cancel()
-            lastAudio = .now
-            voiceWatch = Task { [weak self] in
-                while !Task.isCancelled {
-                    do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-                    guard let self, self.requestedVoice == route, current == self.mediaGeneration else { return }
-                    if self.voiceDraftBinding != nil && !self.voiceDraftPrivacyAllowed {
-                        self.revokeVoiceDraftRecovery()
-                    } else {
-                        self.expireVoiceDraft(now: .now)
-                    }
-                    guard self.liveAudioIsCurrent(),
-                          self.voiceChoice.liveRoute(recording: route.recording) == route else {
-                        self.emergencyStop(reason: "Voice interrupted. Start again or keep typing.")
-                        return
-                    }
-                }
-            }
+            // The privacy indicator must be visible before capture. Confirm the
+            // live session to the menu only after the engine starts successfully.
+            companion.transition(to: .listening, text: "Local \(route.modelTitle) · Listening")
+            overlayController.show()
+            overlayController.update(annotations: [], companion: companion)
             try overlayController.startWhileListening {
                 try audio.startMicrophone(preferredDeviceID: selectedDeviceID) { [weak self] pcm, seq, rms in
                     Task { @MainActor [weak self] in
@@ -279,6 +281,27 @@ extension LiveSessionController {
                         self.companion.updateAudioLevel(rms)
                         self.overlayController.update(annotations: self.annotationStore.items, companion: self.companion)
                         await self.forwardCapturedAudio(pcm, seq: seq, generation: current, on: conn)
+                    }
+                }
+            }
+            localVoicePause.startRecording()
+            isLiveStreaming = true
+            statusLine = "Listening · Local \(route.modelTitle) · \(VoiceRoute.revision.prefix(8))"
+            voiceWatch?.cancel()
+            lastAudio = .now
+            voiceWatch = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                    guard let self, self.requestedVoice == route, current == self.mediaGeneration else { return }
+                    if self.voiceDraftBinding != nil && !self.voiceDraftPrivacyAllowed {
+                        self.revokeVoiceDraftRecovery()
+                    } else {
+                        self.expireVoiceDraft(now: .now)
+                    }
+                    guard self.liveAudioIsCurrent(),
+                          self.voiceChoice.liveRoute(recording: route.recording) == route else {
+                        self.emergencyStop(reason: "Voice interrupted. Start again or keep typing.")
+                        return
                     }
                 }
             }

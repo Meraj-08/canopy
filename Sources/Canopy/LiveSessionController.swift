@@ -448,6 +448,9 @@ final class LiveSessionController: ObservableObject {
     /// Injected so tests never depend on this Mac's permissions.
     var accessibilityAllowed: () -> Bool = { true }
     var inputMonitoringAllowed: () -> Bool = { true }
+    var microphoneAllowed: () -> Bool = { false }
+    @Published var voiceStartFailure: VoiceStartIssue?
+    @Published var requestedSettingsPage: SettingsScreen.Page?
     var liveVoiceQueries = Set<String>()
     @Published var micEnabled = false {
         didSet { if !micEnabled { liveVoiceQueries.removeAll() } }
@@ -878,9 +881,7 @@ final class LiveSessionController: ObservableObject {
         responseTiming = ResponseTiming()
         connectionHealth = LiveConnectionHealth()
         let defaults = temporary.map { UserDefaults(suiteName: $0.name)! } ?? defaults
-        let prior = production && FileManager.default.fileExists(
-            atPath: URL.applicationSupportDirectory.appending(path: "Canopy").path)
-        let store = preferences ?? Preferences(defaults: defaults, hasPriorData: prior, modelExists: modelExists)
+        let store = preferences ?? Preferences(defaults: defaults, modelExists: modelExists)
         self.preferences = store
         self.activeMode = store.value.lastMode == BrainExecutionMode.guide.rawValue ? .guide : Self.act(store)
         self.conversations = conversations ?? ConversationStore(inMemory: !production)
@@ -897,6 +898,7 @@ final class LiveSessionController: ObservableObject {
         self.port = port
         self.keychain = production ? KeychainStore() : InMemorySecretStore()
         if production {
+            microphoneAllowed = { PermissionManager.currentSnapshot().microphone }
             accessibilityAllowed = { PermissionManager.currentSnapshot().accessibility }
             inputMonitoringAllowed = { PermissionManager.currentSnapshot().inputMonitoring }
         }

@@ -36,7 +36,7 @@ struct PanelComposer: View {
                 }
                 .buttonStyle(.canopyIcon)
                 .accessibilityLabel(speakLabel)
-                .help(state.isListening ? "Stop listening" : "Speak instead of typing")
+                .help(state.isListening ? "Stop dictation and review the draft" : "Dictate a draft to review before sending")
             }
             Button(action: submit) {
                 Image(systemName: "arrow.up").font(.system(size: 12, weight: .bold))

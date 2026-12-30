@@ -233,6 +233,13 @@ make dmg-verify DMG_OUT=dist/Canopy-<version>-release.dmg DMG_MODE=release
   symlink pointing strictly to `/Applications`, and a matching `.sha256`
   sidecar.
 
+Pass `--require-whisper` when building or verifying a voice test image to
+require the executable and its supporting files. To make a Canopy-only image,
+give `--bundle-dir` a staging directory containing only `Canopy.app`.
+For an existing per-user install, use `--user-applications` in ad-hoc mode
+when building and verifying. This layout omits the system Applications
+shortcut and guides the user to `~/Applications` without embedding a home path.
+
 Verification mounts the DMG strictly read-only inside a private `mktemp -d`
 mountpoint (`-nobrowse -readonly`) and detaches it on exit.
 

@@ -57,7 +57,8 @@ public struct WindowCaptureScope: Sendable, Equatable {
     }
 
     public func match(_ candidates: [Candidate], filter: CapturePrivacyFilter) -> Int? {
-        guard pid > 0, filter.allowsWindow(bundleID: bundle), !bounds.isEmpty,
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier,
+              filter.allowsWindow(bundleID: bundle), !bounds.isEmpty,
               !bounds.isInfinite, !bounds.isNull else { return nil }
         let indices = candidates.indices.filter { index in
             let item = candidates[index]

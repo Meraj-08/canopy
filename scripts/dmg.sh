@@ -17,6 +17,8 @@ DMG_MODE="build"         # build | verify-only | dry-run
 SIGN_MODE="release"      # release | ad-hoc
 PRE_NOTARY=0
 ALLOW_DEV_PATHS=0
+REQUIRE_WHISPER=0
+USER_APPLICATIONS=0
 JSON_OUTPUT=0
 VOLUME_NAME="Canopy"
 BUNDLE_ID_PREFIX="${CANOPY_BUNDLE_ID_PREFIX:-dev.canopy}"
@@ -41,6 +43,8 @@ Options:
                         (still requires Developer ID, hardened runtime, and timestamp).
   --allow-dev-paths     Pass --allow-dev-paths to bundle.sh (local ad-hoc diagnostics only;
                         rejected in release mode).
+  --require-whisper    Require a bundled whisper-cli and its supporting artifacts.
+  --user-applications  Ad-hoc only. Guide installation to ~/Applications and omit the system shortcut.
   --verify-only         Non-destructively verify an existing .dmg and its .sha256 sidecar.
   --dry-run             Validate inputs, signing mode, and planned output without creating a DMG.
   --volume-name <name>  DMG volume name (default: Canopy).
@@ -81,6 +85,10 @@ while [[ $# -gt 0 ]]; do
             PRE_NOTARY=1; shift ;;
         --allow-dev-paths)
             ALLOW_DEV_PATHS=1; shift ;;
+        --require-whisper)
+            REQUIRE_WHISPER=1; shift ;;
+        --user-applications)
+            USER_APPLICATIONS=1; shift ;;
         --verify-only)
             DMG_MODE="verify-only"; shift ;;
         --dry-run)
@@ -106,6 +114,11 @@ esac
 
 if [[ "$SIGN_MODE" == "release" && "$ALLOW_DEV_PATHS" -eq 1 ]]; then
     echo "Refusing --allow-dev-paths in release mode." >&2
+    exit 2
+fi
+
+if [[ "$SIGN_MODE" == "release" && "$USER_APPLICATIONS" -eq 1 ]]; then
+    echo "Refusing --user-applications in release mode." >&2
     exit 2
 fi
 
@@ -525,7 +538,12 @@ PY
     [[ -n "$whisper_status" ]] && record_check "${context}_whisper_mode" "$whisper_status" "$whisper_msg"
 
     # When whisper-cli is bundled, explicitly require manifest, license, and self-test fixture.
-    if [[ -e "$canopy_app/Contents/MacOS/whisper-cli" ]]; then
+    local whisper_cli="$canopy_app/Contents/MacOS/whisper-cli"
+    if [[ "$REQUIRE_WHISPER" -eq 1 && ( ! -f "$whisper_cli" || ! -x "$whisper_cli" ) ]]; then
+        record_check "${context}_whisper_artifacts" "fail" \
+            "Missing executable whisper-cli in Canopy.app." \
+            "Stage the helper with scripts/bundle.sh --whisper-helper-dir."
+    elif [[ -e "$whisper_cli" ]]; then
         local missing_w=()
         [[ -s "$res_dir/whisper-helper-manifest.json" ]] || missing_w+=("whisper-helper-manifest.json")
         [[ -s "$res_dir/whisper-license.txt" ]] || missing_w+=("whisper-license.txt")
@@ -643,8 +661,13 @@ verify_dmg_contents() {
     ATTACHED_MNT="$mnt"
     record_check "dmg_attach" "pass" "Attached DMG read-only in private temp mountpoint."
 
-    # Verify /Applications symlink points strictly to /Applications.
-    if [[ -L "$mnt/Applications" ]]; then
+    if [[ "$USER_APPLICATIONS" -eq 1 ]]; then
+        if [[ -e "$mnt/Applications" || -L "$mnt/Applications" ]]; then
+            record_check "dmg_applications_symlink" "fail" "User Applications image contains an unexpected system Applications shortcut."
+        else
+            record_check "dmg_user_applications" "pass" "User Applications image omits the system Applications shortcut."
+        fi
+    elif [[ -L "$mnt/Applications" ]]; then
         local link_target
         link_target="$(readlink "$mnt/Applications")"
         if [[ "$link_target" == "/Applications" ]]; then
@@ -661,7 +684,10 @@ verify_dmg_contents() {
 
     # Verify ad-hoc notice matches mode.
     if [[ "$SIGN_MODE" == "ad-hoc" ]]; then
-        if [[ -s "$mnt/INSTALL-ADHOC.txt" ]]; then
+        if [[ "$USER_APPLICATIONS" -eq 1 && -s "$mnt/INSTALL-ADHOC.txt" ]] &&
+            ! grep -Fq '~/Applications/Canopy.app' "$mnt/INSTALL-ADHOC.txt"; then
+            record_check "dmg_adhoc_notice" "fail" "Install instructions are missing the user Applications destination."
+        elif [[ -s "$mnt/INSTALL-ADHOC.txt" ]]; then
             record_check "dmg_adhoc_notice" "pass" "INSTALL-ADHOC.txt disclosure present in DMG."
         else
             record_check "dmg_adhoc_notice" "fail" "Missing INSTALL-ADHOC.txt in ad-hoc DMG."
@@ -793,7 +819,9 @@ cp -R "$BUNDLE_DIR/Canopy.app" "$STAGE_ROOT/Canopy.app"
 if [[ -d "$BUNDLE_DIR/FieldNotes.app" ]]; then
     cp -R "$BUNDLE_DIR/FieldNotes.app" "$STAGE_ROOT/FieldNotes.app"
 fi
-ln -s /Applications "$STAGE_ROOT/Applications"
+if [[ "$USER_APPLICATIONS" -eq 0 ]]; then
+    ln -s /Applications "$STAGE_ROOT/Applications"
+fi
 
 if [[ "$SIGN_MODE" == "ad-hoc" ]]; then
     cat > "$STAGE_ROOT/INSTALL-ADHOC.txt" <<EOF
@@ -803,10 +831,30 @@ Canopy Local Ad-Hoc Build
 This disk image contains a local ad-hoc build (signing_class=${SIGNING_CLASS:-adhoc}).
 It is NOT Developer ID signed or notarized by Apple.
 
-- Do not redistribute this disk image as an official or signed release.
-- Rebuilding changes the CDHash and may reset macOS TCC permissions
-  (Accessibility, Screen Recording, Microphone, Camera).
-- Install manually only if you trust this local build: drag Canopy.app to Applications.
+EOF
+    if [[ "$USER_APPLICATIONS" -eq 1 ]]; then
+        cat >> "$STAGE_ROOT/INSTALL-ADHOC.txt" <<'EOF'
+1. Quit Canopy if it is running.
+2. In Finder, press Command-Shift-G and enter ~/Applications. If needed,
+   create an Applications folder inside your home folder first.
+3. If ~/Applications/Canopy.app already exists, move it to a dated backup
+   folder outside Applications. Keep the backup so you can restore it.
+4. Drag Canopy.app from this disk image into your home Applications folder.
+5. Eject the disk image, then open ~/Applications/Canopy.app from Finder.
+EOF
+    else
+        cat >> "$STAGE_ROOT/INSTALL-ADHOC.txt" <<'EOF'
+1. Quit Canopy. If you already have a copy in your home Applications folder,
+   move it to a backup folder outside Applications before installing here.
+2. Drag Canopy.app onto the Applications shortcut in this window.
+3. Eject the disk image. In Finder, open Applications and double-click the
+   Canopy.app you just copied.
+EOF
+    fi
+    cat >> "$STAGE_ROOT/INSTALL-ADHOC.txt" <<'EOF'
+
+Use this image for local testing. macOS may ask again for Accessibility,
+Screen Recording, Microphone, or Camera permissions after an ad-hoc rebuild.
 EOF
 fi
 

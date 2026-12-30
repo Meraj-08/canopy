@@ -30,6 +30,7 @@ public final class Preferences: ObservableObject {
         public fileprivate(set) var version = 2
         public fileprivate(set) var revision = 0
         public var step: Step = .meet
+        fileprivate var setupDecisionRecorded: Bool?
         public var draft: Proposal?
         // Exact progress for the legacy screens, never applied as runtime grants.
         var setupProgress: Data?
@@ -158,7 +159,17 @@ public final class Preferences: ObservableObject {
             }
             respectRevocations(&record)
             normalizeModels(&record)
-            if defaults.bool(forKey: Self.completedKey), record.step != .finished {
+            // Older installs inferred completion from the support directory and wrote
+            // its mirror on the first save. An actual Skip or Finish took a second save.
+            var inferred = Record()
+            inferred.revision = 1
+            inferred.step = .finished
+            let recovering = value == inferred && record == inferred
+                && defaults.object(forKey: Self.draftKey) == nil
+                && defaults.object(forKey: "canopy.onboarding.v1") == nil
+            if recovering {
+                record.step = .meet
+            } else if defaults.bool(forKey: Self.completedKey), record.step != .finished {
                 record.step = .finished
                 record.draft = nil
             }
@@ -168,7 +179,8 @@ public final class Preferences: ObservableObject {
                 return
             }
             if (!record.localOnly && !record.plannerRoutes.confirmed) || record != value || (hasDraft && record.step != .finished) {
-                if !save(record, consumingDraft: record.step != .finished) { unreadable = true }
+                guard save(record, consumingDraft: record.step != .finished) else { unreadable = true; return }
+                if recovering { defaults.removeObject(forKey: Self.completedKey) }
             } else {
                 repairRestrictions(record)
             }
@@ -180,7 +192,7 @@ public final class Preferences: ObservableObject {
             record.step = .finished
         } else if defaults.object(forKey: Self.draftKey) != nil {
             guard importDraft(into: &record) else { unreadable = true; return }
-        } else if hasPriorData || defaults.dictionaryRepresentation().keys.contains(where: { $0.hasPrefix("canopy.") }) {
+        } else if Self.hasLegacySetup(defaults) {
             record.step = .finished
         }
         record.autoStartBrain = defaults.object(forKey: "canopy.autoStartBrain") as? Bool
@@ -203,6 +215,13 @@ public final class Preferences: ObservableObject {
         record.providerManagedPlannerModel = defaults.string(forKey: "canopy.providerManagedPlannerModel")
         record.savedRouteDigest = defaults.string(forKey: "canopy.savedRouteDigest")
         if !save(record, consumingDraft: true) { unreadable = true }
+    }
+
+    // An archive or an unrelated preference can survive a reinstall.
+    static func hasLegacySetup(_ defaults: UserDefaults) -> Bool {
+        ["canopy.providerChain", "canopy.preferredPlannerModel", "canopy.savedRouteDigest"].contains {
+            !(defaults.string(forKey: $0) ?? "").isEmpty
+        } || defaults.data(forKey: FirstRunSetupModel.roleRoutesDefaultsKey) != nil
     }
 
     private func importDraft(into record: inout Record) -> Bool {
@@ -409,6 +428,7 @@ public final class Preferences: ObservableObject {
 
     private func save(_ incoming: Record, consumingDraft: Bool = false) -> Bool {
         var record = incoming
+        if record.step == .finished { record.setupDecisionRecorded = true }
         if record.localOnly { record.subscriptionAllowCloud = false }
         normalizeModels(&record)
         if record.localOnly {

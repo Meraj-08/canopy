@@ -57,16 +57,17 @@ enum RenderSupport {
     /// - Parameters:
     ///   - size: in points. Leave nil to use the size the view asks for.
     ///   - settle: how long to let layout, lists and focus finish.
+    ///   - afterLayout: optional action once the view is mounted, before settling.
     static func image(of view: some View, size: CGSize? = nil, look: Look = .light, scale: CGFloat = 2,
-                      settle: TimeInterval = 0.05) throws -> NSBitmapImageRep {
+                      settle: TimeInterval = 0.05, afterLayout: (() -> Void)? = nil) throws -> NSBitmapImageRep {
         // Never let this Mac's own setting change a picture.
         try ThemeColor.$contrastForPictures.withValue(look.highContrast) {
-            try draw(view, size: size, look: look, scale: scale, settle: settle)
+            try draw(view, size: size, look: look, scale: scale, settle: settle, afterLayout: afterLayout)
         }
     }
 
     private static func draw(_ view: some View, size: CGSize?, look: Look, scale: CGFloat,
-                             settle: TimeInterval) throws -> NSBitmapImageRep {
+                             settle: TimeInterval, afterLayout: (() -> Void)?) throws -> NSBitmapImageRep {
         let host = NSHostingView(rootView: AnyView(view
             .environment(\._colorSchemeContrast, look.highContrast ? .increased : .standard)
             .environment(\._accessibilityReduceMotion, look.reduceMotion)
@@ -89,6 +90,7 @@ enum RenderSupport {
         window.contentView = host
         defer { window.contentView = nil; window.close() }
         host.layoutSubtreeIfNeeded()
+        afterLayout?()
         if settle > 0 {
             RunLoop.main.run(until: Date(timeIntervalSinceNow: settle))
             host.layoutSubtreeIfNeeded()

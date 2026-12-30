@@ -68,6 +68,7 @@ struct OnboardingTaskPage: View {
                 .focused($fieldFocused)
                 .canopyField(isFocused: fieldFocused)
             if !task.hasModel {
+                Button("Choose a model for more complex tasks") { send(.fixModel) }.buttonStyle(.canopySecondary)
                 Text("Without a model, Pip follows direct commands, like “open Safari”.")
                     .font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
                     .fixedSize(horizontal: false, vertical: true)

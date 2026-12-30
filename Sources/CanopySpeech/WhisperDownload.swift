@@ -123,21 +123,31 @@ struct WhisperDownload {
     let pin: WhisperBasePin
 
     func install(
-        in directory: ModelDirectory, selfTest: any WhisperModelSelfTest,
+        in directory: ModelDirectory, selfTest: any WhisperModelSelfTest, importing source: URL? = nil,
         progress: @escaping @Sendable (WhisperBaseProgress) -> Void
     ) async throws -> ModelFingerprint {
-        let file = try directory.openIfPresent(pin.partialName, flags: O_RDWR)
-            ?? directory.open(pin.partialName, flags: O_RDWR | O_CREAT | O_EXCL)
+        // Imports never write to or remove a resumable download.
+        let file: ModelFile
+        if source != nil {
+            file = try directory.open(".base-\(UUID()).import", flags: O_RDWR | O_CREAT | O_EXCL)
+        } else {
+            file = try directory.openIfPresent(pin.partialName, flags: O_RDWR)
+                ?? directory.open(pin.partialName, flags: O_RDWR | O_CREAT | O_EXCL)
+        }
         var retained = false
         defer {
             if !retained { try? directory.unlink(file) }
         }
         do {
-            try await transfer(file, directory: directory, progress: progress)
+            if let source {
+                try copyLocal(source, to: file, in: directory)
+            } else {
+                try await transfer(file, directory: directory, progress: progress)
+            }
         } catch {
             if Task.isCancelled { throw CancellationError() }
             let interrupted = error is URLError || (error as? WhisperBaseError) == .incompleteDownload
-            if interrupted, DownloadValidator.load(from: file.fd) != nil {
+            if source == nil, interrupted, DownloadValidator.load(from: file.fd) != nil {
                 retained = fsync(file.fd) == 0
             }
             throw error
@@ -155,6 +165,29 @@ struct WhisperDownload {
         let fingerprint = try directory.publish(file, verified: verified)
         retained = true
         return fingerprint
+    }
+
+    private func copyLocal(_ source: URL, to file: ModelFile, in directory: ModelDirectory) throws {
+        let scoped = source.startAccessingSecurityScopedResource()
+        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+        let fd = Darwin.open(source.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { throw WhisperBaseError.invalidImport }
+        defer { close(fd) }
+        let info = try ModelFile.stat(fd)
+        guard info.st_mode & S_IFMT == S_IFREG else { throw WhisperBaseError.invalidImport }
+        guard info.st_size == pin.byteCount else { throw WhisperBaseError.integrity }
+        try checkSpace(in: directory, remaining: pin.byteCount)
+        let writer = DownloadWriter(fd: file.fd, start: 0, total: pin.byteCount, progress: { _ in })
+        var buffer = Data(count: 256 * 1024)
+        while writer.bytes < pin.byteCount {
+            try Task.checkCancellation()
+            let count = min(buffer.count, Int(pin.byteCount - writer.bytes))
+            let n = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, count) }
+            if n < 0, errno == EINTR { continue }
+            guard n > 0 else { throw WhisperBaseError.invalidImport }
+            try writer.append(buffer.prefix(n))
+        }
+        guard try ModelFingerprint(info).unchanged(ModelFile.stat(fd)) else { throw WhisperBaseError.integrity }
     }
 
     private func transfer(

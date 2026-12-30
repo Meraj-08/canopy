@@ -53,7 +53,6 @@ struct CanopyApp: App {
 @MainActor
 private final class MenuBarPresentation: ObservableObject {
     @Published var showingDiagnostics = false
-    @Published var choosingVoice = false
 }
 
 private struct MenuBarHost: View {
@@ -70,6 +69,60 @@ private struct MenuBarHost: View {
     var openSettings: () -> Void
     @StateObject private var presentation = MenuBarPresentation()
 
+    private var microphoneControls: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Toggle("Live microphone", isOn: Binding(
+                    get: { liveSession.micEnabled },
+                    set: { liveSession.setMicrophoneEnabled($0) }
+                ))
+                Spacer()
+                Button("Set up voice…") {
+                    liveSession.requestVoiceSettings()
+                    openSettings()
+                }
+                .controlSize(.small)
+            }
+            Group {
+                if let route = liveSession.confirmedVoice {
+                    Text("Listening · Confirmed local \(route.modelTitle) · \(VoiceRoute.revision.prefix(8)) · \(route.language)")
+                    Text("Say “Canopy” before each request. The mic stays on until you say “Stop” or switch it off.")
+                } else if liveSession.micEnabled {
+                    Text("Starting live voice… Waiting for confirmation. Microphone off.")
+                } else {
+                    if reviewed.isActive {
+                        Button("Stop reviewed input") { reviewed.stop() }
+                    }
+                    if let issue = liveSession.voiceStartIssue {
+                        Text(issue.message)
+                        if let page = issue.settings, page != .voice {
+                            Button("Open \(page.rawValue) settings…") {
+                                liveSession.requestedSettingsPage = page
+                                liveSession.voiceStartFailure = nil
+                                openSettings()
+                            }
+                        }
+                    } else if choice.selection.provider == .apple {
+                        Text("Apple Speech makes drafts only. Set up Whisper for live listening.")
+                    } else if choice.selection.provider != .whisper || choice.lease == nil {
+                        Text(VoiceStartIssue.whisper.message)
+                    } else {
+                        Text(choice.selectionLabel)
+                    }
+                    Text("Live sends “Canopy…” requests directly. The panel mic makes a draft to review.")
+                        .foregroundStyle(.secondary)
+                }
+                if liveSession.needsVoicePlanner {
+                    Text("Choose a model for answers and planned tasks. Whisper only turns speech into text.")
+                }
+            }
+            .font(.caption)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 4)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             ConnectedMenuBar(
@@ -80,39 +133,11 @@ private struct MenuBarHost: View {
             )
             Button("Open Annotations", action: openAnnotations)
                 .padding(.bottom, 6)
-            Toggle("Live microphone", isOn: Binding(
-                get: { liveSession.micEnabled },
-                set: { liveSession.setMicrophoneEnabled($0) }
-            ))
-            .padding(.horizontal, 14)
-            Text("The mic stays on between requests. Say “Canopy” before each request or “Stop” to end listening.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 14)
+            microphoneControls
             Toggle("Share window", isOn: Binding(
                 get: { liveSession.screenCaptureEnabled },
                 set: { liveSession.setScreenCaptureEnabled($0) }
             ))
-            .padding(.horizontal, 14)
-            if presentation.choosingVoice {
-                VoiceOptions(choice: liveSession.voiceChoice, compact: true, continuous: true) {
-                    presentation.choosingVoice = false
-                }.padding(.horizontal, 14)
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(choice.selectionLabel)
-                if let route = liveSession.confirmedVoice {
-                    Text("Listening · Confirmed local \(route.modelTitle) · \(VoiceRoute.revision.prefix(8)) · \(route.language)")
-                } else if liveSession.micEnabled {
-                    Text("Waiting for Brain confirmation · Microphone off")
-                } else if reviewed.isActive {
-                    Button("Stop reviewed input") { reviewed.stop() }
-                }
-            }
-            .font(.caption)
-            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 14)
             PlannerModelPicker(session: liveSession)
                 .controlSize(.small)

@@ -87,12 +87,30 @@ extension OnboardingStore {
     @MainActor
     func placeAtLaunch(preferences: Preferences) -> OnboardingStep? {
         guard !preferences.unreadable else { return nil }
-        if case .state(var state) = load(), state.returnsOnce {
-            state.didOpen()
-            save(state)
-            return state.step
+        if case .state(var state) = load() {
+            // Import an older introduction only before any progress in Preferences.
+            if preferences.value.revision == 1, preferences.value.step == .meet {
+                let saved = state.ending == nil ? Preferences.Step(state.step) : .finished
+                guard preferences.update({ $0.step = saved }) else { return nil }
+            }
+            if state.returnsOnce {
+                state.didOpen()
+                save(state)
+                return state.step
+            }
         }
         return preferences.value.step == .finished ? nil : OnboardingStep(preferences.value.step)
+    }
+}
+
+extension Preferences.Step {
+    init(_ step: OnboardingStep) {
+        self = switch step {
+        case .welcome: .meet
+        case .model: .model
+        case .permissions: .permissions
+        case .firstTask: .firstTask
+        }
     }
 }
 

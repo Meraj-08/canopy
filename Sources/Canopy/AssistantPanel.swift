@@ -15,7 +15,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
     private let openSetup: () -> Void
     private let openSettings: () -> Void
     private var panel: AssistantPanel?
-    private var host: AssistantHostingView?
+    private var host: AssistantHostingView<AssistantHUDHost>?
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
     private var layoutPending = false
@@ -95,7 +95,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
         focusPending = false
         revealPending = false
         panel?.allowsKey = false
-        panel?.orderOut(nil)
+        panel?.dismissHUD()
         panel?.contentView = nil
         host = nil
         panel = nil
@@ -194,18 +194,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
     }
 
     private func makeFlightPanel() -> AssistantFlightPanel {
-        let window = AssistantFlightPanel(contentRect: .zero,
-            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = false
-        window.hidesOnDeactivate = false
-        window.isRestorable = false
-        window.sharingType = .none
-        window.ignoresMouseEvents = true
-        window.animationBehavior = .none
-        window.level = .popUpMenu
-        window.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .ignoresCycle]
+        let window = AssistantPanel.makeDecoration(level: .popUpMenu)
         window.contentView = NSHostingView(rootView: AssistantFlightPip(appearance: flightAppearance))
         return window
     }
@@ -242,25 +231,12 @@ final class AssistantPanelController: NSObject, ObservableObject {
     }
 
     private func makePanel() {
-        let panel = AssistantPanel(
-            contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered, defer: false
-        )
-        panel.title = "Canopy Assistant"
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.animationBehavior = .none
-        panel.isMovable = false
-        panel.isFloatingPanel = true
-        panel.level = .floating
-        panel.hidesOnDeactivate = false
-        panel.isRestorable = false
-        panel.sharingType = .none
-        panel.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .ignoresCycle]
+        let panel = AssistantPanel.makeHUDPanel()
         panel.dismiss = { [weak self] in self?.setExpanded(false) }
 
+        state.editor.artwork = { [weak panel] in panel?.art.rootView = $0 }
         let host = AssistantHostingView(rootView: makeHUD())
+        host.editor = state.editor
         host.sizingOptions = [.intrinsicContentSize]
         host.sizeChanged = { [weak self] in self?.scheduleLayout() }
         panel.contentView = host
@@ -278,7 +254,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
             panel.makeKey()
         } else if panel.isKeyWindow {
             // Ordering out releases AppKit's nonactivating keyboard focus claim.
-            panel.orderOut(nil)
+            panel.dismissHUD()
         }
         focusPending = value && !panel.isKeyWindow
         state.expanded = value
@@ -332,7 +308,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
         guard isVisible, let panel, let host else { return }
         guard let screen = display ?? pointerDisplay() else {
             finishFlight()
-            panel.orderOut(nil)
+            panel.dismissHUD()
             return
         }
         let available = AssistantPlacement.availableSize(
@@ -373,6 +349,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
             }
         }
         if !panel.isVisible { panel.orderFrontRegardless() }
+        panel.placeArtwork()
         if focusPending {
             focusPending = false
             panel.makeKey()
@@ -439,7 +416,8 @@ private struct AssistantHUDHost: View {
 }
 
 @MainActor
-private final class AssistantHostingView: NSHostingView<AssistantHUDHost> {
+final class AssistantHostingView<Content: View>: NSHostingView<Content> {
+    weak var editor: HUDEditor?
     var sizeChanged: (() -> Void)?
 
     override func invalidateIntrinsicContentSize() {
@@ -450,12 +428,80 @@ private final class AssistantHostingView: NSHostingView<AssistantHUDHost> {
     /// Empty parts of the panel, including the corners outside its shape, do not take the click.
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let hit = super.hitTest(point) else { return nil }
-        return hit === self ? nil : hit
+        // SwiftUI buttons often have no AppKit subview. Preserve the hosting
+        // view itself over controls, but leave the surrounding desktop alone.
+        guard hit === self, let editor else { return hit }
+        let local = convert(point, from: superview)
+        if editor.hitRegions.contains(where: { $0.contains(local) }) { return self }
+        let cloud = CGRect(x: bounds.midX - 33.6, y: 3.3, width: 67.2, height: 50.4)
+        if CloudOutline().path(in: cloud).contains(local) { return self }
+        let close = CGRect(x: bounds.midX - 31, y: 0, width: 22, height: 22)
+        guard editor.showsHideButton(expanded: (window as? AssistantPanel)?.allowsKey == true),
+              CGPath(ellipseIn: close, transform: nil).contains(local) else { return nil }
+        return self
     }
 }
 
 @MainActor
-private final class AssistantPanel: NSPanel {
+final class AssistantPanel: NSPanel {
+    static func makeHUDPanel() -> AssistantPanel {
+        let panel = AssistantPanel(
+            contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered, defer: false
+        )
+        panel.title = "Canopy Assistant"
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.animationBehavior = .none
+        panel.isMovable = false
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.isRestorable = false
+        panel.sharingType = .none
+        panel.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .ignoresCycle]
+        return panel
+    }
+
+    static func makeDecoration(level: NSWindow.Level) -> AssistantFlightPanel {
+        let window = AssistantFlightPanel(contentRect: .zero,
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.hidesOnDeactivate = false
+        window.isRestorable = false
+        window.sharingType = .readOnly
+        window.ignoresMouseEvents = true
+        window.animationBehavior = .none
+        window.level = level
+        window.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .ignoresCycle]
+        return window
+    }
+
+    // Only the artwork is shared. The HUD holds replies, approvals and typed input.
+    let art = NSHostingView(rootView: PipArtwork(phase: .idle, level: nil, enlarged: false))
+    lazy var artworkWindow: AssistantFlightPanel = {
+        let child = Self.makeDecoration(level: .floating)
+        child.contentView = art
+        return child
+    }()
+
+    func placeArtwork() {
+        let target = CGRect(x: frame.midX - 36, y: frame.maxY - 57, width: 72, height: 57)
+        if artworkWindow.frame != target { artworkWindow.setFrame(target, display: true) }
+        if artworkWindow.parent == nil { addChildWindow(artworkWindow, ordered: .below) }
+    }
+
+    func dismissHUD() {
+        if artworkWindow.parent === self {
+            removeChildWindow(artworkWindow)
+            artworkWindow.orderOut(nil)
+        }
+        orderOut(nil)
+    }
+
     var allowsKey = false
     var dismiss: (() -> Void)?
     override var canBecomeKey: Bool { allowsKey }
