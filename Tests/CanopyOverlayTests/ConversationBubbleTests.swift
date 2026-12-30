@@ -57,6 +57,32 @@ struct ConversationBubbleTests {
         #expect(state.conversationReference(for: entry, now: now) == nil)
     }
 
+    @MainActor
+    @Test func centeredCardsUseWindowFallbackInsteadOfTheirSmallAnchor() throws {
+        let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let display = OverlayDisplay(id: 1, frame: bounds, visibleFrame: bounds, safeTop: 0)
+        let state = OverlayRenderState()
+        let now = ContinuousClock.now
+        let entry = UUID()
+        state.refresh(on: [display], primaryTop: bounds.maxY, axWindow: bounds,
+                      identity: UUID(), now: now, show: true, invalidateGuidance: {})
+        let revision = try #require(state.beginGuidance(now: now))
+        let anchor = CGRect(x: 370, y: 280, width: 60, height: 40)
+        for kind in [AnnotationKind.circle, .card, .answer, .label] {
+            state.publish([ScreenAnnotation(kind: kind, rect: anchor, targetRevision: revision)])
+            state.bindReference(entry: entry, rect: anchor)
+            let reference = state.conversationReference(for: entry, now: now)
+            let layout = ConversationBubblePlacement.reply(display: bounds, visible: bounds,
+                                                           safeTopInset: 0, window: bounds, reference: reference)
+            if kind == .circle {
+                #expect(reference == anchor && layout != nil)
+            } else {
+                #expect(reference == nil, "Unexpected contextual anchor for \(kind)")
+                #expect(layout == nil)
+            }
+        }
+    }
+
     @Test func growingPanelKeepsItsAnchorClearOfTargetOnOffsetDisplay() throws {
         let display = CGRect(x: -1400, y: 420, width: 1400, height: 850)
         let visible = CGRect(x: -1340, y: 448, width: 1340, height: 822)

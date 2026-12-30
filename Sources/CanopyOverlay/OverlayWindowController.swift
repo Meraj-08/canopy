@@ -831,7 +831,9 @@ final class OverlayRenderState: ObservableObject {
     private var replyMarker: (entry: UUID, revision: UUID, rect: CGRect)?
 
     func bindReference(entry: UUID, rect: CGRect) {
+        // AnnotationOverlayView centers these cards on the anchor. Their rendered bounds are unknown.
         guard annotations.count == 1, let marker = annotations.first,
+              marker.kind != .card, marker.kind != .answer, marker.kind != .label,
               let revision = marker.targetRevision, revision == guidance?.revision else {
             replyMarker = nil
             return
