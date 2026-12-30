@@ -592,7 +592,8 @@ struct InterruptRedirectTests {
           arguments: ["earlyStop", "earlyMicOff", "earlyDisconnect", "earlyUnavailable",
                       "lateStop", "lateMicOff", "lateDisconnect", "lateUnavailable", "stopped",
                       "blocked", "fast", "fast-ready", "timeout", "success",
-                      "observeStop", "observeMicOff", "startupStop", "startupMicOff", "startupDeviceLost", "inFlightStop", "inFlightSendStop", "transfer"])
+                      "observeStop", "observeMicOff", "startupStop", "startupMicOff", "startupDeviceLost",
+                      "inFlightStop", "inFlightSendStop", "inFlightLostStop", "transfer"])
     func retiringVoiceCancelsAcrossObservation(_ scenario: String) async throws {
         try await SharingSessionTests().withRecordedBrain(voice: true) { url, token, requests in
             let folder = requests.deletingLastPathComponent()
@@ -722,7 +723,7 @@ struct InterruptRedirectTests {
                         }
                         try #require(session.confirmedVoice == first && !b.commitWrite() && !b.hasUnresolvedWrite)
                         try FileManager.default.removeItem(at: folder.appending(path: "heard"))
-                        if scenario == "inFlightStop" { try mark("delay-final") }
+                        if scenario == "inFlightStop" || scenario == "inFlightLostStop" { try mark("delay-final") }
                         let word = scenario.hasSuffix("MicOff") ? "Mic off" : "Stop"
                         if scenario == "inFlightSendStop" {
                             session.sendVoicePCM = { [weak session] conn, bytes, seq in
@@ -738,6 +739,13 @@ struct InterruptRedirectTests {
                         try await capture(scenario == "transfer" ? "Canopy, actually, use Monday" : word, seq: 2)
                         if scenario != "startupDeviceLost" {
                             try await waitForBridge { FileManager.default.fileExists(atPath: folder.appending(path: "heard").path) }
+                        }
+                        if scenario == "inFlightLostStop" {
+                            try await capture("Canopy, continue", seq: 3)
+                            try await waitForBridge { lines("recognized") == ["resume", "resume"] }
+                            try #require(FileManager.default.fileExists(atPath: folder.appending(path: "stop-cancelled").path))
+                            try #require(session.retiringVoice?.heldAction != nil && !b.commitWrite())
+                            try mark("release-start")
                         }
                         if scenario == "transfer" || scenario == "inFlightStop" {
                             try mark("release-start")
@@ -762,7 +770,12 @@ struct InterruptRedirectTests {
                         if scenario == "startupDeviceLost" {
                             #expect(lines("packets") == ["controls 1"])
                         } else {
-                            #expect(lines("packets") == ["controls 1", "controls 2"])
+                            if scenario == "inFlightLostStop" {
+                                #expect(lines("packets") == ["controls 1", "controls 2", "controls 3"])
+                                #expect(FileManager.default.fileExists(atPath: folder.appending(path: "draining").path))
+                            } else {
+                                #expect(lines("packets") == ["controls 1", "controls 2"])
+                            }
                             #expect(a.takeoverVetoed)
                         }
                         #expect(!b.isActive && reader.isCancelled && !b.commitWrite())

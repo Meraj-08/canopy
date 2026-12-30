@@ -151,24 +151,43 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
         self.assertEqual((await self.read("error")).data["code"], "voice_unavailable")
         self.assertTrue(self.socket.sent.empty())
 
-    async def test_controls_only_stop_supersedes_unsettled_continue(self):
+    async def supersede_control(self, first, second):
         self.submit("live.start", **request(), controls_only=True, takeover_controls=True)
         await self.read("live.state")
         transcribe = self.stt.transcribe
         entered = asyncio.Event()
 
         async def delayed(*args, **kwargs):
+            result = await transcribe(*args, **kwargs)
             if not entered.is_set():
                 entered.set()
                 await asyncio.Future()
-            return await transcribe(*args, **kwargs)
+            return result
 
         self.stt.transcribe = delayed
-        self.stt.canned_text = "Continue"
+        self.stt.canned_text = first
         self.feed(1)
         await asyncio.wait_for(entered.wait(), 1)
-        self.stt.canned_text = "Stop"
+        self.stt.canned_text = second
         self.feed(2)
+
+    async def test_controls_drain_rejects_superseded_stop(self):
+        await self.supersede_control("Stop", "Continue")
+        self.assertEqual((await self.read("live.takeover")).data["control"], "resume")
+        for _ in range(2):
+            self.submit("live.controls.drain", token=str(uuid4()))
+            self.assertEqual((await self.read("error")).data["code"], "voice_unavailable")
+        self.assertTrue(self.socket.sent.empty())
+        self.assertFalse(self.session.tasks)
+
+    async def test_controls_only_mic_off_supersedes_unsettled_continue(self):
+        await self.supersede_control("Continue", "Mic off")
+        self.assertEqual((await self.read("live.state")).data["control"], "mic_off")
+        self.assertFalse(self.session.mic_authorized)
+        self.assertFalse(self.session.tasks)
+
+    async def test_controls_only_stop_supersedes_unsettled_continue(self):
+        await self.supersede_control("Continue", "Stop")
         self.assertEqual((await self.read("live.state")).data["control"], "stop_task")
         self.assertTrue(self.socket.sent.empty())
         self.assertFalse(self.session.tasks)

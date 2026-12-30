@@ -30,11 +30,15 @@ def recorded_voice_brain(token):
 
     subscription.make_adapter = recorded_adapter
     async def transcribe(clip, **kwargs):
-        Path("heard").touch()
-        if Path("delay-final").exists():
-            while not Path("release-final").exists():
-                await asyncio.sleep(.005)
         text = Path("utterance").read_text()
+        Path("heard").touch()
+        if text == "Stop" and Path("delay-final").exists():
+            try:
+                while not Path("release-final").exists():
+                    await asyncio.sleep(.005)
+            except asyncio.CancelledError:
+                Path("stop-cancelled").touch()
+                raise
         return STTResult(text, "en", 0, "whisper.cpp", confidence=1)
 
     stt = Mock(spec=LocalWhisperSTT)

@@ -196,6 +196,7 @@ class VoiceInput:
         self._epoch = 0
         self._jobs: set[asyncio.Task[None]] = set()
         self._recognition: asyncio.Task[None] | None = None
+        self._lost_recognition = False
         self._partial_task: asyncio.Task[None] | None = None
         self._interrupt: asyncio.Task[None] | None = None
         self._audio_deadline: asyncio.TimerHandle | None = None
@@ -221,6 +222,7 @@ class VoiceInput:
             self._language = language_hint if language_hint in ("auto", "hi", "en") else "auto"
             self._dictating = dictation
             self._enabled = True
+            self._lost_recognition = False
             # The client starts hardware after receiving the listening acknowledgement.
             self._arm_audio_deadline(self.INITIAL_AUDIO_TIMEOUT)
         return True
@@ -298,14 +300,20 @@ class VoiceInput:
             self._gap()
         else:
             self._epoch += 1
-            if self._recognition and not self._recognition.cancelling():
-                self._recognition.cancel()
+            self._supersede_recognition()
             self._reset_buffers()
+
+    def _supersede_recognition(self) -> None:
+        # A later utterance can still deliver Stop or Mic off, but it cannot
+        # prove the cancelled utterance was safe to ignore during handoff.
+        if self._recognition is not None and not self._recognition.done():
+            self._lost_recognition = True
+            if not self._recognition.cancelling():
+                self._recognition.cancel()
 
     def _gap(self) -> None:
         self._epoch += 1
-        if self._recognition is not None and not self._recognition.cancelling():
-            self._recognition.cancel()
+        self._supersede_recognition()
         self._reset_buffers()
         self._discard = True  # Drop fragments up to the next silence boundary.
 
@@ -353,7 +361,7 @@ class VoiceInput:
             result, = await asyncio.gather(self._recognition, return_exceptions=True)
             if isinstance(result, BaseException):
                 return False
-        return self._enabled and not self._discard
+        return self._enabled and not self._discard and not self._lost_recognition
 
     def damaged(self, seq: int, pcm: bytes) -> bool:
         distance = 1 if self._last_seq is None else (seq - self._last_seq) & 0xFFFFFFFF
@@ -405,8 +413,7 @@ class VoiceInput:
             self.speech_packets = (start, last_seq)
             self._attack_seq = None
             self._epoch += 1
-            if self._recognition is not None and not self._recognition.cancelling():
-                self._recognition.cancel()
+            self._supersede_recognition()
             self._drop_early()
             self._speech_start_ns = now_monotonic_ns()
             self._preliminary_tracker.mark_speech_start(self._speech_start_ns)
