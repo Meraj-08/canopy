@@ -5079,6 +5079,11 @@ public final class DesktopActionExecutor {
         }
         let original = editorIdentity()
         let destination = editsText ? editDestination : nil
+        func editorMatches() -> Bool {
+            guard editsText else { return true }
+            guard let destination, let original else { return false }
+            return editDestination == destination && editorIdentity() == original
+        }
         let selection = editsText ? original?.selection : (editorKey && field?.sensitive == false ? field?.selectedRange : nil)
         let approvedDest = context.authority.activeRevision.map {
             isApprovedSave(revision: $0, bundle: context.bundle, window: window)
@@ -5203,7 +5208,7 @@ public final class DesktopActionExecutor {
                 context.sameFocus() && observationCurrent(identity) && (context.behind || context.target.isActive) &&
                     (field.map { context.owns($0) } ?? true) &&
                     (!editorKey || (field?.string(kAXRoleAttribute) == roleAtStart && field?.selectedRange == selection)) &&
-                    (!editsText || (editDestination == destination && editorIdentity() == original))
+                    editorMatches()
             },
             recheck: {
                 let now = find()
@@ -5232,7 +5237,8 @@ public final class DesktopActionExecutor {
                 return self.applyPinnedStale() ? .refused("Observed layout changed", refresh: true) : nil
             },
             finalTargetMatches: {
-                !bindReturn || (context.stillCurrent() && originalReturn?.matches(returnBinding()) == true)
+                !bindReturn || originalReturn?.matchesForDispatch(stillCurrent: context.stillCurrent,
+                    readBinding: returnBinding, editorMatches: editorMatches) == true
             },
             write: {
                 guard matchesEdit() else { return .unknown }

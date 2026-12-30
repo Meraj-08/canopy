@@ -417,7 +417,7 @@ extension ActionRisk {
     private static func paymentInstruction(_ name: String) -> Bool {
         // A spaced dash separates clauses. Keep hyphenated words and route slugs intact.
         let text = name.replacingOccurrences(of: #"\s-\s"#, with: "—", options: .regularExpression)
-        return text.split(whereSeparator: { "/:;|—–".contains($0) || $0.isNewline }).contains { part in
+        return text.split(whereSeparator: { "/:;|—–•·▪‣".contains($0) || $0.isNewline }).contains { part in
             let terms = words(String(part))
             let tokens = Set(terms)
             guard !tokens.isDisjoint(with: paymentWords) else { return false }
@@ -509,6 +509,13 @@ extension ActionRisk {
         let buttonFacts: RiskControl?
 
         func matches(_ current: Self?) -> Bool { current == self }
+
+        // Both AX reads can block while autocomplete changes the same field.
+        // Compare its destination, selection and text only after those reads.
+        func matchesForDispatch(stillCurrent: () -> Bool, readBinding: () -> Self?,
+                                editorMatches: () -> Bool) -> Bool {
+            stillCurrent() && matches(readBinding()) && editorMatches()
+        }
     }
 
     static let unknownReturn = Self.refuse("I can’t verify what Return would confirm. Please do this step yourself.")

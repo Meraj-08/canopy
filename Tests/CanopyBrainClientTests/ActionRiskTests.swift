@@ -362,7 +362,7 @@ struct ActionRiskTests {
                                       web: true, url: "https://example.org" + path, page: "https://example.org/")
             return outcome(.drivePress(control))
         }
-        for separator in [" - ", " – ", " — ", "  -  ", "\t-\t"] {
+        for separator in [" • ", " · ", " ▪ ", " ‣ ", " - ", " – ", " — ", "  -  ", "\t-\t"] {
             let festival = "Summer festival" + separator
             #expect(link(festival + "Buy tickets now", "/tickets") == .refuse)
             #expect(link(festival + "Pay remaining balance", "/tickets") == .refuse)

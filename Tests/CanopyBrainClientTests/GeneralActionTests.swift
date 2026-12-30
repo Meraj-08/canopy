@@ -919,6 +919,9 @@ extension GeneralActionTests {
         let tickets = RiskControl(role: "AXLink", label: "Summer festival - Buy tickets now", bundle: safari,
                                   web: true, url: "https://example.com/tickets", page: "https://example.com/")
         cases.append(("Ticket purchase", "ax_press", .drivePress(tickets)))
+        var balance = tickets
+        balance.label = "Summer festival • Pay remaining balance"
+        cases.append(("Festival balance", "ax_press", .drivePress(balance)))
         let bookmark = RiskControl(role: "AXMenuItem", label: "Best Buy", bundle: safari, surface: .menu,
                                    url: buy.url, menuBar: "Bookmarks")
         cases.append(("Purchase bookmark", "menu", QuietMenu.risk(bookmark, appleSigned: true,
@@ -950,7 +953,7 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 29)
+        #expect(cases.count == 30)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()
@@ -966,10 +969,23 @@ extension GeneralActionTests {
         }
     }
 
-    @Test(arguments: ["search", "lost", "focus", "owner", "default", "facts", "stop", "expired", "uncertain"])
+    @Test(arguments: ["search", "text", "selection", "destination", "missingEditor", "missingDestination",
+                      "lost", "focus", "owner", "default", "facts", "stop", "expired", "uncertain"])
     func returnAfterFinalWindowRead(scenario: String) async throws {
         typealias Binding = ActionRisk.ReturnBinding<Int>
-        let search = scenario == "search"
+        let search = ["search", "text", "selection", "destination", "missingEditor", "missingDestination"].contains(scenario)
+        let scope = UUID()
+        func editor(_ text: String, caret: Int) -> AXEditorIdentity<Int> {
+            .init(pid: 1, scope: scope, window: 2, field: 1, focus: 1,
+                  selection: NSRange(location: caret, length: 0), text: text)
+        }
+        let reviewedEditor = editor("cats", caret: 4)
+        let destination = EditDestination(pid: 1, window: 2, title: "Search", document: "")
+        var liveEditor: AXEditorIdentity<Int>? = reviewedEditor
+        var liveDestination: EditDestination<Int>? = destination
+        func editorMatches() -> Bool {
+            liveDestination == destination && liveEditor == reviewedEditor
+        }
         let bundle = search ? "com.apple.Safari" : "com.apple.finder"
         let layer = RiskControl(role: search ? "AXWindow" : "AXSheet", bundle: bundle,
                                 surface: search ? .window : .dialog)
@@ -1010,22 +1026,36 @@ extension GeneralActionTests {
         try #require(authority.beginCommand(revision: revision, expiresAt: now + 60))
         var approvals = 0, writes = 0, effects = 0
         var covered = false
+        func stillCurrent() -> Bool {
+            if scenario == "text" { liveEditor = editor("cars", caret: 4) }
+            if scenario == "missingDestination" { liveDestination = nil }
+            return true
+        }
+        func returnBinding() -> Binding? {
+            if scenario == "selection" { liveEditor = editor("cats", caret: 2) }
+            if scenario == "missingEditor" { liveEditor = nil }
+            if scenario == "destination" {
+                liveDestination = EditDestination(pid: 1, window: 2, title: "Search", document: "different")
+            }
+            return live
+        }
         let result = await GeneralAction.perform(action, authority: authority, risk: risk(),
-            confirm: { _ in approvals += 1; return true }, current: { true }, recheck: risk,
+            confirm: { _ in approvals += 1; return true }, current: editorMatches, recheck: risk,
             grounded: {
                 if covered { live = binding(scenario) }
                 return true
             }, precommit: { covered = true; return nil },
             finalTargetMatches: {
                 if scenario == "stop" { authority.revoke() }
-                return original?.matches(live) == true
+                return original?.matchesForDispatch(stillCurrent: stillCurrent, readBinding: returnBinding,
+                                                    editorMatches: editorMatches) == true
             },
             write: { writes += 1; return .delivered },
             effect: { effects += 1; return search ? .changed : .none },
             evidence: "Synthetic Return", timing: .init(settle: .zero))
         let ended = authority.endCommand(result)
         #expect(approvals == 1 && covered)
-        if search {
+        if scenario == "search" {
             #expect(ended.ok && writes == 1 && effects > 0)
         } else if scenario == "uncertain" {
             #expect(ended.dispatchCertainty == .possiblySent && writes == 1)
