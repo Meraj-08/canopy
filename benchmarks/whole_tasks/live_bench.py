@@ -551,8 +551,12 @@ def _scheduled_metrics(report: dict[str, Any]) -> list[dict[str, Any]]:
                 or len(set(ids)) != len(ids)):
             raise ValueError("Invalid simulated task schedule")
 
+    runs = report.get("runs", [])
+    if len(runs) > 1:
+        validate_run_ids(row for entry in runs for row in entry["results"])
+    providers: set[str] = set()
     summaries = []
-    for entry in report.get("runs", []):
+    for entry in runs:
         metrics, results = entry["metrics"], entry["results"]
         eligible = count(metrics.get("eligible"))
         if scheduled is not None and eligible != scheduled:
@@ -560,7 +564,11 @@ def _scheduled_metrics(report: dict[str, Any]) -> list[dict[str, Any]]:
         # Providers run cases in order and may stop early at a budget cap.
         if ids is not None and [r.get("id") for r in results] != ids[:len(results)]:
             raise ValueError("Simulated trial IDs differ from report schedule")
-        checked = compute_provider_metrics(_recorded_provider(metrics), results,
+        spec = _recorded_provider(metrics)
+        if spec.full_name in providers:
+            raise ValueError("Duplicate simulated provider")
+        providers.add(spec.full_name)
+        checked = compute_provider_metrics(spec, results,
                                            eligible_count=eligible, stopped_reason=metrics.get("stopped_reason"))
         # Earlier summaries defaulted missing trial retry counts to zero.
         legacy_zero = ids is None and checked["failed_attempts"] is None and metrics.get("failed_attempts") == 0

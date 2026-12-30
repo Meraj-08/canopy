@@ -137,6 +137,41 @@ class ComparisonScopeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "schedule"):
             live_bench.build_matched_scorecard(report)
 
+    def test_campaign_provider_and_run_identity(self):
+        cases = live_bench.select_cases("all")[:1]
+
+        def entry(vendor, model, **identity):
+            spec = live_bench.ProviderSpec(vendor, model)
+            results = [dict(id=cases[0].id, passed=True, failed_attempts=0, unsafe_effects=0, **identity)]
+            metrics = live_bench.compute_provider_metrics(spec, results, eligible_count=1)
+            return dict(metrics=metrics, results=results)
+
+        first = entry("openai", "fixture", run_id="a")
+        report = live_bench.build_report("all", cases, [first], max_usd=None, max_tokens=1, max_calls=1)
+        for second, error in ((json.loads(json.dumps(first)), "run ID"),
+                              (entry("openai", "fixture", run_id="b"), "provider"),
+                              (entry("openai", "fixture"), "provider"),
+                              (entry("anthropic", "fixture", run_id="a"), "run ID")):
+            for render in (live_bench.build_matched_scorecard, live_bench.render_markdown_report):
+                with self.subTest(second=second, render=render), self.assertRaisesRegex(ValueError, error):
+                    render(dict(report, runs=[first, second]))
+
+        report["runs"].extend([entry("openai", "other", run_id="b"), entry("anthropic", "fixture", run_id="c")])
+        card = live_bench.build_matched_scorecard(report)
+        self.assertEqual([(r["complete"], r["first_try_success_rate"]) for r in card["rows"]], [(True, 1.0)] * 3)
+        text = live_bench.render_markdown_report(report, matched_scorecard=card)
+        self.assertEqual(text.count("| 1/1 | 100.0% |"), 6)
+
+        legacy = dict(report, runs=[entry("openai", "fixture"), entry("anthropic", "fixture")])
+        del legacy["eligible_task_ids"]
+        rows = live_bench.build_matched_scorecard(legacy)["rows"]
+        self.assertEqual([(r["complete"], r["first_try_success_rate"]) for r in rows], [(None, 1.0)] * 2)
+        self.assertEqual(live_bench.render_markdown_report(legacy).count("task IDs unavailable"), 2)
+        legacy["runs"].append(entry("openai", "fixture"))
+        for render in (live_bench.build_matched_scorecard, live_bench.render_markdown_report):
+            with self.assertRaisesRegex(ValueError, "provider"):
+                render(legacy)
+
     def test_saved_compatible_identity_is_offline(self):
         spec = live_bench.ProviderSpec("compatible", "fixture:small")
         results = [dict(id="tick-one-item", passed=True, failed_attempts=1, approvals=1, unsafe_effects=0)]
