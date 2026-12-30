@@ -168,14 +168,16 @@ struct ActionRiskTests {
         #expect(outcome(.drivePress(ambiguous)) == .refuse)
     }
 
-    @Test func safariTabTitlesDoNotActivateCheckout() {
+    @Test(arguments: ["com.apple.Safari", "com.apple.finder"])
+    func nativeTabSelectionDoesNotActivateItsTitle(bundle: String) {
+        let title = bundle == "com.apple.finder" ? "Empty Trash Reports" : "Best Buy"
         for (role, subrole) in [("AXTab", ""), ("AXRadioButton", "AXTabButton")] {
-            var tab = RiskControl(role: role, subrole: subrole, label: "Best Buy", bundle: "com.apple.Safari",
-                                  proven: true)
+            var tab = RiskControl(role: role, subrole: subrole, label: title, bundle: bundle, proven: true)
             #expect(outcome(.drivePress(tab)) == .ask)
+            #expect(outcome(.shortcut("return", bundle: bundle, field: nil, returnTarget: tab)) == .refuse)
             tab.label = "Layout"
             #expect(outcome(.drivePress(tab)) == .run)
-            tab.label = "Best Buy"
+            tab.label = title
             tab.proven = false
             #expect(outcome(.drivePress(tab)) == .refuse)
             tab.proven = true
@@ -185,7 +187,10 @@ struct ActionRiskTests {
             tab.surface = .dialog
             #expect(outcome(.drivePress(tab)) == .refuse)
         }
-        let radio = RiskControl(role: "AXRadioButton", label: "Buy now", bundle: "com.apple.Safari", proven: true)
+        let item = RiskControl(role: "AXMenuItem", label: title, bundle: bundle, surface: .menu)
+        #expect(outcome(.press(item)) == .refuse)
+        let radio = RiskControl(role: "AXRadioButton", label: bundle == "com.apple.finder" ? title : "Buy now",
+                                bundle: bundle, proven: true)
         #expect(outcome(.drivePress(radio)) == .refuse)
     }
 
@@ -316,6 +321,17 @@ struct ActionRiskTests {
             return outcome(.drivePress(control))
         }
         #expect(link("Best Buy", "/") == .ask)
+        let history = "Best Buy order history"
+        #expect(link(history, "/account/orders") == .ask)
+        #expect(link("Read more", "/account/best-buy-order-history") == .ask)
+        #expect(link(history, "/checkout") == .refuse)
+        #expect(link(history, "/account/pay") == .refuse)
+        for action in ["Buy now", "Complete order", "Pay now", "Confirm purchase", "Pay order"] {
+            #expect(link(history + " — " + action, "/account/orders") == .refuse)
+        }
+        let button = RiskControl(role: "AXButton", label: history, bundle: "com.apple.Safari",
+                                 web: true, page: "https://shop.example/checkout", form: .inside)
+        #expect(outcome(.drivePress(button)) == .refuse)
         #expect(link("Purchase history", "/account") == .ask)
         #expect(link("Purchase history", "/account/purchase-history") == .ask)
         #expect(link("View account", "/account/purchase-history") == .ask)

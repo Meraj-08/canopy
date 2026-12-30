@@ -419,7 +419,7 @@ extension ActionRisk {
             let tokens = Set(terms)
             guard !tokens.isDisjoint(with: paymentWords) else { return false }
             if !tokens.isDisjoint(with: ["now", "with", "via", "securely", "confirm", "submit",
-                                         "button", "invoice", "bill", "order", "balance", "total",
+                                         "button", "invoice", "bill", "balance", "total",
                                          "tap", "click", "here", "express", "apple", "google",
                                          "complete", "proceed", "quick", "instant", "please", "start"]) ||
                 part.contains(where: \.isCurrencySymbol) { return true }
@@ -436,9 +436,9 @@ extension ActionRisk {
             if zip(terms, terms.dropFirst()).contains(where: { word, next in
                 paymentWords.contains(word) && next.first?.isNumber == true
             }) { return true }
-            // “Purchase history” describes past activity. Never exempt another
-            // instruction merely because the link also mentions history.
-            for index in terms.indices where ["purchase", "payment"].contains(terms[index]) {
+            // Only the word immediately before “history” describes past activity.
+            // Check every other payment or order cue in the same title or slug.
+            for index in terms.indices where ["purchase", "payment", "order"].contains(terms[index]) {
                 if terms.dropFirst(index + 1).first != "history" { return true }
             }
             // A help title or slug can end in “how to pay”. A separate /pay
@@ -509,7 +509,7 @@ extension ActionRisk {
         let renaming = finder && control.surface == .window && control.role == "AXTextField" &&
             (returning || control.focusOnly)
         // Selecting a proven native tab does not activate the page named by its title.
-        let selectingTab = !finder && !returning && control.isNativeWindowTab
+        let selectingTab = !returning && control.isNativeWindowTab
         let linkPath = !returning && control.role == "AXLink" ? control.url.flatMap { URLComponents(string: $0)?.path } : nil
         // A search placeholder can name a retailer. Check the field and its
         // page for payment instructions on both focus and Return.
