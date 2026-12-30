@@ -1,8 +1,15 @@
 """Ordinary scripted planner, real signed dispatch, no live input."""
+import asyncio
+from contextlib import AsyncExitStack
+from unittest.mock import AsyncMock, patch
+
 if __package__:
     from .test_general_act import GeneralActFixture, MediaRequirement, refused
 else:
     from test_general_act import GeneralActFixture, MediaRequirement, refused
+
+
+from canopy_brain.server import CanopyBrainServer
 
 
 class MotionRefusalTests(GeneralActFixture):
@@ -42,6 +49,33 @@ class MotionRefusalTests(GeneralActFixture):
         self.assertEqual(receipt, dict(cmd_id=self.commands[0]["cmd_id"], dispatched=True, status="failed",
                                       ok=False, retryable=False, dispatch_certainty="not_sent", reason="Stopped"))
         self.assertIsNone(self.s.pending_effect)
+
+    async def test_disconnect_during_cleanup_cannot_checkpoint_refused_move(self):
+        cleanup = AsyncExitStack()
+        self.s.on_progress = AsyncMock()
+
+        async def disconnect():
+            self.assertIsNone(self.s.pending_effect)
+            raise asyncio.CancelledError
+
+        async def deliver(raw):
+            await self.native(raw)
+            cleanup.push_async_callback(disconnect)
+
+        self.s.desktop.send = deliver
+        with patch("canopy_brain.recovery.AsyncExitStack", return_value=cleanup):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.move()
+
+        self.s.on_progress.assert_awaited()
+        task, = self.s.tasks.values()
+        self.assertTrue(task.steps and task.checkpoint_target)
+        self.assertEqual(task.commands_dispatched, 1)
+        server = CanopyBrainServer()
+        self.assertFalse(server._pause(self.s, task))
+        self.assertNotIn(task.resume_id, server.paused)
+        self.assertFalse(task.resumable)
+        self.assertEqual((len(self.prompts), len(self.commands)), (1, 1))
 
     async def test_changed_window_stays_stale(self):
         self.assertEqual((await self.move(window=52))["task"]["status"], "stale")
