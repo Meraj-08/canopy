@@ -67,6 +67,16 @@ final class MotionAXReader {
         }
     }
 
+    func frame(_ node: AXUIElement) -> CGRect? {
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        guard let position = value(node, kAXPositionAttribute), CFGetTypeID(position) == AXValueGetTypeID(),
+              AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+              let dimensions = value(node, kAXSizeAttribute), CFGetTypeID(dimensions) == AXValueGetTypeID(),
+              AXValueGetValue(dimensions as! AXValue, .cgSize, &size), available else { return nil }
+        return CGRect(origin: origin, size: size)
+    }
+
     func element(_ node: AXUIElement, _ key: String) -> AXUIElement? {
         guard let value = value(node, key) else { return nil }
         guard CFGetTypeID(value) == AXUIElementGetTypeID() else { failed = true; return nil }

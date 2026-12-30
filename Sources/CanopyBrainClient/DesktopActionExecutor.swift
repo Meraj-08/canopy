@@ -885,6 +885,7 @@ public final class DesktopActionExecutor {
         var sensitive = false
         var readScope: (@MainActor () -> WindowCaptureScope)?
         var motionReader: AXNodeReader<AXUIElement>?
+        var motionScopeRead: ((AXUIElement, String) -> (AXError, CFTypeRef?))?
         var hitTest: (@MainActor (Int, CGPoint) -> Bool)?
         var openApp: (@MainActor (String) -> DesktopResult)?
         var reviewPress: (@MainActor (DesktopAction) async -> Bool)?
@@ -4181,9 +4182,20 @@ public final class DesktopActionExecutor {
                 onMotionVeto: onMotionVeto, strokePoint: strokePoint)
     }
 
+    /// A veto while reviewing consent. This never proves target identity.
+    package func motionWindowCurrent(in target: DesktopTarget, readAllowed: @MainActor () -> Bool) -> Bool {
+        checkMotionWindow(target, reference: nil, capturedBounds: nil, readAllowed: readAllowed)
+    }
+
     /// A fresh, read-only comparison in the still-bound Drive window. Never reacquire by point.
     package func compareMotion(_ reference: MotionReference, in target: DesktopTarget,
+                               capturedBounds: CGRect? = nil,
                                readAllowed: @MainActor () -> Bool) -> Bool {
+        checkMotionWindow(target, reference: reference, capturedBounds: capturedBounds, readAllowed: readAllowed)
+    }
+
+    private func checkMotionWindow(_ target: DesktopTarget, reference: MotionReference?, capturedBounds: CGRect?,
+                                   readAllowed: @MainActor () -> Bool) -> Bool {
         let revision = binding
         guard let deadline = MotionComparison.deadline else { return false }
         let budget = AXReadBudget(deadline: deadline)
@@ -4197,23 +4209,48 @@ public final class DesktopActionExecutor {
             current() && generalActions && readAllowed() && activeLayer == nil &&
                 !hasSensitiveContent && observedTarget == target && current()
         }
+        let reader = MotionAXReader(budget: budget)
+        func geometry(_ element: AXUIElement, _ window: AXUIElement) -> Bool {
+            guard let capturedBounds else { return true }
+            func frame(_ node: AXUIElement) -> CGRect? {
+                #if DEBUG
+                if let syntheticWindow { return syntheticWindow.motionReader?.frame(node) }
+                #endif
+                return reader.frame(node)
+            }
+            guard authorized(), frame(window) == capturedBounds, current(),
+                  let rect = frame(element), rect.size.width > 0, rect.size.height > 0,
+                  capturedBounds.contains(rect) else { return false }
+            return current()
+        }
         guard authorized() else { return false }
         #if DEBUG
         if let syntheticWindow {
             guard let reader = syntheticWindow.motionReader else { return false }
+            if let copy = syntheticWindow.motionScopeRead {
+                let scope = MotionAXReader(budget: budget, configure: { _, _ in true }, copy: copy)
+                let root = AXUIElementCreateApplication(target.pid)
+                guard scope.element(root, kAXFocusedWindowAttribute) == window else { return false }
+                _ = scope.focusedArea(root, window: window)
+                guard scope.available, scope.clearAttachments(root: root, window: window),
+                      authorized() else { return false }
+            }
+            guard let reference else { return authorized() }
             return reference.matches(window: window, limit: Self.generalScanLimit, current: current,
-                                     readRole: reader.role, parent: reader.parent, children: reader.children) && authorized()
+                                     geometry: geometry, readRole: reader.role, parent: reader.parent,
+                                     children: reader.children) && authorized()
         }
         #endif
         guard let app, app.isActive, AXIsProcessTrusted() else { return false }
         let root = AXUIElementCreateApplication(target.pid)
-        let reader = MotionAXReader(budget: budget)
         func sameWindow() -> Bool {
             current() && scopeMatches(root: root, window: window, motion: reader) &&
                 reader.clearAttachments(root: root, window: window) && current()
         }
         guard sameWindow() else { return false }
-        return reference.matches(window: window, limit: Self.generalScanLimit, current: current, readRole: { node in
+        guard let reference else { return authorized() }
+        return reference.matches(window: window, limit: Self.generalScanLimit, current: current,
+                                 geometry: geometry, readRole: { node in
             var owner: pid_t = 0
             guard reader.call(node, { AXUIElementGetPid($0, &owner) }) == .success,
                   owner == target.pid else { return nil }

@@ -92,7 +92,11 @@ extension LiveSessionController {
             try? await Task.sleep(until: deadline)
             guard let refusal, self?.pendingMotion?.refusal === refusal else { return }
             // Settlement replaces the short receipt timeout with one fixed editor deadline.
-            if let editor = refusal.editorDeadline, editor > deadline { return }
+            if let review = refusal.reviewDeadline {
+                guard .now >= review else { return }
+                self?.draft.notice = "Target recheck expired. Nothing moved."
+                self?.statusLine = "Target recheck expired. Nothing moved."
+            } else if let editor = refusal.editorDeadline, editor > deadline { return }
             self?.pendingMotion = nil
         }
     }
@@ -136,29 +140,86 @@ extension LiveSessionController {
         let edited = pending.map { takeoverDetector?.endComposer(.motion($0.grantID)) == true } == true
         pendingMotion = nil
         guard MotionRefusal.matches(text) else { return false }
-        return MotionComparison.bounded(until: pending?.refusal.editorDeadline ?? .now) {
+        let witness = MotionComparison.bounded(until: pending?.refusal.editorDeadline ?? .now) {
             comparePendingMotion(pending, edited: edited, text: text, typed: typed)
         }
+        if let witness, let pending, let deadline = pending.refusal.reviewDeadline, boundTarget != nil, windowStream != nil, executor != nil, !worksBehind {
+            // The consumed refusal can no longer admit typing. Its draft watcher now
+            // retires this review on *any* edit, including restoring the same text.
+            let revision = draft.revision
+            pendingMotion = pending
+            Task { @MainActor [weak self] in
+                await self?.reviewMotion(witness, pending: pending, deadline: deadline, draftID: revision)
+            }
+        }
+        return true
     }
 
-    private func comparePendingMotion(_ pending: PendingMotion?, edited: Bool, text: String, typed: Bool) -> Bool {
+    private func comparePendingMotion(_ pending: PendingMotion?, edited: Bool, text: String, typed: Bool) -> MotionReference? {
         guard edited, composerFocused, !taskStarted, !isRunning, currentTurn == nil, grant == nil, !nativeActionPending,
               pendingApproval == nil, let pending, pending.current(),
               typed, draft.isTypedSubmission(text), pending.refusal.editorDeadline != nil else {
             draft.notice = "No current target for this request. Nothing moved."
             statusLine = draft.notice
-            return true
+            return nil
         }
         let revision = draft.revision
+        var witness: MotionReference?
         let matched = pending.refusal.request(text, typed: typed, draft: revision,
                                               authorityCurrent: { pending.postConsentCurrent() }) { reference in
-            pending.current() && pending.compare(reference) && pending.current() &&
-                draft.revision == revision && draft.isTypedSubmission(text)
+            guard pending.current(), pending.compare(reference), pending.current(),
+                  draft.revision == revision, draft.isTypedSubmission(text) else { return false }
+            witness = reference
+            return true
         }
         draft.notice = matched
             ? "The same accessible element was found. Nothing moved or was approved."
             : "Couldn’t confirm the same target. Nothing moved."
         statusLine = draft.notice
-        return true
+        return matched ? witness : nil
+    }
+
+    private func reviewMotion(_ reference: MotionReference, pending: PendingMotion,
+                              deadline: ContinuousClock.Instant, draftID: UUID) async {
+        defer { pending.refusal.finishReview() }
+        func ownsReview() -> Bool {
+            pendingMotion?.refusal === pending.refusal && pending.refusal.reviewDeadline == deadline &&
+                draft.revision == draftID
+        }
+        guard ownsReview(), let stream = windowStream, let executor, let target = boundTarget,
+              let detector = takeoverDetector else { return }
+        func current() -> Bool {
+            ownsReview() && composerFocused && !worksBehind && !taskStarted && !isRunning &&
+                grant == nil && currentTurn == nil && pendingApproval == nil && !nativeActionPending &&
+                draft.isTypedSubmission(draft.text) && pending.refusal.reviewCurrent(authorityCurrent: { pending.postConsentCurrent() }) {
+                    executor.motionWindowCurrent(in: target, readAllowed: pending.current)
+                } && ownsReview()
+        }
+        var result = "Target recheck unavailable. Nothing moved."
+        defer {
+            if ownsReview() {
+                pendingMotion = nil
+                draft.notice = result
+                statusLine = result
+            }
+        }
+        guard current(), !detector.reviewPending else { return }
+        let question = MotionRefusal.confirmation(for: target)
+        var declined = false
+        let approved = await reviewPanel.confirmAction(question, onDecline: { declined = true }, pointer: { number in
+            ApprovalPointer(detector: detector, window: number, overlay: nil) { [weak self] in
+                self?.statusLine = "Keep the mouse still for the local target check."
+            }
+        }, current: current)
+        guard approved, current(), !detector.reviewPending else {
+            if declined { result = "Recheck declined. Nothing moved." }
+            return
+        }
+        let verified = await stream.checkMotionStill(until: deadline, current: current) { bounds in
+            executor.compareMotion(reference, in: target, capturedBounds: bounds, readAllowed: current)
+        }
+        if verified && current() {
+            result = "Verified that the same accessible target was inside the shared window at the time of the check. Nothing moved. Moving still requires separate approval and a fresh check."
+        }
     }
 }

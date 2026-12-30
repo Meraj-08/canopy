@@ -1707,6 +1707,37 @@ package final class WindowFrameStream {
             age <= WindowFrameCache.maxAge && cache?.supersedes(frame) != true
     }
 
+    /// One post-consent still. No cache lookup, publication, encoding, restart or scope recovery.
+    /// Only its validated window geometry reaches the synchronous accessibility check.
+    package func checkMotionStill(until expiry: ContinuousClock.Instant, current: @MainActor () -> Bool,
+                                  check: @MainActor (CGRect) -> Bool) async -> Bool {
+        guard let scope = pinned, scope.windowID != 0, isStreaming else { return false }
+        let settings = LiveScreenCapturer.configuration(scope: scope, maxDimension: config.maxDimensionPx)
+        let deadline = min(expiry, ContinuousClock.now + .seconds(WindowFrameCache.maxAge))
+        func valid() -> Bool {
+            MotionComparison.bounded(until: deadline) {
+                guard let limit = MotionComparison.deadline else { return false }
+                return !Task.isCancelled && .now < limit && reviewedScope() == scope && current() && .now < limit
+            }
+        }
+        guard valid() else { return false }
+        func verify(_ image: CGImage?) -> Bool {
+            guard let image, image.width == settings.width, image.height == settings.height else { return false }
+            return MotionComparison.bounded(until: deadline) {
+                valid() && check(scope.bounds) && valid()
+            }
+        }
+        #if DEBUG
+        if let syntheticStill { return verify(syntheticStill()) }
+        #endif
+        guard let resolved = try? await LiveScreenCapturer.resolveWithDisplay(scope: scope, privacy: CapturePrivacyFilter()),
+              resolved.window.windowID == scope.windowID, resolved.window.frame == scope.bounds,
+              resolved.display == scope.display, valid() else { return false }
+        let image = try? await SCScreenshotManager.captureImage(
+            contentFilter: SCContentFilter(desktopIndependentWindow: resolved.window), configuration: settings)
+        return verify(image)
+    }
+
     /// Event-driven fresh scoped snapshot acquisition: returns an already-fresh frame,
     /// awaits an immediate stream publication without sleep polling, or captures a
     /// verified single-window still fallback if the stream is cold or static.
