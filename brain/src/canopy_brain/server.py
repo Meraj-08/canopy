@@ -44,7 +44,7 @@ from .dispatch import (
     execute_capability_plan,
     step_to_command,
 )
-from .document_blankness import BlanknessCheck, CreatedDocument
+from .document_blankness import BlanknessCheck, CreatedDocument, DraftDecline
 from .action_vision import ACTION_VISION, ActionVision
 from .capture.vision import VISION_CAPABILITY, VisualMemory
 from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseError,
@@ -92,7 +92,7 @@ from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, Provi
                         validate_subscription_chain)
 from .deferred import DeferredStep, TestOwner
 from .recovery import requested_by_user, observed_directives, screen_directives, SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary, user_handoff
-from .recovery import local_question, opened_window_scope, planner_answer, reconcile_readback
+from .recovery import _remaining_document_edit, local_question, opened_window_scope, planner_answer, reconcile_readback
 from .instant_shortcuts import browser_request
 from .sharing import BASIC_ROLES, COMPANIES, THIS_MAC, SharingChoices, is_local, text_needed, vendor_of
 from .storage.journal import ActionJournal, JournalStatus, UnresolvedWrite
@@ -598,6 +598,7 @@ class BrainSession:
         self._deferred_step: DeferredStep | None = None
         self.pending_effect: PendingEffect | None = None
         self._document_origin: CreatedDocument | None = None
+        self._draft_decline: DraftDecline | None = None
         self._document_bindings: set[uuid.UUID] = set()
         self.mail_selection: tuple[int, str] | None = None
         self.journal: ActionJournal | None = None
@@ -986,6 +987,7 @@ class BrainSession:
         """Immediate Esc x2 kill-switch: revokes all outstanding permits and halts live session."""
         self._forget_task_plan()
         self._document_origin = None
+        self._draft_decline = None
         self.stopped = True
         if self._deferred_step:
             self._deferred_step.close()
@@ -1029,6 +1031,7 @@ class BrainSession:
             self.safety.drive_consent = drive_consent
 
     def invalidate_observation(self) -> None:
+        self._draft_decline = None
         if self._deferred_step:
             self._deferred_step.close()
         self.close_local_planner()
@@ -1545,6 +1548,7 @@ class BrainSession:
                               repeated: bool = False, repeat_position: tuple[int, int] | None = None) -> dict[str, Any]:
         """Run a single Command through StreamGuard -> SafetyGate -> PermitIssuer -> Telemetry."""
         # Never carry a creation or approval through another command attempt.
+        self._draft_decline = None
         origin, self._document_origin = self._document_origin, None
         blankness = None
         if self.scoped_background and not cmd.is_read_only:
@@ -2012,6 +2016,12 @@ class BrainSession:
                 mail_operation=cmd.args.get("operation") if cmd.kind == CommandKind.MAIL else None,
                 mail_keep=cmd.args.get("count") if cmd.kind == CommandKind.MAIL else None,
             )
+            if (general and self.tracked_observations and origin and task and defer_document_receipt
+                    and self.pending_effect.document_edit and cmd_id != origin.command_id
+                    and not (task.resumed or task.redirected or task.saw_directives or repeated)
+                    and _remaining_document_edit(task, task.text, len(task.verified_prefix), task.verified_prefix)):
+                self._draft_decline = DraftDecline(origin, cmd_id, id(task), binding,
+                                                   time.monotonic() + permit.expires_at - time.time())
         watch = None
         if (mutation and task and self.action_vision_enabled and self.vision and self.latest_frame_jpeg
                 and self.frame_observation == revision and isinstance(self.desktop, DesktopDispatch)
@@ -2160,6 +2170,10 @@ class BrainSession:
                     # Swift uses the same rows.count and request.keep for both proofs.
                     expected = result["evidence"].replace("Mail selection", "Mail archive", 1)
                     self.mail_selection = (self.observation_id, expected)
+                if self._draft_decline and self._draft_decline.command == cmd_id:
+                    self._draft_decline.settled = (outcome == JournalStatus.NOT_SENT and effect is not None
+                                                   and not effect.interrupted and not effect.timed_out
+                                                   and result.get("status") == "declined")
                 if outcome == JournalStatus.NOT_SENT and effect and effect.blankness:
                     # Call-local only. Never put native evidence in a wire result.
                     if effect.blankness.consume(self, effect, result) and document_proofs is not None:
@@ -3644,6 +3658,15 @@ class CanopyBrainServer:
                         notice["cmd_id"] = effect.command_id
                     session.history_notice_token = offer.token
                     await websocket.send(Envelope("history.check", notice, session=sid).to_json())
+            if kind == "task.updated" and session and session._draft_decline:
+                draft, session._draft_decline = session._draft_decline, None
+                task = session.tasks.get(draft.origin.task_id)
+                if (task and task.status == "declined" and not task.resumable
+                        and not (task.resumed or task.redirected or task.saw_directives)
+                        and _remaining_document_edit(task, task.text, len(task.verified_prefix), task.verified_prefix)
+                        and not asyncio.current_task().cancelling() and not correction_paused
+                        and (receipt := draft.receipt(session, data["task"]))):
+                    data = dict(data, draft_decline=receipt)
             await websocket.send(Envelope(kind, data, session=sid).to_json())
 
         # No paid submission until the authenticated owner has recorded its
@@ -4745,6 +4768,7 @@ class CanopyBrainServer:
         async def shutdown(reason: str, *, written_reply: str | None = None, revoke: str | None = None,
                            task_stop: bool = False) -> None:
             nonlocal voice, current_lesson, checkpoint_on_disconnect
+            session._draft_decline = None
             checkpoint_on_disconnect = reason == "disconnect" and not correction_paused and not session.scoped_background
             if reason != "disconnect" or session.scoped_background:
                 for task in session.tasks.values():
@@ -4828,6 +4852,11 @@ class CanopyBrainServer:
                     env = None if isinstance(message, bytes) else Envelope.from_json(message)
                 except ValueError:
                     env = None
+                if session and session._draft_decline:
+                    if (env is None or not self.owner_token or self.host not in LOOPBACK_HOSTS
+                            or (env.type == "ax.elements" and not self._valid_voice_controls(env.data.get("elements")))
+                            or not session._draft_decline.receive(session, env)):
+                        session._draft_decline = None
                 if session and (pending := session.pending_effect) and pending.blankness:
                     # Any intervening message, including media or malformed input, breaks the pair.
                     if (env is None or not self.owner_token or self.host not in LOOPBACK_HOSTS
