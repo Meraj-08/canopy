@@ -5,6 +5,61 @@ import Testing
 
 @MainActor
 struct MotionAXReaderTests {
+    @Test(arguments: ["valid", "stalled", "stop", "parent", "bounds", "unsupported", "canceled"])
+    func hitHonorsRemainingBudget(_ scenario: String) async {
+        let system = AXUIElementCreateApplication(.max)
+        let canvas = AXUIElementCreateApplication(.max - 1)
+        let window = AXUIElementCreateApplication(.max - 2)
+        let end = ContinuousClock.now + .seconds(1)
+        var time = end - .milliseconds(15)
+        var stopped = false, reads = 0
+        var timeouts = [Float]()
+        let reader = MotionAXReader(budget: .init(deadline: end), now: { time }, configure: { _, timeout in
+            #expect(!stopped && time < end && timeout > 0 && timeout <= 0.015)
+            timeouts.append(timeout)
+            return scenario != "unsupported"
+        }) { node, key in
+            #expect(!stopped && time < end)
+            reads += 1
+            switch key {
+            case kAXPositionAttribute:
+                var point = CGPoint.zero
+                return (.success, AXValueCreate(.cgPoint, &point))
+            case kAXSizeAttribute:
+                if scenario == "bounds" { return (.attributeUnsupported, nil) }
+                var size = CGSize(width: 100, height: 100)
+                return (.success, AXValueCreate(.cgSize, &size))
+            case kAXRoleAttribute:
+                return (.success, (node == canvas ? "AXCanvas" : "AXWindow") as CFString)
+            case kAXParentAttribute:
+                if scenario == "parent" { time = end }
+                if scenario == "stop" { stopped = true }
+                return (.success, window)
+            default: return (.attributeUnsupported, nil)
+            }
+        }
+        reader.permitted = { !stopped }
+        let bounds = CGRect(x: 0, y: 0, width: 100, height: 100)
+        let scope = WindowCaptureScope(pid: 100, bundle: "com.example.fixture", windowID: 51, bounds: bounds)
+        let target = ManipulationBoundary.MotionIdentity(element: AnyHashable(canvas), role: "AXCanvas",
+                                                        frame: bounds, parents: [AnyHashable(window)])
+        let matched = await Task { @MainActor in
+            if scenario == "canceled" { withUnsafeCurrentTask { $0?.cancel() } }
+            return reader.matchesHit(target, goal: CGPoint(x: 50, y: 50), scope: scope, system: system) { handle in
+                #expect(handle == system)
+                time += .milliseconds(scenario == "stalled" ? 20 : 10)
+                return canvas
+            }
+        }.value
+        #expect(matched == (scenario == "valid"))
+        if ["stalled", "unsupported", "canceled"].contains(scenario) {
+            #expect(reads == 0)
+            #expect(timeouts.count == (scenario == "canceled" ? 0 : 1))
+        } else {
+            #expect(timeouts.first == 0.015 && timeouts.dropFirst().allSatisfy { $0 == 0.005 })
+        }
+    }
+
     @Test(arguments: ["valid", "expired", "missing", "wrongType"])
     func freshBounds(_ scenario: String) {
         let node = AXUIElementCreateApplication(.max)

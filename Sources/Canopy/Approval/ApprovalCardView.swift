@@ -8,6 +8,8 @@ import SwiftUI
 struct ApprovalCardView: View {
     static let maxHeight: CGFloat = 500
     @ObservedObject var session: ApprovalSession
+    var actionsAbove = false
+    var allowOnLeft = false
     @KitState private var pressing = false
 
     private var card: ApprovalCard { session.card }
@@ -18,6 +20,7 @@ struct ApprovalCardView: View {
 
     var body: some View {
         ApprovalStack(maxHeight: Self.maxHeight) {
+            if actionsAbove { actions }
             heading
             if !card.details.isEmpty { reading.layoutValue(key: ApprovalStack.Scrolls.self, value: true) }
             footer
@@ -39,7 +42,7 @@ struct ApprovalCardView: View {
             .opacity(pressing ? 0.7 : 1)
             .overlay {
                 // A double-click on Finish review must not carry into Insert once.
-                ApprovalClickSurface(isEnabled: session.canSayYes, singleClickOnly: card.isDraftInsertion,
+                ApprovalClickSurface(isEnabled: session.canSayYes, singleClickOnly: card.isDraftInsertion || card.isPointerMove,
                                      pressing: { pressing = $0 },
                                      click: { session.sayYes(.realClick, phase: phase) })
             }
@@ -81,6 +84,33 @@ struct ApprovalCardView: View {
         .clipped()
     }
 
+    private var actions: some View {
+        HStack(spacing: Theme.Space.s) {
+            if allowOnLeft { yesButton.id(session.editPhase) }
+            else { Button(card.no) { session.sayNo() } }
+            Spacer(minLength: Theme.Space.s)
+            // Between the buttons, so the card keeps its height when the hint goes.
+            VStack(spacing: 2) {
+                if session.mustScroll {
+                    Text("Scroll to see everything")
+                        .font(.canopyCallout.weight(.medium)).foregroundStyle(.canopyAccentText)
+                }
+                Text(verbatim: ApprovalCard.timeLeft(session.secondsLeft))
+                    .font(.canopyCaption).foregroundStyle(.canopyTextSecondary)
+                    .accessibilityHidden(true)
+            }
+            .lineLimit(1)
+            .fixedSize()
+            .frame(height: 34)
+            Spacer(minLength: Theme.Space.s)
+            if allowOnLeft { Button(card.no) { session.sayNo() } }
+            else { yesButton.id(session.editPhase) }
+        }
+        .buttonStyle(.canopySecondary)
+        .controlSize(.large)
+        .padding(Theme.Space.l)
+    }
+
     private var footer: some View {
         VStack(alignment: .leading, spacing: 0) {
             if !card.warnings.isEmpty {
@@ -100,28 +130,7 @@ struct ApprovalCardView: View {
                 .padding(.bottom, Theme.Space.s)
             }
             CountdownBar(secondsLeft: session.secondsLeft, total: card.limit / .seconds(1))
-            HStack(spacing: Theme.Space.s) {
-                Button(card.no) { session.sayNo() }
-                Spacer(minLength: Theme.Space.s)
-                // Between the buttons, so the card keeps its height when the hint goes.
-                VStack(spacing: 2) {
-                    if session.mustScroll {
-                        Text("Scroll to see everything")
-                            .font(.canopyCallout.weight(.medium)).foregroundStyle(.canopyAccentText)
-                    }
-                    Text(verbatim: ApprovalCard.timeLeft(session.secondsLeft))
-                        .font(.canopyCaption).foregroundStyle(.canopyTextSecondary)
-                        .accessibilityHidden(true)
-                }
-                .lineLimit(1)
-                .fixedSize()
-                .frame(height: 34)
-                Spacer(minLength: Theme.Space.s)
-                yesButton.id(session.editPhase)
-            }
-            .buttonStyle(.canopySecondary)
-            .controlSize(.large)
-            .padding(Theme.Space.l)
+            if !actionsAbove { actions }
         }
         // A line of its own, so scrolled text never seems to belong to the warning.
         .overlay(alignment: .top) { RowDivider(inset: 0) }

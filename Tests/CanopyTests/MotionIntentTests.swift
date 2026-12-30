@@ -1,4 +1,6 @@
+import AppKit
 import ApplicationServices
+import SwiftUI
 import CoreGraphics
 import Foundation
 import Testing
@@ -475,13 +477,51 @@ struct MotionIntentTests {
         let scope = WindowCaptureScope(pid: 100, bundle: "com.example.fixture", windowID: 51,
                                        bounds: CGRect(x: -450, y: 50, width: 300, height: 250))
         let destination = MotionDestination(goal: CGPoint(x: -410, y: 100), scope: scope,
-                                            generation: 1, sameHit: { true })
+                                            generation: 1, sameHit: { _ in true })
         let question = destination.question
         let card = try #require(ApprovalCard.native(question))
         #expect(card.yes == "Move once" && card.no == "Cancel")
         #expect(card.warnings.contains { $0.contains("(40, 50)") && $0.contains("No click") })
         #expect(card.warnings.contains { $0.contains("local screenshot") && $0.contains("No image") })
         #expect(question.picture == nil && question.mark == nil)
+    }
+
+    @Test(arguments: [CGPoint(x: -1220, y: 200), CGPoint(x: -120, y: 780),
+                      CGPoint(x: -900, y: 370), CGPoint(x: -1432, y: 40)])
+    func offscreenMoveCardClickStartsOneStep(_ goal: CGPoint) throws {
+        let area = CGRect(x: -1440, y: 24, width: 1440, height: 860)
+        let bounds = CGRect(x: max(area.minX, goal.x - 75), y: max(area.minY, goal.y - 65), width: 150, height: 130)
+        let scope = WindowCaptureScope(pid: 100, bundle: "com.example.fixture", windowID: 51, bounds: bounds)
+        let destination = MotionDestination(goal: goal, scope: scope, generation: 1, sameHit: { _ in true })
+        let placement = MotionPlacement(goal: goal, bounds: bounds)
+        let card = try #require(ApprovalCard.native(destination.question))
+        var answer: ApprovalAnswer?
+        let session = ApprovalSession(card) { answer = $0 }
+        let host = NSHostingView(rootView: ApprovalPanel.view(session: session, motion: placement, area: area))
+        let size = host.fittingSize
+        host.sizingOptions = []
+        host.setFrameSize(size)
+        let button = try #require(ApprovalPanel.approvalButton(in: host))
+        let origin = try #require(placement.origin(size: size, button: button, visible: area))
+        #expect(area.contains(CGRect(origin: origin, size: size)))
+        let atEdge = goal.x < area.minX + 10
+        let click = CGPoint(x: origin.x + (atEdge ? button.minX + 6 : button.midX),
+                            y: origin.y + button.midY)
+        #expect(button.offsetBy(dx: origin.x, dy: origin.y).contains(click))
+        let cursor = RecordingEventTransport(initialCursor: click)
+        session.becameVisible()
+        session.sayYes(.realClick)
+        try #require(answer == .allowed)
+        let gate = LiveExecutionAuthority(mode: .drive)
+        try #require(gate.admit { { true } })
+        let revision = try #require(gate.activeRevision)
+        let id = UUID(), end = ContinuousClock.now + .seconds(1)
+        let outcome = MotionPointer(simulated: cursor).move(destination, gate: gate, id: id, deadline: end) {
+            gate.commitOnce(id, revision: revision, deadline: end, expiresAt: Date().timeIntervalSince1970 + 1,
+                            replacing: nil)
+        }
+        #expect(outcome == .verified && cursor.events.count == 1 && cursor.cursorLocation == goal)
+        #expect(placement.origin(size: size, button: button, visible: bounds) == nil)
     }
 
     @Test func expiredMotionCardDoesNotPresent() async throws {

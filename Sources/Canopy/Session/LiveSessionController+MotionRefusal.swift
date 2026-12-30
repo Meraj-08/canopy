@@ -222,7 +222,9 @@ extension LiveSessionController {
             }
         }, current: current)
         guard approved, current(), !detector.reviewPending else {
-            if declined { result = "Recheck declined. Nothing moved." }
+            // Pointer settlement and the editor timer may resume in either order.
+            if .now >= deadline { result = "Target recheck expired. Nothing moved." }
+            else if declined { result = "Recheck declined. Nothing moved." }
             return
         }
         let verified = await stream.checkMotionStill(until: deadline, current: current) { bounds in
@@ -232,9 +234,9 @@ extension LiveSessionController {
             result = "Verified the same accessible target in the shared window. Nothing moved."
             guard let connection, let broker = localWriter, let gate = authority else { return }
             let outcome = await pending.refusal.reviewMove(connection: connection, broker: broker,
-                original: pending.grantID, gate: gate, current: current, decide: { question in
+                original: pending.grantID, gate: gate, current: current, decide: { question, placement in
                     guard !detector.reviewPending else { return false }
-                    let allowed = await reviewPanel.confirmAction(question, deadline: deadline, pointer: { number in
+                    let allowed = await reviewPanel.confirmAction(question, deadline: deadline, motion: placement, pointer: { number in
                         ApprovalPointer(detector: detector, window: number, overlay: nil) { [weak self] in
                             self?.statusLine = "Keep the mouse still for the move."
                         }

@@ -14,7 +14,7 @@ struct MotionLoopback {
     let scratch: URL
     let events: AsyncStream<BrainServerEvent>
 
-    var posted: Bool { ["ok", "moveUnknown"].contains(scenario) }
+    var posted: Bool { ["ok", "moveBoundary", "moveUnknown"].contains(scenario) }
 
     func settle(_ result: DesktopResult, executor: DesktopActionExecutor,
                 broker: ExecutionBroker, grant: ExecutionBroker.Grant, stream: WindowFrameStream,
@@ -63,8 +63,7 @@ struct MotionLoopback {
                 #expect(confirmed == (scenario == "ok" || scenario.hasPrefix("move")))
                 #expect(!(await refusal.checkConnection(client)))
                 if confirmed {
-                    let cursor = RecordingEventTransport(initialCursor: CGPoint(
-                        x: scenario == "moveFar" ? -361.99 : -362, y: 100))
+                    let cursor = RecordingEventTransport(initialCursor: .zero)
                     if scenario == "moveUnknown" { cursor.onPost = { _, _ in cursor.cursorLocation.x += 3 } }
                     var decisions = 0, captures = 0
                     let revision = try #require(authority.activeRevision)
@@ -92,7 +91,19 @@ struct MotionLoopback {
                     try #require(await stream.checkMotionStill(until: deadline, current: current) { _ in scan([1]) })
                     func move() async -> DraftCorrectionReview.Outcome? {
                         await refusal.reviewMove(connection: client, broker: broker, original: grant.id,
-                            gate: authority, current: current, decide: { question in
+                            gate: authority, current: current, decide: { question, placement in
+                                let button = CGRect(x: 20, y: 20, width: 100, height: 34)
+                                guard let origin = placement.origin(size: CGSize(width: 440, height: 300),
+                                    button: button, visible: CGRect(x: -500, y: 0, width: 500, height: 400)) else {
+                                    Issue.record("No eligible approval click")
+                                    return false
+                                }
+                                cursor.cursorLocation = CGPoint(x: origin.x + button.midX, y: origin.y + button.midY)
+                                if scenario == "moveBoundary" || scenario == "moveFar" {
+                                    let x = scenario == "moveBoundary" ? -362.0 : -361.99
+                                    cursor.cursorLocation = CGPoint(x: x, y: 100)
+                                    #expect(button.offsetBy(dx: origin.x, dy: origin.y).contains(cursor.cursorLocation))
+                                }
                                 decisions += 1
                                 #expect(question.title == MotionPointer.title && question.picture == nil)
                                 #expect(question.reason.contains("local screenshot"))
@@ -111,7 +122,7 @@ struct MotionLoopback {
                             }, pointer: MotionPointer(simulated: cursor))
                     }
                     let outcome = await move()
-                    #expect(outcome == (scenario == "ok" ? .verified : scenario == "moveUnknown" ? .uncertain : .notSent))
+                    #expect(outcome == (["ok", "moveBoundary"].contains(scenario) ? .verified : scenario == "moveUnknown" ? .uncertain : .notSent))
                     if scenario == "moveLate" { try await Task.sleep(for: .milliseconds(600)) }
                     #expect(await move() == nil)
                     #expect(decisions == 1 && captures == (scenario == "moveCancel" ? 1 : 2))
@@ -140,9 +151,9 @@ struct MotionLoopbackTests {
     private nonisolated static let python = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"]
 
     @Test(.enabled(if: python != nil, "Requires the brain test environment"),
-          arguments: ["ok", "moveUnknown", "moveFar", "movePeer", "moveLate", "moveTamper",
+          arguments: ["ok", "moveBoundary", "moveUnknown", "moveFar", "movePeer", "moveLate", "moveTamper",
                       "moveReplay", "moveDisconnect", "moveCancel", "moveChanged", "moveFinal", "moveStop",
-                      "moveTakeover", "moveWriter", "moveGeometry", "moveCovered", "moveRevoked", "peer", "invalid", "superseded", "legacy", "wrong", "session", "number",
+                      "moveTakeover", "moveWriter", "moveHitStop", "moveHitStall", "moveGeometry", "moveCovered", "moveRevoked", "peer", "invalid", "superseded", "legacy", "wrong", "session", "number",
                       "extra", "replay", "disconnect", "missing", "target", "stop", "scope", "replacement"])
     func joined(_ scenario: String) async throws {
         let tests = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
@@ -191,7 +202,7 @@ struct MotionLoopbackTests {
             if case .plannerResult(_, let summary, _) = event { Issue.record("No command: \(summary)"); break }
         }
         #expect(dispatched)
-        #expect((gate.lastWriteTimestamp != nil) == ["ok", "moveUnknown"].contains(scenario))
+        #expect((gate.lastWriteTimestamp != nil) == ["ok", "moveBoundary", "moveUnknown"].contains(scenario))
         await client.stopAndDisconnect(preservingTask: true)
         server.waitUntilExit()
         #expect(server.terminationStatus == 0)

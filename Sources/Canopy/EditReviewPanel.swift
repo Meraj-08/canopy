@@ -72,7 +72,7 @@ final class EditReviewPanel {
 
     #if canImport(CanopyBrainClient)
     private func show(_ card: ApprovalCard, near mark: CGRect? = nil, deadline: ContinuousClock.Instant? = nil,
-                      editCurrent: (() -> Bool)? = nil,
+                      motion: MotionPlacement? = nil, editCurrent: (() -> Bool)? = nil,
                       pointer makePointer: @MainActor (Int?) -> (any ApprovalWait)?, requiresRest: Bool,
                       onDecline: @escaping @MainActor () -> Void = {},
                       reply: @escaping @MainActor (Bool) -> Void) {
@@ -85,7 +85,7 @@ final class EditReviewPanel {
             self.dismiss()
             reply(allowed && host.deadline.map { .now < $0 } == true)
         }
-        host.present(card, near: mark, deadline: deadline, editCurrent: editCurrent, beforeShowing: { number in
+        host.present(card, near: mark, deadline: deadline, motion: motion, editCurrent: editCurrent, beforeShowing: { number in
             self.pointer = makePointer(number)
             return !requiresRest || self.pointer != nil
         }) { [weak self, weak host] answer in
@@ -185,7 +185,7 @@ final class EditReviewPanel {
 
     func confirmAction(_ request: ActionConfirmation, notice: String? = nil,
                        deadline: ContinuousClock.Instant? = nil,
-                       requiresRest: Bool = true, onDecline: @MainActor () -> Void = {},
+                       motion: MotionPlacement? = nil, requiresRest: Bool = true, onDecline: @MainActor () -> Void = {},
                        pointer: @MainActor (Int?) -> (any ApprovalWait)?,
                        current: @MainActor () -> Bool) async -> Bool {
         if let deadline, .now >= deadline { return false }
@@ -201,7 +201,7 @@ final class EditReviewPanel {
         defer { outline?.orderOut(nil); outlineID = nil }
         var answer: Bool?
         var declined = false
-        show(card, near: request.mark, deadline: deadline, pointer: pointer, requiresRest: requiresRest,
+        show(card, near: request.mark, deadline: deadline, motion: motion, pointer: pointer, requiresRest: requiresRest,
              onDecline: { declined = true }) { answer = $0 }
         guard let original = cardPanel else { return false }
         defer { if cardPanel === original { dismiss() } }

@@ -57,7 +57,7 @@ struct MotionDestination {
     let goal: CGPoint
     let scope: WindowCaptureScope
     let generation: UInt64
-    let sameHit: @MainActor () -> Bool
+    let sameHit: @MainActor (MotionAXReader) -> Bool
 
     var question: ActionConfirmation {
         let x = Int(goal.x - scope.bounds.minX), y = Int(goal.y - scope.bounds.minY)
@@ -100,5 +100,37 @@ package struct MotionPointer {
             destination.scope.bounds.contains($0) && hypot($0.x - goal.x, $0.y - goal.y) <= 0.5
         } ?? false
         return gate.finishOnce(id, exact: exact, deadline: deadline) ? .verified : .uncertain
+    }
+}
+
+/// All rectangles are in top-left screen points, except the button, relative to the card.
+package struct MotionPlacement {
+    package let goal: CGPoint
+    let bounds: CGRect
+
+    package func origin(size: CGSize, button: CGRect, visible: CGRect) -> CGPoint? {
+        guard visible.width >= size.width, visible.height >= size.height,
+              CGRect(origin: .zero, size: size).contains(button), button.width > 12, button.height > 12,
+              bounds.contains(goal) else { return nil }
+        // Prefer the middle of the real click surface. At the edge of a display
+        // a smaller part of the button may still be reachable inside the window.
+        let inner = button.insetBy(dx: 6, dy: 6)
+        for x in [button.midX, inner.minX, inner.maxX] {
+            for y in [button.midY, inner.minY, inner.maxY] {
+                let reachable = CGRect(x: visible.minX + x, y: visible.minY + y,
+                                       width: visible.width - size.width, height: visible.height - size.height)
+                    .intersection(bounds.insetBy(dx: 2, dy: 2))
+                guard !reachable.isNull else { continue }
+                // Leave a small real displacement even for a click at the center.
+                let desired = goal.y < bounds.midY ? goal.y + 8 : goal.y - 8
+                let click = CGPoint(x: min(max(goal.x, reachable.minX), reachable.maxX),
+                                    y: min(max(desired, reachable.minY), reachable.maxY))
+                guard hypot(click.x - goal.x, click.y - goal.y) > 1,
+                      LocalMovementDecisionEngine.permitsStep(from: click, to: goal, traveled: 0,
+                          bounds: bounds, policy: BoundedMotionPolicy()) else { continue }
+                return CGPoint(x: click.x - x, y: click.y - y)
+            }
+        }
+        return nil
     }
 }

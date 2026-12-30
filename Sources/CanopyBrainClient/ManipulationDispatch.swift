@@ -10,7 +10,6 @@ package struct MotionVeto {
     let appearance: GestureAppearance
     private(set) weak var stream: WindowFrameStream?
     fileprivate let consent: UInt64
-    let sameHit: @MainActor () -> Bool
 
     var current: Bool {
         guard let stream, stream.isStreaming, stream.consentRevision == consent,
@@ -123,10 +122,7 @@ struct ManipulationBoundary {
                   Self.fresh(now: image.now(), scanStart: scanStart, timestamp: frame.timestamp) else { return .unconfirmed }
             guard stream.consentRevision == consent, allowed() else { return .cancelled }
             return .sameTarget(MotionVeto(target: pinned, goal: goal, frame: fresh,
-                appearance: appearance, stream: stream, consent: consent, sameHit: { [goal] in
-                    guard source.current(), let hit = source.hit(goal) else { return false }
-                    return !hit.namedControl && hit.motionIdentity == pinned
-                }))
+                appearance: appearance, stream: stream, consent: consent))
         }
 
         static func fresh(now: Double, scanStart: Double, timestamp: Double) -> Bool {

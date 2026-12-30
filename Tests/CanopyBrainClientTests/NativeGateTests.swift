@@ -294,12 +294,21 @@ struct NativeGateTests {
             default: break
             }
         }
+        var reviewingMove = false, reviewHits = 0
         var movedFrame = false
         let source = ManipulationBoundary.Window(
             identity: InputTargetIdentity(bundleID: bundle, pid: 100, windowID: 51, windowBounds: bounds,
                                           displayID: 101, captureGeneration: generation),
             title: "Source", current: { !drop || !["draw_lost", "draw_moved", "draw_resized"].contains(primitive) },
             hit: { point in
+                if reviewingMove {
+                    reviewHits += 1
+                    #expect(MotionComparison.deadline != nil && reviewHits <= 3)
+                    if reviewHits == 3 {
+                        if loopback?.scenario == "moveHitStop" { authority.recordStopRequested() }
+                        if loopback?.scenario == "moveHitStall" { Thread.sleep(forTimeInterval: 0.76) }
+                    }
+                }
                 if covered || (primitive == "handwriting_off_canvas" && point.y > 140) { return nil }
                 if primitive == "move_during_scan", distances.count == 1 { targetChange() }
                 if requestedFrame {
@@ -548,11 +557,13 @@ struct NativeGateTests {
                 #expect(!duplicate.ok && duplicate.dispatchCertainty == .notSent)
             }
             if let loopback {
+                reviewingMove = true
                 try await loopback.settle(result, executor: executor, broker: broker, grant: grant,
                                           stream: try #require(stream)) {
                     movedFrame = loopback.scenario == "moveGeometry"
                     covered = loopback.scenario == "moveCovered"
                 }
+                if loopback.scenario.hasPrefix("moveHit") { #expect(reviewHits == 3) }
                 #expect(transport.events.isEmpty && approved == 1)
                 return
             }

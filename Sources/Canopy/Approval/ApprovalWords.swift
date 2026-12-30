@@ -221,6 +221,11 @@ extension ApprovalCard {
         return (facts.isEmpty ? [] : [.facts(facts)]) + rest
     }
 
+    var isPointerMove: Bool {
+        if case .everyday(MotionPointer.title, nil) = situation { return true }
+        return false
+    }
+
     var isDraftInsertion: Bool {
         if case .insertCorrection = situation { return true }
         return false
@@ -239,7 +244,7 @@ extension ApprovalCard {
     }
 
     var no: String {
-        if case .everyday(MotionPointer.title, nil) = situation { return "Cancel" }
+        if isPointerMove { return "Cancel" }
         if case .draftCorrection = situation { return "Cancel" }
         if isDraftInsertion { return "Cancel" }
         if case .mailUpdate = situation { return "Cancel" }

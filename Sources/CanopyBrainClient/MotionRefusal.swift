@@ -74,8 +74,18 @@ package final class MotionRefusal {
                   stream.activeMotionCache === cache else { return false }
             return cache.comparisonRevision == revision
         }) { pin.current }
-        destination = MotionDestination(goal: pin.goal, scope: pin.frame.scope,
-                                        generation: generation, sameHit: pin.sameHit)
+        let goal = pin.goal, scope = pin.frame.scope, target = pin.target
+        destination = MotionDestination(goal: goal, scope: scope, generation: generation) { [weak executor] reader in
+            guard let executor else { return false }
+            #if DEBUG
+            if let isolated = executor.isolatedManipulation {
+                guard reader.available, let source = isolated.source, source.current(), reader.available,
+                      let hit = source.hit(goal), reader.available else { return false }
+                return !hit.namedControl && hit.motionIdentity == target
+            }
+            #endif
+            return reader.sameHit(target, goal: goal, scope: scope)
+        }
     }
 
     init(target: ManipulationBoundary.MotionIdentity, session: String, command: String,
@@ -165,16 +175,29 @@ package final class MotionRefusal {
 
     package func reviewMove(connection: BrainConnection, broker: ExecutionBroker, original: UUID,
                             gate: LiveExecutionAuthority, current: @MainActor () -> Bool,
-                            decide: @MainActor (ActionConfirmation) async -> Bool,
+                            decide: @MainActor (ActionConfirmation, MotionPlacement) async -> Bool,
                             capture: @MainActor () async -> Bool, compare: @MainActor () -> Bool,
                             pointer: MotionPointer) async -> DraftCorrectionReview.Outcome? {
         let prior = checked
         checked = nil
-        guard let prior, let destination, let deadline = reviewDeadline, let revision = gate.activeRevision,
-              current(), destination.sameHit(), current() else { return nil }
-        guard await decide(destination.question), current() else { return .notSent }
+        guard let prior, let destination, let deadline = reviewDeadline,
+              let revision = gate.activeRevision else { return nil }
+        func hitCurrent(until expiry: ContinuousClock.Instant) -> Bool {
+            MotionComparison.bounded(until: expiry) {
+                guard let limit = MotionComparison.deadline, current(), .now < limit else { return false }
+                let reader = MotionAXReader(budget: .init(deadline: limit))
+                reader.permitted = { [self] in
+                    gate.motionComparisonCurrent(revision: revision, command: command) &&
+                        broker.motionWriterCurrent(original) && cacheCurrent()
+                }
+                return destination.sameHit(reader) && reader.available && current() && .now < limit
+            }
+        }
+        guard hitCurrent(until: deadline) else { return nil }
+        let placement = MotionPlacement(goal: destination.goal, bounds: destination.scope.bounds)
+        guard await decide(destination.question, placement), current() else { return .notSent }
         let end = min(deadline, ContinuousClock.now + .seconds(BoundedMotionPolicy.maxAllowedCrossModalSkewSeconds))
-        guard await capture(), current(), .now < end, destination.sameHit(), current() else { return .notSent }
+        guard await capture(), .now < end, hitCurrent(until: end) else { return .notSent }
         let evidence = MotionEvidence(window: destination.scope.windowID, generation: destination.generation,
                                       deadline: end)
         guard let signed = await connection.signMotion(prior, evidence: evidence), let id = signed.id,
@@ -182,7 +205,7 @@ package final class MotionRefusal {
         defer { signed.invalidate() }
         return broker.moveOnce(original, command: command, request: evidence.id, approval: id) {
             MotionComparison.bounded(until: end) {
-                guard current(), compare(), current(), destination.sameHit(), current(),
+                guard current(), compare(), hitCurrent(until: end),
                       let limit = MotionComparison.deadline, .now < limit,
                       broker.motionWriterCurrent(original), cacheCurrent() else { return .notSent }
                 return pointer.move(destination, gate: gate, id: id, deadline: end) {
