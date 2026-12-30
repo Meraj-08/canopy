@@ -508,7 +508,8 @@ struct ActionRiskTests {
             #expect(outcome(.drivePress(button)) == .refuse)
         }
         let buying = ["4K TVs", "65 inch TVs", "with a gift card", "via bank transfer"]
-        let paying = ["with a gift card", "via bank transfer", "your bill", "my invoice", "the balance", "this total"]
+        let paying = ["with a gift card", "via bank transfer", "your bill", "my invoice", "the balance", "this total",
+                      "for your order", "for my order", "for an order", "for the order", "for this order", "your order"]
         let questions = [("buy", buying), ("pay", paying)].flatMap { verb, items in
             ([""] + items).flatMap { item in
                 let phrase = item.isEmpty ? verb : verb + " " + item
@@ -538,6 +539,16 @@ struct ActionRiskTests {
             #expect(link(question, "/checkout") == .refuse)
             #expect(link("Read more", slug + "/checkout") == .refuse)
         }
+        let orderHelp = "/help/how-to-pay-for-your-order"
+        let payButton = RiskControl(role: "AXButton", label: "How to pay for your order", bundle: "com.apple.Safari",
+                                    web: true, page: "https://shop.example/cart", form: .inside)
+        #expect(outcome(.drivePress(payButton)) == .refuse)
+        #expect(link("How to pay for your order or click to pay for another order", orderHelp) == .refuse)
+        #expect(link("How to pay for your order then place an order", orderHelp) == .refuse)
+        #expect(link("How to pay for your order then order now", orderHelp) == .refuse)
+        #expect(link("How to pay for your order", orderHelp + "?action=pay") == .refuse)
+        #expect(link("Read more", orderHelp + "/pay-for-your-order") == .refuse)
+        #expect(link("Read more", "/help/how-to/pay-for-your-order") == .refuse)
         for (question, phrase) in orderQuestions {
             let slug = "/help/" + question.lowercased().replacingOccurrences(of: " ", with: "-")
             #expect(link(question + " — Place order", slug) == .refuse)

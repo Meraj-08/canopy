@@ -448,6 +448,7 @@ extension ActionRisk {
             // Match each instruction locally. A qualifier or price elsewhere in
             // the title may describe a product or an unrelated article.
             var hasIndependentPaymentWord = false
+            var questionOrders = Set<Int>()
             for index in terms.indices where paymentWords.contains(terms[index]) {
                 let before = terms.prefix(index)
                 let after = terms.dropFirst(index + 1)
@@ -478,9 +479,15 @@ extension ActionRisk {
                      "please", "start", "express", "securely", "continue"].contains(previous) ||
                     (terms[index] == "pay" && ["apple", "google"].contains(previous)) { return true }
 
-                // Allow a determiner between the verb and its object, as in “pay your bill”.
-                let object = ["a", "the", "my", "your", "this"].contains(next) ? after.dropFirst().first : next
-                if !payQuestion, let object, ["invoice", "bill", "balance", "total"].contains(object) { return true }
+                // Bind only the object of this question, as in “how to pay for your order”.
+                var object = payQuestion && next == "for" ? after.dropFirst() : after
+                if ["a", "an", "the", "my", "your", "this"].contains(object.first ?? "") {
+                    object = object.dropFirst()
+                }
+                if payQuestion && object.first == "order" { questionOrders.insert(object.startIndex) }
+                if !payQuestion, let noun = object.first, ["invoice", "bill", "balance", "total"].contains(noun) {
+                    return true
+                }
                 if previous == "to", let action = before.dropLast().last,
                    ["continue", "press", "select", "swipe", "slide", "go", "ready", "click", "tap",
                     "proceed", "start"].contains(action) { return true }
@@ -491,6 +498,7 @@ extension ActionRisk {
                 let next = terms.dropFirst(index + 1).first
                 if next == "history" || (terms[index] == "order" && next == "status") { continue }
                 if terms[index] == "order" {
+                    if questionOrders.contains(index) { continue }
                     let prefix = terms.prefix(index)
                     let lookup = prefix.contains(where: ["track", "view", "find", "check"].contains) ||
                         next == "tracking" || next == "details" || next == "lookup"
