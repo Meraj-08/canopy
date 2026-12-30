@@ -393,6 +393,7 @@ class _PreliminaryOpen:
     before: str
     evidence: str
     revision: int
+    generation: int
     binding: tuple
 
 
@@ -3803,7 +3804,7 @@ class CanopyBrainServer:
                     and session.current_capture_binding().is_actionable and not session.observation_invalidated.is_set()
                     and not session.stopped and not session.pending_effect):
                 return (session.active_app, session.scope_id, session.observed_window_id,
-                        session.observed_display_id, session.capture_generation, target_context(session.elements))
+                        session.observed_display_id, target_context(session.elements))
             return None
 
         async def run(text: str | None, *, pointing=None, native_paragraph=False, reply_id=None, resuming=False, saved=None, app_notes: AppNotes | None = None,
@@ -3827,7 +3828,11 @@ class CanopyBrainServer:
                 open_identity = input_identity(before, session.observed_window_id, initial.commands[0],
                                                None, session.elements)
             if preliminary_receipts and (proof := preliminary_receipts[0].pop("_open_proof", None)):
-                if session.observation_id != proof.revision + 1 or open_binding() != proof.binding:
+                # The native executor advances capture generation on each observe,
+                # including the final voice query on an unchanged window.
+                if (session.observation_id != proof.revision + 1
+                        or session.capture_generation != proof.generation + 1
+                        or open_binding() != proof.binding):
                     await emit("task.updated", {"task": {"status": "stale", "summary":
                         "The opened window changed. Check the target and repeat the request."}})
                     return
@@ -3913,7 +3918,7 @@ class CanopyBrainServer:
                         and not result.get("partial_change")
                         and evidence in (expected + "no)", expected + "unknown)")):
                     opened = _PreliminaryOpen(open_identity, result["cmd_id"], before, evidence,
-                                              session.observation_id, binding)
+                                              session.observation_id, session.capture_generation, binding)
             await report_result(outcome)
             return opened
 

@@ -755,6 +755,8 @@ class PairedOpenFixture(VoiceSessionFixture):
                   scope_id="33333333-3333-3333-3333-333333333333",
                   elements=[dict(ref=1, label="Body", role="AXTextArea", focused=True)])
 
+    rescanned = dict(opened, capture_generation=3)
+
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.assertTrue(self.session.general_act)
@@ -819,7 +821,7 @@ class PairedOpenFixture(VoiceSessionFixture):
                 self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stopped")
                 await self.read("live.state")
                 return
-            self.submit("ax.result", request_id=query.data["request_id"], **(final or self.opened))
+            self.submit("ax.result", request_id=query.data["request_id"], **(final or self.rescanned))
             if not final:
                 await self.read("task.started")
         return action["cmd_id"]
@@ -870,7 +872,7 @@ class TestDurableOpen(PairedOpenFixture):
         await self.read("task.started")
         inspect = (await self.read("action.execute")).data
         self.assertEqual(inspect["kind"], "inspect")
-        self.submit("ax.elements", cmd_id=inspect["cmd_id"], **self.opened)
+        self.submit("ax.elements", cmd_id=inspect["cmd_id"], **self.rescanned)
         self.submit("action.result", cmd_id=inspect["cmd_id"], ok=True, verified=True, evidence="Inspected")
         revised = (await self.read("task.progress")).data
         self.assertEqual([(s["request"], s["done"]) for s in revised["steps"]],
@@ -880,7 +882,8 @@ class TestDurableOpen(PairedOpenFixture):
         edit = (await self.read("action.execute")).data
         self.assertEqual(edit["kind"], "type")
         self.assertEqual(edit["args"], {"text": "Sunday", "review": "required"})
-        self.submit("ax.elements", cmd_id=edit["cmd_id"], **self.opened)
+        self.submit("ax.elements", cmd_id=edit["cmd_id"],
+                    **dict(self.opened, capture_generation=self.session.capture_generation + 1))
         self.submit("action.result", cmd_id=edit["cmd_id"], ok=True, verified=True,
                     evidence="AX selection replacement matched")
         self.assertTrue(all(s["done"] for s in (await self.read("task.progress")).data["steps"]))
@@ -901,7 +904,8 @@ class TestPairedOpen(PairedOpenFixture):
         self.assertEqual(edit["kind"], "type")
         self.assertEqual(edit["args"]["text"], "amber")
         self.assertNotEqual(edit["cmd_id"], key)
-        self.submit("ax.elements", cmd_id=edit["cmd_id"], **self.opened)
+        self.submit("ax.elements", cmd_id=edit["cmd_id"],
+                    **dict(self.opened, capture_generation=self.session.capture_generation + 1))
         self.submit("action.result", cmd_id=edit["cmd_id"], ok=True, verified=True,
                     evidence="AX selection replacement matched")
         task = (await self.read("task.updated")).data["task"]
@@ -913,7 +917,7 @@ class TestPairedOpen(PairedOpenFixture):
                             for (_, plan, _), _ in self.observe.call_args_list))
 
     async def assert_changed_target(self, **changes):
-        await self.begin(True, final=dict(self.opened, **changes))
+        await self.begin(True, final=dict(self.rescanned, **changes))
         await self.read("task.started")
         self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stale")
         self.assertFalse(self.prompts)
@@ -947,6 +951,15 @@ class TestPairedOpen(PairedOpenFixture):
 
     async def test_changed_scope(self):
         await self.assert_changed_target(scope_id="22222222-2222-2222-2222-222222222222")
+
+    async def test_changed_display(self):
+        await self.assert_changed_target(display_id=2)
+
+    async def test_reused_generation(self):
+        await self.assert_changed_target(capture_generation=2)
+
+    async def test_skipped_generation(self):
+        await self.assert_changed_target(capture_generation=4)
 
     async def test_missing_generation(self):
         await self.assert_changed_target(capture_generation=None)
