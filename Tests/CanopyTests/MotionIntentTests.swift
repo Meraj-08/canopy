@@ -150,6 +150,7 @@ struct MotionIntentTests {
 
     enum Input: CaseIterable {
         case delayed, delayedFocus, lostScope, lateReceipt, superseded, cleared, drift, revokedDuringScan
+        case loadedLetter, loadedReturn, reassignedLetter, reassignedReturn
         case letter, paste, escape, target, unknown, shortcut, noFocus, lostFocus, stop, duplicate, replacement, beforeReceipt
     }
 
@@ -226,6 +227,25 @@ struct MotionIntentTests {
             session.grant = try broker.local("Another request")
             #expect(session.pendingMotion == nil)
             session.release(stopped: true)
+        case .loadedLetter, .loadedReturn, .reassignedLetter, .reassignedReturn:
+            try key(detector, code: 31, pid: getpid())
+            session.draft.editorText.wrappedValue = "open Aperçu"
+            try #require(session.pendingMotion != nil && detector.isArmed)
+            if input == .loadedLetter || input == .loadedReturn {
+                let ready = session.draft.readyToSubmit(isPrivate: false) { _ in "open preview" }
+                try #require(!ready)
+                await session.draft.openLookup?.value
+                try #require(session.draft.text == "open preview")
+            } else {
+                session.draft.text = "open Aperçu"
+            }
+            #expect(session.pendingMotion == nil)
+            #expect(!session.draft.isTypedSubmission(session.draft.text))
+            let next: UInt16 = input == .loadedReturn || input == .reassignedReturn ? 36 : 46
+            try key(detector, code: next, pid: getpid())
+            #expect(!detector.isArmed && gate.isRevoked)
+            #expect(scans == 0 && session.pendingApproval == nil && gate.lastWriteTimestamp == nil)
+            return
         case .cleared:
             session.draft.editorText.wrappedValue = "Another request"
             session.draft.editorText.wrappedValue = ""
@@ -247,6 +267,11 @@ struct MotionIntentTests {
             return
         }
         #expect(gate.isActive && detector.isArmed)
+        if input == .letter {
+            session.draft.editorText.wrappedValue = "M"
+            try key(detector, code: 31, pid: getpid())
+            #expect(session.pendingMotion != nil && detector.isArmed)
+        }
         session.draft.editorText.wrappedValue = "Move the pointer to that same target"
         try key(detector, code: 36, pid: getpid())
         if input == .lostScope { inScope = false }

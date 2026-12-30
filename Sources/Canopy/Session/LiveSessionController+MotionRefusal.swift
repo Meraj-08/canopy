@@ -74,7 +74,7 @@ extension LiveSessionController {
         // the initial empty draft. Clearing it or superseding it consumes the comparison.
         pending.draftWatch = draft.$text.dropFirst().sink { [weak self, weak refusal] next in
             guard let self, let refusal, self.pendingMotion?.refusal === refusal else { return }
-            if refusal.editorDeadline == nil || next.isEmpty ||
+            if !self.draft.assigningEditorText || refusal.editorDeadline == nil || next.isEmpty ||
                 (!self.draft.text.isEmpty && !self.draft.isTypedSubmission(self.draft.text)) {
                 self.pendingMotion = nil
             }
