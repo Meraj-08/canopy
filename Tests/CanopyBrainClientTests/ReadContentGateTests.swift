@@ -224,7 +224,7 @@ struct ReadContentGateTests {
     // MARK: - The question itself
 
     private func perform(confirm: ((String) async -> Bool)?, expires: Double = 60,
-                         during: () -> Void = {}, writes: () -> Void) async throws -> DesktopResult {
+                         during: () -> Void = {}, target: RiskControl? = nil, writes: () -> Void) async throws -> DesktopResult {
         let now = Date().timeIntervalSince1970
         let wire: [String: Any] = ["cmd_id": "c", "kind": "type", "element": 1, "args": ["text": "9 to 5"], "permit": [
             "permit_id": "p", "session_id": "s", "cmd_id": "c", "target_app": "com.apple.Safari",
@@ -236,7 +236,10 @@ struct ReadContentGateTests {
         let revision = try #require(authority.activeRevision)
         try #require(authority.beginCommand(revision: revision, expiresAt: now + 60))
         func risk() -> ActionRisk {
-            gate.check(.text("9 to 5", into: field(), replaces: false), .type, on: field(), place: .page)
+            let control = target ?? field()
+            let risk = target == nil ? ActionRisk.text("9 to 5", into: control, replaces: false)
+                : GeneralAction.reviewedText("9 to 5", into: control, replaces: false, approvedDestination: true)
+            return gate.check(risk, .type, on: control, place: .page)
         }
         let first = risk()
         during()
@@ -244,6 +247,24 @@ struct ReadContentGateTests {
             current: { true }, recheck: risk, write: { writes(); return .delivered }, effect: { .verified("matched") },
             evidence: "Typed.", timing: .init(settle: .milliseconds(20), interval: .milliseconds(5)))
         return authority.endCommand(result)
+    }
+
+    @Test(arguments: [false, true])
+    func searchFocusAfterPictureKeepsOneEditQuestion(allow: Bool) async throws {
+        gate.pictureSent()
+        var search = field()
+        search.label = "Search"
+        let press = QuietMenu.buttonRisk(search, appleSigned: true, windowClear: false, windowTitle: "")
+        #expect(gate.check(press, .press, on: search, place: .page).asks)
+        #expect(QuietFocus.risk(search, appleSigned: true, windowClear: false) == .run)
+        var questions = 0, writes = 0
+        let result = try await perform(confirm: { _ in questions += 1; return allow }, target: search) {
+            writes += 1
+        }
+        #expect(questions == 1 && writes == (allow ? 1 : 0))
+        #expect(allow ? result.verified : result.dispatchCertainty == .notSent)
+        search.sensitiveWord = true
+        #expect(QuietFocus.risk(search, appleSigned: true, windowClear: false) != .run)
     }
 
     @Test func refusalExpiryAndMissingApprovalSendNothing() async throws {

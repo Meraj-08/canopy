@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import shlex
 import sqlite3
@@ -443,6 +444,24 @@ def _input_target(session: BrainSession, cmd: Command) -> tuple:
     if session.general_act and cmd.element_ref is None and cmd.kind in (K.TYPE, K.PRESS):
         return tuple(e.ref for e in session.elements.values() if e.focused)
     return ()
+
+
+def _search_field(session: BrainSession) -> AXElement | None:
+    """Only a candidate. Native QuietFocus still proves editability and safety."""
+    if (session.active_app != "com.apple.Safari" or not session.observed_window_id
+            or session.scan_status != "complete" or session.transient_layer
+            or not session.scope_id or not session.current_capture_binding().is_actionable):
+        return None
+    fields = [e for e in session.elements.values() if e.label.strip().casefold() == "search"]
+    if len(fields) != 1:
+        return None
+    field = fields[0]
+    if (field.label != "Search" or field.role != "AXTextField" or not field.enabled
+            or field.ambiguous or field.same_label or field.secure or len(field.frame) != 4
+            or not all(type(v) in (int, float) and math.isfinite(v) for v in field.frame)
+            or min(field.frame[2:]) <= 0):
+        return None
+    return field
 
 
 def _focused_identity(session: BrainSession, goal: str, expected: AXElement | None = None) -> tuple | None:
@@ -999,6 +1018,8 @@ class _LiveTurn:
         self.first: tuple[str, Command, float] | None = None
         self.received_ns: int | None = None
 
+        self.search_candidate: AXElement | None = None
+        self.search_focus = False
         self.advance = 0
         self.plan: TaskPlan | None = None
         self.node: int | None = None
@@ -1023,6 +1044,11 @@ class _LiveTurn:
                 raise InterruptedPlannerReply("Scoped planning requires one command")
             line = match[2]
         cmd = parse_command(line)
+        # Normalize only the first requested focus, before streaming risk or signing.
+        if (not prefixed and cmd and cmd.kind == K.AX_PRESS and self.search_candidate
+                and cmd.element_ref == self.search_candidate.ref):
+            self.search_focus = True
+            return parse_command(f"focus #{cmd.element_ref}")
         if prefixed and cmd:
             self.plan, self.node = proposal(number, payload, self.goal, self.plan, cmd.kind.value)
         if match:
@@ -2359,6 +2385,16 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     session.router.last_timing = None
                 turn = _LiveTurn(session, snapshot_ready_ns, goal)
                 turn.plan = plan
+                if (turns == 1 and not cursor and session.general_act and mode == ExecutionMode.DRIVE
+                        and not (resuming or task.redirected or task.resumed or task.saw_directives
+                                 or redactions or preliminary_fingerprints or receipts or plan)
+                        and exhaustive and len(task.steps) == 2 and len(assignments) == 1
+                        and assignments[0].focus_id == 0 and assignments[0].clause == 1
+                        and label_literal_ids(goal, "Search") == [0]
+                        and not session.privacy.scrub_area(assignments[0].value)[1]):
+                    candidate = _search_field(session)
+                    if candidate and not candidate.focused and candidate.ref in refs:
+                        turn.search_candidate = candidate
                 try:
                     # Only a complete, allowlisted Drive sequence can bypass inference.
                     if live_mail:
@@ -3161,6 +3197,13 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         return finish("unverified", "Missing post-action observation")
                     if (destination if cmd.kind == K.OPEN else app) != session.active_app or session.mode != mode:
                         return finish("stale", "Application or mode changed unexpectedly")
+                    if turn.search_focus:
+                        focused_field = _search_field(session)
+                        if (not verified or result["evidence"] != "AX focus matched"
+                                or session.observed_window_id != observed_window
+                                or not focused_field or not focused_field.focused
+                                or focused_field.frame != control.frame or not _focused_identity(session, goal, control)):
+                            return finish("unverified", "Could not verify focus on the requested control.")
                     if document_action and not document_readback_matches(
                             cmd.kind.value, result.get("evidence")):
                         return finish("unverified", "Missing command-specific TextEdit readback")
