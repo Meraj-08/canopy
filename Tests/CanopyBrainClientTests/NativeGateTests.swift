@@ -79,6 +79,8 @@ struct NativeGateTests {
     }
 
     @Test(arguments: [
+        "move_read_cancel", "move_read_takeover", "move_read_same", "move_read_changed", "move_read_ambiguous", "move_read_stop",
+        "move_read_revoked", "move_read_stale", "move_read_again", "move_read_pixels", "move_read_superseded",
         "move_scope_step", "move_scope_arrival",
         "move_hidden_step", "move_hidden_arrival", "move_hidden_disjoint",
         "move_pixels_step", "move_pixels_arrival",
@@ -159,7 +161,7 @@ struct NativeGateTests {
         // Vary only detector input. The signed preview, matching timestamp source,
         // AX identity and cursor path stay identical across the paired runs.
         if primitive == "move_expired" { stamp -= WindowFrameCache.maxAge }
-        func sample(at column: Int? = nil, delta: UInt8 = 100, changedPixels: Bool = false) {
+        func sample(at column: Int? = nil, delta: UInt8 = 100, changedPixels: Bool = false, time: Double? = nil) {
             guard let cache = stream?.activeMotionCache else { return }
             var grid = [UInt8](repeating: 80, count: 1024)
             if let column {
@@ -167,7 +169,7 @@ struct NativeGateTests {
                     for x in column..<(column + 5) { grid[row * 32 + x] += delta }
                 }
             }
-            stamp += 1.0 / 30
+            stamp = time ?? (stamp + 1.0 / 30)
             let observed = changedPixels
                 ? LocalMotionGridExtractor.downsample16x16(from: grid, width: 32, height: 32) : pixels
             let admitted = cache.admit(timestamp: stamp, sample: observed,
@@ -208,6 +210,9 @@ struct NativeGateTests {
         var previous = origin
         let opens = RecordingOpenTargetTransport()
         var approved = 0
+        let reread = primitive.hasPrefix("move_read_")
+        var requestedFrame = false
+        var freshHits = 0
         var refreshed = 0
         var drop = false
         var focused = false
@@ -217,6 +222,7 @@ struct NativeGateTests {
         executor.confirmAction = { confirmation, valid in
             #expect(valid())
             approved += 1
+            if reread { targetChange() }
             if primitive.hasPrefix("handwriting") { #expect(confirmation.detail.contains("Hi!")) }
             return primitive != "decline" && primitive != "handwriting_declined"
         }
@@ -278,7 +284,22 @@ struct NativeGateTests {
             hit: { point in
                 if covered || (primitive == "handwriting_off_canvas" && point.y > 140) { return nil }
                 if primitive == "move_during_scan", distances.count == 1 { targetChange() }
-                let replaced = primitive == "move_replaced" && !distances.isEmpty
+                if requestedFrame {
+                    freshHits += 1
+                    if primitive == "move_read_ambiguous" { return nil }
+                    if primitive == "move_read_superseded" {
+                        let replacement = CapturedObservationFrame(seq: 3, jpeg: Data([3]),
+                            captureGeneration: frame.captureGeneration, scope: scope, sample: pixels,
+                            timestamp: Date().timeIntervalSince1970, imageSizePx: frame.imageSizePx)
+                        #expect(stream?.activeMotionCache?.publishStill(replacement) == true)
+                    }
+                    if primitive == "move_read_again" {
+                        sample(at: 2, time: Date().timeIntervalSince1970)
+                        #expect(stream?.latestLocalMotionSignal?.windowPointBounds?.contains(goal) == true)
+                    }
+                }
+                let replaced = (primitive == "move_replaced" && !distances.isEmpty) ||
+                    (primitive == "move_read_changed" && requestedFrame)
                 let identity = ManipulationBoundary.MotionIdentity(element: replaced ? 2 : 1, role: "AXCanvas", frame: bounds)
                 return .init(motionIdentity: primitive == "move_no_identity" ? nil : identity,
                              namedControl: primitive == "ax_first", canvas: bounds.insetBy(dx: 10, dy: 10),
@@ -369,7 +390,28 @@ struct NativeGateTests {
                              }
                              return primitive != "image_drift" || refreshed == 1
                          },
-                         motionStream: stream, now: { simulatedTime ?? Date().timeIntervalSince1970 },
+                         motionStream: stream, now: {
+                             let now = simulatedTime ?? Date().timeIntervalSince1970
+                             if reread && approved > 0 && !requestedFrame {
+                                 requestedFrame = true
+                                 // Publish only after the motion veto, while the original cache waits.
+                                 Task { @MainActor in
+                                     if primitive == "move_read_stale" { return }
+                                     sample()
+                                     sample()
+                                     let fresh = CapturedObservationFrame(seq: 2,
+                                         jpeg: primitive == "move_read_pixels" ? Data([2]) : frame.jpeg,
+                                         captureGeneration: frame.captureGeneration, scope: scope, sample: pixels,
+                                         timestamp: Date().timeIntervalSince1970, imageSizePx: frame.imageSizePx)
+                                     #expect(stream?.activeMotionCache?.publishStill(fresh) == true)
+                                     if primitive == "move_read_cancel" { execution?.cancel() }
+                                     if primitive == "move_read_takeover" { authority.revoke() }
+                                     if primitive == "move_read_stop" { authority.recordStopRequested() }
+                                     if primitive == "move_read_revoked" { consent = false }
+                                 }
+                             }
+                             return now
+                         },
                          captureCanvas: { _ in
                              reads += 1
                              if reads == 1 { return blank }
@@ -458,6 +500,23 @@ struct NativeGateTests {
         let partial = ["draw_partial", "draw_shortened", "stop", "display_drift", "handwriting_stop", "handwriting_cancel", "handwriting_covered"].contains(primitive)
         #expect(result.partialChange == partial, "\(result)")
         if partial { #expect(!result.retryable && authority.hasUnresolvedWrite) }
+        if reread {
+            #expect(!result.ok && !result.verified && !result.canLookAgain && !result.retryable)
+            #expect(result.dispatchCertainty == .notSent && !authority.hasUnresolvedWrite)
+            #expect(transport.events.isEmpty && approved == 1 && refreshed == 1 && requestedFrame, "\(result)")
+            let cancelled = ["move_read_cancel", "move_read_takeover", "move_read_stop", "move_read_revoked"].contains(primitive)
+            #expect(result.message.contains("Movement cancelled") == cancelled)
+            let scanned = !cancelled && !["move_read_stale", "move_read_pixels"].contains(primitive)
+            #expect(freshHits == (scanned ? 1 : 0))
+            #expect(result.message.contains("same accessible element") == (primitive == "move_read_same"))
+            return
+        }
+        if ["move_motion", "move_arrival", "move_hidden_step", "move_refresh_hidden", "move_preflight"].contains(primitive) {
+            #expect(result.message.contains("Motion at the target") && !result.retryable)
+            if !distances.isEmpty { #expect(broker.hasBlockingReceipts) }
+        } else if ["move_stop", "move_expired", "move_consent", "move_pause", "move_takeover", "move_replaced"].contains(primitive) {
+            #expect(!result.message.contains("Motion at the target"))
+        }
         switch primitive {
         case "handwriting":
             #expect(result.dispatchCertainty == .possiblySent && !result.ok && !result.verified && !result.retryable

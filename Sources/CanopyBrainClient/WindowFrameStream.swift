@@ -192,8 +192,9 @@ final class WindowFrameCache: Sendable {
             invalidThrough = time
         }
 
-        func permits(_ goal: CGPoint, since basis: Double) -> Bool {
-            basis >= invalidThrough && !changes.contains { $0.time > basis && $0.area.contains(goal) }
+        func targetMoved(_ goal: CGPoint, since basis: Double) -> Bool? {
+            guard basis >= invalidThrough else { return nil }
+            return changes.contains { $0.time > basis && $0.area.contains(goal) }
         }
     }
 
@@ -707,17 +708,20 @@ final class WindowFrameCache: Sendable {
     /// A movement checkpoint must not pair an earlier pixel match with later motion.
     func matchingSnapshot(_ selection: VisualFrameBinding, now: Double, exactRevision: Bool = false,
                           goal: CGPoint? = nil, requireAppearance: Bool = true)
-        -> (matches: Bool, signal: LocalMotionSignal?) {
+        -> (matches: Bool, signal: LocalMotionSignal?, targetMotion: Bool) {
         state.withLock {
             guard !$0.stopped, generation == selection.captureGeneration,
-                  layoutRevision == selection.layoutRevision, scope == selection.scope else { return (false, nil) }
+                  layoutRevision == selection.layoutRevision, scope == selection.scope else { return (false, nil, false) }
             if let goal {
-                guard $0.motionHistory.permits(goal, since: selection.timestamp) else { return (false, nil) }
+                guard let moved = $0.motionHistory.targetMoved(goal, since: selection.timestamp) else {
+                    return (false, nil, false)
+                }
+                if moved { return (false, $0.latestMotion, true) }
                 // Refresh may retry a missing publication, never a motion veto.
-                if !requireAppearance { return (true, $0.latestMotion) }
+                if !requireAppearance { return (true, $0.latestMotion, false) }
             }
             guard let latest = $0.latest, latest.timestamp >= selection.timestamp,
-                  latest.timestamp <= now, now - latest.timestamp <= Self.maxAge else { return (false, nil) }
+                  latest.timestamp <= now, now - latest.timestamp <= Self.maxAge else { return (false, nil, false) }
             // Pointing events belong to one publication, even when two samples look identical.
             // A live cache may start at generation zero. Match it directly under this lock.
             if exactRevision {
@@ -725,10 +729,10 @@ final class WindowFrameCache: Sendable {
                       selection.timestamp == latest.timestamp, selection.imageSizePx == latest.imageSizePx,
                       latest.display == scope.display, latest.sample.count == 256,
                       latest.imageSizePx.width.isFinite, latest.imageSizePx.height.isFinite,
-                      latest.imageSizePx.width > 0, latest.imageSizePx.height > 0 else { return (false, nil) }
+                      latest.imageSizePx.width > 0, latest.imageSizePx.height > 0 else { return (false, nil, false) }
             }
-            guard latest.sample == selection.sample, $0.observedSample == selection.sample else { return (false, nil) }
-            return (true, $0.latestMotion)
+            guard latest.sample == selection.sample, $0.observedSample == selection.sample else { return (false, nil, false) }
+            return (true, $0.latestMotion, false)
         }
     }
 

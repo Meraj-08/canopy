@@ -53,7 +53,10 @@ struct ManipulationBoundary {
         private let image: Image
         private let goal: CGPoint
         private var observed = false
-        private(set) var stopped = false
+        private enum Decision { case proceed, targetMotion, unavailable }
+        private var decision = Decision.proceed
+        var stopped: Bool { decision != .proceed }
+        var targetMotion: Bool { decision == .targetMotion }
 
         init(image: Image, goal: CGPoint) {
             self.image = image
@@ -61,33 +64,68 @@ struct ManipulationBoundary {
         }
 
         func stop() {
-            stopped = true
+            decision = .unavailable
         }
 
         func allowsRevalidation(requireAppearance: Bool = false) -> Bool {
-            if !stopped { stopped = !current(requireAppearance: requireAppearance) }
+            if !stopped { decision = check(image.binding, requireAppearance: requireAppearance) }
             return !stopped
         }
 
-        private func current(requireAppearance: Bool) -> Bool {
-            let binding = image.binding
-            guard let stream = image.motionStream else { return false }
-            let reading = stream.localMotionReading(movement: (binding, goal, requireAppearance))
-            guard reading.valid, stream.isStreaming,
+        enum Observation { case sameTarget, unconfirmed, cancelled }
+
+        // Observation only. Never clear the command veto or replace its signed binding.
+        func observe(_ pinned: MotionIdentity, in source: Window, allowed: () -> Bool) async -> Observation {
+            guard allowed(), let stream = image.motionStream, let cache = stream.activeMotionCache,
+                  !stream.hasPendingLocalNotice else { return .cancelled }
+            // Only wait on this source. The normal refresh can restart capture or request a still.
+            let cutoff = image.now()
+            let publication = await cache.awaitFreshFrame(since: cutoff, now: cutoff, timeout: .milliseconds(160))
+            guard allowed(), stream.activeMotionCache === cache else { return .cancelled }
+            guard let frame = publication, frame.timestamp >= cutoff,
+                  frame.seq > image.preview.seq, frame.timestamp > image.preview.timestamp,
+                  image.binding.canAdvance(to: frame, layoutRevision: stream.currentLayoutRevision),
+                  frame.sample == image.binding.sample,
+                  GestureAppearance(image.preview, revision: image.binding.layoutRevision)
+                    .matches(frame, revision: stream.currentLayoutRevision) else { return .unconfirmed }
+            guard !stream.hasPendingLocalNotice, stream.isCurrent(frame), allowed() else { return .cancelled }
+            let scanStart = image.now()
+            guard source.motionScan(), allowed() else { return .cancelled }
+            guard let hit = source.hit(goal), !hit.namedControl, hit.motionIdentity == pinned else { return .unconfirmed }
+            guard allowed(), !stream.hasPendingLocalNotice, stream.isCurrent(frame) else { return .cancelled }
+            let fresh = VisualFrameBinding(frame, layoutRevision: image.binding.layoutRevision)
+            guard check(fresh, requireAppearance: true, exactRevision: true) == .proceed,
+                  Self.fresh(now: image.now(), scanStart: scanStart, timestamp: frame.timestamp) else { return .unconfirmed }
+            return .sameTarget
+        }
+
+        static func fresh(now: Double, scanStart: Double, timestamp: Double) -> Bool {
+            (0...BoundedMotionPolicy.maxAllowedAXAgeSeconds).contains(now - scanStart) &&
+                (0...BoundedMotionPolicy.maxAllowedFrameAgeSeconds).contains(now - timestamp) &&
+                abs(scanStart - timestamp) <= BoundedMotionPolicy.maxAllowedCrossModalSkewSeconds
+        }
+
+        private func check(_ binding: VisualFrameBinding, requireAppearance: Bool, exactRevision: Bool = false) -> Decision {
+            guard let stream = image.motionStream else { return .unavailable }
+            let reading = stream.localMotionReading(movement: (binding, goal, requireAppearance),
+                                                    exactRevision: exactRevision)
+            guard stream.isStreaming,
                   stream.currentScope == binding.scope,
                   stream.currentGeneration == binding.captureGeneration,
-                  stream.currentLayoutRevision == binding.layoutRevision else { return false }
+                  stream.currentLayoutRevision == binding.layoutRevision else { return .unavailable }
+            if reading.targetMotion { return .targetMotion }
+            guard reading.valid else { return .unavailable }
             // A still can precede the first sample. Losing an existing reading
             // cannot restore that initial state.
-            guard let signal = reading.signal else { return !observed }
+            guard let signal = reading.signal else { return observed ? .unavailable : .proceed }
             observed = true
             switch signal.kind {
-            case .invalidated, .largeSceneChange: return false
-            case .baseline, .staticScene: return true
+            case .invalidated, .largeSceneChange: return .unavailable
+            case .baseline, .staticScene: return .proceed
             case .moving, .subtleChange:
                 // Detector bounds already include the window origin in AX points.
-                guard let area = signal.windowPointBounds, !area.isEmpty else { return false }
-                return !area.contains(goal)
+                guard let area = signal.windowPointBounds, !area.isEmpty else { return .unavailable }
+                return area.contains(goal) ? .targetMotion : .proceed
             }
         }
     }
@@ -266,7 +304,16 @@ enum ManipulationDispatch {
                 current() && os.canPost() && source.current() && image.current() && os.displays() == displays &&
                     (authority.hasUnresolvedWrite || image.matchingTimestamp() != nil)
             }
-            guard await refresh(), ready() else { return .refused("Window image changed.", refresh: true) }
+            let revision = authority.activeRevision
+            func active() -> Bool {
+                !Task.isCancelled && revision != nil && authority.activeRevision == revision &&
+                    authority.stopTimingSnapshot().stopRequestedAt == nil
+            }
+            let veto = "Motion at the target stopped the move."
+            guard await refresh(), ready() else {
+                if movement?.targetMotion == true && active() { return .refused(veto) }
+                return .refused("Window image changed.", refresh: movement?.stopped != true)
+            }
             let name = a.target ?? "Canvas \(a.canvas_op ?? "")"
             var description = [source.title, name, a.operation, a.value, a.modifiers].compactMap { $0 }
             if let count = a.count, count > 1 { description.append("\(count) clicks") }
@@ -324,9 +371,7 @@ enum ManipulationDispatch {
                         let now = image.now()
                         if moving {
                             guard let timestamp, timestamp >= cutoff,
-                                  (0...BoundedMotionPolicy.maxAllowedAXAgeSeconds).contains(now - scanStart),
-                                  (0...BoundedMotionPolicy.maxAllowedFrameAgeSeconds).contains(now - timestamp),
-                                  abs(scanStart - timestamp) <= BoundedMotionPolicy.maxAllowedCrossModalSkewSeconds
+                                  ManipulationBoundary.MovementCheck.fresh(now: now, scanStart: scanStart, timestamp: timestamp)
                             else { return nil }
                         }
                         return VisualTargetVerificationSnapshot(currentScope: image.binding.scope,
@@ -345,6 +390,22 @@ enum ManipulationDispatch {
                         cutoff = image.now()
                         return await refresh()
                     })
+                if let movement, movement.targetMotion, !outcome.ok, active() {
+                    // A posted step remains unresolved through endCommand and broker settlement.
+                    guard outcome.dispatchCertainty == .notSent, outcome.stepsExecuted == 0,
+                          !authority.hasUnresolvedWrite else {
+                        return .failure("\(veto) Pointer movement may have occurred. Check the window before continuing.")
+                    }
+                    guard let pinned else { return .refused(veto) }
+                    let observed = await movement.observe(pinned, in: source) {
+                        active() && current() && source.current() && image.current() &&
+                            os.displays() == displays && !authority.hasUnresolvedWrite && active()
+                    }
+                    guard active(), observed != .cancelled else { return .refused("Movement cancelled or scope lost.") }
+                    return .refused(observed == .sameTarget
+                        ? "\(veto) A fresh check found the same accessible element at that point. Verify and authorize a new action."
+                        : "\(veto) The target could not be confirmed. Verify and authorize a new action.")
+                }
             } else {
                 guard let operation = canvas(a, start: start, end: end, image: image.binding, mods: mods, speed: speed),
                       let initial = source.hit(start), let bounds = initial.canvas, let scroll = initial.scroll() else {
