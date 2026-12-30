@@ -126,8 +126,7 @@ final class LiveSessionController: ObservableObject {
             guard let pending = pendingDraftCorrection else { return }
             correctionEditWatch = draft.$text.dropFirst().sink { [weak self, weak pending] next in
                 guard let self, let pending, self.pendingDraftCorrection === pending else { return }
-                // Published emits before assignment. A replacement cannot inherit an earlier edit.
-                if next.isEmpty || !self.composerFocused ||
+                if !self.draft.assigningEditorText || next.isEmpty || !self.composerFocused ||
                     self.takeoverDetector?.editedComposer(.draft(pending.entry)) != true ||
                     (!self.draft.text.isEmpty && !self.draft.isTypedSubmission(self.draft.text)) {
                     self.pendingDraftCorrection = nil

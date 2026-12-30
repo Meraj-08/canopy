@@ -150,6 +150,24 @@ struct DeclinedDraftCorrectionTests {
         }
     }
 
+    @Test(arguments: [false, true], [UInt16(8), 36])
+    func programmaticReplacementRetiresComposer(_ sameText: Bool, nextKey: UInt16) throws {
+        try fixture { session in
+            let detector = try arm(session)
+            try stage(session) { Issue.record("Unexpected comparison"); return false }
+            session.composerFocusChanged { true }
+            try key(detector, 8, flags: .maskShift)
+            session.draft.editorText.wrappedValue = "C"
+            try #require(detector.isArmed && session.pendingDraftCorrection != nil)
+
+            if sameText { session.draft.text = "C" }
+            else { session.draft.load("Replacement") }
+            #expect(session.pendingDraftCorrection == nil)
+            try key(detector, nextKey)
+            #expect(!detector.isArmed && session.authority?.isRevoked == true)
+        }
+    }
+
     enum Interruption: CaseIterable {
         case blur, staleFocus, staleKey, unknown, otherApp, escape, pointer, shortcut, digit, returnOnly
         case noEvent, scope, disconnect, mic, stop, expired, replacement, cleared, motion
