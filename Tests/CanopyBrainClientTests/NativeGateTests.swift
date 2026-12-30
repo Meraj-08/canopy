@@ -79,6 +79,7 @@ struct NativeGateTests {
     }
 
     @Test(arguments: [
+        "move_scope_step", "move_scope_arrival",
         "move_pixels_step", "move_pixels_arrival",
         "move_consent_step", "move_consent_arrival",
         "move_lookup_fresh", "move_lookup_step", "move_lookup_arrival",
@@ -127,7 +128,7 @@ struct NativeGateTests {
         var lookupPending = false
         var lookupRan = false
         var duringConsent: (() -> Void)?
-        func consentCheck() -> Bool {
+        let consentCheck: @MainActor @Sendable () -> Bool = {
             if let change = duringConsent {
                 duringConsent = nil
                 lookupRan = true
@@ -294,8 +295,22 @@ struct NativeGateTests {
         // Keep synthetic raster generation outside the bounded verification retries.
         let offPath = primitive == "draw_off_path" ? CanvasVerificationTests.frame { x, _ in x == 400 } : nil
         var reads = 0
+        var scopeChecksAfterLoss = 0
+        func currentImage() -> Bool {
+            guard let stream else { return true }
+            if lookupRan && primitive.hasPrefix("move_scope_") { scopeChecksAfterLoss += 1 }
+            if !lookupRan && ((primitive == "move_scope_step" && distances.count == 1) ||
+                              (primitive == "move_scope_arrival" && distances.count == 5)) {
+                // Only this scope check fails. The next consent read would succeed.
+                lookupRan = true
+                consent = false
+                defer { consent = true }
+                return stream.consentIsCurrent
+            }
+            return stream.consentIsCurrent
+        }
         executor.isolatedManipulation = ManipulationBoundary(source: source,
-            image: .init(binding: image, preview: frame, current: { true }, matchingTimestamp: {
+            image: .init(binding: image, preview: frame, current: currentImage, matchingTimestamp: {
                              // After a post, matchingTimestamp runs at the final checkpoint.
                              // Keep the frame fresh while the capture queue changes the goal.
                              if !lookupRan && ((primitive == "move_consent_step" && distances.count == 1) ||
@@ -472,10 +487,14 @@ struct NativeGateTests {
             let drawn = transport.events.count { if case .mouseDragged = $0 { true } else { false } }
             #expect(drawn == 3)
         case "move_lookup_step", "move_lookup_arrival", "move_consent_step", "move_consent_arrival",
-             "move_pixels_step", "move_pixels_arrival":
+             "move_pixels_step", "move_pixels_arrival", "move_scope_step", "move_scope_arrival":
             #expect(lookupRan && !result.ok && !result.verified && !result.retryable)
             #expect(result.dispatchCertainty == .possiblySent && authority.hasUnresolvedWrite)
             #expect(distances.count == (primitive.hasSuffix("_arrival") ? 5 : 1))
+            if primitive.hasPrefix("move_scope_") {
+                #expect(stream?.consentIsCurrent == true && scopeChecksAfterLoss == 0)
+                #expect(transport.events.count == distances.count)
+            }
         case "move_static", "move_noise", "move_unrelated", "move_lookup_fresh":
             if primitive == "move_lookup_fresh" { #expect(lookupRan) }
             #expect(result.dispatchCertainty == .dispatched && approved == 1 && transport.cursorLocation == goal)

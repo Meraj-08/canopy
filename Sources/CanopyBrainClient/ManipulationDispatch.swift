@@ -53,11 +53,15 @@ struct ManipulationBoundary {
         private let image: Image
         private let goal: CGPoint
         private var observed = false
-        private var stopped = false
+        private(set) var stopped = false
 
         init(image: Image, goal: CGPoint) {
             self.image = image
             self.goal = goal
+        }
+
+        func stop() {
+            stopped = true
         }
 
         func allowsRevalidation(requireAppearance: Bool = false) -> Bool {
@@ -331,7 +335,13 @@ enum ManipulationDispatch {
                             framePixelsUnchanged: timestamp != nil, matchingFrameTimestamp: timestamp)
                     }, confirm: ask, displaySelector: a.display, displaysProvider: { os.displays() },
                     allowAppearanceChangeAfterWrite: !moving, refreshMovement: {
-                        guard current(), os.canPost(), source.current(), image.current() else { return false }
+                        guard let movement, !movement.stopped else { return false }
+                        guard current(), os.canPost(), source.current(), image.current() else {
+                            // A missing frame can be retried. Lost scope or authority
+                            // ends this move even if the next lookup succeeds.
+                            movement.stop()
+                            return false
+                        }
                         cutoff = image.now()
                         return await refresh()
                     })
