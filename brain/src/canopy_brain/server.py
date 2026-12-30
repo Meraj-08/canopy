@@ -97,7 +97,7 @@ from .sharing import BASIC_ROLES, COMPANIES, THIS_MAC, SharingChoices, is_local,
 from .storage.journal import ActionJournal, JournalStatus, UnresolvedWrite
 from .storage.checkpoints import CheckpointStore, PAUSE_SECONDS, REVIEW_AFTER_SECONDS
 from .task_plan import Result, TaskPlan
-from .task_correction import Correction, Intent
+from .task_correction import DAY, Correction, Intent, revise_pending_date
 from .native_references import CAPABILITY as REFERENCE_CAPABILITY, NativeReferences
 from .task_lifecycle import OwnerSnapshot, TaskLifecycle
 from .task_progress import fingerprint, target_context
@@ -2627,12 +2627,7 @@ class BrainSession:
             if ambiguous_relative_date(raw_correction):
                 return blocked()
             resolved_day = correction_date(raw_correction)
-            day = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|Today|Yesterday|Tomorrow)"
-            if resolved_day:
-                change, n = re.subn(rf"\b{day}\b", resolved_day, remaining, flags=re.I)
-                if n != 1:
-                    return blocked()
-            else:
+            if not resolved_day:
                 correction = re.fullmatch(
                     r"(?P<cue>actually|instead|darasal|no|nahi|nahin|दरअसल|नहीं)(?: *, *| +)(?P<goal>.+)",
                     raw_correction,
@@ -2649,11 +2644,15 @@ class BrainSession:
                         and correction["goal"].casefold().startswith("newest ")
                         and (mail.localized_correction(correction["goal"]) or 0) > 0):
                     refusal_cue = ""
-                if match := re.fullmatch(rf"use ({day})", change, re.I):
-                    change, n = re.subn(rf"\b{day}\b", match[1], remaining, flags=re.I)
-                    if n != 1:
-                        return blocked()
-            goal = " then ".join([*done, change])
+                if match := re.fullmatch(rf"use ({DAY})", change, re.I):
+                    resolved_day = match[1]
+                else:
+                    goal = " then ".join([*done, change])
+            if resolved_day:
+                revised = revise_pending_date(task.text, task.steps, len(task.verified_prefix), resolved_day)
+                if revised is None:
+                    return blocked()
+                goal = revised
         if mail_negation_refusal(goal, refusal_cue, active_app=app, parked_archive=parked_archive):
             return blocked()
         screened, redactions = self.privacy.scrub_request(goal)
@@ -3247,7 +3246,13 @@ class CanopyBrainServer:
             remaining = entry[0].when() - asyncio.get_running_loop().time()
             if 0 < remaining <= PAUSE_SECONDS - REVIEW_AFTER_SECONDS:
                 return None  # Keep the checkpoint for explicit confirmation.
-        return self._take_checkpoint(token)
+        saved = self._take_checkpoint(token)
+        if saved is None:
+            return None
+        # A paused socket can still receive callbacks and revoke its own token.
+        # Keep it bound to the old generation when the new owner rotates the grant.
+        task, *rest = saved
+        return deepcopy(task), *rest
 
     def _revoke_checkpoint(self, token: str) -> bool:
         # A disconnect may still be cancelling its worker. Prevent it from

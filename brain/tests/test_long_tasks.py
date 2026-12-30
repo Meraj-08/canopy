@@ -230,7 +230,7 @@ class LongTasks(GeneralActFixture):
         self.assertAlmostEqual(again.committed_to(live), 0.495)
         self.assertAlmostEqual(again.spent_usd + again.reserved_usd, 0.495)
 
-    async def pause_after_open(self, spent=0.01):
+    async def pause_after_open(self, spent=0.01, goal='open Notes then type "Thursday"'):
         self.s.scope_id = "old"
         self.s.update_elements([], window_id=10)
         self.outcomes = [(verified("Foreground app verified"), [], "com.apple.Notes", 42)]
@@ -243,7 +243,7 @@ class LongTasks(GeneralActFixture):
             return "local:fixture", ["open Notes"], 1
 
         self.s.router.stream_plan = plan
-        job = asyncio.create_task(self.s.run_task('open Notes then type "Thursday"'))
+        job = asyncio.create_task(self.s.run_task(goal))
         await asyncio.wait_for(ready.wait(), 1)
         task = next(iter(self.s.tasks.values()))
         self.s.budget.spent_usd = spent
@@ -325,6 +325,28 @@ class LongTasks(GeneralActFixture):
         self.assertEqual(self.s.budget.spent_usd, 0.01)
         self.assertEqual(self.s.budget.cache_read_tokens, 2)
         self.assertEqual(self.s.budget.cache_creation_tokens, 1)
+
+    async def test_date_edit_after_app_switch_keeps_goal_and_remaining_work(self):
+        goal = 'Please open Notes; type "Thursday" and check the draft.'
+        saved = await self.pause_after_open(goal=goal)
+        self.outcomes = [(verified("Inspected"), [], "com.apple.Notes", 42)]
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ['say "Check editor"'], 1))
+        task = (await self.s.resume_task(saved, "Actually, use Friday"))["task"]
+        self.assertEqual(task["text"], goal.replace("Thursday", "Friday"))
+        self.assertEqual([s["done"] for s in task["steps"]], [True, False, False])
+        self.assertEqual([c["kind"] for c in self.commands], ["inspect"])
+
+    async def test_new_request_after_correction_starts_without_prior_progress(self):
+        saved = await self.pause_after_open()
+        self.outcomes = [(verified("Inspected"), [], "com.apple.Notes", 42)]
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ['say "Check editor"'], 1))
+        corrected = (await self.s.resume_task(saved, "Actually, use Friday"))["task"]
+        self.assertEqual(corrected["text"], 'open Notes then type "Friday"')
+        fresh = (await self.s.run_task("Check the spelling of this heading"))["task"]
+        self.assertNotEqual(fresh["task_id"], corrected["task_id"])
+        record = self.s.tasks[fresh["task_id"]]
+        self.assertFalse(record.verified_prefix or record.redirected or record.resumed)
+        self.assertEqual([s["request"] for s in record.steps], ["Check the spelling of this heading"])
 
     async def test_different_window_cannot_resume(self):
         saved = await self.pause_after_open()
