@@ -25,7 +25,24 @@ export async function active(api, bound) {
   return identity;
 }
 
-export async function probe(api, request, bound, phase, key, live, deadline = Date.now() + 4000) {
+// One popup owns one immutable PNG. Keep it outside every serialized binding.
+export class ChartPreview {
+  #png;
+
+  check(phase, png) {
+    requireSafe(typeof png === "string" && png.startsWith("data:image/png;base64,") &&
+      png.length > 22 && png.length <= 6000000);
+    if (phase === "prepare") {
+      requireSafe(!this.#png);
+      this.#png = png;
+    } else requireSafe(this.#png === png);
+  }
+
+  get source() { return this.#png; }
+  clear() { this.#png = undefined; }
+}
+
+export async function probe(api, request, bound, phase, key, live, deadline = Date.now() + 4000, preview) {
   const current = await active(api, bound);
   requireSafe(live() && Date.now() <= deadline);
   const target = bound.document ? {tabId: bound.tab, documentIds: [bound.document]} :
@@ -44,6 +61,7 @@ export async function probe(api, request, bound, phase, key, live, deadline = Da
     const chart = frame.result?.chart;
     requireSafe(chart?.id && Date.now() <= deadline && (phase === "prepare" ||
       JSON.stringify(chart) === JSON.stringify(bound.chart)));
+    preview.check(phase, frame.result.preview);
     return {...current, document: frame.documentId, destination: null, chart};
   }
   if (phase === "landed") {

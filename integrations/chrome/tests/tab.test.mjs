@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import {active, probe} from "../extension/tab.mjs";
+import {active, probe, ChartPreview} from "../extension/tab.mjs";
 
 const source = "https://library.example/docs/start";
 const destination = "https://library.example/docs/maps";
@@ -66,8 +66,9 @@ function fixture(t) {
     }}
   };
   const initial = {window: 3, tab: 7, url: source};
+  const preview = new ChartPreview();
   function run(action, phase, bound = initial, deadline) {
-    return probe(api, action, bound, phase, "key", () => live, deadline);
+    return probe(api, action, bound, phase, "key", () => live, deadline, preview);
   }
   return {win, tab, sent, node, nodes, doc, location, api, run, Anchor,
     replace: () => { documentId = "aa73f370-03f4-463b-b2ed-384dcbd96920"; },
@@ -200,7 +201,22 @@ function chartFixture(t) {
     outerHeight: 500, devicePixelRatio: 2, visualViewport: {scale: 1, offsetLeft: 0, offsetTop: 0},
     addEventListener: (event, fn) => { events[event] = fn; },
     removeEventListener: event => { delete events[event]; }});
+  f.doc.createElement = name => {
+    assert.equal(name, "canvas");
+    return {
+      getContext: () => ({
+        drawImage: image => assert.equal(image, f.nodes[0]),
+        getImageData: () => ({data: new Uint8ClampedArray(40000).fill(f.doc.transparent ? 0 : 255)})
+      }),
+      toDataURL: () => {
+        if (f.doc.tainted) throw new Error("tainted");
+        return "data:image/png;base64," + (f.doc.pixels ?? "AAAA");
+      }
+    };
+  };
   const plain = {
+    opacity: "1", filter: "none", maskImage: "none", mixBlendMode: "normal",
+    overflowX: "visible", overflowY: "visible", clip: "auto",
     transform: "none", rotate: "none", translate: "none", scale: "none", clipPath: "none",
     objectFit: "fill", content: "normal",
     paddingTop: "0px", paddingRight: "0px", paddingBottom: "0px", paddingLeft: "0px",
@@ -216,7 +232,7 @@ function chartFixture(t) {
   f.doc.getAnimations = () => [];
   const src = new URL("/sales.jpg", source).href;
   Object.assign(f.node, {localName: "img", alt: "Sales", src, currentSrc: src,
-    complete: true, naturalWidth: 100, naturalHeight: 100});
+    crossOrigin: null, complete: true, naturalWidth: 100, naturalHeight: 100});
   return {...f, events};
 }
 
@@ -233,6 +249,22 @@ test("chart selection requires a unique visible plain image", async t => {
   await assert.rejects(f.run(chart, "prepare"));
   f.node.checkVisibility = () => true;
   f.node.getBoundingClientRect = () => ({left: -1, top: 1, width: 20, height: 20});
+  await assert.rejects(f.run(chart, "prepare"));
+});
+
+test("chart refuses unsafe or excessive rendering before review", async t => {
+  const f = chartFixture(t);
+  for (const [obj, key, value] of [
+    [f.node, "naturalWidth", 4097], [f.node, "crossOrigin", "anonymous"],
+    [f.node.style, "filter", "blur(5px)"], [f.node.style, "opacity", "0.8"],
+    [f.doc, "tainted", true], [f.doc, "transparent", true]
+  ]) {
+    const previous = obj[key];
+    obj[key] = value;
+    await assert.rejects(f.run(chart, "prepare"), undefined, key);
+    obj[key] = previous;
+  }
+  f.node.naturalWidth = f.node.naturalHeight = 1025;
   await assert.rejects(f.run(chart, "prepare"));
 });
 
@@ -274,6 +306,9 @@ test("chart review binds one image, geometry, frame and active tab", async t => 
     replacement: f => { f.nodes[0] = Object.assign(new f.Anchor(), f.node); },
     resource: f => { f.node.src = f.node.currentSrc = new URL("/other.jpg", source).href; },
     missing: f => { f.node.complete = false; },
+    pixels: f => { f.doc.pixels = "BBBB"; },
+    tainted: f => { f.doc.tainted = true; },
+    overlay: f => f.nodes.push(Object.assign(new f.Anchor(), {alt: "", style: f.node.style})),
     moved: f => { window.screenX++; },
     resized: f => { globalThis.innerWidth++; },
     bounds: f => { f.node.getBoundingClientRect = () => ({left: 3, top: 0, width: 20, height: 20}); },
@@ -298,11 +333,14 @@ test("chart review binds one image, geometry, frame and active tab", async t => 
   }
 });
 
-for (const mode of ["chart", "read", "navigate", "stop", "changed", "disconnect", "switch", "focus", "detach", "replace", "remove"]) {
+for (const mode of ["chart", "chart-expire", "chart-revoke", "chart-stop-decode",
+                    "chart-change", "chart-late-change", "read", "navigate", "stop", "changed", "disconnect", "switch", "focus", "detach", "replace", "remove"]) {
   test("popup handshake · " + mode, async t => {
-    const f = mode === "chart" ? chartFixture(t) : fixture(t);
+    const isChart = mode.startsWith("chart");
+    const f = isChart ? chartFixture(t) : fixture(t);
     const fields = {code: {value: "ABCDEFGH2345"}, approve: {hidden: true}};
     f.doc.getElementById = id => fields[id] ??= {};
+    fields.preview = {hidden: true, decode: async () => {}, removeAttribute(key) { delete this[key]; }};
     const messages = [];
     let deliver, disconnect, disconnected = false;
     const port = {
@@ -338,20 +376,42 @@ for (const mode of ["chart", "read", "navigate", "stop", "changed", "disconnect"
     fields.pair.onsubmit({preventDefault() {}});
     await flush();
     assert.deepEqual(messages[0], {phase: "pair", code: "ABCDEFGH2345", binding: {window: 3, tab: 7, url: source}});
-    deliver({phase: "inspect", request: mode === "chart" ? chart : mode === "read" ? read : follow});
+    deliver({phase: "inspect", request: isChart ? chart : mode === "read" ? read : follow});
     await flush(() => messages.length === 2);
     assert.equal(messages[1].phase, "prepare");
     assert.equal(fields.approve.hidden, true);
+    if (mode === "chart-stop-decode") fields.preview.decode = async () => fields.stop.onclick();
     deliver({phase: "review", ticket: "unique"});
     await flush();
+    if (mode === "chart-stop-decode") {
+      assert.ok(disconnected && fields.approve.hidden && fields.preview.hidden);
+      assert.equal(fields.preview.src, undefined);
+      assert.equal(messages.length, 2);
+      return;
+    }
     assert.equal(fields.approve.hidden, false);
     assert.match(fields.review.textContent, /Window 3 · Tab 7/);
     assert.ok(fields.review.textContent.includes(source));
-    if (mode === "chart") assert.match(fields.review.textContent, /Sales\n50 × 50 CSS px/);
-    else if (mode !== "read") assert.ok(fields.review.textContent.includes(destination));
+    if (isChart) {
+      assert.match(fields.review.textContent, /Sales\n50 × 50 CSS px/);
+      assert.equal(fields.preview.hidden, false);
+      assert.equal(fields.preview.src, "data:image/png;base64,AAAA");
+      assert.match(fields.status.textContent, /rendered/i);
+    } else if (mode !== "read") assert.ok(fields.review.textContent.includes(destination));
     assert.deepEqual(f.sent, []);
+    if (mode === "chart-expire") t.mock.timers.tick(90001);
+    if (mode === "chart-revoke") disconnect();
+    if (mode === "chart-change") f.doc.pixels = "BBBB";
     fields.approve.onclick();
-    await flush(() => messages.length === 3);
+    if (isChart) fields.approve.onclick();
+    await flush(() => disconnected || messages.length === 3);
+    if (["chart-change", "chart-expire", "chart-revoke"].includes(mode)) {
+      assert.ok(disconnected && fields.preview.hidden);
+      assert.equal(fields.preview.src, undefined);
+      assert.equal(messages.length, 2);
+      return;
+    }
+    if (mode === "chart-late-change") f.doc.pixels = "BBBB";
     assert.deepEqual(messages[2], {phase: "approve", binding: messages[1].binding, ticket: "unique"});
     events.onRemoved(15); // Unrelated tab.
     if (mode === "switch") {
@@ -387,6 +447,8 @@ for (const mode of ["chart", "read", "navigate", "stop", "changed", "disconnect"
       assert.deepEqual(f.sent, []);
     }
     assert.ok(disconnected);
+    assert.equal(fields.preview.src, undefined);
+    assert.ok(!JSON.stringify(messages).includes("data:image"));
     assert.equal(fields.review.textContent, "");
   });
 }
