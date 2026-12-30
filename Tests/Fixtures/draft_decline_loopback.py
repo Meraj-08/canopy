@@ -50,7 +50,7 @@ async def run(case):
                         request = Envelope.from_json(wire)
                         data = request.data
                         if checked and receipts:
-                            if case == "check-outbound" and request.type == "ax.invalidated":
+                            if case in ("check-outbound", "check-card-outbound") and request.type == "ax.invalidated":
                                 yield wire
                                 continue
                             assert request.type == "draft.correction.check"
@@ -133,6 +133,11 @@ async def run(case):
                             await socket.send(wire)
                         wire = event.to_json()
                 await socket.send(wire)
+                if case == "check-card-status" and event.type == "draft.correction.checked":
+                    async with asyncio.timeout(3):
+                        while not Path("card-open").exists():
+                            await asyncio.sleep(.01)
+                    await socket.send(Envelope("status", {"text": "New status"}, session=event.session).to_json())
 
         try:
             await server.handle_connection(Trace())

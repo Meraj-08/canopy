@@ -474,6 +474,7 @@ public actor BrainConnection {
     private var settlingDraft: DraftReview?
     private var deferredDraft: DraftReview?
     private var draftCheck: DraftCheck?
+    private weak var reviewedRequest: DraftRequest?
 
     private func currentDraft(_ review: DraftReview) -> Bool {
         voiceGate == .idle && review.current && review.fresh.origin.sessionID == sessionID &&
@@ -481,12 +482,16 @@ public actor BrainConnection {
     }
 
     private func retireDraftCheck(matched: Bool = false) {
+        reviewedRequest?.invalidate()
+        reviewedRequest = nil
         settlingDraft = nil
         deferredDraft = nil
         guard let check = draftCheck else { return }
         draftCheck = nil
         check.timeout?.cancel()
-        check.completion.resume(returning: matched && currentDraft(check.review))
+        let accepted = matched && currentDraft(check.review)
+        if accepted { reviewedRequest = check.match.request }
+        check.completion.resume(returning: accepted)
     }
 
     func checkDraft(_ match: DraftComparison.Match) async -> Bool {

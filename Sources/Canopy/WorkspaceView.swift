@@ -108,7 +108,7 @@ final class GoalDraft: ObservableObject {
     /// revision without carrying eligibility, even if a retry restores the same text.
     var editorText: Binding<String> {
         Binding(get: { self.text }, set: { value in
-            guard value != self.text else { return }
+            guard !value.utf8.elementsEqual(self.text.utf8) else { return }
             let typed = self.text.isEmpty || self.isTypedSubmission(self.text)
             self.assigningEditorText = true
             self.text = value

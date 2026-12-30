@@ -14,7 +14,12 @@ struct DraftDeclineLoopbackTests {
     @Test(.enabled(if: python != nil, "Requires the brain test environment"),
           arguments: ["typed", "voice", "legacy", "stale", "absent", "malformed", "wrongTask",
                       "ambiguous", "intervening", "duplicate",
-                      "check-ok", "check-panel", "check-same", "check-reload-read", "check-new-window", "check-new-field",
+                      "check-ok", "check-card-window", "check-card-field", "check-card-filled", "check-card-stop",
+                      "check-card-revoke", "check-card-scope", "check-card-cancel", "check-card-edit",
+                      "check-card-expiry", "check-card-mic", "check-card-takeover", "check-card-supersede",
+                      "check-card-status", "check-card-notice",
+                      "check-card-generation", "check-card-entry", "check-card-outbound",
+                      "check-panel", "check-same", "check-reload-read", "check-new-window", "check-new-field",
                       "check-mic", "check-takeover", "check-revoke-read", "check-transcript", "check-edit", "check-session", "check-request", "check-false", "check-number", "check-extra",
                       "check-field", "check-window", "check-preempted", "check-revoked", "check-intervening", "check-budget",
                       "check-late", "check-missing", "check-disconnect", "check-replay", "check-stop",
@@ -97,6 +102,15 @@ struct DraftDeclineLoopbackTests {
         session.taskStarted = true
         let turn = original.entryID, card = UUID(), scope = UUID(), opened = UUID()
         let checking = scenario.hasPrefix("check-")
+        let reviewing = scenario == "check-ok" || scenario.hasPrefix("check-card-")
+        var shown: ApprovalSession?
+        var expires: ContinuousClock.Instant?
+        session.draftReviewPanel.syntheticHost = { question in
+            #expect(shown == nil)
+            shown = question
+            return 500
+        }
+        defer { session.draftReviewPanel.syntheticHost = nil }
         var settlements = 0
         var scopeCurrent = true
         var originalFieldValue = ""
@@ -115,6 +129,16 @@ struct DraftDeclineLoopbackTests {
                     session.draft.editorText.wrappedValue = ""
                     session.draft.editorText.wrappedValue = text
                 }
+                if reads == 3 {
+                    switch scenario {
+                    case "check-card-window": return (12, [22])
+                    case "check-card-field": return (11, [23])
+                    case "check-card-stop": gate.recordStopRequested()
+                    case "check-card-revoke": gate.revoke()
+                    case "check-card-scope": scopeCurrent = false
+                    default: break
+                    }
+                }
                 if reads == 2 {
                     switch scenario {
                     case "check-new-window": return (12, [22])
@@ -125,6 +149,7 @@ struct DraftDeclineLoopbackTests {
                 }
                 return (scenario == "check-window" ? 12 : 11, scenario == "check-field" ? [22, 23] : [22])
             }
+            expires = comparison.expires
             session.stageDraftComparison(comparison, turn: original, current: { scopeCurrent })
         }
         let events = await client.eventStream()
@@ -191,7 +216,7 @@ struct DraftDeclineLoopbackTests {
                 try #require(began)
                 let decision = await GeneralAction.perform(action, authority: gate, risk: .run, confirm: { _ in
                     draft.decline(review: card, turn: turn, action: action, displayed: "amber", scan: before,
-                                  now: ["check-late", "check-missing"].contains(scenario) ? .now - .seconds(9) : .now)
+                                  now: ["check-late", "check-missing", "check-card-expiry"].contains(scenario) ? .now - .seconds(9) : .now)
                     return false
                 }, current: { true }, recheck: { .run }, write: {
                     Issue.record("Declined action reached the write boundary")
@@ -228,7 +253,8 @@ struct DraftDeclineLoopbackTests {
                 await session.handleServerEvent(event)
                 settlements += 1
                 if scenario == "check-preempted" && settlements == 1 { continue }
-                let request = "Correct declined draft to " + (scenario == "check-same" ? "amber" : "Blue")
+                let literal = reviewing ? "Blue e\u{301}  \nsecond line" : (scenario == "check-same" ? "amber" : "Blue")
+                let request = "Correct declined draft to " + literal
                 session.composerFocusChanged { true }
                 let paste = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true))
                 paste.flags = .maskCommand
@@ -238,7 +264,7 @@ struct DraftDeclineLoopbackTests {
                 if scenario == "check-revoked" { gate.revoke() }
                 let heldReply = ["check-panel", "check-replacement", "check-edit", "check-mic",
                                  "check-takeover", "check-transcript"].contains(scenario)
-                let secondRead = ["check-ok", "check-panel", "check-new-window", "check-new-field",
+                let secondRead = reviewing || ["check-panel", "check-new-window", "check-new-field",
                                   "check-revoke-read"].contains(scenario)
                 let panelRequest = heldReply || secondRead || ["check-same", "check-reload-read"].contains(scenario)
                 if panelRequest {
@@ -283,7 +309,54 @@ struct DraftDeclineLoopbackTests {
                 if ["check-late", "check-supersede", "check-outbound"].contains(scenario) {
                     try await Task.sleep(for: .milliseconds(400))
                 }
-                let observed = "The original draft was blank when checked. Correction approval is unavailable. Nothing was sent."
+                let observed = "Correction reviewed. Nothing was sent or changed."
+                #expect((shown != nil) == reviewing)
+                var responseRead = false
+                if reviewing {
+                    let question = try #require(shown)
+                    let continuation = try #require(session.draftQuestion)
+                    let deadline = try #require(expires)
+                    #expect(question.deadline == deadline)
+                    #expect(question.card.yesAnswer == .checked && question.card.yes == "Finish review")
+                    #expect(question.card.place == "TextEdit · Original unsaved document (window 33)")
+                    guard case .text(let displayed, _) = question.card.details.first else {
+                        Issue.record("Missing correction text")
+                        return
+                    }
+                    #expect(displayed.utf8.elementsEqual(literal.utf8))
+                    #expect(!session.statusLine.contains("Blue") && !question.card.title.contains("Blue"))
+                    #expect(reads == 2 && !question.canSayYes)
+                    question.read(length: 100, seenTo: 100, visible: 100)
+                    switch scenario {
+                    case "check-card-status":
+                        try Data().write(to: scratch.appending(path: "card-open"))
+                        continue
+                    case "check-card-notice":
+                        session.draft.notice = "New notice"
+                        question.tick()
+                        #expect(question.answer == .withdrawn)
+                        #expect(session.draft.notice == "New notice")
+                        #expect(session.statusLine == "Draft correction unavailable. Nothing was sent.")
+                    case "check-card-cancel": question.sayNo()
+                    case "check-card-expiry": try await Task.sleep(until: deadline, clock: .continuous)
+                    case "check-card-edit":
+                        session.draft.editorText.wrappedValue = request.precomposedStringWithCanonicalMapping
+                    case "check-card-mic": session.micEnabled = true; session.micEnabled = false
+                    case "check-card-takeover": detector.observeMouseClick(at: .zero)
+                    case "check-card-supersede": #expect(!session.submitDraft())
+                    case "check-card-generation": session.generation += 1
+                    case "check-card-entry": session.activeEntryID = UUID()
+                    case "check-card-outbound": try await client.invalidateAXObservation()
+                    default:
+                        responseRead = true
+                        if scenario == "check-card-filled" { originalFieldValue = "Changed elsewhere" }
+                    }
+                    question.sayYes(.realClick)
+                    question.sayYes(.realClick)
+                    #expect(session.draftQuestion == nil)
+                    #expect(!continuation.consume(current: { true }))
+                    #expect(!session.isRunning && session.currentTurn == nil)
+                }
                 #expect((session.statusLine == observed) == (scenario == "check-ok"))
                 #expect(!session.statusLine.contains("still blank"))
                 if panelRequest {
@@ -296,11 +369,22 @@ struct DraftDeclineLoopbackTests {
                 #expect(!session.submitDraft())
                 #expect(session.statusLine != observed)
                 let expected = scenario == "check-edit" ? request + " sky" : request
-                let expectedReads = secondRead ? 2 : (scenario == "check-same" ? 0 : 1)
+                let expectedReads = responseRead ? 3 : secondRead ? 2 : (scenario == "check-same" ? 0 : 1)
                 #expect(session.draft.text == expected && reads == expectedReads)
                 #expect(session.currentTurn == nil && session.pendingApproval == nil && session.grant == nil)
                 #expect(!session.isRunning && !session.taskStarted && session.pendingDraftCorrection == nil)
                 if scenario == "check-intervening" { continue }
+                return
+            case .statusUpdate("New status") where scenario == "check-card-status":
+                let question = try #require(shown)
+                try #require(question.answer == nil)
+                await session.handleServerEvent(event)
+                question.tick()
+                #expect(question.answer == .withdrawn)
+                #expect(session.statusLine == "New status")
+                #expect(session.draft.notice == "Draft correction unavailable. Nothing was sent.")
+                question.sayYes(.realClick)
+                #expect(session.draftQuestion == nil && session.grant == nil && reads == 2)
                 return
             case .statusUpdate("ordinary") where scenario == "check-intervening":
                 #expect(terminals == 1)

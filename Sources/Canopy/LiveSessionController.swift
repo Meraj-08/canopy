@@ -157,7 +157,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     func retireComposer() {
-        draftCheckTask = nil
+        cancelDraftCheck()
         pendingMotion = nil
         pendingDraftCorrection = nil
     }
@@ -560,7 +560,7 @@ final class LiveSessionController: ObservableObject {
         didSet {
             if isRunning {
                 pendingMotion = nil
-                draftCheckTask = nil
+                cancelDraftCheck()
                 restartRecoveryOffer = nil
                 writtenHints.cancel()
                 pendingDraftCorrection = nil
@@ -651,9 +651,19 @@ final class LiveSessionController: ObservableObject {
     var pausedTask: UUID? { drivePause.id }
     private var lockObserver: AnyCancellable?
     var pauseExpiry: Task<Void, Never>?
-    var draftCheckTask: Task<Void, Never>? {
-        willSet { draftCheckTask?.cancel() }
+    let draftReviewPanel = ApprovalPanel()
+    var draftQuestion: DraftCorrectionReview? {
+        willSet { draftQuestion?.invalidate() }
     }
+    var draftCheckTask: Task<Void, Never>?
+
+    func cancelDraftCheck() {
+        draftCheckTask?.cancel()
+        draftCheckTask = nil
+        draftReviewPanel.withdraw()
+        draftQuestion = nil
+    }
+
     var correctionTimeout: Task<Void, Never>?
     @Published var correctionPhase: LiveCorrectionPhase = .idle
     var nativeExecution: Task<Void, Never>?
@@ -1058,7 +1068,7 @@ final class LiveSessionController: ObservableObject {
             pendingMotion = nil
             activeGroundedGuide = nil
             pendingDraftCorrection = nil
-            draftCheckTask = nil
+            cancelDraftCheck()
             currentTurn?.draftComparison = nil
             if let preview = memoryMutationPreview {
                 memoryMutationPreview = nil
@@ -1072,7 +1082,7 @@ final class LiveSessionController: ObservableObject {
     var observationGeneration = 0 {
         didSet {
             pendingDraftCorrection = nil
-            draftCheckTask = nil
+            cancelDraftCheck()
         }
     }
     var observationWatch: Task<Void, Never>?

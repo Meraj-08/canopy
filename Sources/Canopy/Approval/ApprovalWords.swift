@@ -21,6 +21,7 @@ extension ApprovalCard {
             return (ApprovalText.line(agent).map(ApprovalText.quoted) ?? "Another app") + " wants Canopy to do this"
         }
         switch situation {
+        case .draftCorrection: return "Review the correction"
         case .mailUpdate: return "Mail changed. Previous approval canceled."
         case .password: return "Pip doesn’t type passwords"
         case .checkFirst: return "Check \(ApprovalText.line(app).map(ApprovalText.short) ?? "the app") first"
@@ -65,6 +66,7 @@ extension ApprovalCard {
         case .steps(let list): "Do these \(list.steps.count) steps"
         case .rename(let old, let new): "Rename \(named(old, "this")) to \(named(new, "an empty name"))"
         case .everyday: "Allow this action"
+        case .draftCorrection: "Review the correction"
         case .mailUpdate: "Review the updated Mail plan"
         case .mail: "Allow this Mail step"
         case .position: "Click here"
@@ -108,6 +110,7 @@ extension ApprovalCard {
         case .steps(let list): if list.steps.contains(where: \.mayBeSeen) { lines.append(Self.othersMaySee) }
         case .unclear: lines.append("Pip isn’t sure what it does.")
         case .mailUpdate: lines.append("Nothing was sent. Start a new request to review the selection and approve Archive separately.")
+        case .draftCorrection: lines.append("Review only. Pip won’t type or send this text.")
         case .checkFirst: lines.append("An earlier task may have changed something there.")
         case .rename, .position, .request, .mail, .everyday: break
         }
@@ -178,6 +181,8 @@ extension ApprovalCard {
         case .everyday(let step, let text):
             rest = [.text(ApprovalText.exact(step), title: "Action")]
             if let text { rest.append(.text(ApprovalText.exact(text), title: "Text")) }
+        case .draftCorrection(let text):
+            rest = [.text(text, title: "Proposed text")]
         case .mailUpdate(let plan):
             rest = [.text(ApprovalText.exact(plan), title: "Updated scope and plan")]
         case .mail(let step, let plan):
@@ -214,6 +219,7 @@ extension ApprovalCard {
 
     var yes: String {
         switch situation {
+        case .draftCorrection: "Finish review"
         case .mailUpdate: "Got it"
         case .password: "Continue"
         case .checkFirst: "I checked, continue"
@@ -222,6 +228,7 @@ extension ApprovalCard {
     }
 
     var no: String {
+        if case .draftCorrection = situation { return "Cancel" }
         if case .mailUpdate = situation { return "Cancel" }
         return situation == .checkFirst ? "Not now" : "Don’t allow"
     }
@@ -231,7 +238,7 @@ extension ApprovalCard {
     var yesAnswer: ApprovalAnswer {
         switch situation {
         case .password: .signedIn
-        case .checkFirst, .mailUpdate: .checked
+        case .checkFirst, .mailUpdate, .draftCorrection: .checked
         default: .allowed
         }
     }
@@ -240,7 +247,10 @@ extension ApprovalCard {
 extension ApprovalCard {
     /// A card that can allow a step gives 30 seconds. The others allow nothing
     /// by themselves, so the user gets time to sign in or look at an app.
-    var limit: Duration { yesAnswer == .allowed ? .seconds(30) : .seconds(300) }
+    var limit: Duration {
+        if case .draftCorrection = situation { return .seconds(10) }
+        return yesAnswer == .allowed ? .seconds(30) : .seconds(300)
+    }
 
     /// "24 s", or "4:05" while there is more than a minute.
     static func timeLeft(_ seconds: Double) -> String {

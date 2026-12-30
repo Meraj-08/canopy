@@ -29,6 +29,24 @@ struct DeclinedDraftCorrectionTests {
         }
     }
 
+    @Test func byteDifferentSubmissionCannotBorrowTypedRevision() throws {
+        let draft = GoalDraft()
+        let original = "Correct declined draft to e\u{301}"
+        draft.editorText.wrappedValue = original
+        let replacement = original.precomposedStringWithCanonicalMapping
+        let revision = draft.revision
+        draft.editorText.wrappedValue = original
+        let unchanged = PanelDraftGate.submit(original, draft: draft, isPrivate: false) {
+            draft.isTypedSubmission(original)
+        }
+        #expect(unchanged && draft.revision == revision)
+        let sent = PanelDraftGate.submit(replacement, draft: draft, isPrivate: false) {
+            draft.isTypedSubmission(replacement)
+        }
+        #expect(!sent && draft.revision != revision)
+        #expect(draft.text.utf8.elementsEqual(replacement.utf8))
+    }
+
     @Test func exactLiteralAndOneUse() throws {
         try fixture { session in
             let literal = "  Blue, e\u{301} 👋  \n"
