@@ -151,6 +151,7 @@ class SimulatedMac:
         self.issuer = PermitIssuer(secret=token.encode())
         self.permits: set[str] = set()
         self.violations: list[str] = []
+        self.capture_generation = 0
         self.inputs = self.questions = self.clarifications = 0
         self.closed_by_user = ""  # Why no further input is allowed: stopped, declined or taken over.
         self.uncertain: list[tuple] = []
@@ -186,6 +187,9 @@ class SimulatedMac:
         await self.observe()
 
     async def send(self, kind, **data):
+        if kind == "ax.elements":
+            # AX-only observations advance too. Image fixtures supply their own generation.
+            self.capture_generation = data.setdefault("capture_generation", self.capture_generation + 1)
         await self.ws.send(Envelope(kind, data, session=self.sid).to_json())
 
     async def observe(self, **extra):
@@ -297,7 +301,8 @@ class SimulatedMac:
                 result = dict(ok=False, verified=False, dispatch_certainty="possibly_sent",
                               message="Sent, but nothing visibly changed. Check the app before continuing.")
             elif effect.verified:
-                result = dict(ok=True, verified=True, evidence=effect.evidence, dispatch_certainty="observed_effect")
+                result = dict(ok=True, verified=True, evidence=effect.evidence,
+                              dispatch_certainty="observed_effect", partial_change=False)
                 if kind in ("type", "ax_set") or data["args"].get("save_stamp"):
                     # Browser-only paired worlds cannot attest to a TextEdit file.
                     editor_stamp = getattr(self.world, "editor_stamp", None)
