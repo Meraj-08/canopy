@@ -4,6 +4,8 @@ import Foundation
 package struct DraftReview: Sendable, Equatable {
     let id, turn: UUID
     let task, command: String
+    // Process-local rejection only. A collision refuses the correction.
+    let declinedHash: Int
     let fresh: DocumentBlankness.Scan
     let display: UInt32
     let expires: ContinuousClock.Instant
@@ -125,11 +127,12 @@ enum DraftExchange {
     }
 }
 
-/// A single read after terminal cleanup. No identity or replacement leaves this process.
+/// One comparison attempt. Only a matched Brain reply can trigger a second
+/// read of the same editor. Neither read confers authority to edit.
 @MainActor
 package final class DraftComparison {
     package let expires: ContinuousClock.Instant
-    package struct Match: Sendable {
+    struct Match: Sendable {
         let review: DraftReview
         let deadline: ContinuousClock.Instant
 
@@ -140,7 +143,7 @@ package final class DraftComparison {
 
         var current: Bool { review.current && .now < deadline }
 
-        package func isCurrent(for gate: LiveExecutionAuthority) -> Bool {
+        func isCurrent(for gate: LiveExecutionAuthority) -> Bool {
             gate.mode == .drive && !gate.takeoverVetoed && !gate.hasUnresolvedWrite &&
                 gate.stopTimingSnapshot().stopRequestedAt == nil &&
                 gate.activeRevision == review.fresh.origin.revision && current
@@ -148,8 +151,9 @@ package final class DraftComparison {
     }
 
     private let review: DraftReview
-    private var matched = false
-    private var check: (() -> Bool)?
+    private enum Phase { case ready, matched, spent }
+    private var phase = Phase.ready
+    private let check: () -> Bool
 
     init<Handle: Equatable>(review: DraftReview, window: Handle, field: Handle,
                             read: @escaping () -> (Handle, [Handle])?) {
@@ -163,16 +167,26 @@ package final class DraftComparison {
         }
     }
 
-    package func consume() -> Bool {
-        let once = check
-        check = nil
-        matched = once?() == true
-        return matched
+    package func consume(_ replacement: Substring) -> Bool {
+        let prior = phase
+        phase = .spent
+        guard prior == .ready, replacement.hashValue != review.declinedHash,
+              .now < expires, check(), .now < expires else { return false }
+        phase = .matched
+        return true
     }
 
-    package func takeMatch() -> Match? {
-        defer { matched = false }
-        return matched && review.current && .now < expires ? Match(review, deadline: expires) : nil
+    func takeMatch() -> Match? {
+        defer { phase = .spent }
+        guard phase == .matched, review.current, .now < expires else { return nil }
+        return Match(review, deadline: expires)
+    }
+
+    package func confirmBlank(on connection: BrainConnection, current: @MainActor () -> Bool) async -> Bool {
+        guard let match = takeMatch(), let gate = connection.authority else { return false }
+        @MainActor func valid() -> Bool { current() && match.isCurrent(for: gate) }
+        guard valid(), await connection.checkDraft(match), valid() else { return false }
+        return check() && valid()
     }
 }
 

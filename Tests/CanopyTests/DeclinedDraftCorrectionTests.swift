@@ -60,7 +60,7 @@ struct DeclinedDraftCorrectionTests {
         session.activeEntryID = turn.entryID
         turn.confirmDraftDecline()
         turn.draftComparison = .init(entry: turn.entryID, revision: session.draft.revision,
-                                     deadline: deadline, current: current, compare: compare)
+                                     deadline: deadline, current: current, compare: { _ in compare() })
         session.finishTurn(.refused, summary: "Declined")
         try #require(session.pendingDraftCorrection != nil)
     }
@@ -357,7 +357,7 @@ struct DeclinedDraftCorrectionTests {
         turn.confirmDraftDecline()
         let origin = DocumentBlankness.Origin(sessionID: "session", localTaskID: UUID(), revision: 4,
                                               creationID: "create", scopeID: UUID(), windowID: 33)
-        let review = DraftReview(id: UUID(), turn: turn.entryID, task: "task", command: "declined",
+        let review = DraftReview(id: UUID(), turn: turn.entryID, task: "task", command: "declined", declinedHash: "amber".hashValue,
                                  fresh: .init(origin: origin, binding: UUID(), generation: 5, fieldRef: 7),
                                  display: 1, expires: .now + .seconds(10),
                                  permitExpiry: Date().timeIntervalSince1970 + (scenario == "expiredPermit" ? -1 : 20))
