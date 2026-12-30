@@ -1,5 +1,7 @@
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -100,6 +102,23 @@ class CommandPanelTests(unittest.TestCase):
 
 
 class ReleaseBenchmarkTests(unittest.TestCase):
+    def test_prepare_cli_creates_only_a_fresh_known_slot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            command = [sys.executable, release.__file__, "prepare", tmp]
+            result = subprocess.run([*command, "original"], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), next(release.plan()))
+            fixture = root / "original/start/A.txt"
+            self.assertEqual(fixture.read_bytes(), b"red blue")
+
+            fixture.write_bytes(b"preserve")
+            for slot in ("original", "unknown"):
+                refused = subprocess.run([*command, slot], capture_output=True, text=True)
+                self.assertEqual(refused.returncode, 2, refused.stderr)
+            self.assertEqual(fixture.read_bytes(), b"preserve")
+            self.assertFalse((root / "unknown").exists())
+
     def test_batch_runs_fresh_slots_once_and_leaves_unrun_slots_visible(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
