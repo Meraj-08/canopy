@@ -138,10 +138,10 @@ extension LiveSessionController {
             self.draft.notice = reviewing
             self.statusLine = reviewing
             self.presentDraftReview(question, detector: detector, current: current) { [weak self] reviewed in
-                guard let self, self.draft.notice == reviewing, self.statusLine == reviewing else { return }
+                guard let self else { return }
                 let line = reviewed ? "Correction reviewed. Nothing was sent or changed." : unavailable
-                self.draft.notice = line
-                self.statusLine = line
+                if self.draft.notice == reviewing { self.draft.notice = line }
+                if self.statusLine == reviewing { self.statusLine = line }
             }
         }
         return true

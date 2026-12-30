@@ -17,6 +17,7 @@ struct DraftDeclineLoopbackTests {
                       "check-ok", "check-card-window", "check-card-field", "check-card-filled", "check-card-stop",
                       "check-card-revoke", "check-card-scope", "check-card-cancel", "check-card-edit",
                       "check-card-expiry", "check-card-mic", "check-card-takeover", "check-card-supersede",
+                      "check-card-status", "check-card-notice",
                       "check-card-generation", "check-card-entry", "check-card-outbound",
                       "check-panel", "check-same", "check-reload-read", "check-new-window", "check-new-field",
                       "check-mic", "check-takeover", "check-revoke-read", "check-transcript", "check-edit", "check-session", "check-request", "check-false", "check-number", "check-extra",
@@ -327,6 +328,15 @@ struct DraftDeclineLoopbackTests {
                     #expect(reads == 2 && !question.canSayYes)
                     question.read(length: 100, seenTo: 100, visible: 100)
                     switch scenario {
+                    case "check-card-status":
+                        try Data().write(to: scratch.appending(path: "card-open"))
+                        continue
+                    case "check-card-notice":
+                        session.draft.notice = "New notice"
+                        question.tick()
+                        #expect(question.answer == .withdrawn)
+                        #expect(session.draft.notice == "New notice")
+                        #expect(session.statusLine == "Draft correction unavailable. Nothing was sent.")
                     case "check-card-cancel": question.sayNo()
                     case "check-card-expiry": try await Task.sleep(until: deadline, clock: .continuous)
                     case "check-card-edit":
@@ -364,6 +374,17 @@ struct DraftDeclineLoopbackTests {
                 #expect(session.currentTurn == nil && session.pendingApproval == nil && session.grant == nil)
                 #expect(!session.isRunning && !session.taskStarted && session.pendingDraftCorrection == nil)
                 if scenario == "check-intervening" { continue }
+                return
+            case .statusUpdate("New status") where scenario == "check-card-status":
+                let question = try #require(shown)
+                try #require(question.answer == nil)
+                await session.handleServerEvent(event)
+                question.tick()
+                #expect(question.answer == .withdrawn)
+                #expect(session.statusLine == "New status")
+                #expect(session.draft.notice == "Draft correction unavailable. Nothing was sent.")
+                question.sayYes(.realClick)
+                #expect(session.draftQuestion == nil && session.grant == nil && reads == 2)
                 return
             case .statusUpdate("ordinary") where scenario == "check-intervening":
                 #expect(terminals == 1)
