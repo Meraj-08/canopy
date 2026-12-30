@@ -323,24 +323,24 @@ final class AssistantPanelController: NSObject, ObservableObject {
 
     private func layout() {
         guard isVisible, let panel, let host else { return }
-        guard let screen = display ?? pointerDisplay() else {
+        guard let fallback = display ?? pointerDisplay() else {
             finishFlight()
             panel.dismissHUD()
             return
         }
-        let available = AssistantPlacement.availableSize(
-            display: screen.frame, visible: screen.visibleFrame, safeTopInset: screen.safeAreaInsets.top
-        )
-        if state.maximumExpandedSize != available { state.maximumExpandedSize = available }
         let reply = expanded ? nil : liveSession.compactConversationBubble(dismissed: state.editor.dismissedReply)
         let targetSource = reply == nil ? .none : liveSession.conversationBubbleTargetSource
         if state.tracksPassiveReplyTarget != targetSource.tracksPassively {
             state.tracksPassiveReplyTarget = targetSource.tracksPassively
         }
-        let bubblePlacement = reply.flatMap {
-            compactBubblePlacement(on: screen, targetSource: targetSource,
-                                   reference: liveSession.replyReference(for: $0.id))
+        let layout = reply.map {
+            compactBubbleLayout(on: fallback, targetSource: targetSource,
+                                reference: liveSession.replyReference(for: $0.id))
         }
+        let screen = layout?.screen ?? AssistantPlacement.Screen(fallback)
+        let available = screen.available
+        if state.maximumExpandedSize != available { state.maximumExpandedSize = available }
+        let bubblePlacement = layout?.bubble
         let bubbleSize = bubblePlacement?.bubbleSize(readingFullAnswer: reply?.id == state.editor.expandedReply)
         if state.maximumCompactBubbleSize != bubbleSize { state.maximumCompactBubbleSize = bubbleSize }
         host.layoutSubtreeIfNeeded()
@@ -348,8 +348,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
         guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return }
         let bubbleFrame = bubblePlacement?.panelFrame(size: size)
         let frame = bubbleFrame ?? AssistantPlacement.frame(
-            size: size, display: screen.frame, visible: screen.visibleFrame,
-            safeTopInset: screen.safeAreaInsets.top
+            size: size, display: screen.frame, visible: screen.visible, safeTopInset: screen.safeTop
         )
         if panel.frame != frame { panel.setFrame(frame, display: true) }
         let end = pipPose(in: frame)
@@ -375,16 +374,21 @@ final class AssistantPanelController: NSObject, ObservableObject {
         }
     }
 
-    private func compactBubblePlacement(on fallback: NSScreen, targetSource: ConversationBubbleTargetSource,
-                                        reference: CGRect?)
-        -> ConversationBubblePlacement? {
-        let target = targetSource.frame(primaryTop: NSScreen.screens.first?.frame.maxY) {
+    private func compactBubbleLayout(on fallback: NSScreen, targetSource: ConversationBubbleTargetSource,
+                                     reference: CGRect?)
+        -> (screen: AssistantPlacement.Screen, bubble: ConversationBubblePlacement?) {
+        let screens = NSScreen.screens
+        let target = targetSource.frame(primaryTop: screens.first?.frame.maxY) {
             liveSession.conversationBubbleTargetAXFrame
         }
-        let screen = reference.flatMap { rect in NSScreen.screens.first { $0.frame.contains(rect) } } ?? fallback
-        return ConversationBubblePlacement.reply(display: screen.frame, visible: screen.visibleFrame,
-                                                 safeTopInset: screen.safeAreaInsets.top,
-                                                 window: target, reference: reference)
+        return AssistantPlacement.replyLayout(fallback: .init(fallback), screens: screens.map { .init($0) },
+                                              window: target, reference: reference)
+    }
+}
+
+private extension AssistantPlacement.Screen {
+    @MainActor init(_ screen: NSScreen) {
+        self.init(frame: screen.frame, visible: screen.visibleFrame, safeTop: screen.safeAreaInsets.top)
     }
 }
 
