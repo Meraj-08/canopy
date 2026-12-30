@@ -294,7 +294,8 @@ private func checkCompactWarning(_ session: LiveSessionController, warning: Stri
     #expect(session.conversationBubbleText == nil)
     #expect(session.compactConversationBubble(dismissed: nil) == nil)
 
-    // Retain its sanitized caption through the same independent reply as an instant answer.
+    // Layout stress case only. Real handoff retires sharing and the running task.
+    // Retain the sanitized caption independently to exercise the tightest layout.
     session.companion.displayReply(companion.statusText, listening: session.isLiveStreaming)
     let title = "Guiding · Mic on · Reconnecting · Window capture requested"
     try #require(session.hudPresentation().startupAwareTitle == title)
