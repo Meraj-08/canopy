@@ -179,6 +179,20 @@ public struct CursorPlacement: Equatable, Sendable {
     }
 }
 
+struct CursorRetreat {
+    let start: CursorPlacement
+    let end: CursorPlacement
+
+    init?(start: CursorPlacement, cloud: CGPoint, screens: [CGRect]) {
+        guard let primary = screens.first, cloud.x.isFinite, cloud.y.isFinite,
+              let screen = screens.first(where: { $0.contains(start.frame) && $0.contains(cloud) }),
+              let end = CursorPlacement.resolve(axPoint: .init(x: cloud.x, y: primary.maxY - cloud.y),
+                                                screens: screens), screen.contains(end.frame) else { return nil }
+        self.start = start
+        self.end = end
+    }
+}
+
 @MainActor
 private final class ClickThroughCursorPanel: NSPanel {
     override var canBecomeKey: Bool { false }
@@ -346,7 +360,20 @@ public final class CursorOverlay {
     private let pointer = PointerView()
     private var motion: Task<Void, Never>?
     public private(set) var lifecycle = AgentCursorLifecycle()
-    public var isVisible: Bool { panel.isVisible }
+    // Logical visibility ends synchronously. A retreating panel owns no action.
+    public var isVisible: Bool { lifecycle.isVisible && presented }
+    package var displays: () -> [CGRect] = { NSScreen.screens.map(\.frame) }
+    package var reduceMotion: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    package var renderOffscreen: ((CursorPlacement?, CGFloat) -> Void)?
+    private var placement: CursorPlacement?
+    private var presented: Bool { renderOffscreen == nil ? panel.isVisible : placement != nil }
+    package private(set) var isWithdrawing = false
+    package var cloudCenter: (() -> CGPoint?)?
+    package var withdrawalTarget: (() -> (@MainActor () -> Bool)?)?
+    package var passiveWindowID: UInt32? {
+        guard isVisible, currentState == .moving, panel.isVisible, isClickThroughAndNonActivating, panel.windowNumber > 0 else { return nil }
+        return UInt32(exactly: panel.windowNumber)
+    }
     public var currentState: AgentCursorState { lifecycle.state }
     public var motionEnabled = true
     public var stepDurationMs: UInt64 = 12
@@ -406,17 +433,18 @@ public final class CursorOverlay {
     }
 
     public func show(axFrame: CGRect, action: AgentCursorState, modeIsDrive: Bool, label: String) {
+        if isWithdrawing { cancelAndOrderOut() }
         motion?.cancel()
-        let screens = NSScreen.screens.map(\.frame)
+        let screens = displays()
         guard lifecycle.show(axFrame: axFrame, screens: screens, action: action, modeIsDrive: modeIsDrive, label: label),
               let placement = lifecycle.placement else {
             cancelAndOrderOut()
             return
         }
-        let previous = panel.frame
-        let canMove = motionEnabled && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let animate = panel.isVisible && canMove
-            && NSScreen.screens.contains { $0.frame.contains(previous) && $0.frame.contains(placement.frame) }
+        let previous = self.placement?.frame ?? panel.frame
+        let canMove = motionEnabled && !reduceMotion()
+        let animate = presented && canMove
+            && screens.contains { $0.contains(previous) && $0.contains(placement.frame) }
         let oldTip = pointer.tip
         let activeGeneration = lifecycle.generation
         pointer.cursorState = action
@@ -424,7 +452,7 @@ public final class CursorOverlay {
         pointer.arrival = 1
         guard animate else {
             present(placement)
-            panel.orderFrontRegardless()
+            if renderOffscreen == nil { panel.orderFrontRegardless() }
             if canMove { startArrival(generation: activeGeneration) }
             return
         }
@@ -441,6 +469,24 @@ public final class CursorOverlay {
             guard !Task.isCancelled, let self, self.lifecycle.generation == activeGeneration else { return }
             self.startArrival(generation: activeGeneration)
         }
+    }
+
+    /// Follow only native points already posted by the drawing driver.
+    package func followStroke(at point: CGPoint) {
+        guard lifecycle.show(axPoint: point, screens: displays(),
+                             action: .moving, label: "Drawing"), let placement = lifecycle.placement else {
+            cancelAndOrderOut()
+            return
+        }
+        motion?.cancel()
+        motion = nil
+        isWithdrawing = false
+        panel.alphaValue = 1
+        pointer.cursorState = .moving
+        pointer.arrival = 1
+        pointer.setAccessibilityLabel("Drawing")
+        present(placement)
+        if renderOffscreen == nil && !panel.isVisible { panel.orderFrontRegardless() }
     }
 
     private func startArrival(generation activeGeneration: UInt64) {
@@ -463,22 +509,61 @@ public final class CursorOverlay {
     private func present(_ placement: CursorPlacement) {
         pointer.tip = placement.tip
         pointer.needsDisplay = true
-        panel.setFrame(placement.frame, display: true)
+        self.placement = placement
+        if let renderOffscreen { renderOffscreen(placement, panel.alphaValue) }
+        else { panel.setFrame(placement.frame, display: true) }
     }
 
     private func cancelAndOrderOut() {
         motion?.cancel()
         motion = nil
         pointer.cursorState = .hidden
-        panel.orderOut(nil)
+        placement = nil
+        if let renderOffscreen { renderOffscreen(nil, 0) }
+        else { panel.orderOut(nil) }
+        panel.alphaValue = 1
+        isWithdrawing = false
         pointer.setAccessibilityLabel(nil)
     }
 
     @objc private func screenChanged(_ note: Notification) { dismiss(.screenChanged) }
 
     public func dismiss(_ reason: AgentCursorLifecycle.DismissReason) {
+        let retreat = reason == .takeover && isVisible
         lifecycle.dismiss(reason)
-        cancelAndOrderOut()
+        guard retreat, motionEnabled, !reduceMotion(), let placement,
+              let stillOnTarget = withdrawalTarget?(), stillOnTarget(), let cloud = cloudCenter?(),
+              let path = CursorRetreat(start: placement,
+                                       cloud: cloud, screens: displays()) else {
+            cancelAndOrderOut()
+            return
+        }
+        motion?.cancel()
+        isWithdrawing = true
+        pointer.cursorState = .moving
+        pointer.setAccessibilityLabel(nil)
+        let generation = lifecycle.generation
+        let start = ContinuousClock.now
+        motion = Task { [weak self] in
+            while !Task.isCancelled, let self, self.lifecycle.generation == generation {
+                guard self.motionEnabled, self.presented, !self.reduceMotion(),
+                      self.cloudCenter?() == cloud, stillOnTarget() else {
+                    self.cancelAndOrderOut()
+                    return
+                }
+                // A foreground lookup can take longer than the remaining fade.
+                let elapsed = start.duration(to: .now).components
+                let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+                guard seconds < 0.16 else {
+                    self.cancelAndOrderOut()
+                    return
+                }
+                let t = CGFloat(seconds / 0.16)
+                self.panel.alphaValue = 1 - t
+                self.present(path.start.interpolated(to: path.end, progress: t * (2 - t)))
+                try? await Task.sleep(for: .milliseconds(12))
+            }
+        }
     }
 
     public func hide() {

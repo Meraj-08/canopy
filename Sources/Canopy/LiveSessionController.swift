@@ -703,6 +703,7 @@ final class LiveSessionController: ObservableObject {
     let defaults: UserDefaults
     let processManager: BrainProcessManager
     let foreground: @MainActor () -> DesktopTarget?
+    var foregroundWindow: @MainActor (String) -> DesktopTarget? = DesktopTarget.foregroundWindow
     let brainRoot: URL?
     let pythonExecutable: String?
     let port: Int

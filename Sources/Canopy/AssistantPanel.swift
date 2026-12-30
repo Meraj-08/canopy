@@ -46,6 +46,14 @@ final class AssistantPanelController: NSObject, ObservableObject {
     }
 
     func start() {
+        liveSession.agentCursor.cloudCenter = { [weak self] in
+            guard let self, self.isVisible, !self.revealing, let panel = self.panel,
+                  panel.isVisible, panel.isOnActiveSpace else { return nil }
+            return self.pipPose(in: panel.frame).center
+        }
+        liveSession.agentCursor.withdrawalTarget = { [weak liveSession] in
+            liveSession?.pointerWithdrawalTarget()
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(displaysChanged(_:)),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(displaysChanged(_:)),
