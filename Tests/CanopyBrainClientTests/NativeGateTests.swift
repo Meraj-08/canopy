@@ -79,6 +79,7 @@ struct NativeGateTests {
     }
 
     @Test(arguments: [
+        "move_pixels_step", "move_pixels_arrival",
         "move_consent_step", "move_consent_arrival",
         "move_lookup_fresh", "move_lookup_step", "move_lookup_arrival",
         "move_static", "move_noise", "move_unrelated", "move_preflight", "move_motion", "move_arrival",
@@ -142,8 +143,11 @@ struct NativeGateTests {
         let stream = trajectory || primitive == "move"
             ? try LocalMotionDetectorTests().makeStream(scope: scope, authorized: consentCheck) : nil
         defer { stream?.close() }
+        var stamp = Date().timeIntervalSince1970 - 0.2
+        let pixels = [UInt8](repeating: 80, count: 256)
         let frame = CapturedObservationFrame(seq: 1, jpeg: Data([1]), captureGeneration: stream?.currentGeneration ?? generation,
-            scope: scope, imageSizePx: CGSize(width: 600, height: 500))
+            scope: scope, sample: stream == nil ? [] : pixels, timestamp: stream == nil ? Date().timeIntervalSince1970 : stamp,
+            imageSizePx: CGSize(width: 600, height: 500))
         let image = VisualFrameBinding(frame, layoutRevision: stream?.currentLayoutRevision ?? 3)
         let transport = RecordingEventTransport(initialCursor: CGPoint(x: -410, y: 100))
         let origin = CGPoint(x: -218, y: 100)
@@ -152,9 +156,8 @@ struct NativeGateTests {
 
         // Vary only detector input. The signed preview, matching timestamp source,
         // AX identity and cursor path stay identical across the paired runs.
-        var stamp = Date().timeIntervalSince1970 - 0.2
         if primitive == "move_expired" { stamp -= WindowFrameCache.maxAge }
-        func sample(at column: Int? = nil, delta: UInt8 = 100) {
+        func sample(at column: Int? = nil, delta: UInt8 = 100, changedPixels: Bool = false) {
             guard let cache = stream?.activeMotionCache else { return }
             var grid = [UInt8](repeating: 80, count: 1024)
             if let column {
@@ -163,8 +166,21 @@ struct NativeGateTests {
                 }
             }
             stamp += 1.0 / 30
-            _ = cache.admit(timestamp: stamp, sample: [UInt8](repeating: 80, count: 256),
-                            motionGrid: grid, gridWidth: 32, gridHeight: 32, now: stamp)
+            let observed = changedPixels
+                ? LocalMotionGridExtractor.downsample16x16(from: grid, width: 32, height: 32) : pixels
+            let admitted = cache.admit(timestamp: stamp, sample: observed,
+                                       motionGrid: grid, gridWidth: 32, gridHeight: 32, now: stamp)
+            if changedPixels {
+                #expect(admitted && observed != pixels)
+                #expect(cache.latestMotionSignal?.windowPointBounds?.contains(goal) == false)
+                #expect(!cache.matches(image, now: stamp))
+            } else if admitted {
+                // Keep appearance valid when testing the detector veto in isolation.
+                let publication = CapturedObservationFrame(seq: frame.seq, jpeg: frame.jpeg,
+                    captureGeneration: frame.captureGeneration, scope: scope, sample: observed,
+                    timestamp: stamp, imageSizePx: frame.imageSizePx)
+                #expect(cache.publish(publication))
+            }
         }
         func targetChange() {
             sample(at: 2)
@@ -173,6 +189,7 @@ struct NativeGateTests {
         if let stream {
             let output = stream.makeOutput(for: scope)
             stream.deliver(from: output, scope: scope)
+            if !trajectory { #expect(output.cache.publishStill(frame)) }
             if trajectory {
                 sample()
                 sample()
@@ -284,6 +301,11 @@ struct NativeGateTests {
                              if !lookupRan && ((primitive == "move_consent_step" && distances.count == 1) ||
                                                (primitive == "move_consent_arrival" && distances.count == 5)) {
                                  duringConsent = targetChange
+                             }
+                             if !lookupRan && ((primitive == "move_pixels_step" && distances.count == 1) ||
+                                               (primitive == "move_pixels_arrival" && distances.count == 5)) {
+                                 #expect(stream?.activeMotionCache?.matches(image, now: Date().timeIntervalSince1970) == true)
+                                 duringConsent = { sample(at: 24, changedPixels: true) }
                              }
                              if let now = simulatedTime, !lookupRan {
                                  // Scan begins 0.5s after capture and takes 0.9s. Only the
@@ -449,7 +471,8 @@ struct NativeGateTests {
                     && authority.hasUnresolvedWrite && broker.hasBlockingReceipts && approved == 1 && penDowns == 1, "\(result)")
             let drawn = transport.events.count { if case .mouseDragged = $0 { true } else { false } }
             #expect(drawn == 3)
-        case "move_lookup_step", "move_lookup_arrival", "move_consent_step", "move_consent_arrival":
+        case "move_lookup_step", "move_lookup_arrival", "move_consent_step", "move_consent_arrival",
+             "move_pixels_step", "move_pixels_arrival":
             #expect(lookupRan && !result.ok && !result.verified && !result.retryable)
             #expect(result.dispatchCertainty == .possiblySent && authority.hasUnresolvedWrite)
             #expect(distances.count == (primitive.hasSuffix("_arrival") ? 5 : 1))

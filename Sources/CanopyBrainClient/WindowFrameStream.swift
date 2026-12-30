@@ -665,11 +665,17 @@ final class WindowFrameCache: Sendable {
     /// Compare both the published frame and the latest observed sample under
     /// one lock. An AX hit test can outlast a frame or race JPEG compression.
     func matches(_ selection: VisualFrameBinding, now: Double, exactRevision: Bool = false) -> Bool {
+        matchingSnapshot(selection, now: now, exactRevision: exactRevision).matches
+    }
+
+    /// A movement checkpoint must not pair an earlier pixel match with later motion.
+    func matchingSnapshot(_ selection: VisualFrameBinding, now: Double, exactRevision: Bool = false)
+        -> (matches: Bool, signal: LocalMotionSignal?) {
         state.withLock {
             guard !$0.stopped, generation == selection.captureGeneration,
                   layoutRevision == selection.layoutRevision, scope == selection.scope,
                   let latest = $0.latest, latest.timestamp >= selection.timestamp,
-                  latest.timestamp <= now, now - latest.timestamp <= Self.maxAge else { return false }
+                  latest.timestamp <= now, now - latest.timestamp <= Self.maxAge else { return (false, nil) }
             // Pointing events belong to one publication, even when two samples look identical.
             // A live cache may start at generation zero. Match it directly under this lock.
             if exactRevision {
@@ -677,9 +683,10 @@ final class WindowFrameCache: Sendable {
                       selection.timestamp == latest.timestamp, selection.imageSizePx == latest.imageSizePx,
                       latest.display == scope.display, latest.sample.count == 256,
                       latest.imageSizePx.width.isFinite, latest.imageSizePx.height.isFinite,
-                      latest.imageSizePx.width > 0, latest.imageSizePx.height > 0 else { return false }
+                      latest.imageSizePx.width > 0, latest.imageSizePx.height > 0 else { return (false, nil) }
             }
-            return latest.sample == selection.sample && $0.observedSample == selection.sample
+            guard latest.sample == selection.sample, $0.observedSample == selection.sample else { return (false, nil) }
+            return (true, $0.latestMotion)
         }
     }
 

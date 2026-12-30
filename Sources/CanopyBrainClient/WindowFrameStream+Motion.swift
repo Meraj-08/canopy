@@ -14,15 +14,25 @@ extension WindowFrameStream {
     /// consent is gone, comes back as `.invalidated` without any motion rather than as nil:
     /// a caller treats nil as "nothing against moving", so nil would lift a veto.
     package var latestLocalMotionSignal: LocalMotionSignal? {
-        localMotionReading.signal
+        localMotionReading().signal
     }
 
     /// Consent may block on AX while capture continues. Read the cache afterwards,
     /// even for a first sample, and never repeat the consent walk on an empty cache.
-    var localMotionReading: (consented: Bool, signal: LocalMotionSignal?) {
+    func localMotionReading(matching binding: VisualFrameBinding? = nil)
+        -> (valid: Bool, signal: LocalMotionSignal?) {
         guard !isStreamClosed, let cache = activeMotionCache else { return (false, nil) }
         let consented = consentIsCurrent
-        guard let signal = cache.latestMotionSignal else { return (consented, nil) }
+        guard cache === activeMotionCache else { return (false, nil) }
+        let latest: LocalMotionSignal?
+        if let binding {
+            let snapshot = cache.matchingSnapshot(binding, now: Date().timeIntervalSince1970)
+            guard snapshot.matches else { return (false, nil) }
+            latest = snapshot.signal
+        } else {
+            latest = cache.latestMotionSignal
+        }
+        guard let signal = latest else { return (consented, nil) }
         let current = consented && matchesMotionSource(signal, now: Date().timeIntervalSince1970)
         return (consented, current ? signal : signal.withdrawn())
     }

@@ -60,16 +60,16 @@ struct ManipulationBoundary {
             self.goal = goal
         }
 
-        func allowsRevalidation() -> Bool {
-            if !stopped { stopped = !current() }
+        func allowsRevalidation(requireAppearance: Bool = false) -> Bool {
+            if !stopped { stopped = !current(requireAppearance: requireAppearance) }
             return !stopped
         }
 
-        private func current() -> Bool {
+        private func current(requireAppearance: Bool) -> Bool {
             let binding = image.binding
             guard let stream = image.motionStream else { return false }
-            let reading = stream.localMotionReading
-            guard reading.consented, stream.isStreaming,
+            let reading = stream.localMotionReading(matching: requireAppearance ? binding : nil)
+            guard reading.valid, stream.isStreaming,
                   stream.currentScope == binding.scope,
                   stream.currentGeneration == binding.captureGeneration,
                   stream.currentLayoutRevision == binding.layoutRevision else { return false }
@@ -316,7 +316,7 @@ enum ManipulationDispatch {
                         let timestamp = authority.hasUnresolvedWrite && !moving ? nil : image.matchingTimestamp()
                         // The motion lookup can walk AX and list windows to check consent.
                         // Include that time in both evidence ages and the validator snapshot.
-                        guard !moving || movement?.allowsRevalidation() == true else { return nil }
+                        guard !moving || movement?.allowsRevalidation(requireAppearance: true) == true else { return nil }
                         let now = image.now()
                         if moving {
                             guard let timestamp, timestamp >= cutoff,
