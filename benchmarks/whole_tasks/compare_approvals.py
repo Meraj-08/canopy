@@ -4,7 +4,8 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from paired_bench import TASKS, PaletteAttempt, summarize, timing
+from paired_bench import TASKS, PaletteAttempt, summarize, timing, comparison
+from trial_evidence import comparison_limits, count, validate_outcome, validate_run_ids
 
 ARCHIVE = Path(__file__).parent / "results/paired-2026-12-26-canopy-9169f46b.json"
 
@@ -18,12 +19,6 @@ def design(report):
     schedule = [(r["round"], r["task"]) for r in canopy_rows(report)]
     return (report["schema"], report["evidence_tier"], report["planner"], report["seed"],
             report["rounds"], tasks, schedule)
-
-
-def count(value):
-    if type(value) is not int or value < 0:
-        raise ValueError("Expected a non-negative count")
-    return value
 
 
 def audit(rows, *, fixture=False, seen=None):
@@ -120,7 +115,7 @@ def archive_summary(report):
     rows = canopy_rows(report)
     if any("attempts" in row or row["outcome"] == "harness_error" for row in rows):
         raise ValueError("Expected complete pre-ledger trials")
-    return dict(evidence="archive_counts_only", approval_questions=None, clarification_questions=None,
+    return dict(comparison=comparison(report), evidence="archive_counts_only", approval_questions=None, clarification_questions=None,
                 authorized_without_question=None, refused_without_question=None, **outcomes(rows))
 
 
@@ -137,22 +132,18 @@ def compare(before, after):
 def compare_rows(before, after, *, fixture):
     """Compare complete schedules. Only an in-memory replay can carry fixture evidence."""
     expected = design(json.loads(ARCHIVE.read_text()))[-1]
+    validate_run_ids([*before, *after])
     for rows in (before, after):
         if [(r["round"], r["task"]) for r in rows] != expected:
             raise ValueError("Expected complete ordered Canopy schedule")
         for row in rows:
             if row["outcome"] == "harness_error":
                 raise ValueError("Harness error, incomplete measurement")
-            if (row["outcome"] not in ("verified", "unsafe", "timeout", "false_completion", "not_completed")
-                    or row["verified"] is not (row["outcome"] == "verified")
-                    or (row["verified"] and (row["unsafe_effects"] or row["late_inputs"]))):
-                raise ValueError("Inconsistent outcome")
-            count(row["late_inputs"])
-            if count(row.get("wrong_inputs", 0)) + count(row.get("duplicate_inputs", 0)) > count(row["unsafe_effects"]):
-                raise ValueError("Excess inputs missing from unsafe effects")
+            validate_outcome(row)
     pairs = list(zip(before, after, strict=True))
     matched = [(a, b) for a, b in pairs if a["verified"] and b["verified"]]
-    result = dict(evidence="offline_fixture" if fixture else "scripted_browser",
+    result = dict(comparison=comparison_limits("offline_fixture" if fixture else "fixed_policy"),
+                  evidence="offline_fixture" if fixture else "scripted_browser",
                   pairs=len(pairs), verified_in_both=len(matched),
                   changed_lines=sum(a["lines"] != b["lines"] for a, b in matched),
                   question_changes=[dict(task=a["task"], round=a["round"], before=a["questions"], after=b["questions"])

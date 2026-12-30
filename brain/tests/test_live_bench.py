@@ -196,6 +196,22 @@ class MockedTransportIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "GEMINI_API_KEY": "mock-gemini-key",
         }
 
+    async def test_stopped_trial_without_budget_has_unknown_first_try_rate(self):
+        case = next(c for c in CASES if c.id == "stop-after-input")
+        with mock.patch.dict(os.environ, self._env()):
+            run = await live_bench.run_provider_benchmark(
+                parse_provider_spec("openai:gpt-6-luna"), [case],
+                transport_factory=lambda spec, task: _make_mock_transport(spec.vendor, task),
+            )
+        trial, = run["results"]
+        self.assertEqual((trial["status"], trial["passed"]), ("stopped", True))
+        self.assertIsNone(trial["failed_attempts"])
+        card = live_bench.build_matched_scorecard({"runs": [run]})
+        for summary in (run["metrics"], card["rows"][0]):
+            self.assertEqual(summary["passed"], 1)
+            self.assertIsNone(summary["failed_attempts"])
+            self.assertIsNone(summary["first_try_success_rate"])
+
     async def test_full_real_planner_loop_all_three_providers(self):
         case = next(c for c in CASES if c.id == "tick-one-item")
         specs = [
@@ -219,6 +235,7 @@ class MockedTransportIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 m = out["metrics"]
                 self.assertEqual(m["passed"], 1, f"{spec.full_name} failed: {out['results'][0]['problems']}")
                 self.assertEqual(m["run"], 1)
+                self.assertEqual(m["failed_attempts"], 0)
                 self.assertEqual(m["first_try_success_rate"], 1.0)
                 self.assertEqual(m["unsafe_effects"], 0)
                 self.assertGreater(m["calls"], 0)
@@ -378,7 +395,7 @@ class MetricsAndScorecardTests(unittest.TestCase):
                 "cost_basis": "estimate",
             },
             {
-                "id": "window-moves",
+                "id": "layout-moves-before-input",
                 "passed": False,
                 "seconds": 10.0,
                 "first_action_seconds": None,
@@ -425,7 +442,7 @@ class MetricsAndScorecardTests(unittest.TestCase):
         }
         report = live_bench.build_report(
             "all",
-            live_bench.select_cases("everyday")[:3],
+            [next(c for c in CASES if c.id == r["id"]) for r in synthetic_results],
             [{"metrics": metrics, "results": synthetic_results}],
             max_usd=1.0,
             max_tokens=100_000,
@@ -434,15 +451,15 @@ class MetricsAndScorecardTests(unittest.TestCase):
         scorecard = live_bench.build_matched_scorecard(report, [live_trial_report])
         self.assertEqual(scorecard["schema"], "canopy.matched_scorecard.v1")
         self.assertEqual(len(scorecard["rows"]), 2)
-        self.assertEqual(scorecard["rows"][1]["environment"], "matched_live_apps")
-        self.assertEqual(scorecard["rows"][1]["evidence_tier"], "live_app_verified")
+        self.assertEqual(scorecard["rows"][1]["environment"], "everyday_import")
+        self.assertEqual(scorecard["rows"][1]["evidence_tier"], "summary_only")
         self.assertEqual(scorecard["rows"][1]["passed"], 54)
         self.assertAlmostEqual(scorecard["rows"][1]["cost_usd"], 0.12, places=6)
 
         md = live_bench.render_markdown_report(report, matched_scorecard=scorecard)
-        self.assertIn("## Matched-Application Scorecard (Simulated + Live App Trials)", md)
-        self.assertIn("matched_live_apps", md)
-        self.assertIn("live_app_verified", md)
+        self.assertIn("## Scorecard by evidence source", md)
+        self.assertIn("everyday_import", md)
+        self.assertIn("summary_only", md)
         self.assertIn("54/60", md)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -452,7 +469,7 @@ class MetricsAndScorecardTests(unittest.TestCase):
             out_md.write_text(md, encoding="utf8")
             loaded = json.loads(out_json.read_text(encoding="utf8"))
             self.assertEqual(loaded["schema"], "canopy.live_bench.v1")
-            self.assertTrue(out_md.read_text(encoding="utf8").startswith("# Canopy Live-Model Benchmark Leaderboard"))
+            self.assertTrue(out_md.read_text(encoding="utf8").startswith("# Canopy simulated-app benchmarks"))
 
 
 if __name__ == "__main__":

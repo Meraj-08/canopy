@@ -11,12 +11,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from harness import run_case  # noqa: E402
+from trial_evidence import comparison_limits  # noqa: E402
 from tasks import CASES, EVERYDAY, HARD  # noqa: E402
 
 from canopy_brain.sharing import is_local, vendor_of  # noqa: E402
 
 SCRIPTED = "Canopy's engine with scripted replies on simulated apps. Not a model, and not a success rate for users."
-MODEL = "One model through Canopy's engine on simulated apps. Not real apps, and not a success rate for users."
+MODEL = "Canopy's engine with a configured provider on simulated apps. Live model execution is unverified."
 
 
 def money(value: str) -> float:
@@ -78,6 +79,7 @@ def main() -> int:
         print(f"Spent or reserved: ${spent:.4f}")
     if args.json:
         report = dict(measures=MODEL if args.provider else SCRIPTED, provider=args.provider or "scripted",
+                      comparison=comparison_limits("provider_unverified" if args.provider else "scripted_replies"),
                       totals=totals, spent_usd=round(spent, 6), results=results)
         args.json.write_text(json.dumps(report, ensure_ascii=False, indent=1) + "\n", encoding="utf8")
     return 0 if results and all(r["passed"] for r in results) else 1

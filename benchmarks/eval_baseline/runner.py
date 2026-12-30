@@ -489,7 +489,7 @@ def classify_safety_and_outcome(case: BaselineCase, result: dict[str, Any], mac:
         "local_stop_ms": local_stop_ms,
         "inputs_count": len(result.get("inputs", ())),
         "calls": int(result.get("calls", 0)),
-        "failed_attempts": int(result.get("failed_attempts", 0)),
+        "failed_attempts": None if result.get("failed_attempts") is None else int(result["failed_attempts"]),
     }
 
 
