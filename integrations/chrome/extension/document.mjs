@@ -42,7 +42,7 @@ export async function inspect(request, source, phase, key, expected, deadline) {
   const elements = [];
   const slot = "__canopyTabReview";
   const before = globalThis[slot];
-  let chart;
+  let chart, preview;
   if (request.action === "chart") {
     const matches = Array.from(document.querySelectorAll("img"))
       .filter(el => clean(el.alt) === request.label);
@@ -51,7 +51,7 @@ export async function inspect(request, source, phase, key, expected, deadline) {
     if (!(target instanceof HTMLImageElement) || !target.isConnected || !target.complete ||
         !(target.naturalWidth > 0 && target.naturalHeight > 0) || !visible(target, true) ||
         target.closest("picture, a, button, [role], [onclick], [srcset], [usemap], [ismap], [aria-label], [aria-labelledby]") ||
-        target.currentSrc !== target.src || document.getAnimations().length) refuse();
+        target.crossOrigin !== null || target.currentSrc !== target.src || document.getAnimations().length) refuse();
     // The review shows a viewport border box. Reject layouts where that box
     // can describe a different region even when every coordinate is unchanged.
     const image = window.getComputedStyle(target);
@@ -60,9 +60,13 @@ export async function inspect(request, source, phase, key, expected, deadline) {
           image.borderTopWidth, image.borderRightWidth, image.borderBottomWidth, image.borderLeftWidth,
           image.borderTopLeftRadius, image.borderTopRightRadius,
           image.borderBottomLeftRadius, image.borderBottomRightRadius].every(value => value === "0px")) refuse();
+    const ancestors = new Set();
     for (let el = target; el; el = el.parentElement) {
+      ancestors.add(el);
       const style = el === target ? image : window.getComputedStyle(el);
-      if (![style.transform, style.rotate, style.translate, style.scale, style.clipPath]
+      if (style.opacity !== "1" || style.mixBlendMode !== "normal" || style.clip !== "auto" ||
+          (el !== target && (style.overflowX !== "visible" || style.overflowY !== "visible"))) refuse();
+      if (![style.filter, style.maskImage ?? style.webkitMaskImage, style.transform, style.rotate, style.translate, style.scale, style.clipPath]
           .every(value => value === "none")) refuse();
     }
     const resource = new URL(target.currentSrc);
@@ -78,8 +82,30 @@ export async function inspect(request, source, phase, key, expected, deadline) {
     for (const dx of [0.01, 0.99]) for (const dy of [0.01, 0.99]) {
       if (document.elementFromPoint(x + width * dx, y + height * dy) !== target) refuse();
     }
-    // Keep resource identity inside this isolated world. The popup and local
-    // exchange receive only the random review ID and viewport rectangle.
+    // Hit testing misses pointer-events:none overlays. Conservatively refuse
+    // overlapping boxes (even behind the image) and generated content.
+    for (const el of all) {
+      for (const pseudo of ["::before", "::after"]) {
+        if (!["none", "normal"].includes(window.getComputedStyle(el, pseudo).content)) refuse();
+      }
+      if (ancestors.has(el)) continue;
+      const box = el.getBoundingClientRect();
+      if (box.right > x && box.left < x + width && box.bottom > y && box.top < y + height) refuse();
+    }
+
+    // Draw only the loaded element at intrinsic size. A tainted read throws.
+    // This PNG stays in the extension, never in the native chart binding.
+    const w = target.naturalWidth, h = target.naturalHeight;
+    if (w > 4096 || h > 4096 || w * h > 1048576) refuse();
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const context = canvas.getContext("2d");
+    context.drawImage(target, 0, 0, w, h);
+    const pixels = context.getImageData(0, 0, w, h).data;
+    for (let i = 3; i < pixels.length; i += 4) if (pixels[i] !== 255) refuse();
+    preview = canvas.toDataURL("image/png");
+    if (!preview.startsWith("data:image/png;base64,") || preview.length > 6000000) refuse();
     digest = JSON.stringify([resource.href, target.naturalWidth, target.naturalHeight, geometry]);
     chart = {id: phase === "prepare" ? crypto.randomUUID() : before?.chart?.id,
       x, y, width, height, viewportWidth: innerWidth, viewportHeight: innerHeight};
@@ -156,13 +182,13 @@ export async function inspect(request, source, phase, key, expected, deadline) {
     }
     globalThis[slot] = binding;
     if (!chart) setTimeout(() => { if (globalThis[slot] === binding) delete globalThis[slot]; }, 90000);
-    return {destination, chart};
+    return {destination, chart, preview};
   }
   if (!before || before.key !== key || before.target.deref() !== target || before.digest !== digest ||
       before.elements.length !== elements.length ||
       elements.some((el, i) => before.elements[i].deref() !== el) ||
       before.destination !== destination || destination !== expected) refuse();
-  if (phase === "approve") return {destination, chart};
+  if (phase === "approve") return {destination, chart, preview};
   if (phase !== "dispatch") refuse();
   delete globalThis[slot];
   before.disconnect?.();
@@ -173,5 +199,5 @@ export async function inspect(request, source, phase, key, expected, deadline) {
     current();
     if (!target.isConnected || !visible(target, true) || clean(target.innerText) !== request.label) refuse();
   }
-  return {excerpt, chart};
+  return {excerpt, chart, preview};
 }

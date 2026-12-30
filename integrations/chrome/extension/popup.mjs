@@ -1,9 +1,10 @@
-import {active, probe} from "./tab.mjs";
+import {active, probe, ChartPreview} from "./tab.mjs";
 
 const get = id => document.getElementById(id);
 let port, reply, approved, timer;
 let open = true;
 const live = () => open;
+const preview = new ChartPreview();
 const key = crypto.randomUUID();
 // Point-in-time checks alone miss switching away and back during review.
 // These listeners live only in the toolbar popup. No background monitoring.
@@ -26,6 +27,10 @@ function finish(status) {
   if (!open) return;
   open = false;
   clearTimeout(timer);
+  approved = null;
+  preview.clear();
+  get("preview").hidden = true;
+  get("preview").removeAttribute("src");
   get("code").value = "";
   get("pair").hidden = get("approve").hidden = get("stop").hidden = true;
   get("review").textContent = "";
@@ -56,22 +61,31 @@ async function run() {
   });
   const {request} = await exchange({phase: "pair", binding: initial, code: get("code").value}, "inspect");
   get("code").value = "";
-  const binding = await probe(chrome, request, initial, "prepare", key, live);
+  const binding = await probe(chrome, request, initial, "prepare", key, live, undefined, preview);
   const review = await exchange({phase: "prepare", binding}, "review");
   if (!open) return;
-  const summary = {chart: "Identify static chart only · No image copied", read: "Read a visible excerpt", scroll: "Scroll to heading", follow: "Navigate via link"};
+  const summary = {chart: "Identify static chart only", read: "Read a visible excerpt", scroll: "Scroll to heading", follow: "Navigate via link"};
   get("review").textContent = [
     "Window " + binding.window + " · Tab " + binding.tab,
     binding.url, summary[request.action], request.label, binding.destination,
     binding.chart && `${binding.chart.width} × ${binding.chart.height} CSS px at (${binding.chart.x}, ${binding.chart.y})`
   ].filter(Boolean).join("\n");
   get("status").textContent = "Check this exact tab and action. Sites can react to scrolling or redirect navigation.";
+  if (binding.chart) {
+    const image = get("preview");
+    image.src = preview.source;
+    await image.decode();
+    if (!open) return;
+    image.hidden = false;
+    get("status").textContent = "Review these frozen rendered pixels. The original JPEG bytes are unavailable. No image will be sent.";
+    get("approve").textContent = "Confirm chart once";
+  }
   get("approve").hidden = false;
   await new Promise(resolve => { approved = resolve; });
-  const fresh = await probe(chrome, request, binding, "approve", key, live);
+  const fresh = await probe(chrome, request, binding, "approve", key, live, undefined, preview);
   const deadline = Date.now() + 1500;
   await exchange({phase: "approve", binding: fresh, ticket: review.ticket}, "dispatch");
-  const checked = await probe(chrome, request, binding, "dispatch", key, live, deadline);
+  const checked = await probe(chrome, request, binding, "dispatch", key, live, deadline, preview);
   const excerpt = binding.chart ? null : checked;
   let result = binding.chart ? checked : binding;
   if (binding.destination) {
