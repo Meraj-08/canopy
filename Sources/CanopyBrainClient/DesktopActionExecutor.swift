@@ -2909,6 +2909,28 @@ public final class DesktopActionExecutor {
             return .refused("Use the exact action for this app.")
         }
         if isolated, route == .mail, let isolatedMail {
+            #if DEBUG
+            if action.args.operation == "send", let draft = isolatedMail.offlineDraft {
+                guard let confirmAction, inputTargets.grant != nil else {
+                    return .refused("Mail needs local approval.")
+                }
+                let identity = binding
+                let result = await isolatedMail.simulateSend(action, draft: draft, authority: authority,
+                    repeated: repeated, pace: actionPace, sleep: paceSleep, risk: {
+                        guard self.isolatedMail?.offlineDraft === draft,
+                              self.manipulationCurrent(action, authority: authority, identity: identity),
+                              let reason = ActionRisk.danger(in: "Send") else { return .refuse("Mail review expired.") }
+                        return self.gated(.ask(reason), .press, on: nil, roles: [])
+                    }, confirm: { question, valid in
+                        await confirmAction(question) {
+                            valid() && self.isolatedMail?.offlineDraft === draft &&
+                                self.manipulationCurrent(action, authority: authority, identity: identity)
+                        }
+                    })
+                if result.dispatchCertainty != .notSent { approvedActionID = action.id }
+                return result
+            }
+            #endif
             return await performMail(action, using: isolatedMail, authority: authority, repeated: repeated)
         }
         if isolated, route == .manipulation, let boundary = isolatedManipulation {
