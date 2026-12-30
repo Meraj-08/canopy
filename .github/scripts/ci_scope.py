@@ -30,7 +30,8 @@ ALL = tuple(JOBS)
 BRIDGE = "bridge"
 BRIDGE_TESTS = ("AssistantDispatchTests", "SharingSessionTests", "LiveSessionRuntimeTests",
                 "ContinuousVisionTests", "ContinuousVisionSessionTests",
-                "DocumentBlanknessLoopbackTests", "WindowUndoRequestTests", "InterruptRedirectTests")
+                "DocumentBlanknessLoopbackTests", "WindowUndoRequestTests", "InterruptRedirectTests",
+                "DeferredApprovalBridgeTests")
 # Pull requests may omit these expensive stages only when every changed path is
 # classified. Main, daily, manual, unknown and error cases always run both.
 MACOS_PROTOCOL = "macos_protocol"
@@ -46,7 +47,9 @@ BRIDGE_TEST_SUPPORT = (
     "brain/tests/composer_resume_loopback.py",
     "brain/tests/document_blankness_loopback.py",
     "brain/tests/record_voice_sharing.py",
+    "brain/tests/swift_deferred_loopback.py",
     "brain/tests/test_continuous_vision.py",
+    "brain/tests/test_deferred_bridge.py",
     "brain/tests/test_edit_review.py",
     "brain/tests/test_general_act.py",
     "brain/tests/test_live_view.py",

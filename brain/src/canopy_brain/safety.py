@@ -634,6 +634,9 @@ class DispatchPermit:
     window_id: int | None = None
     display_id: int | None = None
     display_scale: float | None = None
+    # ApprovalSession compares fresh grants to a sub-millisecond request time.
+    # Rounding can move issuance outside the request-to-completion interval.
+    precise_issue_time: bool = field(default=False, kw_only=True, compare=False, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -642,7 +645,7 @@ class DispatchPermit:
             "cmd_id": self.cmd_id,
             "target_app": self.target_app,
             "frame_seq": self.frame_seq,
-            "issued_at": round(self.issued_at, 3),
+            "issued_at": self.issued_at if self.precise_issue_time else round(self.issued_at, 3),
             "expires_at": round(self.expires_at, 3),
             "signature": self.signature,
         }
@@ -704,6 +707,7 @@ class PermitIssuer:
         now: float | None = None,
         reviewed_gesture: bool = False,
         native_question: bool = False,
+        precise_issue_time: bool = False,
         capture_generation: int | None = None,
         window_id: int | None = None,
         display_id: int | None = None,
@@ -732,6 +736,7 @@ class PermitIssuer:
             target_app=target_app,
             frame_seq=frame_seq,
             issued_at=t,
+            precise_issue_time=precise_issue_time,
             expires_at=exp,
             signature=sig,
             capture_generation=capture_generation,

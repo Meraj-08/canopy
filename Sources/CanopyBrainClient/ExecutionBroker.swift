@@ -580,3 +580,218 @@ public final class ExecutionBroker {
         try? persist()
     }
 }
+
+#if DEBUG
+/// An isolated socket exercise. The private grant cannot be used by an app
+/// adapter. There is no input driver or callback at the simulated write.
+@MainActor
+package final class DeferredCommandProbe {
+    private let broker: ExecutionBroker
+    private let grant: ExecutionBroker.Grant
+    private let authority: LiveExecutionAuthority
+    private let revision: UInt64
+    private let token: String
+    private let session: String
+    private let bundle: String
+    private let binding: CaptureGrantBinding
+    private var permits = LocalPermitGuard()
+    private enum Phase { case original, retired, validating, closed }
+    private var phase = Phase.original
+    struct Receipt: Sendable {
+        let session, command, permit: String
+        let question: UUID
+        let raw: DesktopResult
+    }
+    private var receipt: Receipt?
+    private var retired: DesktopAction?
+    private var fresh: DesktopAction?
+    package var isClosed: Bool { phase == .closed }
+
+    /// Private test owner response. A prepared command alone is never consent.
+    package struct Decision: Decodable, Equatable {
+        enum Vote: String, Decodable { case commit, veto }
+        let vote: Vote
+        let session, task, command, permit: String
+        let question, request: UUID
+    }
+
+    private var expected: Decision?
+    private var accepted = false
+    package private(set) var permitConsumes = 0
+    package private(set) var brokerConsumes = 0
+    package private(set) var effects = 0
+
+    package init(directory: URL, authority: LiveExecutionAuthority, token: String,
+                 session: String, bundle: String, binding: CaptureGrantBinding) throws {
+        guard let revision = authority.activeRevision, authority.mode == .drive,
+              binding.isActionable, !token.isEmpty else { throw ExecutionBroker.Failure.revoked }
+        self.authority = authority
+        self.revision = revision
+        self.token = token
+        self.session = session
+        self.bundle = bundle
+        self.binding = binding
+        broker = try ExecutionBroker(directory: directory)
+        grant = try broker.local("Isolated deferred approval")
+    }
+
+    package static func content(of action: DesktopAction) -> Data? {
+        let args = action.args
+        guard action.kind == "type", args.review == "required", args.text?.isEmpty == false,
+              !args.hasRepeat, !args.hasExtendedManipulation, args.save_stamp == nil,
+              args.everydayFields.allSatisfy({ $0 == nil }), action.referenceOwner == nil,
+              args.value == nil, args.keys == nil, args.target == nil, args.app == nil,
+              args.position == nil, args.button == nil, args.expect == nil, args.count == nil,
+              args.x == nil, args.y == nil, args.dx == nil, args.dy == nil, args.ms == nil
+        else { return nil }
+        return action.signedContent(signature: "")
+    }
+
+    private func begin(_ action: DesktopAction) -> Bool {
+        guard let permit = action.permit, authority.activeRevision == revision,
+              authority.awaitingFirstWrite(of: action.id),
+              permits.authorize(action, ownerToken: token, sessionID: session, bundleID: bundle,
+                                now: Date().timeIntervalSince1970, binding: binding, authority: authority)
+        else { return false }
+        permitConsumes += 1
+        guard authority.beginCommand(revision: revision, expiresAt: permit.expiresAt, commandID: action.id)
+        else { return false }
+        do {
+            try broker.consumeDesktopAction(grant, action: action, sessionID: session, sourceBundle: bundle)
+            brokerConsumes += 1
+            return true
+        } catch {
+            _ = authority.endCommand(.refused("Grant unavailable"))
+            return false
+        }
+    }
+
+    /// The caller has already received an explicit Wait. Check the raw result
+    /// before endCommand can normalize it. Preserve both spent journal entries.
+    package func retire(_ original: DesktopAction, question: UUID, raw: DesktopResult) -> Bool {
+        guard phase == .original else { return false }
+        phase = .closed
+        guard raw.isCleanUnsentResult, let permit = original.permit, Self.content(of: original) != nil, begin(original) else {
+            broker.finish(grant, stopped: true)
+            return false
+        }
+        let settled = authority.endCommand(raw)
+        guard settled == raw, authority.activeRevision == revision,
+              broker.retireForProbe(grant, command: original.id) else {
+            broker.returned(grant, result: settled)
+            broker.finish(grant, stopped: true)
+            return false
+        }
+        receipt = Receipt(session: session, command: original.id, permit: permit.permitID, question: question, raw: raw)
+        retired = original
+        phase = .retired
+        return true
+    }
+
+    /// Negative control through the unmodified refusal path.
+    package func decline(_ original: DesktopAction) -> DesktopResult? {
+        guard phase == .original else { return nil }
+        phase = .closed
+        defer { broker.finish(grant, stopped: true) }
+        guard Self.content(of: original) != nil, begin(original) else { return nil }
+        let refusal = authority.endCommand(.refused("Declined"))
+        broker.returned(grant, result: refusal)
+        return refusal
+    }
+
+    /// Probe both replay fences after cleanup without using an input adapter.
+    package func rejectsReplay() -> Bool {
+        guard phase == .retired, let retired, let permit = retired.permit else { return false }
+        var copy = permits
+        guard case .failure(.replayed) = copy.verifyAndConsume(permit, expectedTarget: bundle, now: permit.issuedAt)
+        else { return false }
+        do {
+            try broker.consumeDesktopAction(grant, action: retired, sessionID: session, sourceBundle: bundle)
+            return false
+        } catch ExecutionBroker.Failure.revoked { return true }
+        catch { return false }
+    }
+
+    func takeReceipt() -> Receipt? {
+        guard phase == .retired, authority.activeRevision == revision else { return nil }
+        defer { receipt = nil }
+        return receipt
+    }
+
+    package func validate(_ action: DesktopAction, task: String, question: UUID, request: UUID) -> Bool {
+        guard phase == .retired, receipt == nil, let retired else { return false }
+        phase = .validating
+        guard let permit = action.permit, action.id != retired.id, permit.permitID != retired.permit?.permitID,
+              Self.content(of: action) == Self.content(of: retired), begin(action) else {
+            close()
+            return false
+        }
+        fresh = action
+        expected = Decision(vote: .commit, session: session, task: task, command: action.id,
+                            permit: permit.permitID, question: question, request: request)
+        return true
+    }
+
+    package func accept(_ decision: Decision?) -> Bool {
+        guard phase == .validating, let expected else { return false }
+        self.expected = nil
+        guard decision == expected else {
+            close()
+            return false
+        }
+        accepted = true
+        return true
+    }
+
+    package func ready(_ action: DesktopAction, on gate: LiveExecutionAuthority) -> Bool {
+        phase == .validating && gate === authority && authority.activeRevision == revision &&
+            action == fresh && authority.awaitingFirstWrite(of: action.id) &&
+            (action.permit?.expiresAt ?? 0) > Date().timeIntervalSince1970
+    }
+
+    package func finish() -> DesktopResult {
+        guard phase == .validating, accepted, let action = fresh else { return .refused("No fresh command") }
+        phase = .closed
+        fresh = nil
+        let result: DesktopResult
+        if authority.activeRevision == revision, authority.awaitingFirstWrite(of: action.id),
+           authority.commitWrite() {
+            effects += 1
+            result = .success("Simulated edit")
+        } else {
+            result = .refused("Withdrawn")
+        }
+        let settled = authority.endCommand(result)
+        broker.returned(grant, result: settled)
+        broker.finish(grant, stopped: !settled.verified)
+        return settled
+    }
+
+    package func close() {
+        guard phase != .closed else { return }
+        phase = .closed
+        if fresh != nil {
+            fresh = nil
+            broker.returned(grant, result: authority.endCommand(.refused("Withdrawn")))
+        }
+        broker.finish(grant, stopped: true)
+    }
+}
+
+extension ExecutionBroker {
+    /// Only the isolated probe can release a deferred attempt. Normal refusal
+    /// continues to populate declined and declinedNames through returned().
+    fileprivate func retireForProbe(_ grant: Grant, command: String) -> Bool {
+        guard healthy, !draining, active == grant, receipts[grant.id]?.state == .dispatching,
+              lastCommand == fingerprint(Data(command.utf8)), pendingQuestion,
+              pendingInput?.kind == "type", pendingAttempt != nil else { return false }
+        pendingInput = nil
+        pendingName = nil
+        pendingAttempt = nil
+        pendingQuestion = false
+        receipts[grant.id]?.state = .admitted
+        do { try persist() } catch { return false }
+        return true
+    }
+}
+#endif
