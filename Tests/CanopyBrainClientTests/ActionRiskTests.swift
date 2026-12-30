@@ -203,6 +203,41 @@ struct ActionRiskTests {
         }
     }
 
+    @Test func safariRetailAndHistoryLinksKeepNavigationReview() {
+        func link(_ label: String, _ path: String) -> Outcome {
+            let control = RiskControl(role: "AXLink", label: label, bundle: "com.apple.Safari",
+                                      web: true, url: "https://www.bestbuy.com" + path, page: "https://example.org/")
+            return outcome(.drivePress(control))
+        }
+        #expect(link("Best Buy", "/") == .ask)
+        #expect(link("Purchase history", "/account") == .ask)
+        #expect(link("Purchase history", "/account/purchase-history") == .ask)
+        #expect(link("View account", "/account/purchase-history") == .ask)
+        #expect(link("View purchase history", "/account/purchase-history") == .ask)
+        #expect(link("View account", "/account/purchase-history/buy") == .refuse)
+        #expect(link("Purchase history", "/checkout") == .refuse)
+        for label in ["Buy", "Buy now", "Quick buy", "Purchase", "Confirm purchase", "Complete purchase"] {
+            #expect(link(label, "/account/purchase-history") == .refuse, "\(label)")
+        }
+        for path in ["/buy", "/purchase", "/buy-now", "/account/purchase-history/checkout", "/#/purchase"] {
+            #expect(link("Best Buy", path) == .refuse, "\(path)")
+        }
+    }
+
+    @Test func finderRenameFocusDoesNotActivateTheFileName() {
+        let finder = "com.apple.finder"
+        var field = RiskControl(role: "AXTextField", label: "Empty Trash.txt", bundle: finder, focusOnly: true)
+        #expect(outcome(.drivePress(field)) == .ask)
+        #expect(outcome(.shortcut("return", bundle: finder, field: field)) == .run)
+        field.focusOnly = false
+        #expect(outcome(.drivePress(field)) == .refuse)
+        field.focusOnly = true
+        field.surface = .dialog
+        #expect(outcome(.drivePress(field)) == .refuse)
+        let item = RiskControl(role: "AXMenuItem", label: "Empty Trash", bundle: finder, surface: .menu)
+        #expect(outcome(.press(item)) == .refuse)
+    }
+
     @Test func dialogsAskExceptForAnExactNativeCancel() {
         for label in ["OK", "Don't Save", "Next", "Back", "Show Details", "Zoom In", "ठीक", "haan", "Cancel Order", ""] {
             #expect(press(label) { $0.surface = .dialog } == .ask, "\(label)")

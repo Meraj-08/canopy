@@ -399,17 +399,26 @@ extension ActionRisk {
             MailRequest.archiveUndoCount(item.label) != nil
     }
 
-    // Only direct links can use the ordinary navigation review. Check each path
-    // segment separately so /account/pay/start cannot look like an article slug.
+    private static let paymentWords: Set<String> = ["pay", "payment", "purchase", "buy"]
+
+    // For direct links, distinguish an instruction from a retailer name or a
+    // history page. Each route segment stands alone, even after a benign title.
     private static func paymentInstruction(_ name: String) -> Bool {
         name.split(separator: "/").contains { part in
             let terms = words(String(part))
-            guard terms.contains("pay") else { return false }
-            return terms.first == "pay" || terms.last == "pay" ||
-                !Set(terms).isDisjoint(with: ["to", "now", "with", "via", "securely", "confirm", "submit",
-                                              "button", "invoice", "bill", "order", "balance", "total",
-                                              "tap", "click", "here", "express", "apple", "google"]) ||
-                part.contains(where: { $0.isNumber || $0.isCurrencySymbol })
+            let tokens = Set(terms)
+            guard !tokens.isDisjoint(with: paymentWords) else { return false }
+            if !tokens.isDisjoint(with: ["to", "now", "with", "via", "securely", "confirm", "submit",
+                                         "button", "invoice", "bill", "order", "balance", "total",
+                                         "tap", "click", "here", "express", "apple", "google",
+                                         "complete", "proceed", "quick", "instant", "please", "start"]) ||
+                part.contains(where: { $0.isNumber || $0.isCurrencySymbol }) { return true }
+            // “Purchase history” describes past activity. Never exempt another
+            // instruction merely because the link also mentions history.
+            for index in terms.indices where ["purchase", "payment"].contains(terms[index]) {
+                if terms.dropFirst(index + 1).first != "history" { return true }
+            }
+            return terms.first == "buy" || terms.first == "pay" || terms.last == "pay"
         }
     }
 
@@ -424,8 +433,9 @@ extension ActionRisk {
                 (!tokens.isDisjoint(with: ["delete", "deleting", "deleted", "erase"]) &&
                  !tokens.isDisjoint(with: ["immediately", "permanently", "permanent"]))
         case "com.apple.safari", "com.apple.safari.technologypreview":
-            if tokens.contains("pay"), (linkPath == nil && !linkDestination) || paymentInstruction(name) { return true }
-            if !tokens.isDisjoint(with: ["checkout", "payment", "purchase", "buy"]) ||
+            if !tokens.isDisjoint(with: paymentWords),
+               (linkPath == nil && !linkDestination) || paymentInstruction(name) { return true }
+            if tokens.contains("checkout") ||
                 (tokens.contains("order") && !tokens.isDisjoint(with: ["place", "confirm", "submit"])) { return true }
             guard tokens.contains("check"), tokens.contains("out") else { return false }
             // A link can invite someone to “check out” an article. Its destination
@@ -470,7 +480,8 @@ extension ActionRisk {
         let refusal = Self.refuse(finder ? "Only you can permanently delete items in Finder."
                                          : "Complete checkout yourself in Safari.")
         let names = [control.label, control.identifier] + control.hints
-        let renaming = returning && finder && control.surface == .window && control.role == "AXTextField"
+        let renaming = finder && control.surface == .window && control.role == "AXTextField" &&
+            (returning || control.focusOnly)
         let linkPath = !returning && control.role == "AXLink" ? control.url.flatMap { URLComponents(string: $0)?.path } : nil
         if !renaming && names.contains(where: { requiresUser($0, bundle: bundle, linkPath: linkPath) }) {
             return refusal
