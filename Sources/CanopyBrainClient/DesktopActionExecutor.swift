@@ -4090,6 +4090,34 @@ public final class DesktopActionExecutor {
                 onMotionVeto: onMotionVeto, strokePoint: strokePoint)
     }
 
+    /// A fresh, read-only comparison in the still-bound Drive window. Never reacquire by point.
+    package func compareMotion(_ reference: MotionReference, in target: DesktopTarget) -> Bool {
+        let revision = binding
+        let budget = AXReadBudget(deadline: .now + .milliseconds(700))
+        guard let window = target.window, observedTarget == target, let app, app.isActive,
+              AXIsProcessTrusted(), !ActionRisk.protected(target.bundle) else { return false }
+        let root = AXUIElementCreateApplication(target.pid)
+        func current() -> Bool {
+            budget.available && observationCurrent(revision) && authority?.isActive == true &&
+                authority?.takeoverVetoed == false && authority?.stopTimingSnapshot().stopRequestedAt == nil
+        }
+        func authorized() -> Bool {
+            current() && generalActions && generalConsent?() == true && activeLayer == nil &&
+                !hasSensitiveContent && app.isActive && observedTarget == target &&
+                root.element(kAXFocusedWindowAttribute) == window && scopeMatches(root: root, window: window) &&
+                current()
+        }
+        guard AXUIElementSetMessagingTimeout(root, 0.04) == .success, authorized() else { return false }
+        return reference.matches(window: window, limit: Self.generalScanLimit, current: current, readRole: { node in
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(node, &owner) == .success, owner == target.pid,
+                  AXUIElementSetMessagingTimeout(node, 0.04) == .success,
+                  node.sensitivity(in: target.bundle) != .blocking, !AXControlPolicy.humanCheck(in: node.rawLabel),
+                  !self.isTransient(node), node.bool("AXHidden") != true else { return nil }
+            return node.string(kAXRoleAttribute)
+        }, parent: { $0.element(kAXParentAttribute) }, children: children) && authorized()
+    }
+
     private func manipulationWindows(named name: String, only allowed: NSRunningApplication? = nil)
         -> [ManipulationBoundary.Window] {
         let matches = NSWorkspace.shared.runningApplications.filter { candidate in
@@ -4193,7 +4221,8 @@ public final class DesktopActionExecutor {
                       "AXTextField", "AXTextArea", "AXComboBox", "AXPopUpButton", "AXTab"].contains(node.string(kAXRoleAttribute)))
             }
             let motionIdentity = AXTreeCrawler.frameAttribute(hit).map {
-                ManipulationBoundary.MotionIdentity(element: AnyHashable(hit), role: hit.string(kAXRoleAttribute), frame: $0)
+                ManipulationBoundary.MotionIdentity(element: AnyHashable(hit), role: hit.string(kAXRoleAttribute),
+                                                    frame: $0, parents: chain.dropFirst().map(AnyHashable.init))
             }
             // Generic AX supplies bounds and scroll, but cannot attest to a pen or
             // document transform. Never infer either from control titles.

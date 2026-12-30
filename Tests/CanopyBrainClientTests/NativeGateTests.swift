@@ -79,6 +79,7 @@ struct NativeGateTests {
     }
 
     @Test(arguments: [
+        "move_read_ack_static", "move_read_ack_rebound", "move_read_ack_motion", "move_read_ack_during",
         "move_read_ack_session", "move_read_ack_newer", "move_read_ack_expired",
         "move_read_ack", "move_read_ack_click", "move_read_ack_old", "move_read_ack_generated",
         "move_read_ack_duplicate", "move_read_ack_early", "move_read_ack_wrong", "move_read_ack_revoked",
@@ -307,7 +308,7 @@ struct NativeGateTests {
                     (primitive == "move_read_changed" && requestedFrame)
                 let relocated = primitive == "move_read_relocated" && requestedFrame
                 let identity = ManipulationBoundary.MotionIdentity(element: replaced ? 2 : 1, role: "AXCanvas",
-                    frame: relocated ? bounds.offsetBy(dx: 1, dy: 0) : bounds)
+                    frame: relocated ? bounds.offsetBy(dx: 1, dy: 0) : bounds, parents: [51])
                 return .init(motionIdentity: primitive == "move_no_identity" ? nil : identity,
                              namedControl: primitive == "ax_first", canvas: bounds.insetBy(dx: 10, dy: 10),
                              scroll: { drop && primitive == "draw_scrolled" ? [0.3] : [] })
@@ -543,7 +544,7 @@ struct NativeGateTests {
                 let old = UUID(), next = UUID()
                 let text = "Move the pointer to that same target"
                 if primitive == "move_read_ack_early" {
-                    #expect(refusal.request(text, typed: true, draft: next) == nil)
+                    #expect(!refusal.request(text, typed: true, draft: next, compare: { _ in true }))
                 }
                 let wrong = try #require(BrainServerEvent.parse(jsonString: raw.replacingOccurrences(
                     of: "12345678-c", with: "12345678-d"), expectedSession: "ss"))
@@ -556,27 +557,43 @@ struct NativeGateTests {
                 if primitive == "move_read_ack_duplicate" {
                     #expect(!refusal.acknowledge(event, draft: old))
                 }
-                if primitive == "move_read_ack_expired" {
+                if primitive == "move_read_ack_expired" || primitive == "move_read_ack_static" {
                     try await Task.sleep(until: refusal.frameDeadline + .milliseconds(20))
                     #expect((refusal.editorDeadline ?? .now) > .now)
                 }
+                if primitive == "move_read_ack_static" {
+                    sample(time: Date().timeIntervalSince1970)
+                    #expect(stream?.latest()?.seq == frame.seq)
+                }
                 if primitive == "move_read_ack_revoked" { consent = false }
+                if primitive == "move_read_ack_rebound" {
+                    executor.bindObservationScope(scope, mediaRequirement: .imageRequired)
+                }
+                if primitive == "move_read_ack_motion" {
+                    sample(at: 2, time: Date().timeIntervalSince1970)
+                    sample(time: Date().timeIntervalSince1970 + 0.01)
+                }
                 if primitive == "move_read_ack_newer" {
                     let newer = CapturedObservationFrame(seq: 3, jpeg: frame.jpeg,
                         captureGeneration: frame.captureGeneration, scope: scope, sample: pixels,
                         timestamp: Date().timeIntervalSince1970, imageSizePx: frame.imageSizePx)
                     #expect(stream?.activeMotionCache?.publishStill(newer) == true)
                 }
-                let intent = refusal.request(primitive == "move_read_ack_click" ? "Click that same target" : text,
-                                             typed: primitive != "move_read_ack_generated",
-                                             draft: primitive == "move_read_ack_old" ? old : next)
-                if primitive == "move_read_ack" {
-                    let move = try #require(intent)
-                    #expect(move.id == next && move.target.element == AnyHashable(1))
-                    #expect(move.target.frame == bounds && move.goal == goal)
-                } else { #expect(intent == nil) }
+                var scans = 0
+                let matched = refusal.request(primitive == "move_read_ack_click" ? "Click that same target" : text,
+                                              typed: primitive != "move_read_ack_generated",
+                                              draft: primitive == "move_read_ack_old" ? old : next) { reference in
+                    scans += 1
+                    if primitive == "move_read_ack_during" { consent = false }
+                    return reference.matches(window: 51, limit: 2, current: { true },
+                        readRole: { $0 == 51 ? "AXWindow" : "AXCanvas" }, parent: { _ in 51 },
+                        children: { node, _ in (node == 51 ? [1] : [], .complete) })
+                }
+                let expected = ["move_read_ack", "move_read_ack_expired", "move_read_ack_static"].contains(primitive)
+                #expect(matched == expected)
+                #expect(scans == (expected || primitive == "move_read_ack_during" ? 1 : 0))
                 #expect(!refusal.acknowledge(event, draft: next))
-                #expect(refusal.request(text, typed: true, draft: UUID()) == nil)
+                #expect(!refusal.request(text, typed: true, draft: UUID(), compare: { _ in true }))
                 #expect(transport.events.isEmpty && approved == 1)
                 return
             }

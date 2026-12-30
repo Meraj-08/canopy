@@ -1,11 +1,14 @@
 import CanopyBrainClient
+import Combine
 import Foundation
 
 extension LiveSessionController {
     struct PendingMotion {
         let refusal: MotionRefusal
         let grantID: UUID
+        let compare: @MainActor (MotionReference) -> Bool
         let current: @MainActor () -> Bool
+        var draftWatch: AnyCancellable?
     }
 
     /// Obtain the pin before ordinary post-action observation replaces the binding.
@@ -24,7 +27,9 @@ extension LiveSessionController {
         let capture = stream.currentGeneration
         let layout = stream.currentLayoutRevision
         let window = stream.currentScope
-        let pending = PendingMotion(refusal: refusal, grantID: grant.id) {
+        let pending = PendingMotion(refusal: refusal, grantID: grant.id, compare: { [weak executor] reference in
+            executor?.compareMotion(reference, in: target) == true
+        }) {
             [weak self, weak conn, weak stream, weak executor, weak gate] in
             guard let self, let conn, let stream, let gate, let executor else { return false }
             return self.connection === conn && self.connectionState == .connected &&
@@ -48,8 +53,18 @@ extension LiveSessionController {
     }
 
     func retainMotion(_ pending: PendingMotion, until deadline: ContinuousClock.Instant) {
-        pendingMotion = pending
+        var pending = pending
         let refusal = pending.refusal
+        // Published emits before the setter. Only edits continuing a typed draft may follow
+        // the initial empty draft. Clearing it or superseding it consumes the comparison.
+        pending.draftWatch = draft.$text.dropFirst().sink { [weak self, weak refusal] next in
+            guard let self, let refusal, self.pendingMotion?.refusal === refusal else { return }
+            if refusal.editorDeadline == nil || next.isEmpty ||
+                (!self.draft.text.isEmpty && !self.draft.isTypedSubmission(self.draft.text)) {
+                self.pendingMotion = nil
+            }
+        }
+        pendingMotion = pending
         Task { @MainActor [weak self, weak refusal] in
             try? await Task.sleep(until: deadline)
             guard let refusal, self?.pendingMotion?.refusal === refusal else { return }
@@ -105,14 +120,14 @@ extension LiveSessionController {
             statusLine = draft.notice
             return true
         }
-        let expired = pending.refusal.expiredHistory(for: draft.revision)
-        if pending.refusal.request(text, typed: typed, draft: draft.revision) != nil {
-            draft.notice = "New move requested. Pip can’t verify that same target for a new approval yet. Nothing moved."
-        } else if expired {
-            draft.notice = "No current target. That move needs a fresh check. Nothing moved."
-        } else {
-            draft.notice = "No current target for this request. Nothing moved."
+        let revision = draft.revision
+        let matched = pending.refusal.request(text, typed: typed, draft: revision) { reference in
+            pending.current() && pending.compare(reference) && pending.current() &&
+                draft.revision == revision && draft.isTypedSubmission(text)
         }
+        draft.notice = matched
+            ? "The same accessible element was found. Nothing moved or was approved."
+            : "Couldn’t confirm the same target. Nothing moved."
         statusLine = draft.notice
         return true
     }
