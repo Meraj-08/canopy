@@ -212,8 +212,8 @@ struct CanopyHUD: View {
                 } else if canStop && (!panelHasStop || liveSession.liveEnabled) {
                     HStack {
                         if let activity { Text(activity.title).font(.callout) }
-                        if liveSession.pipNeedsTaskStop && !panelHasStop {
-                            Button("Stop task", role: .destructive, action: stop)
+                        if !panelHasStop {
+                            expandedStopButton
                         }
                     }.pipRegion()
                 }
@@ -334,17 +334,8 @@ struct CanopyHUD: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("Turn off microphone")
                     }
-                    Button(role: .destructive, action: stop) {
-                        RoundedRectangle(cornerRadius: 1.2)
-                            .fill(.black)
-                            .frame(width: 6, height: 6)
-                            .frame(width: 16, height: 16)
-                            .background(.white, in: Circle())
-                            .frame(width: 27, height: 27)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(liveSession.pipNeedsTaskStop ? "Stop task" : liveSession.micEnabled ? "Turn off microphone" : "Stop recording")
+                    compactStopButton
+                        .buttonStyle(.plain)
                 }
                 .padding(.leading, 10)
                 .padding(.trailing, 1)
@@ -524,15 +515,27 @@ struct CanopyHUD: View {
         .accessibilityHint("Open Canopy to read the full message")
     }
 
-    private func stop() {
-        if voice.isActive { voice.stop() }
-        if liveSession.pipNeedsTaskStop {
-            liveSession.stopTask(
-                stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .assistantPanel)
-            )
-        } else if liveSession.micEnabled {
-            liveSession.setMicrophoneEnabled(false)
+    var expandedStopButton: some View {
+        Button(liveSession.pipStopLabel, role: .destructive, action: stop)
+            .help(liveSession.pipStopLabel)
+    }
+
+    var compactStopButton: some View {
+        Button(role: .destructive, action: stop) {
+            RoundedRectangle(cornerRadius: 1.2)
+                .fill(.black)
+                .frame(width: 6, height: 6)
+                .frame(width: 16, height: 16)
+                .background(.white, in: Circle())
+                .frame(width: 27, height: 27)
+                .contentShape(Circle())
         }
+        .accessibilityLabel(liveSession.pipStopLabel)
+        .help(liveSession.pipStopLabel)
+    }
+
+    private func stop() {
+        liveSession.stopPipActivity(on: .assistantPanel)
     }
 
     private func focusComposer() {

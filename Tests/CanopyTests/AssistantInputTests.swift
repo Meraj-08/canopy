@@ -22,6 +22,11 @@ private struct ReplyReadyStyle: PrimitiveButtonStyle {
 }
 
 @MainActor
+private final class HiddenWorkspaceWindow: NSWindow {
+    override var isKeyWindow: Bool { true }
+}
+
+@MainActor
 struct AssistantInputTests {
     @Test func replyReadyPillAcceptsHitsAndExpandsWithoutTakingFocus() throws {
         _ = NSApplication.shared
@@ -60,6 +65,74 @@ struct AssistantInputTests {
         trigger()
         #expect(probe.expansions == 1)
         #expect(!panel.canBecomeKey && !panel.isKeyWindow && !panel.isVisible)
+    }
+
+    @Test(arguments: ["compact", "expanded", "workspace"], [false, true])
+    func configuredStopEndsRequestedSharing(surface: String, alsoListening: Bool) throws {
+        _ = NSApplication.shared
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let choice = VoiceChoice(defaults: defaults, environment: [:], helper: nil, listMicrophones: { [] })
+        let session = LiveSessionController(defaults: defaults, foreground: { nil },
+                                            conversations: ConversationStore(inMemory: true), voiceChoice: choice)
+        session.micEnabled = alsoListening
+        session.screenCaptureEnabled = true
+        #expect(session.hudPresentation().screen == .requested)
+        #expect(session.pipStopLabel == (alsoListening ? "End live session" : "Stop sharing"))
+        let probe = ReplyReadyProbe()
+        let hud = CanopyHUD(liveSession: session, expanded: .constant(surface == "expanded"),
+                            openWorkspace: {}, openSettings: {}, editor: HUDEditor(),
+                            hideAssistant: {}, maximumCompactBubbleSize: nil)
+        let button: AnyView = switch surface {
+        case "compact": AnyView(hud.compactStopButton)
+        case "expanded": AnyView(hud.expandedStopButton)
+        default: AnyView(WorkspaceStopButton(session: session))
+        }
+        let host = NSHostingView(rootView: button.buttonStyle(ReplyReadyStyle(probe: probe)).defaultAppStorage(defaults))
+        host.frame = CGRect(x: 0, y: 0, width: 240, height: 100)
+        host.layoutSubtreeIfNeeded()
+        let image = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: image)
+        let trigger = try #require(probe.trigger)
+        defer { probe.trigger = nil }
+        trigger()
+        #expect(!session.screenCaptureEnabled)
+        #expect(!session.micEnabled)
+        #expect(session.hudPresentation().screen == .off)
+        let stoppedGeneration = session.screenGeneration
+        trigger()
+        #expect(session.screenGeneration == stoppedGeneration)
+    }
+
+    @Test func workspaceCancelShortcutStopsSharing() async throws {
+        _ = NSApplication.shared
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let choice = VoiceChoice(defaults: defaults, environment: [:], helper: nil, listMicrophones: { [] })
+        let session = LiveSessionController(defaults: defaults, foreground: { nil },
+                                            conversations: ConversationStore(inMemory: true), voiceChoice: choice)
+        session.screenCaptureEnabled = true
+        let window = HiddenWorkspaceWindow(contentRect: CGRect(x: 0, y: 0, width: 200, height: 120),
+                                           styleMask: [.titled], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: WorkspaceStopButton(session: session)
+            .buttonStyle(.plain).defaultAppStorage(defaults))
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        let image = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: image)
+        let escape = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
+        if !window.performKeyEquivalent(with: escape) {
+            window.makeFirstResponder(host)
+            window.sendEvent(escape)
+        }
+        await Task.yield()
+        #expect(!session.screenCaptureEnabled)
+        #expect(!window.isVisible)
     }
 
     @Test func compactArtworkRendersInShareableWindow() throws {
