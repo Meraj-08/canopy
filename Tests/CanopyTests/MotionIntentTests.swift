@@ -14,18 +14,20 @@ struct MotionIntentTests {
         detector.receive(.keyDown, event)
     }
 
-    private func receipt() throws -> BrainServerEvent {
+    private func receipt(includeID: Bool = true) throws -> BrainServerEvent {
         let raw = #"{"type":"task.updated","session":"ss","data":{"route":"planner","provider":"local:fixture","task":{"task_id":"task_12345678","mode":"drive","commands_dispatched":1,"commands_verified":0,"status":"failed","summary":"Stopped"},"results":[{"cmd_id":"move-task_12345678-c","status":"failed","ok":false,"dispatch_certainty":"not_sent","dispatched":true,"retryable":false,"reason":"Stopped"}]}}"#
-        return try #require(BrainServerEvent.parse(jsonString: raw, expectedSession: "ss"))
+        let row = includeID ? raw : raw.replacingOccurrences(of: #""cmd_id":"move-task_12345678-c","#, with: "")
+        return try #require(BrainServerEvent.parse(jsonString: row, expectedSession: "ss"))
     }
 
     #if DEBUG
-    @Test(arguments: ["original", "replacement", "revoked", "expired", "superseded", "duringScan",
+    @Test(.serialized, arguments: ["idless", "original", "replacement", "revoked", "expired", "superseded", "duringScan",
                       "finalStop", "finalRevoke", "finalRegrant", "finalRevision",
                       "finalOtherWindow", "finalOtherApp", "finalMissingFocus", "finalFocusStop", "finalFocusRevoke", "finalFocusLate",
                       "approvedFocusDrift", "approvedFocusStatic", "approvedOtherWindow", "approve", "settlingExpiry", "decline", "missing", "changed", "outside", "stop", "newDraft",
                       "lostFocus", "wrongSize", "offWindow", "revokedAfter", "duplicate",
                       "late", "disconnected", "reparented", "ambiguous", "newTask", "slowApproval", "grew", "timeout",
+                      "writerDuringReview", "writerDuringCapture", "uncertainWriter", "duplicateReturn",
                       "overlayDuringReview", "overlayDuringCapture", "menuReadError", "otherWindowFocus",
                       "incompleteContainer", "initialPrivacyStop", "approvedPrivacyStop",
                       "correctionDuringReview", "motionDuringCorrection"])
@@ -175,7 +177,20 @@ struct MotionIntentTests {
         }
         let recheck = !scenario.hasPrefix("final") && !["original", "replacement", "revoked", "expired", "superseded", "duringScan",
                         "incompleteContainer", "initialPrivacyStop"].contains(scenario)
+        let grant = try broker.local("Move the pointer")
+        func supersedeWriter() {
+            do {
+                let next = try broker.local("Another request")
+                if scenario == "uncertainWriter" {
+                    try broker.consume(next, command: "other", body: Data([2]))
+                    broker.returned(next, result: .failure("Unknown"))
+                }
+                broker.finish(next)
+                #expect(broker.hasBlockingReceipts == (scenario == "uncertainWriter"))
+            } catch { Issue.record("Writer admission failed: \(error)") }
+        }
         stream.syntheticStill = {
+            if scenario == "writerDuringCapture" { supersedeWriter() }
             captures += 1
             #expect(prompts == 1)
             if scenario == "overlayDuringCapture" { overlay = true }
@@ -207,6 +222,8 @@ struct MotionIntentTests {
                 #expect(countdown.deadline == end)
             }
             switch scenario {
+            case "writerDuringReview", "uncertainWriter": supersedeWriter()
+            case "duplicateReturn": broker.returned(grant, result: .failure("Late reply"))
             case "overlayDuringReview", "menuReadError": overlay = true
             case "stop": gate.recordStopRequested()
             case "slowApproval": try? await Task.sleep(for: .milliseconds(800))
@@ -267,7 +284,6 @@ struct MotionIntentTests {
                 let swapped = scenario == "replacement" || (scenario == "changed" && captures > 0)
                 return ([swapped ? replacement : element], .complete)
             }, acceptsText: { _ in false })
-        let grant = try broker.local("Move the pointer")
         session.grant = grant
         try #require(session.beginTurn(goal: "Move the pointer", target: target, mode: .drive))
         session.isRunning = true
@@ -275,6 +291,10 @@ struct MotionIntentTests {
         let action = try JSONDecoder().decode(DesktopAction.self, from: Data(
             #"{"cmd_id":"move-task_12345678-c","kind":"visual_act","args":{"operation":"move"}}"#.utf8))
         gate.received(.execute(action))
+        try broker.consume(grant, command: action.id, body: Data([1]))
+        var veto = DesktopResult.refused("Stopped")
+        veto.approved = true
+        broker.returned(grant, result: veto)
         session.currentTurn?.record(id: action.id, kind: action.kind, verified: false, certainty: .notSent)
         session.nativeActionPending = true
         executor.generalConsent = { [weak session] in session?.grant == grant && session?.currentTurn != nil }
@@ -315,9 +335,15 @@ struct MotionIntentTests {
         try #require(session.stageMotionRefusal(refusal, command: action.id))
         session.finishNativeAction(executor)
         session.motionComposerFocusChanged(true)
-        await session.handleServerEvent(try receipt())
+        await session.handleServerEvent(try receipt(includeID: scenario != "idless"))
         try #require(!session.nativeActionPending && executor.generalConsent == nil && session.currentTurn == nil)
         try #require(session.grant == nil && !session.taskStarted && !session.isRunning)
+        try #require(broker.status(caller: "local", id: grant.id)?.state == .finished)
+        if scenario == "idless" {
+            #expect(session.statusLine == "Stopped" && session.pendingMotion == nil)
+            #expect(prompts == 0 && captures == 0 && scans == 0 && transport.events.isEmpty)
+            return
+        }
         if scenario == "original" { try await Task.sleep(until: refusal.frameDeadline + .milliseconds(30)) }
         if scenario != "expired" { try key(detector, code: 46, pid: getpid()) }
         session.draft.editorText.wrappedValue = "Move the pointer to that same target"
@@ -344,7 +370,7 @@ struct MotionIntentTests {
             }
             #expect(prompts == 1 && answered)
             let rescanned = ["approvedFocusStatic", "approve", "changed", "offWindow", "reparented", "ambiguous", "slowApproval", "grew", "timeout"].contains(scenario)
-            let captured = rescanned || ["missing", "wrongSize", "revokedAfter", "overlayDuringCapture"].contains(scenario)
+            let captured = rescanned || ["writerDuringCapture", "missing", "wrongSize", "revokedAfter", "overlayDuringCapture"].contains(scenario)
             #expect(scans == (rescanned ? 2 : 1))
             let verified = ["approve", "slowApproval", "approvedFocusStatic"].contains(scenario)
             #expect(sampled == sampleDuringFocus)
@@ -389,6 +415,37 @@ struct MotionIntentTests {
         #expect(!session.sendCommand(session.draft.text, mode: .drive))
         #expect(scans == expected && session.pendingMotion == nil && session.pendingApproval == nil)
         #expect(session.grant == nil && gate.lastWriteTimestamp == nil && transport.events.isEmpty)
+    }
+
+    @Test(arguments: ["unapproved", "uncertain", "stopped", "wrongCommand", "duplicate", "otherCaller", "multiple"])
+    func brokerRequiresSingleSettledLocalMove(_ scenario: String) throws {
+        let home = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let broker = try ExecutionBroker(directory: home)
+        let caller = scenario == "otherCaller" ? "external" : "local"
+        guard case .accepted(let grant) = try broker.admit(caller: caller, request: "1", body: "Move") else {
+            Issue.record("Expected admission")
+            return
+        }
+        if scenario == "multiple" {
+            try broker.consume(grant, command: "first", body: Data([0]))
+            broker.returned(grant, verified: true)
+        }
+        let command = "move-task_12345678-c"
+        try broker.consume(grant, command: command, body: Data([1]))
+        var result = scenario == "uncertain" ? DesktopResult.failure("Unknown") : .refused("Stopped")
+        result.approved = scenario != "unapproved"
+        broker.returned(grant, result: result)
+        let pinned = broker.pinMotionRefusal(grant, command: scenario == "wrongCommand" ? "other" : command)
+        #expect(pinned == (scenario == "stopped" || scenario == "duplicate"))
+        if pinned {
+            #expect(!broker.pinMotionRefusal(grant, command: command))
+            #expect(!broker.motionRefusalCurrent(grant.id, finished: true))
+        }
+        broker.finish(grant, stopped: scenario == "stopped")
+        if scenario == "duplicate" { broker.returned(grant, verified: true) }
+        #expect(!broker.motionRefusalCurrent(grant.id, finished: true))
+        #expect(broker.hasBlockingReceipts == (scenario == "uncertain"))
     }
 
     @Test func expiredMotionCardDoesNotPresent() async throws {

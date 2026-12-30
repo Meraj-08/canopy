@@ -32,7 +32,8 @@ extension LiveSessionController {
         guard let executor, let conn = connection, let stream = windowStream, let target = boundTarget,
               target.window != nil, stream.target == target, let gate = authority, let revision = gate.activeRevision,
               let turn = currentTurn, !turn.uncertain, !turn.hasVerifiedAction, !turn.usedAppNotes,
-              let grant else { return false }
+              let grant, let broker = localWriter, broker.pinMotionRefusal(grant, command: command) else { return false }
+        let original = grant.id
         let entry = turn.entryID
         let scope = sharingScope
         let observation = observationGeneration
@@ -46,7 +47,8 @@ extension LiveSessionController {
             guard let self, let gate else { return false }
             return self.authority === gate && self.takeoverDetector?.isArmed == true &&
                 self.correctionPhase == .idle && !Task.isCancelled &&
-                gate.motionComparisonCurrent(revision: revision, command: command)
+                gate.motionComparisonCurrent(revision: revision, command: command) &&
+                broker.motionRefusalCurrent(original, finished: self.grant == nil)
         }
         let current: @MainActor () -> Bool = {
             [weak self, weak conn, weak stream, weak executor] in

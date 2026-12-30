@@ -73,6 +73,25 @@ public final class ExecutionBroker {
     // closes. Never carry its grant or content into the next task.
     private var draftRefusal: (id: UUID, pinned: Bool)?
 
+    // Read-only correlation for one approved, definitely unsent move. The executor
+    // separately proves the motion veto. Neither the grant nor the AX target is kept.
+    private var motionRefusal: (id: UUID, pinned: Bool)?
+
+    package func pinMotionRefusal(_ grant: Grant, command: String) -> Bool {
+        guard motionRefusal?.id == grant.id, motionRefusal?.pinned == false,
+              lastCommandSettled(grant, command: command),
+              status(caller: "local", id: grant.id)?.commands.count == 1 else { return false }
+        motionRefusal?.pinned = true
+        return true
+    }
+
+    package func motionRefusalCurrent(_ id: UUID, finished: Bool) -> Bool {
+        guard healthy, !draining, motionRefusal?.id == id, motionRefusal?.pinned == true else { return false }
+        // Acknowledgement precedes release. Only a clean finish can survive it.
+        if finished { return active == nil && receipts[id]?.state == .finished }
+        return active?.id == id && receipts[id]?.state == .admitted
+    }
+
     fileprivate func pinRefusal(_ grant: Grant, command: String) -> Bool {
         guard draftRefusal?.id == grant.id, draftRefusal?.pinned == false,
               lastCommandSettled(grant, command: command) else { return false }
@@ -308,6 +327,7 @@ public final class ExecutionBroker {
         undoReady = false
         undoCommand = nil
         draftRefusal = nil
+        motionRefusal = nil
         lastCommand = nil
         attempts = [:]
         retryAttempts = [:]
@@ -582,6 +602,7 @@ public final class ExecutionBroker {
         // A new transport ID cannot turn the same effect into fresh intent.
         guard !receipt.commands.values.contains(digest) else { throw Failure.revoked }
         draftRefusal = nil
+        motionRefusal = nil
         lastCommand = id
         receipt.commands[id] = digest
         receipt.state = .dispatching
@@ -601,9 +622,14 @@ public final class ExecutionBroker {
     /// The refused command and its digest remain spent.
     func returned(_ grant: Grant, result: DesktopResult, verifiedAppTransition: Bool = false, opensStep: Bool = false) {
         if draftRefusal?.id == grant.id { draftRefusal = nil }
+        if motionRefusal?.id == grant.id { motionRefusal = nil }
         // A duplicate reply for a stopped goal must not settle a newer pending input.
         guard active == grant, receipts[grant.id]?.state == .dispatching else { return }
         if result.isCleanUnsentResult { draftRefusal = (grant.id, false) }
+        if result.approved, !result.ok, !result.verified, !result.retryable, result.dispatchCertainty == .notSent,
+           !result.partialChange, !result.changeObserved, result.evidence.isEmpty {
+            motionRefusal = (grant.id, false)
+        }
         let settled = (result.verified && result.dispatchCertainty == .observedEffect)
             || result.settledPartial
             || result.dispatchCertainty == .notSent
@@ -615,6 +641,7 @@ public final class ExecutionBroker {
 
     public func returned(_ grant: Grant, verified: Bool) {
         if draftRefusal?.id == grant.id { draftRefusal = nil }
+        if motionRefusal?.id == grant.id { motionRefusal = nil }
         returned(grant, verified: verified, advanceActivation: false)
     }
 
