@@ -431,7 +431,9 @@ extension ActionRisk {
         // Keep hyphenated slugs and punctuation between digits (1,500.00) intact.
         // Other commas, sentence stops and spaced dashes can start a new instruction.
         let boundaries = #"\s-\s|(?<!\d)[,.]|[,.](?!\d)|[\p{Ps}\p{Pe}]"#
-        let text = name.replacingOccurrences(of: boundaries, with: "—", options: .regularExpression)
+        // Map compatibility punctuation before splitting, preserving case and line breaks.
+        let text = name.decomposedStringWithCompatibilityMapping
+            .replacingOccurrences(of: boundaries, with: "—", options: .regularExpression)
         let clauses = text.split(whereSeparator: { "/:;!?…，。！？|—–•·▪‣&".contains($0) || $0.isNewline })
         return clauses.lazy.flatMap { wordSequences(String($0)) }.contains { terms in
             let tokens = Set(terms)

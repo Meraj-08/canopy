@@ -917,6 +917,7 @@ extension GeneralActionTests {
                               url: "https://example.com/item?do=buy_now", page: "https://example.com/start")
         cases.append(("Purchase query", "ax_press", .drivePress(buy)))
         for title in ["Summer festival - Buy tickets now", "Summer festival • Pay remaining balance",
+                      "Summer festival：Buy tickets now",
                       "Summer festival, buy tickets now", "Select seats and buy tickets now",
                       "Select seats then pay remaining balance", "Summer festival (Buy tickets now)",
                       "Pay Jordan", "Pay equity report — Pay Jordan"] {
@@ -1020,7 +1021,7 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 36)
+        #expect(cases.count == 37)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()

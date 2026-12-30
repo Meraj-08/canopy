@@ -440,10 +440,12 @@ struct ActionRiskTests {
             return outcome(.drivePress(control))
         }
         for separator in [", ", ",", ". ", "! ", "? ", "… ", "，", "。", "！", "？", ": ", "; ", " | ", "\n", "\r\n",
+                          ":", "：", "﹕", ";", "；", "|", "｜", "/", "／", "&", "＆", ".", "．", " － ",
                           " • ", " · ", " ▪ ", " ‣ ", " - ", " – ", " — ", "  -  ", "\t-\t"] {
             let festival = "Summer festival" + separator
             #expect(link(festival + "buy tickets now", "/tickets") == .refuse)
             #expect(link(festival + "Buy tickets now", "/tickets") == .refuse)
+            #expect(link(festival + "buyTicketsNow", "/tickets") == .refuse)
             #expect(link(festival + "Pay remaining balance", "/tickets") == .refuse)
             #expect(link(festival + "Where to buy tickets", "/tickets") == .ask)
             #expect(link(festival + "Schedule", "/checkout") == .refuse)
