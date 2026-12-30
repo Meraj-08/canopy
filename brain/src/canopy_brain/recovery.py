@@ -2062,11 +2062,15 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     prior_inputs = tuple(task.verified_inputs) if resuming else ()
     # Only opt in for structured two-clause app placement requests. Keep the
     # post-open target local to this worker, never a checkpoint or a permit.
-    placement_app = (requested_app(task.steps[0]["request"])
-                     if not resuming and step_masks and len(step_masks) == 2
-                     and _POSITION.search(step_masks[1].lower())
-                     and re.match(r"^(?:move|place|put|snap|tile|position|left|right|center|top|bottom)\b",
-                                  step_masks[1], re.I) else None)
+    placement_app = None
+    if not resuming and step_masks and len(step_masks) == 2:
+        clause = step_masks[1].strip().lower()
+        # A direction alone must describe the entire placement. A word
+        # boundary after "right" also matches "right-click the file".
+        if (_POSITION.fullmatch(clause)
+                or (re.match(r"^(?:move|place|put|snap|tile|position)\s", clause)
+                    and _POSITION.search(clause))):
+            placement_app = requested_app(task.steps[0]["request"])
     placement_target = None
 
     def placement_refusal(turn: _LiveTurn, cmd: Command, destination: str | None) -> tuple[str, str] | None:

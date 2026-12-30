@@ -55,6 +55,17 @@ class TestLiveWindowPlan(WindowFixture):
     async def test_spoken(self):
         await self.check_move(True)
 
+    async def test_direction_only_placement(self):
+        self.goal = "open TextEdit, left half"
+        self.script = (OPEN.replace("move TextEdit left", "left half"), MOVE)
+        await self.begin(False)
+        move = (await self.read("action.execute")).data
+        self.assertEqual(move["kind"], "move_window")
+        self.assertEqual([c.args[0]["kind"] for c in self.validate.call_args_list], ["open", "move_window"])
+        self.submit("action.result", cmd_id=move["cmd_id"], ok=False, verified=False,
+                    dispatch_certainty="not_sent", reason="You did not approve this step.")
+        self.assertNotEqual((await self.read("task.updated")).data["task"]["status"], "completed")
+
     async def test_plain_commands(self):
         self.script = ("open TextEdit", "move_window TextEdit left")
         await self.begin(False)
@@ -160,3 +171,50 @@ class TestWindowRejections(WindowFixture):
         self.session.capability_execution_context = missing_window
         await self.rejected(MOVE, status="stale")
         self.assertEqual(self.validate.call_count, 2)
+
+
+class TestDirectionalClicks(WindowFixture):
+    preliminary_app = "Finder"
+    opened = dict(WindowFixture.opened, active_app="com.apple.finder",
+                  elements=[dict(ref=1, role="AXButton", label="file")])
+    rescanned = dict(opened, capture_generation=3)
+
+    async def check_click(self, phrase, spoken):
+        self.goal = f"open Finder, {phrase} the file"
+        button = phrase.replace("-", " ").split()[0]
+        self.script = (
+            f'plan 1 [[],[["app","Finder",[]],["control","{phrase} the file",[1]]]] :: open Finder',
+            f"node 2 :: click #1 {button}",
+        )
+        await self.begin(spoken)
+        click = (await self.read("action.execute")).data
+        self.assertEqual((click["kind"], click["args"]["button"]), ("click", button))
+        self.assertIn("permit", click)
+        self.validate.assert_not_called()
+        self.submit("action.result", cmd_id=click["cmd_id"], ok=False, verified=False,
+                    dispatch_certainty="not_sent", reason="You did not approve this step.")
+        self.assertNotEqual((await self.read("task.updated")).data["task"]["status"], "completed")
+
+    async def test_typed_right_hyphen(self):
+        await self.check_click("right-click", False)
+
+    async def test_typed_right_space(self):
+        await self.check_click("right click", False)
+
+    async def test_typed_left_hyphen(self):
+        await self.check_click("left-click", False)
+
+    async def test_typed_left_space(self):
+        await self.check_click("left click", False)
+
+    async def test_spoken_right_hyphen(self):
+        await self.check_click("right-click", True)
+
+    async def test_spoken_right_space(self):
+        await self.check_click("right click", True)
+
+    async def test_spoken_left_hyphen(self):
+        await self.check_click("left-click", True)
+
+    async def test_spoken_left_space(self):
+        await self.check_click("left click", True)
