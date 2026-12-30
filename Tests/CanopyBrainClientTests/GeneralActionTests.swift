@@ -982,8 +982,16 @@ extension GeneralActionTests {
                                       web: true, url: base + "/help/how-to-pay-your-bill", page: base)
         let field = RiskControl(role: "AXSearchField", label: "Search", bundle: "com.apple.Safari",
                                 web: true, page: completeHistory.url, focusOnly: true)
-        for control in [history, completeHistory, field, search, guide, report, article, stores, help,
-                        filters, blog, billing, billingSlug] {
+        let accountLinks = [
+            ("View complete purchase history", "/account/purchase-history"),
+            ("View complete payment history", "/account/payment-history"),
+            ("Best Buy Order Lookup", "/account/orders")
+        ].map { title, path in
+            RiskControl(role: "AXLink", label: title, bundle: "com.apple.Safari",
+                        web: true, url: base + path, page: base)
+        }
+        for control in accountLinks + [history, completeHistory, field, search, guide, report, article,
+                                       stores, help, filters, blog, billing, billingSlug] {
             let returning = control.role == "AXSearchField"
             for checkout in [false, true] {
                 var target = control

@@ -416,6 +416,14 @@ extension ActionRisk {
 
     private static let paymentWords: Set<String> = ["pay", "payment", "purchase", "buy"]
 
+    // “Complete” describes the history only in a local view/show phrase.
+    private static func viewingHistory(_ terms: [String], completeAt index: Int) -> Bool {
+        let before = terms.prefix(index)
+        let verb = ["my", "your", "the"].contains(before.last ?? "") ? before.dropLast().last : before.last
+        guard let verb, ["view", "show"].contains(verb), index + 2 < terms.count else { return false }
+        return ["order", "payment", "purchase"].contains(terms[index + 1]) && terms[index + 2] == "history"
+    }
+
     // For navigation, distinguish an instruction from a retailer name or a
     // history page. A new clause or route segment can start an independent
     // instruction, even when the preceding text is informational.
@@ -436,6 +444,7 @@ extension ActionRisk {
                 let after = terms.dropFirst(index + 1)
                 let previous = before.last ?? ""
                 let next = after.first ?? ""
+                if previous == "complete" && viewingHistory(terms, completeAt: index - 1) { continue }
                 // A conjunction can introduce the same imperative as a clause boundary.
                 if before.isEmpty || ["and", "or", "then"].contains(previous) {
                     // “Pay” can modify a compensation topic. Keep checking the rest of the clause.
@@ -471,7 +480,7 @@ extension ActionRisk {
                 if terms[index] == "order" {
                     let prefix = terms.prefix(index)
                     let lookup = prefix.contains(where: ["track", "view", "find", "check"].contains) ||
-                        next == "tracking" || next == "details"
+                        next == "tracking" || next == "details" || next == "lookup"
                     // The retailer can appear anywhere in an order lookup.
                     if lookup && !hasIndependentPaymentWord { continue }
                 }
@@ -502,23 +511,9 @@ extension ActionRisk {
             if tokens.contains("checkout") { return true }
             if tokens.contains("order") {
                 if !tokens.isDisjoint(with: ["place", "confirm", "submit"]) { return true }
-                // A route can omit “view” from “view complete order history”.
-                // Only that entire segment is informational, never a neighboring command.
-                var orderSequences = sequences
-                if context == .route && tokens.contains("complete") {
-                    let route = name.components(separatedBy: "/").map { segment in
-                        segment.lowercased() == "complete-order-history" ? "order-history" : segment
-                    }
-                    orderSequences = wordSequences(route.joined(separator: "/"))
-                }
-                for terms in orderSequences {
-                    // “Complete” can describe the history being viewed. Check every
-                    // occurrence so a separate command still requires handoff.
+                for terms in sequences {
                     for index in terms.indices where terms[index] == "complete" {
-                        let before = terms.prefix(index)
-                        let verb = ["my", "your", "the"].contains(before.last ?? "") ? before.dropLast().last : before.last
-                        guard context != .action, let verb, ["view", "show"].contains(verb),
-                              terms.dropFirst(index + 1).starts(with: ["order", "history"]) else { return true }
+                        if context == .action || !viewingHistory(terms, completeAt: index) { return true }
                     }
                 }
             }
@@ -630,7 +625,16 @@ extension ActionRisk {
             func checkout(_ address: String?) -> Bool {
                 guard let address, let parts = URLComponents(string: address) else { return false }
                 func riskyRoute(_ route: String) -> Bool {
-                    requiresUser(route, bundle: bundle, context: .route)
+                    // A standalone history slug can omit “view”. Keep every other
+                    // segment intact so separate commands still require handoff.
+                    let segments = route.components(separatedBy: "/").map { segment in
+                        switch segment.lowercased() {
+                        case "complete-order-history", "complete-payment-history", "complete-purchase-history":
+                            return String(segment.dropFirst("complete-".count))
+                        default: return segment
+                        }
+                    }
+                    return requiresUser(segments.joined(separator: "/"), bundle: bundle, context: .route)
                 }
                 func riskyLocation(_ location: URLComponents) -> Bool {
                     if riskyRoute(location.path) { return true }

@@ -590,17 +590,37 @@ struct ActionRiskTests {
             return outcome(.drivePress(control))
         }
         #expect(link("Best Buy", "/") == .ask)
-        for title in ["View complete order history", "View my complete order history", "Show the complete order history"] {
-            let slug = title.lowercased().replacingOccurrences(of: " ", with: "-")
-            #expect(link(title, "/account/orders") == .ask)
-            #expect(link(title, "/account/complete-order-history") == .ask)
-            #expect(link(title, "/account/complete-order-history/checkout") == .refuse)
-            #expect(link(title + " and complete order", "/account/complete-order-history") == .refuse)
-            #expect(link("Read more", "/account/" + slug) == .ask)
-            #expect(link(title, "/checkout") == .refuse)
-            #expect(link(title + " and complete your order", "/account/orders") == .refuse)
-            #expect(link("Place order — " + title, "/account/orders") == .refuse)
-            #expect(link(title + " and pay now", "/account/orders") == .refuse)
+        for subject in ["order", "purchase", "payment"] {
+            let path = "/account/complete-\(subject)-history"
+            for verb in ["View", "Show", "View my", "Show the"] {
+                let title = "\(verb) complete \(subject) history"
+                let slug = title.lowercased().replacingOccurrences(of: " ", with: "-")
+                #expect(link(title, "/account/orders") == .ask)
+                #expect(link(title, "/account/\(subject)-history") == .ask)
+                #expect(link(title, path) == .ask)
+                #expect(link("Read more", "/account/" + slug) == .ask)
+                #expect(link(title, path + "/checkout") == .refuse)
+                #expect(link(title, "/checkout") == .refuse)
+                #expect(link(title + " and complete order", path) == .refuse)
+                #expect(link(title + " and complete your order", "/account/orders") == .refuse)
+                #expect(link("Place order — " + title, "/account/orders") == .refuse)
+                #expect(link(title + " and pay now", "/account/orders") == .refuse)
+            }
+            #expect(link("Complete " + subject, path) == .refuse)
+            #expect(link("Read more", path + "/complete-" + subject) == .refuse)
+            #expect(link("Read more", path + "?action=pay") == .refuse)
+        }
+        for noun in ["Lookup", "Tracking", "Details"] {
+            for prefix in ["", "Best Buy "] {
+                let title = prefix + "Order " + noun
+                let slug = "/account/" + title.lowercased().replacingOccurrences(of: " ", with: "-")
+                #expect(link(title, "/account/orders") == .ask)
+                #expect(link("Read more", slug) == .ask)
+                #expect(link(title, slug + "/checkout") == .refuse)
+                #expect(link(title + " and pay now", slug) == .refuse)
+                #expect(link("Pay for " + title, slug) == .refuse)
+                #expect(link(title + " to pay for it", slug) == .refuse)
+            }
         }
         #expect(link("Complete order", "/account/orders") == .refuse)
         for lookup in ["Track your order", "View my order", "View order history", "Check order status", "Find order details"] {
