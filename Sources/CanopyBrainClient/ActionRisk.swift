@@ -458,10 +458,11 @@ extension ActionRisk {
                 if !retailer { hasIndependentPaymentWord = true }
                 // A product number or payment method can qualify a question.
                 // Scope that reading to this verb so later instructions still count.
-                let whereToBuy = terms[index] == "buy" && before.suffix(2) == ["where", "to"]
-                let howToPay = terms[index] == "pay" && before.suffix(2) == ["how", "to"]
-                if (!retailer && !whereToBuy && next.first?.isNumber == true) ||
-                    (!howToPay && ["with", "via"].contains(next)) ||
+                let question = previous == "to" && ["how", "where"].contains(before.dropLast().last ?? "")
+                let buyQuestion = question && terms[index] == "buy"
+                let payQuestion = question && terms[index] == "pay"
+                if (!retailer && !buyQuestion && next.first?.isNumber == true) ||
+                    (!buyQuestion && !payQuestion && ["with", "via"].contains(next)) ||
                     ["now", "securely", "button", "here", "express"].contains(next) ||
                     ["confirm", "submit", "tap", "click", "complete", "proceed", "quick", "instant",
                      "please", "start", "express", "securely", "continue"].contains(previous) ||
@@ -469,7 +470,7 @@ extension ActionRisk {
 
                 // Allow a determiner between the verb and its object, as in “pay your bill”.
                 let object = ["a", "the", "my", "your", "this"].contains(next) ? after.dropFirst().first : next
-                if !howToPay, let object, ["invoice", "bill", "balance", "total"].contains(object) { return true }
+                if !payQuestion, let object, ["invoice", "bill", "balance", "total"].contains(object) { return true }
                 if previous == "to", let action = before.dropLast().last,
                    ["continue", "press", "select", "swipe", "slide", "go", "ready", "click", "tap",
                     "proceed", "start"].contains(action) { return true }

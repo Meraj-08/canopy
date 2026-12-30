@@ -481,23 +481,30 @@ struct ActionRiskTests {
             #expect(outcome(.drivePress(button)) == .refuse)
         }
         #expect(link("How to buy", "/help/how-to-buy") == .ask)
-        for (question, command, path) in [
-            ("Where to buy 4K TVs", "Buy 4K TVs", "/stores"),
-            ("How to pay with a gift card", "Pay with a gift card", "/help"),
-            ("Where to buy 65 inch TVs", "Buy 65 inch TVs", "/stores"),
-            ("How to pay your bill", "Pay your bill", "/help"),
-            ("How to pay my invoice", "Pay my invoice", "/help"),
-            ("How to pay the balance", "Pay the balance", "/help"),
-            ("How to pay this total", "Pay this total", "/help"),
-            ("How to pay via bank transfer", "Pay via bank transfer", "/help")
-        ] {
+        let buying = ["4K TVs", "65 inch TVs", "with a gift card", "via bank transfer"]
+        let paying = ["with a gift card", "via bank transfer", "your bill", "my invoice", "the balance", "this total"]
+        let questions = [("buy", buying), ("pay", paying)].flatMap { verb, items in
+            items.flatMap { item in
+                let command = verb.capitalized + " " + item
+                return [("How to " + verb + " " + item, command, "/help"),
+                        ("Where to " + verb + " " + item, command, "/stores")]
+            }
+        }
+        for (question, command, path) in questions {
             let slug = "/" + question.lowercased().replacingOccurrences(of: " ", with: "-")
             #expect(link(question, path) == .ask)
+            #expect(link("Read more", "/help" + slug) == .ask)
+            #expect(link("Read more", "/help" + slug + "/buy-now") == .refuse)
+            #expect(link(question + " and pay now", path) == .refuse)
             #expect(link("Read more", slug) == .ask)
             #expect(link(command, path) == .refuse)
             #expect(link(question + " then " + command, path) == .refuse)
             #expect(link(question, "/checkout") == .refuse)
             #expect(link("Read more", slug + "/checkout") == .refuse)
+        }
+        for prefix in ["How to ", "Where to "] {
+            #expect(link(prefix + "pay 500", "/help") == .refuse)
+            #expect(link(prefix + "buy now", "/help") == .refuse)
         }
         #expect(link("Read more", "/help/how-to-pay-your-bill") == .ask)
         #expect(link("Read more", "/help/how-to-pay-your-bill/pay-your-bill") == .refuse)
