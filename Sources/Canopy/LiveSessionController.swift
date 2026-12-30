@@ -92,6 +92,9 @@ final class LiveSessionController: ObservableObject {
     var voiceWatch: Task<Void, Never>?
     var voiceStartupTask: Task<Void, Never>?
     var liveVoiceEntryID: UUID?
+    var retiringVoice: RetiringVoice?
+    var takeoverSpeech: TakeoverSpeech?
+    var takeoverHandsOff: (ContinuousClock.Instant) -> Bool = { TakeoverSpeech.handsOff(since: $0) }
     var localVoicePause = LocalVoicePause()
     // While replacing a stopped task's socket, keep the device open but discard every sample.
     var captureID: UUID?
@@ -335,7 +338,7 @@ final class LiveSessionController: ObservableObject {
             draft.reviewingVoice ||
             draft.pendingTranscript != nil ||
             draft.followUpReview != nil ||
-            trimmed.lowercased() == "resume"
+            CommandIntentParser.parse(trimmed) == .resume
         draft.followUpReview = nil
         draft.resetVoiceReview()
         reviewedVoice.reset()
@@ -357,6 +360,11 @@ final class LiveSessionController: ObservableObject {
     /// Only called after explicit user acknowledgement confirms no blocking receipts remain.
     /// Clears stale uncertainty without ever claiming the interrupted work succeeded.
     func clearAcknowledgedUncertainty(status: String) {
+        // A socket history check can settle without the local receipt review.
+        if CommandIntentParser.parse(draft.text.trimmingCharacters(in: .whitespacesAndNewlines)) == .resume {
+            draft.text = ""
+        }
+        let status = interruptedCanvas && progressInCurrentConversation ? Self.missingInkMessage : status
         if taskState == .ended(.mayHaveChanged) {
             taskView = TaskView()
         }
@@ -401,6 +409,7 @@ final class LiveSessionController: ObservableObject {
         continuity = nil
         progressID = nil
         discardPausedTask()
+        discardedContinuation = false
         progressConversation = nil
         writtenHints.cancel()
         pipWatch.dismiss()
@@ -545,11 +554,50 @@ final class LiveSessionController: ObservableObject {
 #if DEBUG
     struct SubmissionFixture {
         let connect: @MainActor (LiveSessionController, BrainExecutionMode) throws -> Void
-        let observe: @MainActor (LiveSessionController, BrainConnection, DesktopTarget?) throws -> Void
+        let observe: @MainActor (LiveSessionController, BrainConnection, DesktopTarget?) async throws -> Void
         var task: Task<Void, Never>?
+        var simulatedMicrophone: VoiceRoute?
+        var confirmationTimeout: Duration?
     }
     var submissionFixture: SubmissionFixture?
+    var didCaptureInk: (() -> Void)?
 #endif
+    // The refusal survives receipt review even when the helper cannot issue a checkpoint.
+    var interruptedCanvas = false
+    var discardedContinuation = false
+    private(set) var interruptedInk: PartialInkEvidence?
+    private weak var interruptedInkSource: LiveExecutionAuthority?
+    private var inkExpiry: Task<Void, Never>?
+
+    func discardInterruptedInk(from source: LiveExecutionAuthority? = nil) {
+        guard source == nil || source === interruptedInkSource else { return }
+        inkExpiry?.cancel()
+        inkExpiry = nil
+        interruptedInk?.invalidate()
+        interruptedInk = nil
+        interruptedInkSource = nil
+    }
+
+    func captureInterruptedInk(from gate: LiveExecutionAuthority) {
+        guard let proof = gate.strokePlan?.takePartialInk() else { return }
+        interruptedInk = proof
+        interruptedInkSource = gate
+#if DEBUG
+        didCaptureInk?()
+#endif
+        let deadline = proof.expires
+        inkExpiry = Task { [weak self, weak proof] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            guard let proof else { return }
+            self?.expireInterruptedInk(proof)
+        }
+    }
+
+    func expireInterruptedInk(_ proof: PartialInkEvidence, now: ContinuousClock.Instant = .now) {
+        guard interruptedInk === proof, now >= proof.expires else { return }
+        discardInterruptedInk()
+    }
+
     @Published var drivePause = DrivePause()
     var pausedTask: UUID? { drivePause.id }
     private var lockObserver: AnyCancellable?
@@ -561,9 +609,49 @@ final class LiveSessionController: ObservableObject {
     var correctionFromText = false
     var resumeLiveMicrophone = false
 
+    // Only replace instructions owned by the discarded pause. A separate
+    // warning or reply can already occupy one of the presentation surfaces.
+    static func discardedPauseGuidance(_ text: String) -> String? {
+        let discarded = "Paused task discarded."
+        if text == missingInkMessage || text == missingInkMessage + " Say Stop or Mic off." {
+            return discarded + " Check the drawing."
+        }
+        if text.hasPrefix(missingInkMessage + " A desktop change may have occurred.") {
+            return discarded + text.dropFirst(missingInkMessage.count)
+        }
+        switch text {
+        case "Paused. Microphone off. Type Resume to continue.",
+             "Paused. Listening for Stop or Mic off. Type Resume to continue.",
+             "Paused. " + HUDPresentation.spokenContinueInstructions,
+             HUDPresentation.controlsOnlyInstructions, HUDPresentation.spokenContinueInstructions,
+             "Paused. Type Resume.", "Paused. Type Resume to continue.",
+             "Paused. Say “Canopy, resume” or type Resume.",
+             "Change staged. Say “Canopy, resume” or type Resume.",
+             "Change staged. Type Resume to continue.",
+             "Canopy stopped because you used the app it was working in.",
+             "Canopy stopped because you took over.":
+            return discarded
+        default: return nil
+        }
+    }
+
     func discardPausedTask() {
+        discardInterruptedInk()
+        let discarding = pausedTask != nil || interruptedCanvas
         if listeningWhileTakenOver { setMicrophoneEnabled(false) }
         pauseExpiry?.cancel()
+        if discarding {
+            discardedContinuation = true
+            interruptedCanvas = false
+            if let message = Self.discardedPauseGuidance(statusLine) { statusLine = message }
+            let oldCaption = overlayController.currentCaption.caption
+            if let message = Self.discardedPauseGuidance(companion.statusText) {
+                companion.statusText = message
+            }
+            if Self.discardedPauseGuidance(oldCaption) != nil {
+                overlayController.update(annotations: annotationStore.items, companion: companion)
+            }
+        }
         if pausedTask != nil { taskView.state = .ended(.stopped) }
         drivePause.stop()
         pendingCorrection = nil

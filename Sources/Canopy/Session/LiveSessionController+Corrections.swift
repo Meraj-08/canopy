@@ -140,6 +140,10 @@ extension LiveSessionController {
                           stopTiming: command == .stop ? .init(inputMs: spoken ? nil : stopInputMs) : nil)
             return .handled
         }
+        if drivePause.needsCanvasProof, command != .stop {
+            statusLine = Self.missingInkMessage
+            return .handled
+        }
         switch command {
         case .stop:
             stopTask(stopTiming: .init(inputMs: spoken ? nil : stopInputMs))
@@ -258,6 +262,7 @@ extension LiveSessionController {
 
     func completeLiveCorrectionPause(resumeID: UUID?, uncertain: Bool) {
         guard correctionPhase == .draining, !nativeActionPending else { return }
+        if activeMode == .drive, authority?.needsCanvasProof == true { interruptedCanvas = true }
         localVoicePause.park()
         correctionTimeout?.cancel()
         correctionTimeout = nil
@@ -272,7 +277,8 @@ extension LiveSessionController {
             // A previously submitted correction awaiting acceptance belongs to the old turn.
             let receivedReplacement = pendingCorrection != nil && !awaitingCorrection
             guard isLiveStreaming, !correctionFromText, !receivedReplacement else {
-                let message = unresolved ? "Paused." : "Paused. No safe checkpoint is available. Start a new request."
+                let message = interruptedCanvas ? Self.missingInkMessage
+                    : unresolved ? "Paused." : "Paused. No safe checkpoint is available. Start a new request."
                 let staged = pendingCorrectionDraft
                 emergencyStop(reason: message, interrupted: true, unresolvedEffect: unresolved)
                 if let staged { stageLiveCorrectionDraft(staged, replace: draft.text.isEmpty) }
@@ -284,6 +290,7 @@ extension LiveSessionController {
                 ? "Paused. Say “Canopy, use the other document” or “Canopy, resume”."
                 : unresolved
                 ? "A desktop change may have occurred. Check the target before submitting a revised request."
+                : interruptedCanvas ? Self.missingInkMessage
                 : "No safe checkpoint. Say a correction to stage it for review, or type a new request."
             finishTurn(.interrupted, summary: message, unresolved: unresolved)
             taskStarted = false
@@ -304,12 +311,13 @@ extension LiveSessionController {
             }
             return
         }
-        drivePause.hold(resumeID)
+        drivePause.hold(resumeID, needsCanvasProof: authority?.needsCanvasProof == true)
         progressID = nil
         taskStarted = false
         isRunning = false
         correctionPhase = .parked
-        let message = pendingCorrection == nil ? "Paused. Say “Canopy, resume” or type Resume."
+        let message = drivePause.needsCanvasProof ? Self.missingInkMessage
+            : pendingCorrection == nil ? "Paused. Say “Canopy, resume” or type Resume."
             : "Change staged. Say “Canopy, resume” or type Resume."
         finishTurn(.interrupted, summary: message)
         taskView.state = .ended(.paused(until: Date().addingTimeInterval(TimeInterval(DrivePause.lifetime.components.seconds))))

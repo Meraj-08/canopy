@@ -63,6 +63,8 @@ extension LiveSessionController {
                        preservingCorrection: Bool = false, unresolvedEffect: Bool = false,
                        transportLost: Bool = false, stopTiming: ResponseTiming.StopTimingContext? = nil,
                        keepListening: Bool = false) {
+        _ = finishRetiringVoice()
+        takeoverSpeech = nil
         let canPark = activeMode == .drive && preferences.effective.driveConsent && !external &&
             taskStarted && progressInCurrentConversation && currentTurn?.usedAppNotes != true &&
             progressID.map { !drivePause.revoked.contains($0) } == true
@@ -78,6 +80,14 @@ extension LiveSessionController {
         voiceHandoff = nil
         authority?.revoke()
         inputDriver.releaseAllHeldInputs()
+        discardInterruptedInk()
+        let interruptedDrawing = takeover && activeMode == .drive && authority?.needsCanvasProof == true
+        if interruptedDrawing {
+            interruptedCanvas = true
+            if canPark, !conversations.isPrivate, !progressPrivate, let authority {
+                captureInterruptedInk(from: authority)
+            }
+        }
         clearParagraphAndPoints()
         executor?.finishWindowRestore(grant: grant, status: nil)
         executor?.clearReferences()
@@ -115,7 +125,7 @@ extension LiveSessionController {
         let usedAppNotes = currentTurn?.usedAppNotes == true
         if !preservingCorrection { pauseExpiry?.cancel() }
         if takeover, canPark, !unresolved, let progressID {
-            drivePause.hold(progressID)
+            drivePause.hold(progressID, needsCanvasProof: authority?.needsCanvasProof == true)
             pauseExpiry = Task { [weak self] in
                 do { try await Task.sleep(for: DrivePause.lifetime) } catch { return }
                 guard let self, self.pausedTask == progressID else { return }
@@ -130,8 +140,14 @@ extension LiveSessionController {
             taskSteps = []
             if !awaitingCorrection { pendingCorrection = nil }
         }
-        let stopReason = takeover && usedAppNotes
-            ? "This task used your app notes, so it can’t be resumed. Start it again." : reason
+        let stopReason: String
+        if takeover && usedAppNotes {
+            stopReason = "This task used your app notes, so it can’t be resumed. Start it again."
+        } else if interruptedDrawing || (preservingCorrection && drivePause.needsCanvasProof) {
+            stopReason = Self.missingInkMessage
+        } else {
+            stopReason = reason
+        }
         let reason = unresolved
             ? stopReason + (stopReason.hasSuffix(".") ? "" : ".")
                 + " A desktop change may have occurred. Check the target." : stopReason
@@ -210,7 +226,8 @@ extension LiveSessionController {
             isLiveStreaming = false
         }
         isRunning = false
-        statusLine = takeover && pausedTask != nil ? "Paused. Microphone off. Type Resume to continue." : reason
+        statusLine = takeover && pausedTask != nil && !drivePause.needsCanvasProof
+            ? "Paused. Microphone off. Type Resume to continue." : reason
         if let stoppedWrite {
             let alreadyMatching: Bool
             if case .check(_, _, let command?) = historyCheck {

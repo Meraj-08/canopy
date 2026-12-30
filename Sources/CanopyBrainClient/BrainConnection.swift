@@ -77,7 +77,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     indirect case terminalBudget(BudgetReport, result: BrainServerEvent)
     case privacyRedacted(count: Int)
     case liveState(String)
-    case voiceReady(VoiceRoute), controlsReady(VoiceRoute)
+    case voiceReady(VoiceRoute), controlsReady(VoiceRoute), takeoverReady(VoiceRoute)
     case spokenTaskStop, spokenMicOff
     case voiceStopped(message: String)
     case voiceUnavailable(String)
@@ -86,6 +86,8 @@ public enum BrainServerEvent: Sendable, Equatable {
     case liveTranscript(text: String, isFinal: Bool)
     case taskPausing
     case taskPaused(resumeID: UUID?, uncertain: Bool)
+    case takeoverControl(UUID, String, ClosedRange<UInt32>)
+    case controlsDrained(UUID)
     case liveCorrection(String, packets: ClosedRange<UInt32>? = nil)
     case liveReply(LiveReply)
     case liveView(LiveViewReport)
@@ -320,7 +322,10 @@ public enum BrainServerEvent: Sendable, Equatable {
                 return .voiceStopped(message: message)
             }
             if state == "listening", data["provider"] as? String == "whisper.cpp", let route = VoiceRoute(wire: data["voice_route"]) {
-                return (data["controls_only"] as? Bool == true) ? .controlsReady(route) : .voiceReady(route)
+                if data["controls_only"] as? Bool == true {
+                    return data["takeover_controls"] as? Bool == true ? .takeoverReady(route) : .controlsReady(route)
+                }
+                return .voiceReady(route)
             }
             return .liveState(state)
         case "voice.draft.offer":
@@ -336,6 +341,18 @@ public enum BrainServerEvent: Sendable, Equatable {
             guard expectedSession != nil, let uncertain = data["uncertain"] as? Bool else { return nil }
             return .taskPaused(resumeID: (data["resume_id"] as? String).flatMap(UUID.init(uuidString:)),
                                uncertain: uncertain)
+        case "live.controls.drained":
+            guard expectedSession != nil, data.count == 1, let token = data["token"] as? String,
+                  let id = UUID(uuidString: token) else { return nil }
+            return .controlsDrained(id)
+        case "live.takeover":
+            guard expectedSession != nil, data.count == 4, let packets = speechPackets(data),
+                  let raw = data["recording_id"] as? String, let recording = UUID(uuidString: raw),
+                  let control = data["control"] as? String,
+                  control == "resume" || control.range(
+                    of: #"(?i)\A(?:actually|instead),? +(?:use +)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\z"#,
+                    options: .regularExpression) != nil else { return nil }
+            return .takeoverControl(recording, control, packets)
         case "live.correction":
             guard expectedSession != nil, let text = data["text"] as? String, !text.isEmpty,
                   text.count <= 2000 else { return nil }
@@ -867,7 +884,7 @@ public actor BrainConnection {
         AsyncStream { continuation in
             self.receiveLoopTask?.cancel()
             guard let ws = self.task else {
-                authority?.revoke()
+                authority?.received(.disconnected)
                 continuation.yield(.disconnected)
                 continuation.finish()
                 return
@@ -932,7 +949,7 @@ public actor BrainConnection {
                             break
                         }
                     } catch {
-                        authority?.revoke()
+                        authority?.received(.disconnected)
                         if self.task === ws {
                             self.state = .disconnected
                             self.closeTransportHealth()
@@ -963,8 +980,11 @@ public actor BrainConnection {
         try await sendEnvelope(type: "confirm.reply", data: ["review_id": id, "approved": approved])
     }
 
-    public func resumeTask(_ id: UUID, correction: String?, confirmed: Bool) async throws {
-        try await sendEnvelope(type: "task.resume", data: ["resume_id": id.uuidString.lowercased(), "text": "resume", "confirmed": confirmed, "correction": correction ?? ""])
+    public func resumeTask(_ id: UUID, correction: String?, confirmed: Bool, spokenTakeover: Bool = false) async throws {
+        var data: [String: Any] = ["resume_id": id.uuidString.lowercased(), "text": "resume",
+                                   "confirmed": confirmed, "correction": correction ?? ""]
+        if spokenTakeover { data["spoken_takeover"] = true }
+        try await sendEnvelope(type: "task.resume", data: data)
     }
 
     package func acknowledgeReservation(_ id: UUID) async throws {
@@ -1208,6 +1228,11 @@ public actor BrainConnection {
         try await sendScreenFrame(jpeg: frame.jpeg, seq: frame.seq, timestamp: frame.timestamp)
     }
 
+    package func drainControls(_ token: UUID) async throws {
+        guard case .listening = voiceGate, authority?.allowsLiveAudio == true else { throw CancellationError() }
+        try await sendEnvelope(type: "live.controls.drain", data: ["token": token.uuidString])
+    }
+
     public func sendAudioPCM16(_ pcm: Data, seq: UInt32, timestamp: Double = Date().timeIntervalSince1970) async throws {
         // The queued result owns teardown. A late callback must neither send PCM
         // nor report a connection failure that would cancel result delivery.
@@ -1318,7 +1343,10 @@ public actor BrainConnection {
         }
         voiceGate = controlsOnly ? .pendingControls(route) : .pending(route)
         var data: [String: Any] = ["language_hint": route.language, "voice_route": route.wire]
-        if controlsOnly { data["controls_only"] = true }
+        if controlsOnly {
+            data["controls_only"] = true
+            data["takeover_controls"] = true
+        }
         if liveCorrections {
             data["live_corrections"] = true
             data["correction_sequences"] = true

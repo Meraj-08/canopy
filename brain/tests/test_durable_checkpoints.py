@@ -5,6 +5,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from itertools import product
 from pathlib import Path
@@ -78,6 +79,37 @@ class DurableCheckpoints(unittest.IsolatedAsyncioTestCase):
             server._resume_checkpoint("id", True)
         db.rollback()
         self.assertEqual(self.store.take("id", True), {"ok": True})
+
+    async def test_restored_canvas_or_unknown_checkpoint_cannot_resume_after_history_clear(self):
+        for marker in (True, None):
+            for confirmed, spoken in ((False, False), (True, False), (False, True)):
+                with self.subTest(marker=marker, confirmed=confirmed, spoken=spoken):
+                    paused = await segment(dict(db=str(self.db), words=["amber", "blue"], index=0,
+                                                token=None, ref=2, delay=0, disruption="pause"))
+                    token = paused["token"]
+                    payload = self.store.take(token, True)
+                    self.assertIs(payload["task"].pop("canvas_dispatched"), False)
+                    if marker:
+                        payload["task"]["canvas_dispatched"] = True
+                    self.store.save(token, payload)
+                    client = Segment()
+                    client.server_options = dict(checkpoint_db=self.db)
+                    await client.asyncSetUp()
+                    try:
+                        self.assertTrue(client.session._resume_history_clear())
+                        client.session.router.stream_plan = AsyncMock()
+                        client.post("ax.elements", active_app="com.apple.TextEdit",
+                                    elements=[dict(client.field, ref=2)], window_id=41,
+                                    scope_id=str(uuid.uuid4()), scan_status="complete")
+                        client.post("task.resume", resume_id=token, text="resume", confirmed=confirmed,
+                                    spoken_takeover=spoken)
+                        await client.read("task.started")
+                        await client.status("blocked")
+                        client.session.router.stream_plan.assert_not_awaited()
+                        self.assertIsNone(client.session.desktop.pending)
+                        self.assertIsNone(self.store.take(token, True))
+                    finally:
+                        await client.close()
 
     async def test_busy_resume_keeps_id_until_reconnect_revokes_it(self):
         paused = await segment(dict(db=str(self.db), words=["amber", "blue"], index=0,

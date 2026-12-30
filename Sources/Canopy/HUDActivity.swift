@@ -15,6 +15,7 @@ enum HUDCaptureStatus: Equatable, Sendable {
 /// Shared projected status for collapsed Pip, expanded Pip, Workspace, and VoiceOver.
 /// Derived strictly from structured runtime events — never from display prose or privacy facts.
 struct HUDPresentation: Equatable, Sendable {
+    static let spokenContinueInstructions = "Finish editing, then say Continue. Say Stop or Mic off at any time."
     static let controlsOnlyInstructions = "Say Stop or Mic off. Type Resume to continue."
 
     struct Label: Equatable, Sendable {
@@ -62,6 +63,8 @@ struct HUDPresentation: Equatable, Sendable {
         liveMic: Bool = false,
         reconnectingMic: Bool = false,
         controlsOnly: Bool = false,
+        spokenContinue: Bool = false,
+        canvasUnverified: Bool = false,
         sharing: Bool = false,
         requesting: Bool = false,
         sharingRequested: Bool = false,
@@ -121,7 +124,8 @@ struct HUDPresentation: Equatable, Sendable {
         case .live where handoff:
             parts.append("Mic on · Reconnecting")
         case .live where restricted:
-            parts.append("Mic on · " + controlsOnlyInstructions)
+            let instructions = spokenContinue ? spokenContinueInstructions : controlsOnlyInstructions
+            parts.append("Mic on · " + (canvasUnverified ? "Check the drawing. Say Stop or Mic off." : instructions))
         case .live where activity != .listening && activity != .microphone:
             parts.append("Mic on")
         case .requested where activity != .requesting:
@@ -504,6 +508,8 @@ extension LiveSessionController {
             liveMic: hudLiveMic,
             reconnectingMic: voiceHandoff != nil,
             controlsOnly: hudControlsOnly,
+            spokenContinue: canSpeakContinue,
+            canvasUnverified: drivePause.needsCanvasProof,
             sharing: hudSharingConfirmed,
             requesting: hudMicRequested,
             sharingRequested: hudSharingRequested,

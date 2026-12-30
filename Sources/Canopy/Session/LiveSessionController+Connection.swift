@@ -100,6 +100,22 @@ extension LiveSessionController {
         if micEnabled || isLiveStreaming {
             return emergencyStop(reason: "Voice session closed.", interrupted: true)
         }
+        detachSessionState(preservingHistoryCheck: preservingHistoryCheck)
+    }
+
+    // Only a confirmed controls-only reader may keep the capture while its
+    // desktop session is detached. Its paused gate cannot post input.
+    func retireTakeoverControls(_ source: BrainConnection, speech: TakeoverSpeech) {
+        retiringVoice = RetiringVoice(connection: source, reader: eventLoopTask, speech: speech)
+        takeoverSpeech = nil
+        eventLoopTask = nil
+        connection = nil
+        authority = nil
+        clearStreamingReply()
+        detachSessionState(preservingHistoryCheck: false)
+    }
+
+    private func detachSessionState(preservingHistoryCheck: Bool) {
         stopPairedObservationWindow()
         editReviews = EditReviewAdmission()
         revokeVoiceDraftRecovery()
@@ -125,7 +141,11 @@ extension LiveSessionController {
         executor?.clearMailReview()
         executor = nil
         boundTarget = nil
-        inputDriver.removeEscapeMonitors()
+        if retiringVoice != nil {
+            registerEscapeMonitor { [weak self] in self?.doubleEscape(inputMs: $0) }
+        } else {
+            inputDriver.removeEscapeMonitors()
+        }
         connectionState = .disconnected
         // A stopped queue can still settle its one notice on the originating socket.
         // No executor or writer survives, and a new request must connect afresh.
@@ -279,6 +299,8 @@ extension LiveSessionController {
     }
 
     func handleTakeover(_ event: TakeoverEvent, gate: LiveExecutionAuthority) {
+        // A second input can already be queued on the just-retired detector.
+        discardInterruptedInk(from: gate)
         guard authority === gate else { return }
         if event.kind == .doubleEscape { return doubleEscape(inputMs: Double(event.timestampMs)) }
         if listeningWhileTakenOver { return setMicrophoneEnabled(false) }
@@ -549,6 +571,10 @@ extension LiveSessionController {
         guard connection === conn, !Task.isCancelled else { return }
         if let ping { connectionHealth.connected(healthAttempt, ping: ping) }
         else { connectionHealth.end(healthAttempt) }
+        await installEventReader(on: conn)
+    }
+
+    func installEventReader(on conn: BrainConnection) async {
         let stream = await conn.eventStream(onHistory: { [weak self, weak conn] notice in
             guard let self, let conn, self.connection === conn else { return }
             self.receiveHistoryCheck(notice)
@@ -566,7 +592,12 @@ extension LiveSessionController {
         eventLoopTask?.cancel()
         eventLoopTask = Task { @MainActor [weak self] in
             for await event in stream {
-                guard let self, self.connection === conn, !Task.isCancelled else { break }
+                guard let self, !Task.isCancelled else { break }
+                if self.connection !== conn {
+                    self.receiveRetiringVoice(event, on: conn)
+                    if self.retiringVoice?.connection !== conn { break }
+                    continue
+                }
                 if conn.isHistoryOnly {
                     if case .disconnected = event { self.expireHistoryCheck(on: conn) }
                     continue

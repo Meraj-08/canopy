@@ -101,6 +101,106 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
         self.feed(3)
         self.assertEqual((await self.read("live.state")).data["control"], "stop_task")
 
+    async def test_controls_only_final_is_recording_bound_and_never_a_task(self):
+        recording = request()
+        self.submit("live.start", **recording, controls_only=True, takeover_controls=True)
+        self.assertTrue((await self.read("live.state")).data["controls_only"])
+        for seq, text in enumerate(('“Continue”', "they said resume", "Continue and send", "yes",
+                                    "Canopy, approve", "Actually, use Friday", "Continue?",
+                                    "Continue", "Canopy, resume.", "Canopy, actually, use Friday"), 1):
+            self.stt.canned_text = text
+            self.feed(seq)
+            if seq <= 7:
+                self.assertEqual((await self.read("error")).data["code"], "voice_feedback")
+            else:
+                self.assertEqual((await self.read("live.takeover")).data, {
+                    "first_seq": seq, "last_seq": seq, "recording_id": recording["voice_route"]["recording_id"],
+                    "control": "resume" if seq < 10 else "actually, use Friday"})
+            self.assertFalse(self.session.tasks)
+            self.assertTrue(self.socket.sent.empty())
+        self.stt.canned_text = "Mic off."
+        self.feed(11)
+        self.assertEqual((await self.read("live.state")).data["control"], "mic_off")
+
+    async def test_controls_drain_rejects_unfinished_speech(self):
+        self.submit("live.start", **request(), controls_only=True, takeover_controls=True)
+        await self.read("live.state")
+        self.feed(1, SPEECH)
+        self.submit("live.controls.drain", token=str(uuid4()))
+        self.assertEqual((await self.read("error")).data["code"], "voice_unavailable")
+        self.assertTrue(self.socket.sent.empty())
+
+    async def test_controls_drain_settles_positive_without_dispatch(self):
+        self.submit("live.start", **request(), controls_only=True, takeover_controls=True)
+        await self.read("live.state")
+        self.stt.canned_text = "Continue"
+        self.feed(1)
+        token = str(uuid4())
+        self.submit("live.controls.drain", token=token)
+        self.assertEqual((await self.read("live.takeover")).data["control"], "resume")
+        self.assertEqual((await self.read("live.controls.drained")).data, {"token": token})
+        self.assertFalse(self.session.tasks)
+
+    async def test_controls_drain_never_acknowledges_pending_stop(self):
+        self.submit("live.start", **request(), controls_only=True, takeover_controls=True)
+        await self.read("live.state")
+        self.stt.canned_text = "Stop"
+        self.feed(1)
+        self.submit("live.controls.drain", token=str(uuid4()))
+        self.assertEqual((await self.read("live.state")).data["control"], "stop_task")
+        self.assertEqual((await self.read("error")).data["code"], "voice_unavailable")
+        self.assertTrue(self.socket.sent.empty())
+
+    async def supersede_control(self, first, second):
+        self.submit("live.start", **request(), controls_only=True, takeover_controls=True)
+        await self.read("live.state")
+        transcribe = self.stt.transcribe
+        entered = asyncio.Event()
+
+        async def delayed(*args, **kwargs):
+            result = await transcribe(*args, **kwargs)
+            if not entered.is_set():
+                entered.set()
+                await asyncio.Future()
+            return result
+
+        self.stt.transcribe = delayed
+        self.stt.canned_text = first
+        self.feed(1)
+        await asyncio.wait_for(entered.wait(), 1)
+        self.stt.canned_text = second
+        self.feed(2)
+
+    async def test_controls_drain_rejects_superseded_stop(self):
+        await self.supersede_control("Stop", "Continue")
+        self.assertEqual((await self.read("live.takeover")).data["control"], "resume")
+        for _ in range(2):
+            self.submit("live.controls.drain", token=str(uuid4()))
+            self.assertEqual((await self.read("error")).data["code"], "voice_unavailable")
+        self.assertTrue(self.socket.sent.empty())
+        self.assertFalse(self.session.tasks)
+
+    async def test_controls_only_mic_off_supersedes_unsettled_continue(self):
+        await self.supersede_control("Continue", "Mic off")
+        self.assertEqual((await self.read("live.state")).data["control"], "mic_off")
+        self.assertFalse(self.session.mic_authorized)
+        self.assertFalse(self.session.tasks)
+
+    async def test_controls_only_stop_supersedes_unsettled_continue(self):
+        await self.supersede_control("Continue", "Stop")
+        self.assertEqual((await self.read("live.state")).data["control"], "stop_task")
+        self.assertTrue(self.socket.sent.empty())
+        self.assertFalse(self.session.tasks)
+
+    def test_controls_only_rejects_ambient_or_unverified_intent(self):
+        from canopy_brain.audio.utterance import VoiceContext
+        from canopy_brain.guardrails import VoiceEvidence
+        from canopy_brain.server import _takeover_control
+        good = VoiceEvidence(.98, .15, .01)
+        for context in [VoiceContext(), VoiceContext(good, bystander=True), VoiceContext(good, dictating=True),
+                        VoiceContext(VoiceEvidence(.5, .15, .01)), VoiceContext(VoiceEvidence(.98, .15, .1))]:
+            self.assertIsNone(_takeover_control("Continue", context))
+
     async def test_repeated_stop_and_late_success(self):
         await self.start_motion()
         self.stt.canned_text = "Stop"

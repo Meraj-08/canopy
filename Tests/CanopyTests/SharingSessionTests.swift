@@ -724,6 +724,24 @@ struct SharingSessionTests {
                 original = brain._create
                 def drawing(*args, **kwargs):
                     session, reply = original(*args, **kwargs)
+                    # Each fixture owns a fresh helper and directory. Count successful
+                    # issuance across reconnects without recording any permit or payload.
+                    issue = session.permits.issue
+                    def counted_issue(**kwargs):
+                        permit = issue(**kwargs)
+                        with open("canvas-issuances", "ab") as counts:
+                            counts.write(b"+")
+                        return permit
+                    session.permits.issue = counted_issue
+                    send = session.desktop.send
+                    async def counted_send(raw):
+                        event = json.loads(raw)
+                        if (event["type"] == "action.execute" and event["session"] == session.session_id
+                                and event["data"]["permit"]["signature"]):
+                            with open("canvas-actions", "ab") as counts:
+                                counts.write(b"+")
+                        await send(raw)
+                    session.desktop.send = counted_send
                     observe(session, "com.figma.Desktop")
                     session.enable_general_act()
                     plans = iter([next(lines), 'done "Finished"'])

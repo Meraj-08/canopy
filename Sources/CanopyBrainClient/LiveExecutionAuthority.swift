@@ -44,7 +44,11 @@ public final class LiveExecutionAuthority: Sendable {
         var lessonWaiting = false
         var reviewWaiting = false
         var controlsOnly = false
-        var inputAllowed: Bool { active && !controlsOnly && !lessonWaiting && !reviewWaiting }
+        var takeoverVeto = false
+        var replacement: LiveExecutionAuthority?
+        var canvasDispatched = false
+        var awaitingVoice = false
+        var inputAllowed: Bool { active && !awaitingVoice && !controlsOnly && !lessonWaiting && !reviewWaiting }
         var unresolved = false
         var lastWrite: Double?
         var lastWriteMonotonic: ContinuousClock.Instant?
@@ -116,6 +120,11 @@ public final class LiveExecutionAuthority: Sendable {
     package func pauseForCorrection() { revoke(keepingCorrectionAudio: true) }
 
     private func revoke(keepingCorrectionAudio: Bool) {
+        markRevoked(keepingCorrectionAudio: keepingCorrectionAudio)
+        releaseHeldInput()
+    }
+
+    private func markRevoked(keepingCorrectionAudio: Bool) {
         let now = ContinuousClock.now
         state.withLock {
             if $0.stopRequestedAt == nil { $0.stopRequestedAt = now }
@@ -125,7 +134,6 @@ public final class LiveExecutionAuthority: Sendable {
             $0.interruptedEditSealed = false
             $0.revoked = true
         }
-        releaseHeldInput()
     }
 
     /// Every way of losing authority ends here, always outside the lock. On the main actor
@@ -146,14 +154,64 @@ public final class LiveExecutionAuthority: Sendable {
         taskReference?.revoke()
     }
 
+    /// The retiring controls stream can only withdraw the replacement's authority.
+    /// Revocation during normal teardown must not erase an ordered Stop or Mic off.
+    package func fenceReplacement(_ gate: LiveExecutionAuthority) -> Bool {
+        // Immutable after construction. A controls-only gate can never be a
+        // destination, so lock ordering is always controls -> writer.
+        guard !gate.state.withLock({ $0.controlsOnly }) else { return false }
+        return state.withLock {
+            guard $0.controlsOnly, !$0.takeoverVeto, $0.replacement == nil, gate !== self else { return false }
+            gate.state.withLock { $0.awaitingVoice = true }
+            $0.replacement = gate
+            return true
+        }
+    }
+
+    package var takeoverVetoed: Bool { state.withLock { $0.takeoverVeto } }
+
+    package func finishReplacement(confirmed: Bool = true) -> Bool {
+        state.withLock {
+            if confirmed && !$0.takeoverVeto {
+                $0.replacement?.state.withLock { $0.awaitingVoice = false }
+            }
+            $0.replacement = nil
+            return !$0.takeoverVeto
+        }
+    }
+
+    /// Finish the writer transition before publishing the veto. Only the
+    /// caller releases held input, after both locks have been dropped.
+    func latchTakeoverVeto() -> LiveExecutionAuthority? {
+        state.withLock { source in
+            guard source.controlsOnly else { return nil }
+            source.replacement?.markRevoked(keepingCorrectionAudio: false)
+            source.takeoverVeto = true
+            return source.replacement
+        }
+    }
+
     /// Called by the socket reader before buffering for the main actor.
     /// A correction fences even commands already queued for the previous turn.
     func received(_ event: BrainServerEvent) {
+        // Latch reader loss before the main actor can detach the controls socket.
+        // Local teardown calls revoke() directly and must not look like reader loss.
         switch event {
+        case .spokenTaskStop, .spokenMicOff, .voiceStopped, .disconnected, .liveState, .voiceUnavailable, .terminalBudget:
+            latchTakeoverVeto()?.releaseHeldInput()
+        default: break
+        }
+        switch event {
+        case .taskStarted:
+            state.withLock { $0.canvasDispatched = false }
         case .execute(let action):
             // The ordered reader sees the command before any executor can run.
             // The first native commit permanently removes this negative receipt.
             state.withLock {
+                if action.kind == "canvas",
+                   !["pan", "zoom", "resize", "marquee"].contains(action.args.canvas_op ?? "") {
+                    $0.canvasDispatched = true
+                }
                 guard $0.lastCommandID != action.id else { return }
                 $0.lastCommandID = action.id
                 $0.unwrittenCommand = $0.command == nil && !$0.unresolved ? action.id : nil
@@ -247,6 +305,15 @@ public final class LiveExecutionAuthority: Sendable {
     public var activeRevision: UInt64? {
         checkMonitor()
         return state.withLock { $0.active ? $0.revision : nil }
+    }
+
+    package var needsCanvasProof: Bool { state.withLock { $0.canvasDispatched } }
+
+    package var acceptsTakeoverControl: Bool {
+        let healthy = state.withLock { $0.monitorHealthy }
+        return healthy?() == true && state.withLock {
+            $0.admitted && $0.controlsOnly && !$0.takeoverVeto && $0.correctionPaused && !$0.unresolved && $0.interruptions == 0
+        }
     }
 
     var allowsLiveAudio: Bool { state.withLock { !$0.revoked || $0.correctionPaused } }

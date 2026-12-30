@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreGraphics
 import CoreAudio
 import Foundation
@@ -185,6 +186,32 @@ struct CoalescedStreamAndAudioTests {
         #expect(streamer.inputBuffer.isEmpty)
         #expect(streamer.inputBuffer.totalBufferedBytes == 0)
         #expect(streamer.drainInputChunks().isEmpty)
+    }
+
+    @Test func tapTimeSurvivesResamplingAndQueuedDelivery() throws {
+        let tap = ContinuousClock.now
+        let host = AVAudioTime.hostTime(forSeconds: 10)
+        for rate in [24_000.0, 44_100.0, 48_000.0] {
+            let frames = Int(rate / 10)
+            let start = try #require(AudioCaptureStreamer.captureStart(at: tap, hostNow: host,
+                firstFrame: host, frames: frames, sampleRate: rate))
+            #expect(tap - start == .milliseconds(100))
+            let samples = PCM16Resampler.resampleMono(Array(repeating: 0, count: frames), from: rate)
+            let (pcm, rms) = PCM16Resampler.encodeFloat32ToPCM16(samples)
+            #expect(pcm.count == 4_800)
+            var buffer = BoundedAudioChunkBuffer()
+            let chunk = buffer.push(pcm16: pcm, rms: rms, captureStart: start)
+            #expect(chunk?.captureStart == start)
+            #expect(buffer.drainCurrent().first?.captureStart == start)
+        }
+        // Already delayed at the tap. The host time names the first frame.
+        let early = try #require(AudioCaptureStreamer.captureStart(at: tap, hostNow: host,
+            firstFrame: AVAudioTime.hostTime(forSeconds: 9), frames: 4800, sampleRate: 48_000))
+        #expect(tap - early > .milliseconds(999) && tap - early < .milliseconds(1001))
+        for invalid in [nil, 0, host + 1] {
+            #expect(AudioCaptureStreamer.captureStart(at: tap, hostNow: host,
+                firstFrame: invalid, frames: 4800, sampleRate: 48_000) == nil)
+        }
     }
 
     @Test func resamplerHandlesNonFiniteSamplesSafely() {

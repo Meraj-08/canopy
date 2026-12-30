@@ -390,6 +390,38 @@ struct CreativeWorkflowInteractionTests {
         #expect(session.statusLine != "No paused task in this conversation.")
     }
 
+    @Test(arguments: ["Continue", "Resume", "Keep going!", "जारी रखो", "Continue the sketch in blue",
+                      "Type “Keep going!” in the note", "Add Resume to the menu"])
+    func acknowledgementOnlyClearsStandaloneContinuation(_ text: String) throws {
+        let (session, cleanup) = try makeSession()
+        defer { session.emergencyStop(); cleanup() }
+        session.progressConversation = session.conversations.selectedID
+        session.progressPrivate = session.conversations.isPrivate
+        let control = ["Continue", "Resume", "Keep going!", "जारी रखो"].contains(text)
+        for blocked in [true, false] {
+            session.interruptedCanvas = true
+            session.endTask(.stopped, summary: "Stopped", unresolved: true)
+            session.draft.editorText.wrappedValue = text
+            try #require(session.draft.isTypedSubmission(text))
+            session.settleDraftAfterUnresolvedAcknowledgement(hasBlockingReceipts: blocked)
+            #expect(session.draft.text == (control ? "" : text))
+            #expect(!session.isRunning && session.connection == nil && session.grant == nil)
+            if blocked {
+                #expect(session.taskState == .ended(.mayHaveChanged))
+                #expect(session.statusLine == "Changes are still blocked. Start a new review.")
+            } else {
+                #expect(session.statusLine == LiveSessionController.missingInkMessage)
+            }
+        }
+        session.discardPausedTask()
+        session.draft.editorText.wrappedValue = text
+        session.settleDraftAfterUnresolvedAcknowledgement(hasBlockingReceipts: false)
+        #expect(session.draft.text == (control ? "" : text))
+        #expect(session.statusLine == (control ? "Thanks. You can type a new task."
+            : "Thanks. Review your request and send it when ready."))
+        #expect(!session.isRunning && session.connection == nil && session.grant == nil)
+    }
+
     @Test func unresolvedAcknowledgementProtectsUnrelatedTypedDraftAndClearsInvalidatedData() throws {
         let (session, cleanup) = try makeSession()
         defer { session.emergencyStop(); cleanup() }

@@ -347,9 +347,21 @@ class ResumeConnection(ReviewFixture):
     async def test_disconnect_then_explicit_one_use_resume(self):
         await self.exercise_one_use_resume()
 
-    async def exercise_one_use_resume(self, receive_wire=None):
+    async def test_spoken_takeover_changed_window_never_replans(self):
+        await self.exercise_one_use_resume(reject="window")
+
+    async def test_spoken_takeover_preserves_user_edits(self):
+        await self.exercise_one_use_resume(reject="edit")
+
+    async def test_spoken_takeover_missing_object_is_not_a_match(self):
+        await self.exercise_one_use_resume(reject="missing")
+
+    async def test_spoken_takeover_never_confirms_a_review(self):
+        await self.exercise_one_use_resume(reject="review")
+
+    async def exercise_one_use_resume(self, receive_wire=None, *, reject=None):
         from canopy_brain.protocol import make_owner_proof
-        target = dict(active_app="com.apple.TextEdit", elements=[self.field], window_id=41,
+        target = dict(active_app="com.apple.TextEdit", elements=[] if reject == "missing" else [self.field], window_id=41,
                       scope_id="11111111-1111-1111-1111-111111111111", scan_status="complete")
         self.post("ax.elements", **target)
 
@@ -370,7 +382,17 @@ class ResumeConnection(ReviewFixture):
         self.session = self.server.sessions[self.sid]
         self.session.router.stream_plan = AsyncMock(return_value=("local:fixture", ['say "Check the app"'], 1))
         target["scope_id"] = "22222222-2222-2222-2222-222222222222"
+        if reject == "window":
+            target["window_id"] += 1
+        if reject == "edit":
+            target["elements"] = [dict(self.field, value="My updated text")]
         self.post("ax.elements", **target)
+        if reject:
+            self.post("task.resume", resume_id=token, text="resume", spoken_takeover=True, confirmed=reject == "review")
+            await self.read("task.started")
+            await self.status("blocked")
+            self.session.router.stream_plan.assert_not_awaited()
+            return
         if receive_wire is None:
             self.post("task.resume", resume_id=token, text="resume")
         else:

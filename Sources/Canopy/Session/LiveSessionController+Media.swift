@@ -41,6 +41,15 @@ extension LiveSessionController {
         }
     }
 
+    private func watchVoiceConfirmation(_ route: VoiceRoute, timeout: Duration = .seconds(30)) {
+        voiceWatch?.cancel()
+        voiceWatch = Task { [weak self] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            guard let self, self.requestedVoice == route else { return }
+            self.stopVoiceStart(.confirmation)
+        }
+    }
+
     func setMicrophoneEnabled(_ enabled: Bool) {
         guard enabled != micEnabled else { return }
         guard enabled else {
@@ -53,6 +62,19 @@ extension LiveSessionController {
                                  preservingCorrection: parked)
         }
         launchVoiceAttempted = false
+#if DEBUG
+        if let route = submissionFixture?.simulatedMicrophone, let connection {
+            requestedVoice = route
+            micEnabled = true
+            watchVoiceConfirmation(route, timeout: submissionFixture?.confirmationTimeout ?? .seconds(30))
+            Task { @MainActor in
+                guard self.connection === connection, self.requestedVoice == route else { return }
+                do { try await connection.setLive(true, route: route, liveCorrections: true) }
+                catch { if self.connection === connection { self.stopVoiceStart(.confirmation) } }
+            }
+            return
+        }
+#endif
         voiceStartFailure = nil
         guard voiceStartIssue == nil else { return }
         let joiningTask = isRunning
@@ -91,11 +113,7 @@ extension LiveSessionController {
         requestedVoice = route
         micEnabled = true
         statusLine = "Confirming local \(route.modelTitle)…"
-        voiceWatch = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(30)) } catch { return }
-            guard let self, self.requestedVoice == route else { return }
-            self.stopVoiceStart(.confirmation)
-        }
+        watchVoiceConfirmation(route)
         let current = generation
         let currentMedia = mediaGeneration
         voiceStartupTask = Task { @MainActor in
@@ -274,11 +292,89 @@ extension LiveSessionController {
     func audioDestination(captured: ContinuousClock.Instant) -> BrainConnection? {
         guard isLiveStreaming, micEnabled, voiceHandoff == nil,
               acceptAudioAfter.map({ captured > $0 }) ?? true else { return nil }
+        return audioConnection
+    }
+
+    private var audioConnection: BrainConnection? {
+        if let retiringVoice, !retiringVoice.draining { return retiringVoice.connection }
         return connection
     }
 
+    func audioDestination(for chunk: AudioCaptureChunk) -> BrainConnection? {
+        guard let start = chunk.captureStart, let destination = audioDestination(captured: start) else { return nil }
+        takeoverSpeech?.observe(chunk.seq, captured: start)
+        return destination
+    }
+
+    func deliverCapturedAudio(_ chunk: AudioCaptureChunk, deviceSession: UUID) async {
+        let (pcm, seq, rms) = (chunk.pcm16, chunk.seq, chunk.rms)
+        guard captureID == deviceSession, isLiveStreaming else { return }
+        guard captureDeviceCurrent() else {
+            endFailedVoice(VoiceInputDeviceMonitor.interruptionMessage)
+            return
+        }
+        // An overdue callback must not renew an expired recording
+        // just because the main actor has not run the watchdog yet.
+        guard liveAudioIsCurrent() else {
+            endFailedVoice("Voice interrupted. Start again or keep typing.")
+            return
+        }
+        let now = ContinuousClock.now
+        lastAudio = now
+        var crossing: RetiringVoice?
+        if let old = retiringVoice, !old.draining {
+            guard let start = chunk.captureStart, let last = old.sends.lastTap,
+                  chunk.tapSequence == last &+ 1, audioDestination(captured: start) === old.connection else {
+                return endFailedVoice("Voice interrupted. Start again or keep typing.")
+            }
+            old.sends.lastTap = chunk.tapSequence
+            if let boundary = old.cutover, start > boundary, let route = old.next {
+                old.draining = true
+                acceptAudioAfter = boundary
+                requestedVoice = route
+                localVoicePause.startRecording()
+                crossing = old
+            }
+        }
+        guard let conn = audioDestination(for: chunk) else { return }
+        if let sends = takeoverSpeech?.sends {
+            if let last = sends.lastTap, chunk.tapSequence != last &+ 1 {
+                return endFailedVoice("Voice interrupted. Start again or keep typing.")
+            }
+            sends.lastTap = chunk.tapSequence
+        }
+        let current = mediaGeneration
+        if let sends = takeoverSpeech?.sends ?? (retiringVoice?.connection === conn ? retiringVoice?.sends : nil) {
+            // Never send the same packet to both routes, even if confirmation
+            // arrives while this send is suspended. Only negative controls apply.
+            sends.count += 1
+            defer {
+                sends.count -= 1
+                if sends.count == 0 && retiringVoice?.draining == true { sends.finished.continuation.yield() }
+            }
+            do { try await sendVoicePCM(conn, pcm, seq) }
+            catch {
+                if takeoverSpeech?.sends === sends || retiringVoice?.sends === sends {
+                    endFailedVoice("Voice connection lost.")
+                }
+            }
+            return
+        }
+        observeVoiceLevel(rms, samples: pcm.count / 2, seq: seq, now: now)
+        guard connection === conn, current == mediaGeneration else { return }
+        if correctionPhase == .idle,
+           VoiceMeter.detectsSound(rms: Float(rms), previouslyActive: false) {
+            responseTiming.speechStarted()
+            preliminarySpeech.markSpeechStart()
+        }
+        companion.updateAudioLevel(rms)
+        overlayController.update(annotations: annotationStore.items, companion: companion)
+        await forwardCapturedAudio(pcm, seq: seq, generation: current, on: conn)
+        crossing?.crossed.continuation.yield()
+    }
+
     func activeVoiceGeneration(on conn: BrainConnection) -> Int? {
-        connection === conn && isLiveStreaming && voiceHandoff == nil ? mediaGeneration : nil
+        audioConnection === conn && micEnabled && isLiveStreaming && voiceHandoff == nil ? mediaGeneration : nil
     }
 
     func forwardCapturedAudio(_ pcm: Data, seq: UInt32, generation: Int, on conn: BrainConnection) async {
@@ -315,7 +411,21 @@ extension LiveSessionController {
     }
 
     // A missing speech provider must never leave the microphone running.
-    func beginCapture(_ route: VoiceRoute) async throws {
+    func beginCapture(_ route: VoiceRoute, takeoverControls: Bool = false) async throws {
+#if DEBUG
+        if submissionFixture?.simulatedMicrophone != nil {
+            guard requestedVoice == route, micEnabled, authority?.isActive == true else { throw CancellationError() }
+            voiceWatch?.cancel()
+            isLiveStreaming = true
+            captureID = UUID()
+            lastAudio = .now
+            if takeoverControls, let pausedTask, let boundTarget {
+                authority?.pauseForCorrection()
+                takeoverSpeech = TakeoverSpeech(recording: route.recording, checkpoint: pausedTask, target: boundTarget)
+            }
+            return
+        }
+#endif
         if voiceHandoff != nil {
             guard requestedVoice?.recording == route.recording else { return }
             guard isLiveStreaming, liveAudioIsCurrent(), voiceStartupTargetIsCurrent,
@@ -325,6 +435,10 @@ extension LiveSessionController {
             if listeningWhileTakenOver {
                 // This socket can carry audio but may never write or observe a window.
                 authority?.pauseForCorrection()
+                if takeoverControls, let pausedTask, let boundTarget, boundTarget.window != nil,
+                   authority?.acceptsTakeoverControl == true {
+                    takeoverSpeech = TakeoverSpeech(recording: route.recording, checkpoint: pausedTask, target: boundTarget)
+                }
             }
             voiceHandoff?.cancel()
             voiceHandoff = nil
@@ -332,8 +446,10 @@ extension LiveSessionController {
             acceptAudioAfter = .now
             localVoicePause.startRecording()
             voiceStartupTarget = nil
-            statusLine = listeningWhileTakenOver ? "Paused. Listening for Stop or Mic off. Type Resume to continue."
+            statusLine = listeningWhileTakenOver ? (canSpeakContinue ? "Paused. " + HUDPresentation.spokenContinueInstructions
+                : "Paused. Listening for Stop or Mic off. Type Resume to continue.")
                 : "Stopped · Listening"
+            if listeningWhileTakenOver && drivePause.needsCanvasProof { statusLine = takeoverInstructions }
             companion.transition(to: .listening, text: statusLine)
             if listeningWhileTakenOver { presentVoiceFeedback(statusLine) }
             return
@@ -386,34 +502,9 @@ extension LiveSessionController {
             overlayController.show()
             overlayController.update(annotations: [], companion: companion)
             try overlayController.startWhileListening {
-                try audio.startMicrophone(preferredDeviceID: selectedDeviceID) { [weak self] pcm, seq, rms in
-                    let captured = ContinuousClock.now
+                try audio.startMicrophone(preferredDeviceID: selectedDeviceID) { [weak self] (chunk: AudioCaptureChunk) in
                     Task { @MainActor [weak self] in
-                        guard let self, self.captureID == deviceSession, self.isLiveStreaming else { return }
-                        guard self.captureDeviceCurrent() else {
-                            self.endFailedVoice(VoiceInputDeviceMonitor.interruptionMessage)
-                            return
-                        }
-                        // An overdue callback must not renew an expired recording
-                        // just because the main actor has not run the watchdog yet.
-                        guard self.liveAudioIsCurrent() else {
-                            self.endFailedVoice("Voice interrupted. Start again or keep typing.")
-                            return
-                        }
-                        let now = ContinuousClock.now
-                        self.lastAudio = now
-                        guard let conn = self.audioDestination(captured: captured) else { return }
-                        let current = self.mediaGeneration
-                        self.observeVoiceLevel(rms, samples: pcm.count / 2, seq: seq, now: now)
-                        guard self.connection === conn, current == self.mediaGeneration else { return }
-                        if self.correctionPhase == .idle,
-                           VoiceMeter.detectsSound(rms: Float(rms), previouslyActive: false) {
-                            self.responseTiming.speechStarted()
-                            self.preliminarySpeech.markSpeechStart()
-                        }
-                        self.companion.updateAudioLevel(rms)
-                        self.overlayController.update(annotations: self.annotationStore.items, companion: self.companion)
-                        await self.forwardCapturedAudio(pcm, seq: seq, generation: current, on: conn)
+                        await self?.deliverCapturedAudio(chunk, deviceSession: deviceSession)
                     }
                 }
             }
