@@ -1925,6 +1925,13 @@ class BrainSession:
                         or gesture_deadline - asyncio.get_running_loop().time() <= self.desktop.gesture_timeout):
             record_outcome(cmd_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Insufficient time for visual review"}
+        # Bind the originating task before signing. Progress is optional and
+        # its resume ID is unrelated. Keep the session nonce and counter intact.
+        if (cmd.kind == CommandKind.NEW_DOCUMENT and self.mode == ExecutionMode.DRIVE
+                and self.general_act and self.tracked_observations and defer_document_receipt
+                and task and self.tasks.get(task.task_id) is task and not native_paragraph
+                and re.fullmatch(r"task_[0-9a-f]{8}", task.task_id)):
+            cmd_id = f"draft-{task.task_id}-{cmd_id}"
         command = cmd.to_wire(cmd_id)
         if save_stamp:
             command["args"] = {**command["args"], "save_stamp": save_stamp}
@@ -2018,6 +2025,7 @@ class BrainSession:
             )
             if (general and self.tracked_observations and origin and task and defer_document_receipt
                     and self.pending_effect.document_edit and cmd_id != origin.command_id
+                    and origin.command_id.startswith(f"draft-{task.task_id}-")
                     and not (task.resumed or task.redirected or task.saw_directives or repeated)
                     and _remaining_document_edit(task, task.text, len(task.verified_prefix), task.verified_prefix)):
                 self._draft_decline = DraftDecline(origin, cmd_id, id(task), binding,

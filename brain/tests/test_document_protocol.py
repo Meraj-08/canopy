@@ -72,6 +72,7 @@ class DocumentProtocolTests(ReviewFixture):
         await self.launch(*before, NEW, *plans)
         create = await self.action(NEW)
         self.assertEqual(create["args"], {})
+        self.assertRegex(create["cmd_id"], r"^[0-9a-f]{32}-[0-9]{4,}$")
         self.draft = dict(self.field, ref=2) if editor is None else editor
         self.observed(create, [self.draft], "AX verified a new focused blank unsaved TextEdit document")
 
