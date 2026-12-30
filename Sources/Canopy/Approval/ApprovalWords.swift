@@ -67,6 +67,7 @@ extension ApprovalCard {
         case .rename(let old, let new): "Rename \(named(old, "this")) to \(named(new, "an empty name"))"
         case .everyday: "Allow this action"
         case .draftCorrection: "Review the correction"
+        case .insertCorrection: "Insert this correction once"
         case .mailUpdate: "Review the updated Mail plan"
         case .mail: "Allow this Mail step"
         case .position: "Click here"
@@ -110,6 +111,7 @@ extension ApprovalCard {
         case .steps(let list): if list.steps.contains(where: \.mayBeSeen) { lines.append(Self.othersMaySee) }
         case .unclear: lines.append("Pip isn’t sure what it does.")
         case .mailUpdate: lines.append("Nothing was sent. Start a new request to review the selection and approve Archive separately.")
+        case .insertCorrection: lines.append("Pip will type this text into the original blank document. It won’t save or send it.")
         case .draftCorrection: lines.append("Review only. Pip won’t type or send this text.")
         case .checkFirst: lines.append("An earlier task may have changed something there.")
         case .rename, .position, .request, .mail, .everyday: break
@@ -181,7 +183,7 @@ extension ApprovalCard {
         case .everyday(let step, let text):
             rest = [.text(ApprovalText.exact(step), title: "Action")]
             if let text { rest.append(.text(ApprovalText.exact(text), title: "Text")) }
-        case .draftCorrection(let text):
+        case .draftCorrection(let text), .insertCorrection(let text):
             rest = [.text(text, title: "Proposed text")]
         case .mailUpdate(let plan):
             rest = [.text(ApprovalText.exact(plan), title: "Updated scope and plan")]
@@ -217,9 +219,15 @@ extension ApprovalCard {
         return (facts.isEmpty ? [] : [.facts(facts)]) + rest
     }
 
+    var isDraftInsertion: Bool {
+        if case .insertCorrection = situation { return true }
+        return false
+    }
+
     var yes: String {
         switch situation {
         case .draftCorrection: "Finish review"
+        case .insertCorrection: "Insert once"
         case .mailUpdate: "Got it"
         case .password: "Continue"
         case .checkFirst: "I checked, continue"
@@ -229,6 +237,7 @@ extension ApprovalCard {
 
     var no: String {
         if case .draftCorrection = situation { return "Cancel" }
+        if isDraftInsertion { return "Cancel" }
         if case .mailUpdate = situation { return "Cancel" }
         return situation == .checkFirst ? "Not now" : "Don’t allow"
     }

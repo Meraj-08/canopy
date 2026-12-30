@@ -41,6 +41,7 @@ struct ApprovalCard: Equatable, Sendable {
         /// An earlier task was interrupted and may have changed `app`.
         case checkFirst
         case draftCorrection(String)
+        case insertCorrection(String)
     }
 
     struct Message: Equatable, Sendable {

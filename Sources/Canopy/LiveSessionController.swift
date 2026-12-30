@@ -652,6 +652,7 @@ final class LiveSessionController: ObservableObject {
     private var lockObserver: AnyCancellable?
     var pauseExpiry: Task<Void, Never>?
     let draftReviewPanel = ApprovalPanel()
+    var draftPointer: ApprovalPointer?
     var draftQuestion: DraftCorrectionReview? {
         willSet { draftQuestion?.invalidate() }
     }
@@ -661,6 +662,9 @@ final class LiveSessionController: ObservableObject {
         draftCheckTask?.cancel()
         draftCheckTask = nil
         draftReviewPanel.withdraw()
+        if let question = draftQuestion, draftPointer != nil {
+            finishDraftInsertion(question, outcome: .notSent)
+        }
         draftQuestion = nil
     }
 

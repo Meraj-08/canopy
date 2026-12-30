@@ -719,11 +719,11 @@ final class DraftCorrectionTarget {
     }
 }
 
-/// Internal join for a future explicit insert action. A historical match,
+/// One explicit insert action. A historical match,
 /// a completed comparison or a read-only acknowledgement cannot dispatch.
 @MainActor
 final class DraftCorrectionApproval {
-    enum Outcome { case notSent, verified, uncertain }
+    typealias Outcome = DraftCorrectionReview.Outcome
     let id = UUID()
     private let request, revision: UUID
     private var insert: ((UUID, String) -> Outcome)?

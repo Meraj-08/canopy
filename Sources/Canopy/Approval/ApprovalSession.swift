@@ -162,9 +162,9 @@ final class ApprovalSession: ObservableObject {
         self.card = card
         ownerDeadline = deadline
         self.editCurrent = editCurrent
-        if case .draftCorrection = card.situation {
-            editPhase = nil // Read-only. No Wait or Continue phase.
-        } else {
+        switch card.situation {
+        case .draftCorrection, .insertCorrection: editPhase = nil
+        default:
             editPhase = editCurrent == nil ? nil : UUID()
         }
         self.now = now
