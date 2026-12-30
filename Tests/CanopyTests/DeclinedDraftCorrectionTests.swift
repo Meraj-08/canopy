@@ -274,7 +274,7 @@ struct DeclinedDraftCorrectionTests {
                                    expiry: Date.distantFuture.timeIntervalSince1970,
                                    frameDeadline: .now + .seconds(1)) { true }
         session.pendingMotion = .init(refusal: motion, grantID: UUID(), authorityCurrent: { false },
-                                      compare: { _ in false }) { true }
+                                      foregroundCurrent: { false }, compare: { _ in false }) { true }
     }
 
     @Test(arguments: ["workspace", "draft", "command"], [false, true])

@@ -7,9 +7,16 @@ extension LiveSessionController {
         let refusal: MotionRefusal
         let grantID: UUID
         let authorityCurrent: @MainActor () -> Bool
+        let foregroundCurrent: @MainActor () -> Bool
         let compare: @MainActor (MotionReference) -> Bool
         let current: @MainActor () -> Bool
         var draftWatch: AnyCancellable?
+
+        // Privacy checks sample focus before walking the tree. Recheck the exact
+        // window afterwards, with a local veto on either side of that AX read.
+        @MainActor func postConsentCurrent() -> Bool {
+            authorityCurrent() && foregroundCurrent() && authorityCurrent()
+        }
     }
 
     /// Obtain the pin before ordinary post-action observation replaces the binding.
@@ -60,6 +67,7 @@ extension LiveSessionController {
         }
         guard current() else { return false }
         let pending = PendingMotion(refusal: refusal, grantID: grant.id, authorityCurrent: authorityCurrent,
+                                    foregroundCurrent: { [weak self] in self?.foreground() == target },
                                     compare: { [weak executor] reference in
             executor?.compareMotion(reference, in: target, readAllowed: current) == true
         }, current: current)
@@ -143,7 +151,7 @@ extension LiveSessionController {
         }
         let revision = draft.revision
         let matched = pending.refusal.request(text, typed: typed, draft: revision,
-                                              authorityCurrent: pending.authorityCurrent) { reference in
+                                              authorityCurrent: { pending.postConsentCurrent() }) { reference in
             pending.current() && pending.compare(reference) && pending.current() &&
                 draft.revision == revision && draft.isTypedSubmission(text)
         }

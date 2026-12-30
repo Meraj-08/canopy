@@ -138,7 +138,8 @@ public struct DesktopTarget: Equatable {
         foreground { root in
             if let deadline = MotionComparison.deadline {
                 let reader = MotionAXReader(budget: .init(deadline: deadline))
-                return reader.element(root, kAXFocusedWindowAttribute) ?? reader.element(root, kAXMainWindowAttribute)
+                // A main window can remain onscreen after losing focus.
+                return reader.element(root, kAXFocusedWindowAttribute)
             }
             return root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute)
         }

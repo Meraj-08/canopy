@@ -115,8 +115,7 @@ package final class MotionRefusal {
             guard let limit = MotionComparison.deadline else { return false }
             @MainActor func available() -> Bool { !Task.isCancelled && comparisonNow() < limit }
             @MainActor func valid() -> Bool {
-                // A takeover or Stop can arrive on the input thread while
-                // the privacy scan is blocked. Finish with a local gate check.
+                // The final foreground and gate checks also consume this deadline.
                 available() && sourceCurrent() && available() && authorityCurrent() && available()
             }
             return valid() && compare(original) && valid()

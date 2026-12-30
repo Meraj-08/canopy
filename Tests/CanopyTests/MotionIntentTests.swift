@@ -21,7 +21,8 @@ struct MotionIntentTests {
 
     #if DEBUG
     @Test(arguments: ["original", "replacement", "revoked", "expired", "superseded", "duringScan",
-                      "finalStop", "finalRevoke", "finalRegrant", "finalRevision"])
+                      "finalStop", "finalRevoke", "finalRegrant", "finalRevision",
+                      "finalOtherWindow", "finalOtherApp", "finalMissingFocus", "finalFocusStop", "finalFocusRevoke", "finalFocusLate"])
     func compareAfterNativeCleanup(_ scenario: String) async throws {
         let home = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: home) }
@@ -31,11 +32,30 @@ struct MotionIntentTests {
         let element = AXUIElementCreateApplication(pid - 1)
         let replacement = AXUIElementCreateApplication(pid - 2)
         let target = try #require(DesktopTarget(pid: pid, bundle: "com.example.canvas", window: window))
-        let session = LiveSessionController(foreground: { target }, conversations: ConversationStore(inMemory: true),
-                                            isolatedWriter: broker)
+        let otherWindow = try #require(DesktopTarget(pid: pid, bundle: target.bundle, window: replacement))
+        let otherApp = try #require(DesktopTarget(pid: pid - 1, bundle: "com.example.other", window: replacement))
+        let gate = LiveExecutionAuthority(mode: .drive)
+        var finalScans = 0
+        var postScanReads = 0
+        var late = false
+        var consentDeadlines: [ContinuousClock.Instant?] = []
+        let session = LiveSessionController(foreground: {
+            guard finalScans > 0, let deadline = MotionComparison.deadline else { return target }
+            postScanReads += 1
+            #expect(consentDeadlines.last == .some(deadline))
+            switch scenario {
+            case "finalOtherWindow": return otherWindow
+            case "finalOtherApp": return otherApp
+            case "finalMissingFocus": return nil
+            case "finalFocusStop": gate.recordStopRequested()
+            case "finalFocusRevoke": gate.revoke()
+            case "finalFocusLate": late = true
+            default: break
+            }
+            return target
+        }, conversations: ConversationStore(inMemory: true), isolatedWriter: broker)
         session.activeMode = .drive
         try #require(session.preferences.update { $0.driveConsent = true; $0.confirmations = true })
-        let gate = LiveExecutionAuthority(mode: .drive)
         try #require(gate.admit { { true } })
         let transport = RecordingEventTransport()
         gate.inputDriver = LiveCGEventDriver(transport: transport, stepSleepMs: 0, approachTarget: false)
@@ -51,8 +71,6 @@ struct MotionIntentTests {
             display: DisplayGeometry(id: 3, widthPt: 1440, heightPt: 900, scale: 2))
         var sourceReads = 0
         var finalRead = false
-        var finalScans = 0
-        var consentDeadlines: [ContinuousClock.Instant?] = []
         let stream = session.makeWindowStream(for: target, windows: WindowFacts(
             permitted: { true }, focused: { [weak session] _, _ in
                 consentDeadlines.append(MotionComparison.deadline)
@@ -113,6 +131,7 @@ struct MotionIntentTests {
                                                    parents: [AnyHashable(window)]),
             session: "ss", command: action.id, expiry: Date.distantFuture.timeIntervalSince1970,
             frameDeadline: scenario == "expired" ? .now : .now + .milliseconds(500),
+            comparisonNow: { late ? .now + .seconds(1) : .now },
             sourceCurrent: {
                 sourceReads += 1
                 finalRead = sourceReads == 2
@@ -140,6 +159,10 @@ struct MotionIntentTests {
         #expect(session.draft.notice.contains("same accessible element was found") == (scenario == "original"))
         let finalConsent = scenario.hasPrefix("final") || scenario == "original"
         #expect(finalScans == (finalConsent ? 1 : 0))
+        if scenario == "original" || ["finalOtherWindow", "finalOtherApp", "finalMissingFocus",
+                                     "finalFocusStop", "finalFocusRevoke", "finalFocusLate"].contains(scenario) {
+            #expect(postScanReads == 1)
+        }
         let expected = finalConsent || ["replacement", "duringScan"].contains(scenario) ? 1 : 0
         #expect(scans == expected)
         #expect(!session.sendCommand(session.draft.text, mode: .drive))
@@ -183,7 +206,7 @@ struct MotionIntentTests {
         var inScope = true
         var scans = 0
         let pending = LiveSessionController.PendingMotion(refusal: refusal, grantID: grant.id,
-            authorityCurrent: { gate.isActive }, compare: { reference in
+            authorityCurrent: { gate.isActive }, foregroundCurrent: { inScope }, compare: { reference in
             scans += 1
             if input == .revokedDuringScan { inScope = false }
             return reference.matches(window: 2, limit: 2, current: { true },
