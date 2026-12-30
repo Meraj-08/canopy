@@ -115,6 +115,8 @@ struct DraftReviewTests {
         }
         let matched = comparison.consume()
         #expect(matched == (scenario == "same"))
+        #expect((comparison.takeMatch() != nil) == matched)
+        #expect(comparison.takeMatch() == nil)
         #expect(!comparison.consume())
         #expect(reads == (scenario == "expired" ? 0 : 1))
     }

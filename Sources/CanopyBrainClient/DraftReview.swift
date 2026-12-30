@@ -1,7 +1,7 @@
 import Foundation
 
 /// Metadata only. No edit lease, AX objects, content or resume identifier.
-package struct DraftReview: Sendable {
+package struct DraftReview: Sendable, Equatable {
     let id, turn: UUID
     let task, command: String
     let fresh: DocumentBlankness.Scan
@@ -46,6 +46,11 @@ package struct DraftReview: Sendable {
         return number.boolValue == expected
     }
 
+    var receipt: [String: String] {
+        ["session_id": fresh.origin.sessionID, "task_id": task, "creation_cmd_id": fresh.origin.creationID,
+         "review_id": id.uuidString, "declined_cmd_id": command]
+    }
+
     func matches(_ text: String) -> Bool {
         let origin = fresh.origin
         guard current, let envelope = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
@@ -53,10 +58,7 @@ package struct DraftReview: Sendable {
               let data = envelope["data"] as? [String: Any], data["route"] as? String == "planner",
               let terminal = data["task"] as? [String: Any], terminal["task_id"] as? String == task,
               terminal["mode"] as? String == "drive", terminal["status"] as? String == "declined",
-              data["draft_decline"] as? [String: String] == [
-                "session_id": origin.sessionID, "task_id": task, "creation_cmd_id": origin.creationID,
-                "review_id": id.uuidString, "declined_cmd_id": command
-              ],
+              data["draft_decline"] as? [String: String] == receipt,
               let results = data["results"] as? [[String: Any]], (2...3).contains(results.count),
               Set(results.compactMap { $0["cmd_id"] as? String }).count == results.count,
               let last = results.last, last["cmd_id"] as? String == command,
@@ -127,10 +129,31 @@ enum DraftExchange {
 @MainActor
 package final class DraftComparison {
     package let expires: ContinuousClock.Instant
+    package struct Match: Sendable {
+        let review: DraftReview
+        let deadline: ContinuousClock.Instant
+
+        fileprivate init(_ review: DraftReview, deadline: ContinuousClock.Instant) {
+            self.review = review
+            self.deadline = deadline
+        }
+
+        var current: Bool { review.current && .now < deadline }
+
+        package func isCurrent(for gate: LiveExecutionAuthority) -> Bool {
+            gate.mode == .drive && !gate.takeoverVetoed && !gate.hasUnresolvedWrite &&
+                gate.stopTimingSnapshot().stopRequestedAt == nil &&
+                gate.activeRevision == review.fresh.origin.revision && current
+        }
+    }
+
+    private let review: DraftReview
+    private var matched = false
     private var check: (() -> Bool)?
 
     init<Handle: Equatable>(review: DraftReview, window: Handle, field: Handle,
                             read: @escaping () -> (Handle, [Handle])?) {
+        self.review = review
         // The original permit may end before the ten-second decline window.
         let remaining = max(0, review.permitExpiry - Date().timeIntervalSince1970)
         expires = min(review.expires, .now + .seconds(min(10, remaining)))
@@ -143,6 +166,44 @@ package final class DraftComparison {
     package func consume() -> Bool {
         let once = check
         check = nil
-        return once?() == true
+        matched = once?() == true
+        return matched
+    }
+
+    package func takeMatch() -> Match? {
+        defer { matched = false }
+        return matched && review.current && .now < expires ? Match(review, deadline: expires) : nil
+    }
+}
+
+/// The ordered reader alone supplies the reply. A send acknowledgement alone
+/// cannot complete the exchange, and the first unrelated frame retires it.
+final class DraftCheck {
+    let id = UUID().uuidString.lowercased()
+    let match: DraftComparison.Match
+    var review: DraftReview { match.review }
+    let completion: CheckedContinuation<Bool, Never>
+    var sent = false
+    var matched = false
+    var timeout: Task<Void, Never>?
+
+    init(_ match: DraftComparison.Match, completion: CheckedContinuation<Bool, Never>) {
+        self.match = match
+        self.completion = completion
+    }
+
+    func accepts(_ message: URLSessionWebSocketTask.Message) -> Bool {
+        guard !matched, case .string(let text) = message,
+              let envelope = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+              Set(envelope.keys) == ["type", "id", "session", "ts", "data"],
+              envelope["type"] as? String == "draft.correction.checked",
+              envelope["session"] as? String == review.fresh.origin.sessionID,
+              let frame = envelope["id"] as? String, frame.wholeMatch(of: /[0-9a-f]{16}/) != nil,
+              let timestamp = envelope["ts"] as? NSNumber, CFGetTypeID(timestamp) != CFBooleanGetTypeID(),
+              let data = envelope["data"] as? [String: Any], data.count == 2,
+              data["request_id"] as? String == id,
+              let result = data["matched"] as? NSNumber, CFGetTypeID(result) == CFBooleanGetTypeID()
+        else { return false }
+        return result.boolValue
     }
 }

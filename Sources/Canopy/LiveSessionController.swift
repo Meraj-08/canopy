@@ -157,6 +157,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     func retireComposer() {
+        draftCheckTask = nil
         pendingMotion = nil
         pendingDraftCorrection = nil
     }
@@ -559,6 +560,7 @@ final class LiveSessionController: ObservableObject {
         didSet {
             if isRunning {
                 pendingMotion = nil
+                draftCheckTask = nil
                 restartRecoveryOffer = nil
                 writtenHints.cancel()
                 pendingDraftCorrection = nil
@@ -649,6 +651,9 @@ final class LiveSessionController: ObservableObject {
     var pausedTask: UUID? { drivePause.id }
     private var lockObserver: AnyCancellable?
     var pauseExpiry: Task<Void, Never>?
+    var draftCheckTask: Task<Void, Never>? {
+        willSet { draftCheckTask?.cancel() }
+    }
     var correctionTimeout: Task<Void, Never>?
     @Published var correctionPhase: LiveCorrectionPhase = .idle
     var nativeExecution: Task<Void, Never>?
@@ -1053,6 +1058,7 @@ final class LiveSessionController: ObservableObject {
             pendingMotion = nil
             activeGroundedGuide = nil
             pendingDraftCorrection = nil
+            draftCheckTask = nil
             currentTurn?.draftComparison = nil
             if let preview = memoryMutationPreview {
                 memoryMutationPreview = nil
@@ -1063,7 +1069,12 @@ final class LiveSessionController: ObservableObject {
     @Published var taskStarted = false
     var mediaGeneration = 0
     var screenGeneration = 0
-    var observationGeneration = 0 { didSet { pendingDraftCorrection = nil } }
+    var observationGeneration = 0 {
+        didSet {
+            pendingDraftCorrection = nil
+            draftCheckTask = nil
+        }
+    }
     var observationWatch: Task<Void, Never>?
     @Published var nativeActionPending = false
     var handoffRunID = UUID()

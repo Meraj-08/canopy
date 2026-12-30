@@ -1,0 +1,293 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import CanopyBrainClient
+@testable import Canopy
+
+#if DEBUG
+@MainActor
+@Suite(.serialized)
+struct DraftDeclineLoopbackTests {
+    private nonisolated static let python = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"]
+    private let app = "com.apple.TextEdit"
+
+    @Test(.enabled(if: python != nil, "Requires the brain test environment"),
+          arguments: ["typed", "voice", "legacy", "stale", "absent", "malformed", "wrongTask",
+                      "ambiguous", "intervening", "duplicate",
+                      "check-ok", "check-panel", "check-edit", "check-session", "check-request", "check-false", "check-number", "check-extra",
+                      "check-field", "check-window", "check-preempted", "check-revoked", "check-intervening", "check-budget",
+                      "check-late", "check-missing", "check-disconnect", "check-replay", "check-stop",
+                      "check-replacement", "check-session-change", "check-observation", "check-blur", "check-scope", "check-supersede", "check-outbound"])
+    func terminalReceipt(_ scenario: String) async throws {
+        let tests = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let brain = tests.deletingLastPathComponent().appending(path: "brain")
+        let scratch = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let token = BrainProcessManager.generateOwnerToken()
+        let server = Process()
+        let port = Pipe()
+        server.standardOutput = port
+        server.currentDirectoryURL = scratch
+        server.environment = ["HOME": scratch.path, "CANOPY_OWNER_TOKEN": token,
+                              "PYTHONPATH": "\(brain.path)/src:\(brain.path)/tests"]
+        server.executableURL = URL(fileURLWithPath: try #require(Self.python))
+        server.arguments = ["-Bs", tests.appending(path: "Fixtures/draft_decline_loopback.py").path, scenario]
+        try server.run()
+        defer { if server.isRunning { server.terminate() } }
+        let line = String(decoding: port.fileHandleForReading.availableData, as: UTF8.self)
+        let number = try #require(UInt16(line.trimmingCharacters(in: .whitespacesAndNewlines)))
+        let url = try #require(URL(string: "ws://127.0.0.1:\(number)/v1/session"))
+        let gate = LiveExecutionAuthority(mode: .drive)
+        let admitted = gate.admit { { true } }
+        try #require(admitted)
+        let client = BrainConnection(url: url, ownerToken: token, authority: gate)
+        try await client.connect(mode: .drive, driveConsent: true, reportTaskStarts: true, refreshVoice: true,
+                                 generalActions: true, localOnly: true, integrationMode: .canopyUsesPlanner)
+        try await exercise(client, gate, token, scenario, scratch)
+        #expect(gate.lastWriteTimestamp == nil)
+        await client.stopAndDisconnect(preservingTask: true)
+        server.waitUntilExit()
+        #expect(server.terminationStatus == 0)
+    }
+
+    @Test func ordinaryPanelRefusalStillRestoresText() throws {
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil },
+                                            conversations: ConversationStore(inMemory: true))
+        session.activeMode = .drive
+        session.setHUDVisible(true)
+        session.accessibilityAllowed = { false }
+        let panel = PanelConnection(session: session, stopPending: false, mode: .act, openPip: {},
+                                    openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+        let text = "Describe this window"
+        panel.draftText.wrappedValue = text
+        let revision = session.draft.revision
+        _ = panel.perform(.submit(text))
+        #expect(session.draft.revision != revision && session.draft.text == text)
+        #expect(!session.draft.isTypedSubmission(text) && session.draftCheckTask == nil)
+        #expect(session.connection == nil && !session.isRunning)
+    }
+
+    private func exercise(_ client: BrainConnection, _ gate: LiveExecutionAuthority,
+                          _ token: String, _ scenario: String, _ scratch: URL) async throws {
+        let revision = try #require(gate.activeRevision)
+        let sid = try #require(await client.sessionID)
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil },
+                                            conversations: ConversationStore(inMemory: true))
+        session.activeMode = .drive
+        session.setHUDVisible(true)
+        let detector = HumanTakeoverDetector(revoking: gate, probe: .init(frontmostPID: { 501 }, windows: { [] }))
+        detector.arm(initialCursor: .zero)
+        session.takeoverDetector = detector
+        session.authority = gate
+        session.connection = client
+        session.connectionState = .connected
+        let original = try #require(ConversationTurn(store: session.conversations, requestID: UUID(),
+                                                     goal: "Create a draft", target: app, mode: .drive, typed: true))
+        session.currentTurn = original
+        session.activeEntryID = original.entryID
+        session.isRunning = true
+        session.taskStarted = true
+        let turn = original.entryID, card = UUID(), scope = UUID(), opened = UUID()
+        let checking = scenario.hasPrefix("check-")
+        var settlements = 0
+        var scopeCurrent = true
+        var originalFieldValue = ""
+        var reads = 0
+        var accepted = 0
+        await client.onDraftDecline { review in
+            #expect(review.turn == turn && review.id == card && review.fresh.fieldRef == 7)
+            accepted += 1
+            guard checking else { return }
+            original.confirmDraftDecline()
+            let comparison = DraftComparison(review: review, window: 11, field: 22) {
+                reads += 1
+                guard originalFieldValue.isEmpty else { return nil }
+                return (scenario == "check-window" ? 12 : 11, scenario == "check-field" ? [22, 23] : [22])
+            }
+            session.stageDraftComparison(comparison, turn: original, current: { scopeCurrent })
+        }
+        let events = await client.eventStream()
+        func scan(_ ref: Int) -> DesktopObservation {
+            let field = AXElementSnapshot(ref: ref, role: "AXTextArea", label: "Body",
+                                          frame: [20, 20, 500, 300], focused: true, value: ref == 1 ? "existing" : nil)
+            return DesktopObservation(bundleID: app, elements: [field], scopeID: ref == 1 ? opened : scope)
+        }
+        let initial = DesktopObservation(bundleID: "com.apple.Safari", elements: [])
+        var binding = CaptureGrantBinding(captureGeneration: 1, windowID: 11, displayID: 1)
+        var origin: DocumentBlankness.Origin?
+        var permits = LocalPermitGuard()
+        var actions = 0, terminals = 0
+        let voice = scenario == "voice"
+        func speak(_ sequence: UInt32) async throws {
+            let samples = (0..<4800).map { Int16(14000 * sin(Double($0) * .pi / 40)) }
+            let clip = samples.withUnsafeBytes { Data($0) } + Data(count: 960 * (sequence == 1 ? 14 : 26))
+            try await client.sendAudioPCM16(clip, seq: sequence)
+        }
+        if voice {
+            try await client.setLive(true, route: VoiceRoute(selection: UUID(), language: "en"))
+        } else {
+            try await client.sendAXElements([], activeApp: initial.bundleID, binding: binding, observation: initial)
+            try await client.sendTextRequest("open TextEdit, create a new document, type amber")
+        }
+        for await event in events {
+            switch event.lifecycleEvent {
+            case .voiceReady:
+                try await speak(1)
+            case .voiceObservation(let id, _):
+                if actions == 1 { binding = .init(captureGeneration: 3, windowID: 22, displayID: 1) }
+                try await client.replyToVoiceQuery(id, observation: actions == 0 ? initial : scan(1), binding: binding)
+            case .execute(let action):
+                actions += 1
+                try #require(actions <= 3)
+                try #require(action.kind == ["open", "new_document", "type"][actions - 1])
+                if actions > 1 {
+                    let authorized = permits.authorize(action, ownerToken: token, sessionID: sid, bundleID: app,
+                                                      now: Date().timeIntervalSince1970, binding: binding, authority: gate)
+                    try #require(authorized)
+                }
+                let generation = binding.captureGeneration + 1
+                if actions < 3 {
+                    if actions == 2 {
+                        let task = try #require(DraftReview.verifiedTask(action))
+                        origin = .init(sessionID: sid, localTaskID: UUID(), revision: revision, creationID: action.id,
+                                       scopeID: scope, windowID: 33, draftTaskID: scenario == "legacy" ? nil : task)
+                    }
+                    let observation = scan(actions)
+                    binding = .init(captureGeneration: generation, windowID: actions == 1 ? 22 : 33, displayID: 1)
+                    try await client.sendAXElements(observation.elements, activeApp: app, after: action.id,
+                                                    binding: binding, observation: observation)
+                    let evidence = actions == 1 ? "Frontmost application verified: com.apple.TextEdit (current Space=visible, minimized=no)"
+                                               : "AX verified a new focused blank unsaved TextEdit document"
+                    try await client.sendActionResult(id: action.id, result: .success(evidence))
+                    continue
+                }
+                let source = try #require(origin)
+                let draft = DeclinedDraft<Int>()
+                let before = DocumentBlankness.Scan(origin: source, binding: UUID(), generation: generation - 1, fieldRef: 2)
+                let after = DocumentBlankness.Scan(origin: source, binding: UUID(), generation: generation, fieldRef: 7)
+                let permit = try #require(action.permit)
+                let began = gate.beginCommand(revision: revision, expiresAt: permit.expiresAt, commandID: action.id)
+                try #require(began)
+                let decision = await GeneralAction.perform(action, authority: gate, risk: .run, confirm: { _ in
+                    draft.decline(review: card, turn: turn, action: action, displayed: "amber", scan: before,
+                                  now: ["check-late", "check-missing"].contains(scenario) ? .now - .seconds(9) : .now)
+                    return false
+                }, current: { true }, recheck: { .run }, write: {
+                    Issue.record("Declined action reached the write boundary")
+                    return .delivered
+                }, effect: { .none }, evidence: "")
+                let refusal = gate.endCommand(decision)
+                try #require(refusal.isCleanUnsentResult)
+                draft.settle(review: card, turn: turn, action: action, result: refusal, scan: before, window: 11, field: 22)
+                var observation = scan(7)
+                let matched = draft.compare(turn: turn, session: sid, command: action.id, window: 11, field: 22,
+                                            matched: { observation.draftReview = $0 }) { _ in after }
+                try #require(matched)
+                binding = .init(captureGeneration: generation, windowID: 33, displayID: 1)
+                try await client.sendAXElements(observation.elements, activeApp: app, after: action.id,
+                                                binding: binding, observation: observation)
+                try await client.sendActionResult(id: action.id, result: refusal, declinedDraft: action)
+            case .taskUpdated(let status, _):
+                if voice && actions == 1 && status == "completed" {
+                    try await speak(2)
+                    continue
+                }
+                try #require(status == "declined")
+                terminals += 1
+                if scenario == "duplicate" && terminals == 1 { continue }
+                #expect(actions == 3)
+                #expect(accepted == (checking || ["typed", "voice", "duplicate"].contains(scenario) ? 1 : 0))
+                if checking {
+                    await session.handleServerEvent(event)
+                    try #require(session.pendingDraftCorrection != nil)
+                    continue
+                }
+                return
+            case .budgetUpdate where checking && terminals == 1:
+                await session.handleServerEvent(event)
+                settlements += 1
+                if scenario == "check-preempted" && settlements == 1 { continue }
+                let request = "Correct declined draft to Blue"
+                session.composerFocusChanged { true }
+                let paste = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true))
+                paste.flags = .maskCommand
+                paste.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(getpid()))
+                detector.receive(.keyDown, paste)
+                session.draft.editorText.wrappedValue = request
+                if scenario == "check-revoked" { gate.revoke() }
+                let panelRequest = ["check-panel", "check-replacement", "check-edit"].contains(scenario)
+                if panelRequest {
+                    let panel = PanelConnection(session: session, stopPending: false, mode: .act, openPip: {},
+                                                openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+                    let revision = session.draft.revision
+                    _ = panel.perform(.submit(request))
+                    #expect(session.draft.revision == revision)
+                } else {
+                    #expect(!session.submitDraft())
+                }
+                let check = session.draftCheckTask
+                if panelRequest || ["check-stop", "check-session-change", "check-observation",
+                                    "check-blur", "check-scope", "check-supersede", "check-outbound"].contains(scenario) {
+                    let deadline = ContinuousClock.now + .seconds(2)
+                    let received = scratch.appending(path: "received")
+                    while !FileManager.default.fileExists(atPath: received.path) && ContinuousClock.now < deadline {
+                        try await Task.sleep(for: .milliseconds(10))
+                    }
+                    try #require(FileManager.default.fileExists(atPath: received.path))
+                    switch scenario {
+                    case "check-panel":
+                        // The same editor can change after the one AX read, before Brain confirms the receipt.
+                        try #require(reads == 1)
+                        originalFieldValue = "Changed by another process"
+                    case "check-edit": session.draft.editorText.wrappedValue = request + " sky"
+                    case "check-replacement": session.draft.load(request)
+                    case "check-session-change": session.generation += 1
+                    case "check-observation": session.observationGeneration += 1
+                    case "check-blur": session.composerFocusChanged(nil)
+                    case "check-stop": gate.revoke()
+                    case "check-scope": scopeCurrent = false
+                    case "check-outbound": try await client.invalidateAXObservation()
+                    default: #expect(!session.submitDraft())
+                    }
+                    try Data().write(to: scratch.appending(path: "release"))
+                }
+                await check?.value
+                if ["check-late", "check-supersede", "check-outbound"].contains(scenario) {
+                    try await Task.sleep(for: .milliseconds(400))
+                }
+                let observed = "The original draft was blank when checked. Correction approval is unavailable. Nothing was sent."
+                #expect((session.statusLine == observed) == ["check-ok", "check-panel"].contains(scenario))
+                #expect(!session.statusLine.contains("still blank"))
+                if scenario == "check-panel" {
+                    #expect(session.draft.notice == observed && !originalFieldValue.isEmpty)
+                    #expect(reads == 1 && gate.lastWriteTimestamp == nil)
+                    #expect(session.grant == nil && session.pendingApproval == nil && !session.nativeActionPending)
+                }
+                #expect(!session.submitDraft())
+                #expect(session.statusLine != observed)
+                let expected = scenario == "check-edit" ? request + " sky" : request
+                #expect(session.draft.text == expected && reads == 1)
+                #expect(session.currentTurn == nil && session.pendingApproval == nil && session.grant == nil)
+                #expect(!session.isRunning && !session.taskStarted && session.pendingDraftCorrection == nil)
+                if scenario == "check-intervening" { continue }
+                return
+            case .statusUpdate("ordinary") where scenario == "check-intervening":
+                #expect(terminals == 1)
+                return
+            case .error, .voiceUnavailable:
+                Issue.record("Session failed before terminal decline")
+                return
+            default: break
+            }
+        }
+        Issue.record("Connection closed before terminal decline")
+    }
+}
+#endif
