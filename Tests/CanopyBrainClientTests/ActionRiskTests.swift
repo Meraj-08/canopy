@@ -441,6 +441,19 @@ struct ActionRiskTests {
             return outcome(.drivePress(control))
         }
         #expect(link("Best Buy", "/") == .ask)
+        for lookup in ["Track your order", "View my order", "View order history", "Check order status", "Find order details"] {
+            for title in ["Best Buy \(lookup)", lookup.replacingOccurrences(of: "order", with: "Best Buy order"),
+                          "\(lookup) at Best Buy"] {
+                let slug = "/" + title.lowercased().replacingOccurrences(of: " ", with: "-")
+                #expect(link(title, "/account/orders") == .ask, "\(title)")
+                #expect(link("Read more", slug) == .ask, "\(slug)")
+                #expect(link(title, "/checkout") == .refuse)
+                #expect(link("Read more", slug + "/pay") == .refuse)
+                #expect(link(title + " and pay now", "/account/orders") == .refuse)
+                #expect(link("Read more", slug + "-and-place-order") == .refuse)
+            }
+        }
+        #expect(link("Track your order at Best Buy and pay for it", "/account/orders") == .refuse)
         for title in ["Best Buy order history", "Best Buy order status", "Track your Best Buy order",
                       "View my Best Buy order", "Best Buy order tracking", "Best Buy order details",
                       "Track your order", "View my order", "Order history", "Order status", "Order details"] {

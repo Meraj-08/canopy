@@ -421,6 +421,7 @@ extension ActionRisk {
             guard !tokens.isDisjoint(with: paymentWords) else { return false }
             // Match each instruction locally. A qualifier or price elsewhere in
             // the title may describe a product or an unrelated article.
+            var hasIndependentPaymentWord = false
             for index in terms.indices where paymentWords.contains(terms[index]) {
                 let before = terms.prefix(index)
                 let after = terms.dropFirst(index + 1)
@@ -428,6 +429,7 @@ extension ActionRisk {
                 let next = after.first ?? ""
                 // A number after the retailer name can describe a product specification.
                 let retailer = previous == "best" && terms[index] == "buy"
+                if !retailer { hasIndependentPaymentWord = true }
                 if (!retailer && next.first?.isNumber == true) ||
                     ["now", "with", "via", "securely", "button", "here", "express"].contains(next) ||
                     ["confirm", "submit", "tap", "click", "complete", "proceed", "quick", "instant",
@@ -450,10 +452,8 @@ extension ActionRisk {
                     let prefix = terms.prefix(index)
                     let lookup = prefix.contains(where: ["track", "view", "find", "check"].contains) ||
                         next == "tracking" || next == "details"
-                    // In an order lookup, “Best Buy” modifies the order. A second
-                    // payment verb anywhere in this segment is independent evidence.
-                    if lookup && prefix.suffix(2) == ["best", "buy"] &&
-                        terms.filter(paymentWords.contains).count == 1 { continue }
+                    // The retailer can appear anywhere in an order lookup.
+                    if lookup && !hasIndependentPaymentWord { continue }
                 }
                 return true
             }
