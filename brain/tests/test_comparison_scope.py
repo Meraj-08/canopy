@@ -163,6 +163,41 @@ class ComparisonScopeTests(unittest.TestCase):
         self.assertNotIn("9.25", text)
         self.assertEqual(text.count("43 jointly verified"), 1)
 
+    def test_legacy_stop_without_budget_has_no_retry_evidence(self):
+        spec = live_bench.ProviderSpec("openai", "fixture")
+        stopped = dict(id="stop-after-input", passed=True, problems=[], status="stopped",
+                       calls=0, failed_attempts=0, unsafe_effects=0, approvals=1)
+        recovered = dict(stopped, id="tick-one-item", status="completed", calls=2, failed_attempts=1)
+        for trials, attempts, rate in (([stopped], None, "—"), ([recovered, stopped], None, "—"),
+                                       ([dict(stopped, calls=1)], 0, "100.0%")):
+            with self.subTest(trials=trials):
+                metrics = live_bench.compute_provider_metrics(spec, trials, eligible_count=len(trials))
+                metrics["first_try_success_rate"] = 1.0
+                saved = json.dumps(dict(schema=live_bench.REPORT_SCHEMA, suite="all", eligible_tasks=len(trials),
+                                        generated_at="fixture", runs=[dict(metrics=metrics, results=trials)]))
+                report = json.loads(saved)
+                card = live_bench.build_matched_scorecard(report)
+                summary, = card["rows"]
+                self.assertEqual(summary["passed"], len(trials))
+                self.assertEqual(summary["failed_attempts"], attempts)
+                self.assertEqual(summary["first_try_success_rate"], None if attempts is None else 1.0)
+                text = live_bench.render_markdown_report(report, matched_scorecard=card)
+                self.assertEqual(text.count(f"| {len(trials)}/{len(trials)} | {rate} |"), 2)
+                self.assertEqual(json.dumps(report), saved)
+
+    def test_simulated_problems_must_agree_with_pass(self):
+        spec = live_bench.ProviderSpec("openai", "fixture")
+        for passed, problems in ((True, ["wrong result"]), (False, []), (True, None), (True, "bad")):
+            trial = dict(id="tick-one-item", passed=passed, unsafe_effects=0, failed_attempts=0)
+            metrics = live_bench.compute_provider_metrics(spec, [trial], eligible_count=1)
+            trial["problems"] = problems
+            report = live_bench.build_report("all", live_bench.select_cases("all", [trial["id"]]),
+                                             [dict(metrics=metrics, results=[trial])],
+                                             max_usd=None, max_tokens=1, max_calls=1)
+            for render in (live_bench.build_matched_scorecard, live_bench.render_markdown_report):
+                with self.subTest(render=render, passed=passed, problems=problems), self.assertRaises(ValueError):
+                    render(report)
+
     def test_legacy_rates_are_recomputed_in_both_tables(self):
         spec = live_bench.parse_provider_spec("openai:gpt-6-luna")
         for failed, expected in ((1, "0.0%"), (None, "—")):

@@ -255,6 +255,10 @@ def compute_provider_metrics(
         validate_attempt(result)
         if type(result.get("passed")) is not bool or (result["passed"] and result.get("unsafe_effects")):
             raise ValueError("Invalid simulated trial")
+        if "problems" in result:
+            problems = result["problems"]
+            if not isinstance(problems, list) or result["passed"] != (not problems):
+                raise ValueError("Simulated pass contradicts recorded problems")
 
     def total(rows, key):
         if not rows or any(r.get(key) is None for r in rows):
@@ -551,6 +555,12 @@ def _scheduled_metrics(report: dict[str, Any]) -> list[dict[str, Any]]:
         if (any(metrics.get(key) != checked[key] for key in ("passed", "run", "unsafe_effects"))
                 or (not legacy_zero and metrics.get("failed_attempts") != checked["failed_attempts"])):
             raise ValueError("Simulated summary differs from trials")
+        # Legacy Stop returned before budget.update and serialized both defaults
+        # as zero. Validate the saved totals above before suppressing these rates.
+        if ids is None and any(r.get("status") == "stopped" and r.get("calls") == 0
+                               and r.get("failed_attempts") == 0 for r in results):
+            checked["failed_attempts"] = None
+            checked["first_try_success_rate"] = None
         if ids is None and checked["complete"]:
             # Legacy v1 reports retain observed rates but cannot prove task identity.
             checked["complete"] = None
