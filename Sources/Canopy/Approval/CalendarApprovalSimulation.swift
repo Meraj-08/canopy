@@ -1,4 +1,3 @@
-import CanopyBrainClient
 import Foundation
 
 /// One create request in a disposable private calendar. No EventKit, dispatch
@@ -23,7 +22,7 @@ final class CalendarApprovalSimulation {
                       let seconds = $0.timeIntervalSince1970
                       return seconds.isFinite && seconds.rounded() == seconds
                   }) else { return nil }
-            let format = Date.ISO8601FormatStyle(timeZone: timeZone)
+            let format = Date.ISO8601FormatStyle(timeZoneSeparator: .colon, timeZone: timeZone)
             let attendees = invitees.isEmpty ? "None" : invitees.sorted().joined(separator: ", ")
             let details = """
             Account: \(account)
@@ -35,9 +34,10 @@ final class CalendarApprovalSimulation {
             Time zone: \(zone)
             Invitees: \(attendees)
             """
-            return ApprovalCard.native(.init(app: "Calendar", title: "Simulate creating one private event",
-                detail: "Test calendar only. No invitations will be sent.",
-                reason: "Check the calendar and event time.", text: details, everyday: true))
+            return ApprovalCard(
+                situation: .everyday(step: "Simulate creating one private event", text: details),
+                app: "Calendar",
+                reasons: ["Test calendar only. No invitations will be sent.", "Check the calendar and event time."])
         }
     }
 
