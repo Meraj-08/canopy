@@ -7,6 +7,7 @@ import os
 import time
 from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import Callable
 
 from .store import _open_database
 
@@ -56,7 +57,8 @@ class CheckpointStore:
         with self._transaction() as db:
             db.execute("DELETE FROM drive_pauses WHERE ref = ?", (self._derive(b"ref", token),))
 
-    def take(self, token: str, confirmed: bool) -> dict | None:
+    def take(self, token: str, confirmed: bool, *,
+             requires_confirmation: Callable[[dict], bool] | None = None) -> dict | None:
         from cryptography.exceptions import InvalidTag
 
         ref = self._derive(b"ref", token)
@@ -74,7 +76,8 @@ class CheckpointStore:
                 created, payload = json.loads(raw)
                 age = time.time() - created
                 if 0 <= age < PAUSE_SECONDS:
-                    if age >= REVIEW_AFTER_SECONDS and not confirmed:
+                    if not confirmed and (age >= REVIEW_AFTER_SECONDS or
+                                          (requires_confirmation and requires_confirmation(payload))):
                         return None
                     data = payload
             except (InvalidTag, ValueError, TypeError):

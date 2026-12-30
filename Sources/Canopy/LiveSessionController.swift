@@ -660,7 +660,8 @@ final class LiveSessionController: ObservableObject {
     }
 
     func confirmPausedTask() {
-        guard showsPausedTaskReview, activeMode == .drive else { return }
+        guard showsPausedTaskReview, activeMode == .drive,
+              drivePause.placementReview == pendingPlacementReview else { return }
         _ = submitCommand("Resume", mode: .drive, notes: nil, confirmedResume: true)
     }
 
@@ -690,6 +691,10 @@ final class LiveSessionController: ObservableObject {
     var progressInCurrentConversation: Bool {
         progressConversation == conversations.selectedID && progressPrivate == conversations.isPrivate
     }
+    var pendingPlacementReview: DrivePause.PlacementReview? {
+        DrivePause.PlacementReview(checkpoint: pausedTask, steps: taskSteps, correction: pendingCorrection)
+    }
+
     var showsPausedTaskReview: Bool {
         drivePause.reviewing && pausedTask != nil && progressInCurrentConversation
     }
