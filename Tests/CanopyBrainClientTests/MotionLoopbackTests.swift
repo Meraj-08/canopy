@@ -18,7 +18,7 @@ struct MotionLoopback {
 
     func settle(_ result: DesktopResult, executor: DesktopActionExecutor,
                 broker: ExecutionBroker, grant: ExecutionBroker.Grant, stream: WindowFrameStream,
-                changeHit: @escaping () -> Void) async throws {
+                reviewHits: @escaping () -> Int, changeHit: @escaping () -> Void) async throws {
         var witness: MotionReference?
         let refusal = try #require(MotionRefusal(executor: executor, action: action, result: result,
                                                   session: session, grant: grant))
@@ -100,8 +100,18 @@ struct MotionLoopback {
                             [kCGWindowNumber as String: id, kCGWindowOwnerPID as String: pid,
                              kCGWindowBounds as String: display.dictionaryRepresentation]
                         }
+                        if samples == 4 {
+                            #expect(reviewHits() == 3 && MotionComparison.deadline != nil)
+                            if scenario == "moveVisibilityStop" { authority.recordStopRequested() }
+                            if scenario == "moveVisibilityCancel" { withUnsafeCurrentTask { $0?.cancel() } }
+                            if scenario == "moveVisibilityLate" { Thread.sleep(forTimeInterval: 0.76) }
+                        }
+                        if scenario == "moveBoundary" { return [row(51, 100)] }
                         var rows = [row(decisions == 0 ? 72 : 73, getpid())]
-                        if scenario == "movePanelCover" && samples == 3 { rows.append(row(74, 101)) }
+                        if (scenario == "movePanelCover" && samples == 3) ||
+                            (scenario == "moveHitCover" && reviewHits() == 3) {
+                            rows.append(row(74, 101))
+                        }
                         return rows + [row(51, 100)]
                     }
                     var deliveryTask: Task<Void, Never>?
@@ -159,7 +169,10 @@ struct MotionLoopback {
                     let outcome = await request?.value
                     await deliveryTask?.value
                     request = nil
-                    if scenario == "ok" || scenario == "movePanelCover" { #expect(samples == 3) }
+                    if scenario == "movePanelCover" { #expect(samples == 3) }
+                    if posted || scenario == "moveHitCover" || scenario.hasPrefix("moveVisibility") {
+                        #expect(samples == 4)
+                    }
                     let verified = ["ok", "moveBoundary", "moveDelivery"].contains(scenario)
                     let uncertain = posted && !verified
                     #expect(outcome == (verified ? .verified : uncertain ? .uncertain : .notSent))
@@ -193,7 +206,8 @@ struct MotionLoopbackTests {
     @Test(.enabled(if: python != nil, "Requires the brain test environment"),
           arguments: ["ok", "moveBoundary", "moveUnknown", "moveDelivery", "moveDeliveryStop",
                       "moveDeliveryScope", "moveDeliveryCancel", "moveDeliveryLate",
-                      "movePanelCover", "movePanelStale", "movePanelNil",
+                      "moveVisibilityStop", "moveVisibilityCancel", "moveVisibilityLate",
+                      "moveHitCover", "movePanelCover", "movePanelStale", "movePanelNil",
                       "moveDeliveryTakeover", "moveDeliveryMissing", "moveFar", "movePeer", "moveLate", "moveTamper",
                       "moveReplay", "moveDisconnect", "moveCancel", "moveChanged", "moveFinal", "moveStop",
                       "moveTakeover", "moveWriter", "moveHitStop", "moveHitStall", "moveGeometry", "moveCovered", "moveRevoked", "peer", "invalid", "superseded", "legacy", "wrong", "session", "number",

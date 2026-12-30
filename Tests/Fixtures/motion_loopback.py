@@ -151,7 +151,8 @@ async def run(case):
     assert len(checks) == (0 if case in ("invalid", "superseded", "legacy", "target") else 1)
     assert len(moves) == int(case.startswith("moveDelivery") or case in ("ok", "moveBoundary", "moveUnknown", "moveFar", "movePeer", "moveLate",
                                       "moveTamper", "moveReplay", "moveDisconnect", "moveFinal",
-                                      "movePanelCover", "moveStop", "moveTakeover", "moveWriter", "moveHitStop", "moveHitStall"))
+                                      "moveVisibilityStop", "moveVisibilityCancel", "moveVisibilityLate",
+                                      "moveHitCover", "movePanelCover", "moveStop", "moveTakeover", "moveWriter", "moveHitStop", "moveHitStall"))
     planner.assert_awaited_once()
     assert len(actions) == len(terminals) == 1
     task = tasks[0][terminals[0]]

@@ -559,7 +559,7 @@ struct NativeGateTests {
             if let loopback {
                 reviewingMove = true
                 try await loopback.settle(result, executor: executor, broker: broker, grant: grant,
-                                          stream: try #require(stream)) {
+                                          stream: try #require(stream), reviewHits: { reviewHits }) {
                     movedFrame = loopback.scenario == "moveGeometry"
                     covered = loopback.scenario == "moveCovered"
                 }

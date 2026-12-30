@@ -218,6 +218,10 @@ package final class MotionRefusal {
             let start: CGPoint? = MotionComparison.bounded(until: end) {
                 guard current(), compare(), hitCurrent(until: end),
                       let limit = MotionComparison.deadline, .now < limit,
+                      // A nonactivating panel can cover the goal during the AX walk without changing focus.
+                      visibility.unobscured(at: destination.goal, scope: destination.scope),
+                      .now < limit, !Task.isCancelled,
+                      gate.motionComparisonCurrent(revision: revision, command: command),
                       broker.motionWriterCurrent(original), cacheCurrent() else { return nil }
                 return pointer.post(destination) {
                     .now < limit && cacheCurrent() && signed.commit(id, gate: gate, revision: revision, original: command)
