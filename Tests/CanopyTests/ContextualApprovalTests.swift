@@ -35,12 +35,14 @@ struct ContextualApprovalTests {
         var answers: [ApprovalAnswer] = []
         var duringCheck: (() -> Void)?
 
+        var targetOverride: InputTargetIdentity?
+
         var context: ApprovalSession.Context {
             .init(question: question, task: task, session: "session", command: command, permit: permit,
                   turn: turn, generation: epoch, authority: authority, revision: revision, action: action,
                   classification: classification,
                   card: .init(situation: situation, app: "Notes", press: press, mayHaveWorked: repeated),
-                  target: .init(bundleID: "test.notes", pid: 5, windowID: window,
+                  target: targetOverride ?? .init(bundleID: "test.notes", pid: 5, windowID: window,
                                 windowBounds: CGRect(x: 0, y: 0, width: 400, height: 300),
                                 displayID: 9, captureGeneration: generation),
                   object: object, contents: contents,
@@ -81,6 +83,36 @@ struct ContextualApprovalTests {
             session.read(length: 200, seenTo: 200, visible: 200)
             return session
         }
+    }
+
+    @Test(arguments: ["window", "document", "missing", "blank", "wildcard", "excluded",
+                      "infinite", "origin", "width", "height"])
+    func strictTargetAdmission(_ scenario: String) throws {
+        let f = Fixture()
+        var bounds = CGRect(x: 0, y: 0, width: 400, height: 300)
+        var bundle = "test.notes"
+        switch scenario {
+        case "wildcard": bundle = "*"
+        case "excluded": bundle = "com.1password.1password"
+        case "infinite": bounds = .infinite
+        case "origin": bounds.origin.x = .infinity
+        case "width": bounds.size.width = .infinity
+        case "height": bounds.size.height = .infinity
+        default: break
+        }
+        f.targetOverride = .init(bundleID: bundle, pid: 5, windowID: f.window, windowBounds: bounds,
+            documentPath: scenario == "document" ? "/tmp/example.txt" : (scenario == "blank" ? " " : nil),
+            requireDocumentIdentity: ["document", "missing", "blank"].contains(scenario),
+            displayID: 9, captureGeneration: f.generation)
+        let expected = scenario == "window" || scenario == "document"
+        let context = f.context
+        #expect(context.isBound == expected)
+        let settlement = ApprovalSession.Settlement(owner: context)
+        try #require(settlement.accept(.deferred(.refused("Wait"))))
+        let session = ApprovalSession(reviewing: context, mode: .timed, settlement: settlement,
+            current: { context }, requestFresh: { _, _ in Issue.record("Unexpected request") },
+            decision: { _, _ in Issue.record("Unexpected decision") })
+        #expect((session != nil) == expected)
     }
 
     @Test func visibilityAndFreshYes() throws {

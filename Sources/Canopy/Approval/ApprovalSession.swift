@@ -94,8 +94,9 @@ final class ApprovalSession: ObservableObject {
 
         var isBound: Bool {
             !session.isEmpty && !command.isEmpty && !permit.isEmpty &&
-                !action.isEmpty && !contents.isEmpty && target.pid > 0 && !target.bundleID.isEmpty &&
-                target.windowID != 0 && !target.windowBounds.isEmpty && scope.windowID == target.windowID &&
+                !action.isEmpty && !contents.isEmpty && target.hasStrictIdentity &&
+                target.windowBounds.width.isFinite && target.windowBounds.height.isFinite &&
+                scope.windowID == target.windowID &&
                 scope.captureGeneration == target.captureGeneration && scope.displayID == target.displayID &&
                 scope.isActionable
         }
