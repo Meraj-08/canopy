@@ -380,6 +380,39 @@ public final class LiveExecutionAuthority: Sendable {
         interruptedEditSettlement = settle
     }
 
+    /// A local correction has no remote command or reusable permit. Check
+    /// Stop under the same lock as the single commit, even before revocation.
+    func commitDraftCorrection(_ id: UUID, revision: UInt64, deadline: ContinuousClock.Instant,
+                               expiresAt: Double) -> Bool {
+        checkMonitor()
+        return state.withLock {
+            let now = Date().timeIntervalSince1970
+            let instant = ContinuousClock.now
+            guard mode == .drive, $0.inputAllowed, !$0.takeoverVeto, $0.stopRequestedAt == nil,
+                  $0.revision == revision, $0.command == nil, !$0.unresolved, !Task.isCancelled,
+                  instant < deadline, now < expiresAt else { return false }
+            $0.command = Command(id: id.uuidString, revision: revision, expiresAt: expiresAt, committed: true)
+            $0.unresolved = true
+            $0.unwrittenCommand = nil
+            $0.lastWrite = now
+            $0.lastWriteMonotonic = instant
+            return true
+        }
+    }
+
+    func finishDraftCorrection(_ id: UUID, exact: Bool, deadline: ContinuousClock.Instant) -> Bool {
+        checkMonitor()
+        return state.withLock {
+            guard let command = $0.command, command.id == id.uuidString else { return false }
+            $0.command = nil
+            guard exact, command.committed, $0.unresolved, $0.revision == command.revision,
+                  $0.inputAllowed, !$0.takeoverVeto, $0.stopRequestedAt == nil, !Task.isCancelled,
+                  ContinuousClock.now < deadline, Date().timeIntervalSince1970 < command.expiresAt else { return false }
+            $0.unresolved = false
+            return true
+        }
+    }
+
     /// Linearization point immediately before each individual native call.
     /// From here on the effect is possible even if the OS call never returns.
     func commitWrite() -> Bool {
