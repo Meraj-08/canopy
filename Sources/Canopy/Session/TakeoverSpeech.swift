@@ -95,7 +95,8 @@ extension LiveSessionController {
             return presentVoiceFeedback("Still paused. Finish editing, then say Continue again.")
         }
         if control != "resume" {
-            guard pendingCorrection == nil, Self.isMidTaskCorrection(control), admitRequest(control) else { return }
+            // canSpeakContinue protects typed drafts. A fresh voice revision supersedes the last one.
+            guard Self.isMidTaskCorrection(control), admitRequest(control) else { return }
             pendingCorrectionDraft = LiveCorrectionDraft(text: control, voiceDerived: true)
             return presentVoiceFeedback("Change staged. Say Continue to check the remaining work.")
         }

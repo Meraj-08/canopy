@@ -374,7 +374,8 @@ extension LiveSessionController {
                     return emergencyStop(reason: "Voice continuation cancelled.")
                 }
                 if !micEnabled { setMicrophoneEnabled(true) }
-                if !micEnabled && !finishRetiringVoice() {
+                // A synchronous refusal leaves no confirmation watchdog to stop the writer.
+                guard micEnabled else {
                     return emergencyStop(reason: "Voice continuation cancelled.")
                 }
             }

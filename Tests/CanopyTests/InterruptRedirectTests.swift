@@ -530,7 +530,7 @@ struct InterruptRedirectTests {
         }
     }
 
-    private func checkResume(_ frames: [Data], checkpoint: UUID, confirmed: Bool) throws {
+    private func checkResume(_ frames: [Data], checkpoint: UUID, confirmed: Bool, correction: String = "") throws {
         try #require(frames.count == 1)
         let decoded = try JSONSerialization.jsonObject(with: frames[0])
         let envelope = try #require(decoded as? [String: Any])
@@ -538,7 +538,7 @@ struct InterruptRedirectTests {
         let data = try #require(envelope["data"] as? [String: Any])
         #expect(data["resume_id"] as? String == checkpoint.uuidString.lowercased())
         #expect(data["confirmed"] as? Bool == confirmed)
-        #expect(data["correction"] as? String == "")
+        #expect(data["correction"] as? String == correction)
     }
 
     @Test(arguments: ["fresh", "navigation", "discardNavigation", "review", "workspaceReview", "workspaceCancel", "changed", "stopDuringObservation"])
@@ -566,7 +566,8 @@ struct InterruptRedirectTests {
     }
 
     @Test(arguments: ["spoken", "editing", "stale", "delayedClick", "beforeConfirmation", "wrongRecording", "wrongTarget", "orderedStop",
-                      "orderedMicOff", "spokenChanged", "spokenStopDuringObservation", "staged", "canvas", "typedCanvas", "reviewCanvas"])
+                      "orderedMicOff", "spokenChanged", "spokenStopDuringObservation", "restartRefused",
+                      "staged", "replaceVoice", "protectTyped", "canvas", "typedCanvas", "reviewCanvas"])
     func spokenTakeoverRequiresFreshIntent(_ scenario: String) async throws {
         try await exerciseComposerResume(scenario)
     }
@@ -829,9 +830,25 @@ struct InterruptRedirectTests {
                 if scenario == "orderedMicOff" { controls.received(.spokenMicOff) }
                 if scenario == "wrongRecording" {
                     await session.handleServerEvent(.takeoverControl(UUID(), "resume", 1...1))
-                } else if scenario == "staged" {
+                } else if scenario == "protectTyped" {
+                    session.pendingCorrection = "actually, use Tuesday"
+                    await session.handleServerEvent(.takeoverControl(recording, "actually, use Monday", 1...1))
+                    session.takeoverSpeech?.observe(2, captured: .now)
+                    await session.handleServerEvent(.takeoverControl(recording, "resume", 2...2))
+                    #expect(session.pendingCorrection == "actually, use Tuesday")
+                    #expect(session.pendingCorrectionDraft?.voiceDerived == false && !session.canSpeakContinue)
+                } else if scenario == "staged" || scenario == "replaceVoice" {
                     await session.handleServerEvent(.takeoverControl(recording, "actually, use Friday", 1...1))
+                    try #require(session.pendingCorrection == "actually, use Friday")
                     #expect(session.pendingCorrectionDraft?.voiceDerived == true)
+                    if scenario == "replaceVoice" {
+                        session.takeoverSpeech?.observe(2, captured: .now)
+                        await session.handleServerEvent(.takeoverControl(recording, "actually, use Monday", 2...2))
+                        #expect(session.pendingCorrection == "actually, use Monday")
+                        #expect(session.pendingCorrectionDraft?.voiceDerived == true)
+                        session.takeoverSpeech?.observe(3, captured: .now)
+                        await session.handleServerEvent(.takeoverControl(recording, "resume", 3...3))
+                    }
                 } else {
                     await session.handleServerEvent(event)
                     editing = false
@@ -839,7 +856,7 @@ struct InterruptRedirectTests {
                 }
                 if scenario == "delayedClick" { #expect(checked == [start]) }
                 if scenario == "beforeConfirmation" { #expect(checked.isEmpty) }
-                if !["spoken", "spokenChanged", "spokenStopDuringObservation"].contains(scenario) {
+                if !["spoken", "spokenChanged", "spokenStopDuringObservation", "replaceVoice", "restartRefused"].contains(scenario) {
                     #expect(session.pausedTask == id && !session.isRunning && observations == 0)
                     #expect(session.submissionFixture?.task == nil && !controls.commitWrite())
                     return
@@ -901,7 +918,20 @@ struct InterruptRedirectTests {
                 #expect(frames.isEmpty)
                 return
             }
-            try checkResume(frames, checkpoint: id, confirmed: needsReview)
+            try checkResume(frames, checkpoint: id, confirmed: needsReview,
+                            correction: scenario == "replaceVoice" ? "actually, use Monday" : "")
+            if scenario == "restartRefused" {
+                // Accepted progress attempts to rejoin voice. This offline fixture has no helper,
+                // so setMicrophoneEnabled returns synchronously without starting its watchdog.
+                session.taskStarted = true
+                try #require(session.isRunning && gate.isActive && session.voiceStartIssue == .helper)
+                try #require(session.retiringVoice?.connection.authority?.takeoverVetoed == false)
+                await session.handleServerEvent(.taskProgress(id, []))
+                #expect(!gate.isActive && !gate.commitWrite() && !gate.hasUnresolvedWrite)
+                #expect(session.connection == nil && session.retiringVoice == nil && session.authority == nil)
+                #expect(!session.isRunning && !session.taskStarted && !session.micEnabled && session.requestedVoice == nil)
+                return
+            }
             try send(frames[0])
             gate.revoke()
             do {
