@@ -418,11 +418,19 @@ extension ActionRisk {
             let terms = words(String(part))
             let tokens = Set(terms)
             guard !tokens.isDisjoint(with: paymentWords) else { return false }
-            if !tokens.isDisjoint(with: ["to", "now", "with", "via", "securely", "confirm", "submit",
+            if !tokens.isDisjoint(with: ["now", "with", "via", "securely", "confirm", "submit",
                                          "button", "invoice", "bill", "order", "balance", "total",
                                          "tap", "click", "here", "express", "apple", "google",
                                          "complete", "proceed", "quick", "instant", "please", "start"]) ||
                 part.contains(where: \.isCurrencySymbol) { return true }
+            // “To” also occurs in informational titles. Match an action
+            // leading into the payment verb, in either a title or a slug.
+            for index in terms.indices where index >= 2 && terms[index - 1] == "to" {
+                if paymentWords.contains(terms[index]),
+                   ["continue", "press", "select", "swipe", "slide", "go", "ready"].contains(terms[index - 2]) {
+                    return true
+                }
+            }
             // A bare amount follows the instruction. Dates and article numbers
             // elsewhere in the title or slug do not identify a payment.
             if zip(terms, terms.dropFirst()).contains(where: { word, next in

@@ -259,6 +259,15 @@ struct ActionRiskTests {
                                       web: true, url: "https://example.org" + path, page: "https://example.org/")
             return outcome(.drivePress(control))
         }
+        #expect(link("Where to buy", "/stores") == .ask)
+        #expect(link("How to buy", "/help/how-to-buy") == .ask)
+        #expect(link("Press to buy", "/stores") == .refuse)
+        #expect(link("Read more", "/press-to-buy") == .refuse)
+        #expect(link("Guide to the gender pay gap", "/articles/42") == .ask)
+        #expect(link("Read more", "/where-to-buy") == .ask)
+        #expect(link("Read more", "/articles/guide-to-the-gender-pay-gap") == .ask)
+        #expect(link("Where to buy", "/checkout") == .refuse)
+        #expect(link("Guide to the gender pay gap", "/pay") == .refuse)
         let article = "/articles/gender-pay-gap"
         #expect(link("The gender pay gap", article) == .ask)
         #expect(link("The gender pay gap", "/articles/42") == .ask)
@@ -271,12 +280,12 @@ struct ActionRiskTests {
         #expect(link("The 12% pay gap", "/articles/42") == .ask)
         #expect(link("Read more", "/articles/17-equal-pay-studies") == .ask)
         for label in ["Pay", "Pay now", "Pay ₹500", "Continue: pay 500", "Continue: pay ₹500",
-                      "Click to pay now", "Make a payment", "Buy now",
+                      "Click to pay", "Click to pay now", "Continue to buy", "Tap to buy", "Make a payment", "Buy now",
                       "Apple Pay Express", "Tap Pay here"] {
             #expect(link(label, article) == .refuse, "\(label)")
         }
         for path in ["/pay", "/pay-now", "/continue-pay-500", "/account/payment/start", "/account/pay/start", "/checkout",
-                     "/#/pay", "/orders/confirm-payment", "/apple-pay-express"] {
+                     "/#/pay", "/click-to-pay", "/continue-to-buy", "/orders/confirm-payment", "/apple-pay-express"] {
             #expect(link("Read more", path) == .refuse, "\(path)")
         }
     }
