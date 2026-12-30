@@ -60,7 +60,12 @@ struct StopReleaseSessionTests {
                 session.observeVoiceLevel(0.18, samples: 960, seq: UInt32(i), now: start + .milliseconds(i * 40))
             }
             #expect(session.correctionPhase == .draining)
-        case "stop": session.stopTask()
+        case "stop":
+            session.isRunning = true
+            session.screenCaptureEnabled = true
+            #expect(session.pipStopLabel == "Stop task")
+            session.stopPipActivity(on: .assistantPanel)
+            #expect(!session.isRunning && !session.screenCaptureEnabled)
         case "emergency": session.emergencyStop()
         case "pause": session.beginLiveCorrection(on: connection)
         default: session.detachSession()

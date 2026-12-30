@@ -406,7 +406,7 @@ private struct ConversationWorkspace: View {
     private var composerArea: some View {
         WorkspaceComposer(session: session, store: store, draft: draft, voice: voice, presentation: presentation,
                           focused: $composerFocused, openSettings: showSettings, submitGoal: submitGoal,
-                          openPip: { openAssistant?() }, stopActivity: stopActivity)
+                          openPip: { openAssistant?() })
             .id(session.contextRevision)
             .frame(maxWidth: WorkspaceColors.columnWidth)
             .padding(.horizontal, 22)
@@ -475,16 +475,7 @@ private struct ConversationWorkspace: View {
 
     private var stopActivity: (() -> Void)? {
         guard locked else { return nil }
-        return {
-            if capturing { voice.stop() }
-            if session.pipNeedsTaskStop {
-                session.stopTask(
-                    stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .workspace)
-                )
-            } else if session.micEnabled {
-                session.setMicrophoneEnabled(false)
-            }
-        }
+        return { session.stopPipActivity(on: .workspace) }
     }
 
     private func showSettings() {
@@ -500,7 +491,8 @@ private struct ConversationWorkspace: View {
         case .receipts:
             RunDetails()
         case .history:
-            WorkspaceTaskHistory(store: store, navigationLocked: locked, stop: stopActivity) { chat, entry in
+            WorkspaceTaskHistory(store: store, navigationLocked: locked, stop: stopActivity,
+                                 stopLabel: session.pipStopLabel) { chat, entry in
                 presentation.sheet = nil
                 // Wait until the sheet is dismissed before presenting a discard confirmation.
                 presentation.historyDestination = .select(chat: chat, entry: entry)
@@ -537,6 +529,24 @@ private struct WorkspaceSheetFrame<Content: View>: View {
     }
 }
 
+struct WorkspaceStopButton: View {
+    @ObservedObject var session: LiveSessionController
+
+    var body: some View {
+        Button(role: .destructive, action: { session.stopPipActivity(on: .workspace) }) {
+            Image(systemName: "stop.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color.white)
+                .frame(width: 31, height: 31)
+                .background(WorkspaceColors.send, in: Circle())
+                .contentShape(Circle())
+        }
+        .accessibilityLabel(session.pipStopLabel)
+        .help(session.pipStopLabel)
+        .keyboardShortcut(.cancelAction)
+    }
+}
+
 private struct WorkspaceComposer: View {
     @ObservedObject var session: LiveSessionController
     @ObservedObject var store: ConversationStore
@@ -547,7 +557,6 @@ private struct WorkspaceComposer: View {
     var openSettings: () -> Void
     var submitGoal: (UUID?) -> Void
     var openPip: () -> Void
-    var stopActivity: (() -> Void)?
 
     @AppStorage("canopy.integrationMode") private var integrationMode = BrainIntegrationMode.canopyUsesPlanner.rawValue
     @Environment(\.colorScheme) private var scheme
@@ -815,15 +824,8 @@ private struct WorkspaceComposer: View {
                 .accessibilityLabel(title)
                 .help(title + " (⌘↩)")
         }
-        if let stopActivity {
-            let label = session.pipNeedsTaskStop ? "Stop task" : capturing ? "Stop recording" : "Turn off microphone"
-            Button(role: .destructive, action: stopActivity) {
-                actionCircle("stop.fill", enabled: true)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(label)
-            .help(label)
-            .keyboardShortcut(.cancelAction)
+        if activity || capturing {
+            WorkspaceStopButton(session: session).buttonStyle(.plain)
         }
     }
 
