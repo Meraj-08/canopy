@@ -50,7 +50,8 @@ struct MotionAXReaderTests {
                 (scenario != "roles" && key == kAXParentAttribute) { time += .milliseconds(30) }
             if key == kAXRoleAttribute { return (.success, "AXTab" as CFString) }
             if key == kAXSelectedAttribute { return (.success, kCFBooleanTrue) }
-            guard let index = nodes.firstIndex(of: node), index + 1 < nodes.count else { return (.noValue, nil) }
+            guard [kAXFocusedUIElementAttribute, kAXFocusedWindowAttribute, kAXParentAttribute].contains(key),
+                  let index = nodes.firstIndex(of: node), index + 1 < nodes.count else { return (.noValue, nil) }
             return (.success, nodes[index + 1])
         }
         if scenario == "final" {
@@ -143,5 +144,70 @@ extension MotionAXReaderTests {
         #expect(checks == (scenario.hasPrefix("initial") || scenario == "comparison" ? 1 : 2))
         #expect(MotionComparison.deadline == nil)
         #expect(!refusal.request(text, typed: true, draft: UUID(), compare: { _ in true }))
+    }
+}
+
+extension MotionAXReaderTests {
+    @Test(arguments: ["clear", "absent", "rootMenu", "windowMenu", "focusMenu", "sheet", "dialog", "modal",
+                      "menuError", "sheetsError", "malformedSheets", "focusError", "modalError", "late"])
+    func attachedLayers(_ scenario: String) throws {
+        let root = AXUIElementCreateApplication(.max)
+        let window = AXUIElementCreateApplication(.max - 1)
+        let target = AXUIElementCreateApplication(.max - 2)
+        let focus = AXUIElementCreateApplication(.max - 3)
+        let ancestor = AXUIElementCreateApplication(.max - 4)
+        let layer = AXUIElementCreateApplication(.max - 5)
+        let reference = try #require(MotionReference(.init(element: AnyHashable(target), role: "AXCanvas",
+            frame: .zero, parents: [AnyHashable(window)])))
+        var time = ContinuousClock.now
+        let end = time + .milliseconds(700)
+        var changed = false
+        let reader = MotionAXReader(budget: .init(deadline: end), now: { time }, configure: { _, _ in true }) { node, key in
+            #expect(time < end)
+            if key == kAXFocusedWindowAttribute { return (.success, window) }
+            if key == kAXFocusedUIElementAttribute { return (.success, focus) }
+            if key == kAXParentAttribute {
+                if node == focus { return (.success, ancestor) }
+                if node == ancestor { return (.success, window) }
+            }
+            if key == kAXRoleAttribute {
+                if changed && node == ancestor {
+                    if scenario == "dialog" { return (.success, "AXDialog" as CFString) }
+                    if scenario == "focusError" { return (.cannotComplete, nil) }
+                }
+                return (.success, (node == window ? "AXWindow" : "AXGroup") as CFString)
+            }
+            if changed && key == kAXModalAttribute && node == ancestor {
+                if scenario == "modal" { return (.success, kCFBooleanTrue) }
+                if scenario == "modalError" { return (.cannotComplete, nil) }
+            }
+            if changed && key == "AXShownMenuUIElement" {
+                if scenario == "menuError" && node == root { return (.cannotComplete, nil) }
+                if (scenario == "rootMenu" && node == root) || (scenario == "windowMenu" && node == window) ||
+                    (scenario == "focusMenu" && node == ancestor) { return (.success, layer) }
+            }
+            if key == "AXSheets" && node == window && scenario != "absent" {
+                if changed {
+                    if scenario == "late" { time = end }
+                    if scenario == "sheetsError" { return (.cannotComplete, nil) }
+                    if scenario == "malformedSheets" { return (.success, "unknown" as CFString) }
+                    if scenario == "sheet" { return (.success, [layer] as CFArray) }
+                }
+                return (.success, [] as CFArray)
+            }
+            return (.attributeUnsupported, nil)
+        }
+        @MainActor func sameWindow() -> Bool {
+            guard reader.element(root, kAXFocusedWindowAttribute) == window,
+                  reader.focusedArea(root) == nil else { return false }
+            return reader.clearAttachments(root: root, window: window)
+        }
+        try #require(sameWindow())
+        let matched = reference.matches(window: window, limit: 2, current: { reader.available },
+            readRole: { $0 == target ? "AXCanvas" : "AXWindow" }, parent: { _ in window },
+            children: { node, _ in (node == window ? [target] : [], .complete) })
+        try #require(matched)
+        changed = true
+        #expect(sameWindow() == ["clear", "absent"].contains(scenario))
     }
 }

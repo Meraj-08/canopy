@@ -85,7 +85,7 @@ final class MotionAXReader {
         return string
     }
 
-    func safeRole(_ node: AXUIElement, bundle: String) -> String? {
+    private func visibleRole(_ node: AXUIElement) -> (role: String, subrole: String)? {
         let role = text(node, kAXRoleAttribute)
         let subrole = text(node, kAXSubroleAttribute)
         guard !role.isEmpty, flag(node, "AXHidden") != true, available,
@@ -94,6 +94,11 @@ final class MotionAXReader {
                   if key == kAXSubroleAttribute { return subrole as CFString }
                   return flag(node, key).map { NSNumber(value: $0) }
               }) == false, available else { return nil }
+        return (role, subrole)
+    }
+
+    func safeRole(_ node: AXUIElement, bundle: String) -> String? {
+        guard let (role, subrole) = visibleRole(node) else { return nil }
         let title = text(node, kAXTitleAttribute), description = text(node, kAXDescriptionAttribute)
         // Treat potentially protected controls as editable without probing their capabilities.
         guard available, !AXControlPolicy.humanCheck(in: title.isEmpty ? description : title),
@@ -138,14 +143,24 @@ final class MotionAXReader {
         return (nodes, .complete)
     }
 
+    // Menus and sheets can be attached outside AXChildren without changing
+    // the focused window. Never infer their absence from the original scan.
+    func clearAttachments(root: AXUIElement, window: AXUIElement) -> Bool {
+        guard value(root, "AXShownMenuUIElement") == nil,
+              value(window, "AXShownMenuUIElement") == nil, available else { return false }
+        guard let sheets = value(window, "AXSheets") else { return available }
+        return (sheets as? [AXUIElement])?.isEmpty == true && available
+    }
+
     func focusedArea(_ root: AXUIElement) -> AXUIElement? {
         var next = element(root, kAXFocusedUIElementAttribute)
         var seen = Set<AXUIElement>()
         var area: AXUIElement?
         while let node = next {
             guard seen.count < AXAncestry.limit, seen.insert(node).inserted else { failed = true; return nil }
-            let role = text(node, kAXRoleAttribute)
-            guard !role.isEmpty else { failed = true; return nil }
+            // A focused menu or dialog need not belong to the window's child tree.
+            guard let (role, _) = visibleRole(node), value(node, "AXShownMenuUIElement") == nil,
+                  available else { failed = true; return nil }
             if area == nil && role == "AXWebArea" { area = node }
             next = element(node, kAXParentAttribute)
         }

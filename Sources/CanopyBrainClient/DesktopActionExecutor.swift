@@ -4161,7 +4161,8 @@ public final class DesktopActionExecutor {
         let root = AXUIElementCreateApplication(target.pid)
         let reader = MotionAXReader(budget: budget)
         func sameWindow() -> Bool {
-            current() && scopeMatches(root: root, window: window, motion: reader) && current()
+            current() && scopeMatches(root: root, window: window, motion: reader) &&
+                reader.clearAttachments(root: root, window: window) && current()
         }
         guard sameWindow() else { return false }
         return reference.matches(window: window, limit: Self.generalScanLimit, current: current, readRole: { node in
