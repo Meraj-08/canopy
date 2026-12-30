@@ -64,6 +64,7 @@ extension CommandPanel where Approval == EmptyView {
 
 /// Shared by the panel and the menu bar popover.
 struct PanelContent<Approval: View>: View {
+    @Environment(\.pipTextZoom) private var zoom
     let state: PanelState
     /// The popover shows only the newest step.
     let isCompact: Bool
@@ -100,7 +101,7 @@ struct PanelContent<Approval: View>: View {
                         Text(notesNotice).accessibilityLabel(notesNotice)
                     }
                 }
-                .font(.canopyCaption)
+                .font(zoom.font(.canopyCaption, size: 11, weight: .medium))
                 .foregroundStyle(.canopyTextSecondary)
                 .padding(.horizontal, side)
                 .padding(.top, 12)
@@ -163,7 +164,7 @@ struct PanelContent<Approval: View>: View {
 
     @ViewBuilder private var middle: some View {
         if task.state == .idle, blocker == nil, activeAmbiguousApp == nil {
-            Text(PanelCopy.headline(mode)).font(.canopyTitle).foregroundStyle(.canopyText)
+            Text(PanelCopy.headline(mode)).font(zoom.font(.canopyTitle, size: 17, weight: .semibold)).foregroundStyle(.canopyText)
                 .accessibilityAddTraits(.isHeader)
         }
         if hasStory {
@@ -171,7 +172,7 @@ struct PanelContent<Approval: View>: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: Theme.Space.m) {
                         if !holdsPanel, !task.request.isEmpty {
-                            Text(task.request).font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
+                            Text(task.request).font(zoom.font(.canopyCallout, size: 12)).foregroundStyle(.canopyTextSecondary)
                                 .lineLimit(2).help(task.request)
                                 .accessibilityLabel("You asked: \(task.request)")
                         }
@@ -184,18 +185,18 @@ struct PanelContent<Approval: View>: View {
             }
         }
         if state.isPrivate {
-            Text("Not saved").font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
+            Text("Not saved").font(zoom.font(.canopyCallout, size: 12)).foregroundStyle(.canopyTextSecondary)
                 .accessibilityLabel("Not saved")
         }
         if task.isRunning, task.state != .asking, let notice = task.notice {
-            Text(notice).font(.canopyBody).foregroundStyle(.canopyText)
+            Text(notice).font(zoom.font(.canopyBody, size: 13)).foregroundStyle(.canopyText)
                 .fixedSize(horizontal: false, vertical: true)
         }
         if let answer = task.liveAnswer { LiveAnswerRow(answer: answer) }
         if task.state == .asking {
             StepRow("Waiting for your answer", mark: .working)
             if isCompact {
-                Text("Canopy is asking you something").font(.canopyBody).foregroundStyle(.canopyText)
+                Text("Canopy is asking you something").font(zoom.font(.canopyBody, size: 13)).foregroundStyle(.canopyText)
             }
         }
         if let outcome, !outcome.choices.isEmpty || task.canUndo {
@@ -233,7 +234,7 @@ struct PanelContent<Approval: View>: View {
         link.link = URL(string: "canopy-panel:connect")
         link.foregroundColor = .canopyAccentText
         words += link + AttributedString(finish)
-        return Text(words).font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
+        return Text(words).font(zoom.font(.canopyCallout, size: 12)).foregroundStyle(.canopyTextSecondary)
             .fixedSize(horizontal: false, vertical: true)
             .environment(\.openURL, OpenURLAction { _ in perform(.connectModel); return .handled })
     }
@@ -244,7 +245,7 @@ struct PanelContent<Approval: View>: View {
         VStack(spacing: 0) {
             line
             HStack(spacing: Theme.Space.s) {
-                Text(footerWords).font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
+                Text(footerWords).font(zoom.font(.canopyCallout, size: 12)).foregroundStyle(.canopyTextSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 if isCompact { if !holdsPanel { modelTag } } else { moreMenu }
@@ -295,16 +296,17 @@ struct PanelContent<Approval: View>: View {
 
 /// A question asked while Pip works, and the answer as it arrives.
 private struct LiveAnswerRow: View {
+    @Environment(\.pipTextZoom) private var zoom
     let answer: LiveAnswer
 
     var body: some View {
         AtMost(height: 150) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(verbatim: answer.question).font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
+                    Text(verbatim: answer.question).font(zoom.font(.canopyCallout, size: 12)).foregroundStyle(.canopyTextSecondary)
                         .lineLimit(2).help(answer.question)
                     Text(verbatim: answer.text.isEmpty ? "Looking…" : answer.text)
-                        .font(.canopyBody).foregroundStyle(.canopyText)
+                        .font(zoom.font(.canopyBody, size: 13)).foregroundStyle(.canopyText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

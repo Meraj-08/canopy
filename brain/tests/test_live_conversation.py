@@ -310,6 +310,31 @@ class TestLiveVoiceBudget(VoiceSessionFixture):
     options = {**TestLiveConversation.options, "mode": "guide", "drive_consent": False,
                "capabilities": [*TestLiveConversation.options["capabilities"], "budget.reserve.v1", CAPABILITY]}
 
+    async def test_guide_questions_require_a_fresh_address_and_observation(self):
+        adapter = self.session.router.adapters[0]
+        adapter.spec = parse_provider_spec("ollama:fixture")
+        self.submit("ax.elements", **TestLiveConversation.target)
+        self.submit("live.start", **request(), live_corrections=True)
+        await self.read("live.state")
+        queries = set()
+        for seq, question in [(1, "How long is this hike?"), (3, "What about the return route?")]:
+            self.stt.canned_text = question
+            self.feed(seq)
+            self.assertEqual((await self.read("error")).data["code"], "voice_feedback")
+            body = Body(delta('answer "About one hour."'), DONE)
+            adapter.transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=body))
+            self.stt.canned_text = "Canopy, " + question
+            self.feed(seq + 1)
+            key = (await self.read("ax.query")).data["request_id"]
+            self.assertNotIn(key, queries)
+            queries.add(key)
+            self.submit("ax.result", request_id=key, **TestLiveConversation.target)
+            await self.read("task.started")
+            task = (await self.read("task.updated")).data["task"]
+            self.assertEqual((task["status"], task["summary"]), ("preview", "About one hour."))
+            await self.read("budget.update")
+            self.assertTrue(self.session.mic_authorized)
+
     async def test_two_streamed_guide_replies_use_fresh_voice_ids(self):
         adapter = self.session.router.adapters[0]
         adapter.spec = parse_provider_spec("ollama:fixture")

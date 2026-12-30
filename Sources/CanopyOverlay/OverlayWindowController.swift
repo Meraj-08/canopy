@@ -259,6 +259,14 @@ public final class OverlayWindowController {
 
     @Published package private(set) var conversationTargetFrame: CGRect?
 
+    package var conversationMarkerChanges: AnyPublisher<Void, Never> {
+        state.$annotations.removeDuplicates().map { _ in () }.eraseToAnyPublisher()
+    }
+
+    package func conversationReference(for entry: UUID) -> CGRect? {
+        state.conversationReference(for: entry, now: .now)
+    }
+
     private var monitor: Task<Void, Never>?
     private let schedule: (@escaping @MainActor () -> Void, @escaping @MainActor () -> Void) -> Task<Void, Never>
     private let target: () -> (identity: UUID, frame: CGRect)?
@@ -643,6 +651,12 @@ public final class OverlayWindowController {
         panel.present(frame: display.frame, orderFront: show || previous.display == nil, state: state)
     }
 
+    package func update(annotations: [ScreenAnnotation], companion: CompanionModel,
+                        replyEntry: UUID?, reference: CGRect) {
+        update(annotations: annotations, companion: companion)
+        if let replyEntry { state.bindReference(entry: replyEntry, rect: reference) }
+    }
+
     public func update(annotations: [ScreenAnnotation], companion: CompanionModel) {
         state.publish(annotations)
         state.companion = companion
@@ -813,10 +827,50 @@ final class OverlayRenderState: ObservableObject {
 
     var hasActiveGuidance: Bool { guidance != nil }
 
+    // Reuse only the current overlay's validated geometry. No screen or AX read.
+    private var replyMarker: (entry: UUID, revision: UUID, rect: CGRect)?
+
+    // AnnotationOverlayView can draw cards, notes and badges outside the supplied rect.
+    // Without measured text bounds, leave placement to the window fallback.
+    private func hasBoundedReference(_ marker: ScreenAnnotation) -> Bool {
+        switch marker.kind {
+        case .card, .answer, .label, .callout:
+            return false
+        case .step, .box, .ellipse:
+            return marker.label == nil
+        case .spotlight, .fieldOutline:
+            return marker.stepNumber == nil && marker.label?.isEmpty != false
+        case .stroke:
+            return !marker.strokes.isEmpty || marker.label?.isEmpty != false
+        case .circle, .line, .arrow, .pen, .marker:
+            return true
+        }
+    }
+
+    func bindReference(entry: UUID, rect: CGRect) {
+        guard annotations.count == 1, let marker = annotations.first, hasBoundedReference(marker),
+              let revision = marker.targetRevision, revision == guidance?.revision else {
+            replyMarker = nil
+            return
+        }
+        replyMarker = (entry, revision, rect.union(marker.rect))
+    }
+
+    func conversationReference(for entry: UUID, now: ContinuousClock.Instant) -> CGRect? {
+        guard verified, let guidance, now < guidance.expires, let display = placement.display,
+              let reference = replyMarker, reference.entry == entry,
+              reference.revision == guidance.revision,
+              let window = visibleLocalWindowRect(display: display), window.contains(reference.rect) else { return nil }
+        let rect = reference.rect
+        return CGRect(x: display.frame.minX + rect.minX, y: display.frame.maxY - rect.maxY,
+                      width: rect.width, height: rect.height)
+    }
+
     @discardableResult
     func revoke(revision: UUID? = nil, reason: GuidanceClearReason = .targetInvalidated) -> Bool {
         if let revision, revision != guidance?.revision { return false }
         guidance = nil
+        replyMarker = nil
         annotations = []
         spotlights = []
         stepBadges = []
@@ -1060,7 +1114,9 @@ final class OverlayRenderState: ObservableObject {
         if topInset != inset { topInset = inset }
     }
 
-    @Published var annotations: [ScreenAnnotation] = []
+    @Published var annotations: [ScreenAnnotation] = [] {
+        didSet { if oldValue != annotations { replyMarker = nil } }
+    }
     @Published var spotlights: [GuidanceSpotlight] = []
     @Published var stepBadges: [GuidanceStepBadge] = []
     @Published private(set) var guidePip: GuidePipCue?

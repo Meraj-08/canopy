@@ -117,6 +117,7 @@ class ToolProviderMCPServer:
     def __init__(
         self,
         *,
+        proposal_only: bool = False,
         on_read_window: ToolCallback | None = None,
         on_propose_action: ToolCallback | None = None,
         on_ask_user: ToolCallback | None = None,
@@ -125,6 +126,7 @@ class ToolProviderMCPServer:
         max_steps: int = DEFAULT_MAX_STEPS,
         max_result_chars: int = DEFAULT_MAX_RESULT_CHARS,
     ) -> None:
+        self._tools = (TOOL_PROPOSE_ACTION,) if proposal_only else ALLOWED_TOOLS
         self._on_read_window = on_read_window
         self._on_propose_action = on_propose_action
         self._on_ask_user = on_ask_user
@@ -234,7 +236,7 @@ class ToolProviderMCPServer:
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {"tools": _tool_definitions()},
+                "result": {"tools": [t for t in _tool_definitions() if t["name"] in self._tools]},
             }
 
         if method in {"resources/list", "resources/templates/list"}:
@@ -260,7 +262,7 @@ class ToolProviderMCPServer:
                 return self._tool_error(req_id, "Invalid tool call arguments.")
             # Strip agy's injected toolSummary metadata if present; validate strict schema.
             args = {k: v for k, v in raw_args.items() if k != "toolSummary"}
-            if name not in ALLOWED_TOOLS:
+            if name not in self._tools:
                 return self._tool_error(req_id, "This tool is not available.")
             self.audit.tool_calls += 1
             try:

@@ -12,6 +12,157 @@ struct SettingsRecoveryTests {
         #expect(SettingsScreen.Page.safety == .advanced)
     }
 
+    #if DEBUG
+    @Test func intelligenceSettingsPersistSDKOptInAndDisconnectWithoutRemovingTheKey() throws {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let run = mac.launch()
+        run.settings.send(.claudeSDK(true))
+        #expect(!run.settings.content.claudeSDKSelected)
+
+        let model = PlannerModelSelection(routeID: "anthropic", modelID: "claude-sonnet-5-6")
+        try #require(run.session.saveChosenModel(model))
+        try mac.keys.setSecret("fixture", for: "ANTHROPIC_API_KEY")
+        run.settings.refresh()
+        #expect(run.settings.content.canSelectClaudeSDK)
+        run.settings.send(.claudeSDK(true))
+        #expect(run.settings.content.claudeSDKSelected)
+
+        let restored = mac.launch()
+        #expect(restored.settings.content.claudeSDKSelected)
+        restored.settings.send(.claudeSDK(false))
+        #expect(!restored.settings.content.claudeSDKSelected)
+        #expect(restored.session.preferredPlannerModel == nil)
+        #expect(try mac.keys.getSecret(for: "ANTHROPIC_API_KEY") == "fixture")
+        #expect(restored.runner.started.isEmpty)
+    }
+
+    @Test func sdkRequiresExplicitDisconnectBeforeUsingAHostedModel() async throws {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let run = mac.launch()
+        let sonnet = PlannerModelSelection(routeID: "anthropic", modelID: "claude-sonnet-5-6")
+        let hosted = try #require(APIKeyCandidate(hosted: .deepSeekFlash))
+        try #require(run.session.saveChosenModel(sonnet))
+        try mac.keys.setSecret("sdk-fixture", for: "ANTHROPIC_API_KEY")
+        run.settings.send(.claudeSDK(true))
+
+        let restored = mac.launch()
+        #expect(restored.settings.content.claudeSDKSelected)
+        #expect(restored.session.preferredPlannerModel == sonnet)
+        let rejected = await restored.connections.testAndUse(hosted, key: "hosted-fixture")
+        #expect(rejected?.contains("Settings → Intelligence") == true)
+        #expect(mac.checks.asked.isEmpty)
+        #expect(restored.session.preferredPlannerModel == sonnet)
+        #expect(restored.session.claudeSDKSelected)
+        #expect(restored.connections.entry(hosted.model.providerSpec)?.row.state != .working)
+        #expect(try mac.keys.getSecret(for: hosted.account) == nil)
+
+        mac.checks.findings = ScriptedChecks.everything
+        await restored.connections.look().value
+        let local = PlannerModelSelection(routeID: "ollama", modelID: "qwen3-vl:8b")
+        let localRow = try #require(restored.connections.entry(local.providerSpec)?.row)
+        restored.settings.send(.use(localRow, shareText: false, creditNotice: nil))
+        #expect(restored.settings.content.notice == LiveSessionController.claudeSDKDisconnectMessage)
+        let blocked = restored.connections.use(localRow.id, agreed: true)
+        #expect(blocked == nil)
+        await blocked?.value
+        #expect(restored.connections.entry(localRow.id)?.row.state == .found)
+        restored.session.selectPlannerModel(local)
+        restored.session.selectPlannerModel(nil)
+        #expect(!restored.session.saveChosenModel(local))
+        #expect(!restored.session.saveBackupModel(local))
+        #expect(restored.session.preferredPlannerModel == sonnet)
+        #expect(restored.session.plannerFallback == nil)
+        #expect(mac.checks.asked.isEmpty)
+
+        restored.settings.send(.claudeSDK(false))
+        let disconnected = mac.launch()
+        #expect(!disconnected.session.claudeSDKSelected)
+        #expect(disconnected.session.preferredPlannerModel == nil)
+        #expect(try mac.keys.getSecret(for: "ANTHROPIC_API_KEY") == "sdk-fixture")
+
+        let error = await disconnected.connections.testAndUse(hosted, key: "hosted-fixture")
+        try #require(error == nil)
+        await disconnected.connections.look().value
+        #expect(disconnected.session.preferredPlannerModel == hosted.model)
+        #expect(disconnected.session.preferences.effective.approvedHostedModel == hosted.hosted)
+        #expect(disconnected.connections.entry(hosted.model.providerSpec)?.row.state == .working)
+        #expect(mac.checks.asked == [hosted.model.providerSpec])
+        #expect(try mac.keys.getSecret(for: hosted.account) == "hosted-fixture")
+        #expect(try mac.keys.getSecret(for: "ANTHROPIC_API_KEY") == "sdk-fixture")
+    }
+
+    @Test(arguments: [false, true])
+    func pendingHostedCheckCannotReplaceSonnetWhenSDKIsSelected(cancelled: Bool) async throws {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let run = mac.launch()
+        let sonnet = PlannerModelSelection(routeID: "anthropic", modelID: "claude-sonnet-5-6")
+        let hosted = try #require(APIKeyCandidate(hosted: .deepSeekFlash))
+        try #require(run.session.saveChosenModel(sonnet))
+        try mac.keys.setSecret("sdk-fixture", for: "ANTHROPIC_API_KEY")
+        try mac.keys.setSecret("saved-hosted-fixture", for: hosted.account)
+
+        mac.checks.pauseNextReply()
+        defer { mac.checks.releaseReply() }
+        let pending = Task { await run.connections.testAndUse(hosted, key: "replacement-fixture") }
+        for _ in 0..<300 {
+            if mac.checks.isWaiting { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(mac.checks.isWaiting)
+        run.settings.send(.claudeSDK(true))
+        try #require(run.session.claudeSDKSelected)
+        if cancelled { pending.cancel() }
+        mac.checks.releaseReply()
+        let error = await pending.value
+
+        if !cancelled { #expect(error == LiveSessionController.claudeSDKDisconnectMessage) }
+        #expect(error != nil)
+        #expect(run.session.preferredPlannerModel == sonnet)
+        #expect(run.session.claudeSDKSelected)
+        #expect(run.connections.entry(hosted.model.providerSpec)?.row.state != .working)
+        #expect(!run.connections.isChecking)
+        #expect(try mac.keys.getSecret(for: hosted.account) == "saved-hosted-fixture")
+        #expect(try mac.keys.getSecret(for: "ANTHROPIC_API_KEY") == "sdk-fixture")
+    }
+    #endif
+
+    @Test func restoredSDKSelectionRespectsBuildAvailabilityDuringSonnetKeyReplacement() async throws {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let candidate = try #require(APIKeyCandidate(company: "Anthropic", model: "claude-sonnet-5-6"))
+        let initial = mac.launch()
+        try #require(initial.session.saveChosenModel(candidate.model))
+        try mac.keys.setSecret("original-fixture", for: candidate.account)
+        mac.defaults.set(true, forKey: "canopy.claudeSDKSelected")
+
+        let restored = mac.launch()
+        try #require(restored.session.claudeSDKSelected)
+        try #require(restored.session.preferredPlannerModel == candidate.model)
+        let result = await restored.connections.testAndUse(candidate, key: "replacement-fixture")
+        #if DEBUG
+        #expect(result == nil)
+        #expect(mac.checks.asked == [candidate.model.providerSpec])
+        #expect(try mac.keys.getSecret(for: candidate.account) == "replacement-fixture")
+        #else
+        #expect(result == LiveSessionController.claudeSDKDisconnectMessage)
+        #expect(mac.checks.asked.isEmpty)
+        #expect(try mac.keys.getSecret(for: candidate.account) == "original-fixture")
+        #endif
+        #expect(restored.session.claudeSDKSelected)
+        #expect(restored.session.preferredPlannerModel == candidate.model)
+
+        restored.settings.send(.claudeSDK(false))
+        try #require(!restored.session.claudeSDKSelected)
+        let afterDisconnect = await restored.connections.testAndUse(candidate, key: "next-fixture")
+        #expect(afterDisconnect == nil)
+        #expect(try mac.keys.getSecret(for: candidate.account) == "next-fixture")
+        #expect(restored.session.preferredPlannerModel == candidate.model)
+        #expect(!restored.session.claudeSDKSelected)
+    }
+
     @Test func recheckingGrantsNeverPromptsAndRevocationSurvivesRelaunch() async throws {
         let mac = TestMac()
         defer { mac.erase() }

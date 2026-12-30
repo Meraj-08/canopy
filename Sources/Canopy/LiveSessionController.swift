@@ -90,6 +90,8 @@ final class LiveSessionController: ObservableObject {
     static let voiceDraftRetry = "I couldn’t verify the words. Repeat after “Canopy” or type your request."
     var interruptedEdit: InterruptedEdit?
     var voiceWatch: Task<Void, Never>?
+    var voiceStartupTask: Task<Void, Never>?
+    var liveVoiceEntryID: UUID?
     var retiringVoice: (connection: BrainConnection, reader: Task<Void, Never>?, checkpoint: UUID)?
     var takeoverSpeech: TakeoverSpeech?
     var takeoverHandsOff: (ContinuousClock.Instant) -> Bool = { TakeoverSpeech.handsOff(since: $0) }
@@ -131,7 +133,13 @@ final class LiveSessionController: ObservableObject {
     @Published var textEditFirstFailure: String?
     var tracingTextEdit = false
     static let textEditLog = Logger(subsystem: "dev.canopy.Canopy", category: "TextEditEntry")
-    @Published var activeEntryID: UUID?
+    @Published var activeEntryID: UUID? {
+        didSet {
+            if activeEntryID != oldValue { instantReplyEntryID = nil }
+        }
+    }
+    /// Instant commands retain a checked outcome, but their text is also a written reply.
+    var instantReplyEntryID: UUID?
     @Published var taskView = TaskView()
     var productionE2EObserver: ((ProductionE2ERuntimeEvent) -> Void)?
     var productionE2ETargetDocument: URL?
@@ -532,6 +540,9 @@ final class LiveSessionController: ObservableObject {
         didSet {
             if !micEnabled {
                 captureID = nil
+                voiceStartupTask?.cancel()
+                voiceStartupTask = nil
+                liveVoiceEntryID = nil
                 liveVoiceQueries.removeAll()
                 voiceStartupTarget = nil
             }
@@ -780,6 +791,7 @@ final class LiveSessionController: ObservableObject {
     let defaults: UserDefaults
     let processManager: BrainProcessManager
     let foreground: @MainActor () -> DesktopTarget?
+    var foregroundWindow: @MainActor (String) -> DesktopTarget? = DesktopTarget.foregroundWindow
     let brainRoot: URL?
     let pythonExecutable: String?
     let port: Int
@@ -1088,6 +1100,7 @@ final class LiveSessionController: ObservableObject {
             ? KeychainStore(service: "com.canopy.app-notes")
             : InMemorySecretStore())
         self.defaults = defaults
+        self.claudeSDKSelected = defaults.bool(forKey: "canopy.claudeSDKSelected")
         self.claudeExternalAgent = ClaudeExternalAgentController(defaults: defaults)
         self.voiceChoice = voiceChoice ?? VoiceChoice(defaults: defaults)
         self.foreground = foreground
@@ -1180,6 +1193,7 @@ final class LiveSessionController: ObservableObject {
 
     // A changed selection requires a fresh helper even if the user switches
     // back before the next request and the original arguments match.
+    @Published var claudeSDKSelected = false
     var requiresFreshSetupPlan = false
 
     var grant: ExecutionBroker.Grant?

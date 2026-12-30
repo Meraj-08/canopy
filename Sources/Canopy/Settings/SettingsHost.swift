@@ -78,9 +78,19 @@ final class SettingsHost: ObservableObject {
         login.refresh()
         session.voiceChoice.refreshMicrophones()
         content.hasActivity = hasActivity()
-        if !connections.isChecking { connections.look() }
+        // An account-free scan reports unchecked plans during activation and can erase the verified reply.
+        if !connections.isChecking && !hasVerifiedPlanAwaitingActivation { connections.look() }
         Task { await session.voiceChoice.inspect() }
         refresh()
+    }
+
+    private var hasVerifiedPlanAwaitingActivation: Bool {
+        let saved = session.preferences.value
+        guard saved.step == .firstTask, let model = session.preferredPlannerModel,
+              saved.setupCheckedModel == model.providerSpec,
+              let plan = ModelAccountCheck(rawValue: model.routeID),
+              connections.entry(plan.rawValue)?.row.state == .working else { return false }
+        return connections.hasSetupModel(model)
     }
 
     func refreshSystemAccess() {
@@ -145,6 +155,8 @@ final class SettingsHost: ObservableObject {
         next.taskRunning = session.isRunning
         next.canRestartHelper = !restarting && helperIdle
         next.escapeReadiness = escapeReadiness
+        next.claudeSDKSelected = session.claudeSDKSelected
+        next.canSelectClaudeSDK = session.canSelectClaudeSDK
         next.shortcuts = AssistantShortcut.allCases.map(\.title)
         next.shortcut = shortcut?.preferred.title
         next.shortcutNote = shortcut.flatMap { $0.preferred != .disabled && $0.active != $0.preferred ? $0.status : nil }
@@ -378,6 +390,7 @@ final class SettingsHost: ObservableObject {
             if next.listenOnOpen { permissions.refresh() }
             if !next.listenOnOpen || (permissions.state(.microphone).isAllowed && session.voiceChoice.liveRoute() != nil) {
                 choices.setListenOnOpen(next.listenOnOpen)
+                if !next.listenOnOpen { session.cancelPendingLaunchListening() }
             } else {
                 notice = "Allow microphone access and verify a Whisper model before enabling listening on open."
             }
@@ -448,6 +461,8 @@ final class SettingsHost: ObservableObject {
             if !connections.removeKey(for: company) { notice = "macOS couldn’t remove this key. Try again." }
         case .removePlan(let company): connections.disconnect(company)
         case .signOut(let plan): connections.signOut(plan)
+        case .claudeSDK(let enabled):
+            session.selectClaudeSDK(enabled)
         case .stopPlan:
             if let company = session.preferredPlannerModel.flatMap({ ModelIdentity($0).company }) { connections.disconnect(company) }
         case .chooseAnotherModel: connections.chooseAnotherModel()
@@ -459,12 +474,18 @@ final class SettingsHost: ObservableObject {
         case .signIn(let row): connections.signIn(row.id)
         case .help(let row): actions.openURL(ModelHelp.page(for: row.id))
         case .getOllama: actions.openURL(ModelHelp.ollama)
-        case .use(let row, _, _): connections.use(row.id, agreed: true)
+        case .use(let row, _, _):
+            if connections.requiresClaudeSDKDisconnect(row.id) { notice = LiveSessionController.claudeSDKDisconnectMessage }
+            else { connections.use(row.id, agreed: true) }
         case .alternative(nil):
             connections.cancelBackupCheck()
             if !session.saveBackupModel(nil) { notice = "Canopy couldn’t save this. Nothing was changed. Try again." }
             session.applyModelChangeWhenIdle()
         case .alternative(let row?):
+            guard !connections.requiresClaudeSDKDisconnect(row.id, as: .backup) else {
+                notice = LiveSessionController.claudeSDKDisconnectMessage
+                return
+            }
             connections.droppedBackup = nil
             connections.use(row.id, agreed: true, as: .backup)
         case .localOnly(let on):

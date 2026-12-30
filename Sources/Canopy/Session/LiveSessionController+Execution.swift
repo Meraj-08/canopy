@@ -9,6 +9,40 @@ import os
 import SwiftUI
 
 extension LiveSessionController {
+    /// Stop clears boundTarget synchronously. Keep only the original window
+    /// and the read-only foreground lookup for the remaining fade.
+    func pointerWithdrawalTarget() -> (@MainActor () -> Bool)? {
+        guard activeMode == .drive, let target = boundTarget, target.window != nil,
+              preferences.effective.agentCursorVisible else { return nil }
+        // The main window can outlive focus during takeover.
+        return { [foregroundWindow] in foregroundWindow(kAXFocusedWindowAttribute) == target }
+    }
+
+    func strokePointer(for gate: LiveExecutionAuthority, revision: UInt64, target: DesktopTarget)
+        -> @MainActor (CGPoint) -> Void {
+        let session = generation
+        let observation = observationGeneration
+        let scope = sharingScope
+        var cursor: UInt64? = agentCursor.lifecycle.generation
+        return { [weak self, weak gate] point in
+            guard let self, let gate, !Task.isCancelled, self.authority === gate,
+                  gate.activeRevision == revision, self.generation == session,
+                  self.agentCursor.lifecycle.generation == cursor else { return }
+            let settings = self.preferences.effective
+            guard self.observationGeneration == observation, self.sharingScope == scope,
+                  self.activeMode == .drive, self.taskStarted, self.isRunning, !self.external,
+                  self.boundTarget == target, self.targetIsCurrent, self.nativeActionPending,
+                  self.screenCaptureEnabled, self.windowStream?.consentIsCurrent == true,
+                  settings.driveConsent, settings.agentCursorVisible else {
+                cursor = nil
+                if self.agentCursor.isVisible { self.agentCursor.dismiss(.invalidTarget) }
+                return
+            }
+            self.agentCursor.followStroke(at: point)
+            cursor = self.agentCursor.isVisible ? self.agentCursor.lifecycle.generation : nil
+        }
+    }
+
     func checkEditDestination(_ executor: DesktopActionExecutor, beforeStop: () -> Void = {}) -> Bool {
         guard activeMode == .drive, !external else { return true }
         guard editReviews.document.matches(entry: currentTurn?.entryID, current: executor.editDestination),
@@ -194,6 +228,8 @@ extension LiveSessionController {
             executor.takeTurn = nil
             executor.reviewGesture = nil
             executor.passiveOverlayID = nil
+            executor.strokePoint = nil
+            executor.strokePanelID = nil
             executor.gestureConsent = nil
         }
         defer {
@@ -231,7 +267,11 @@ extension LiveSessionController {
                     executor.gestureConsent?() == true
                 }
                 conversation?.recordReview(id: action.id, decision: approved ? .approved : .notApproved)
-                if approved { self.showAgentCursor(for: action) }
+                if approved, self.connection === conn, self.authority === gate,
+                   self.generation == actionGeneration, gate.activeRevision == revision, revision != nil,
+                   self.currentTurn === conversation, !Task.isCancelled {
+                    self.showAgentCursor(for: action)
+                }
                 return approved
             }
         }
@@ -277,7 +317,7 @@ extension LiveSessionController {
             executor.confirmAction = { [weak self, weak executor] request, valid in
                 guard let self, let executor, executor.generalConsent?() == true, valid() else { return false }
                 if executor.requiresEditDestination(action), !self.checkEditDestination(executor) { return false }
-                self.agentCursor.dismiss(.hidden)
+                if !manipulationPointer { self.agentCursor.dismiss(.hidden) }
                 let line = "Review this step. To allow it, click with a mouse or trackpad."
                 self.pendingApproval = line
                 self.statusLine = line
@@ -294,7 +334,9 @@ extension LiveSessionController {
                 if approved, !self.validateActiveGroundedGuide(target: executor.observedTarget, action: action) {
                     return false
                 }
-                if approved && !manipulationPointer { self.showAgentCursor(for: action) }
+                if approved, !manipulationPointer, executor.generalConsent?() == true, !Task.isCancelled {
+                    self.showAgentCursor(for: action)
+                }
                 return approved
             }
         } else if !executor.generalActions, action.kind == "move_window", action.args.position == "undo",
@@ -356,6 +398,10 @@ extension LiveSessionController {
             if !manipulationPointer {
                 showAgentCursorBeforeExecute(for: action, reviewGestureInstalled: executor.reviewGesture != nil)
             }
+            if action.kind == "canvas", let gate, let revision, let target = boundTarget {
+                executor.strokePanelID = { [weak self] in self?.agentCursor.passiveWindowID }
+                executor.strokePoint = strokePointer(for: gate, revision: revision, target: target)
+            }
             let watch = observeAction(action, on: conn, executor: executor, probe: actionProbe,
                                       previousWrite: previousWrite)
             defer { watch?.stop() }
@@ -364,6 +410,9 @@ extension LiveSessionController {
         }
         guard connection === conn, generation == actionGeneration, currentTurn === conversation,
               authority === gate else { return }
+        if action.kind == "canvas", agentCursor.currentState == .moving {
+            agentCursor.dismiss(.hidden)
+        }
         if action.kind == "new_document", result.verified, let transfer {
             recordCreatedDocument(executor.targetAfter(action, result: result)?.window, for: transfer)
         }

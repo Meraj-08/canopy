@@ -46,6 +46,22 @@ struct WindowCaptureScopeTests {
         }
     }
 
+    @Test func layoutRecoveryCannotReintroduceCanopyEvenWithExactWindowAndDisplay() {
+        let own = ProcessInfo.processInfo.processIdentifier
+        let display = DisplayGeometry(id: 2, widthPt: 1200, heightPt: 900, scale: 2, originX: -1200)
+        let filter = CapturePrivacyFilter(targetAppBundleID: bundle, excludedBundleIDs: [])
+        for pid in [own, own + 1] {
+            let target = WindowCaptureScope(pid: pid, bundle: bundle, windowID: 41, bounds: frame, display: display)
+            let window = WindowCaptureScope.Candidate(pid: pid, bundle: bundle, bounds: frame, layer: 0,
+                                                       windowID: 41, display: display)
+            #expect(target.canRecoverLayout(to: target) == (pid != own))
+            #expect(target.canRecoverLayout(against: window, filter: filter) == (pid != own))
+            #expect(target.match([window], filter: filter) == (pid == own ? nil : 0))
+            #expect(target.invalidationReason(comparedTo: target) == (pid == own ? .scopeRevoked : nil))
+            if pid == own { #expect(target.diagnoseMismatch(against: [window], filter: filter) == .scopeRevoked) }
+        }
+    }
+
     @Test func uniqueWindowRequiresOwnerBoundsAndLayer() {
         let unrelated: [WindowCaptureScope.Candidate] = [
             .init(pid: 10, bundle: bundle, bounds: frame, layer: 0),

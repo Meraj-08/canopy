@@ -135,14 +135,22 @@ public struct DesktopTarget: Equatable {
     }
 
     @MainActor public static func foreground() -> Self? {
+        foreground { $0.element(kAXFocusedWindowAttribute) ?? $0.element(kAXMainWindowAttribute) }
+    }
+
+    /// Read exactly the requested window attribute, without substituting the main window.
+    @MainActor package static func foregroundWindow(_ attribute: String) -> Self? {
+        foreground { $0.element(attribute) }
+    }
+
+    @MainActor private static func foreground(window: (AXUIElement) -> AXUIElement?) -> Self? {
         guard let app = NSWorkspace.shared.frontmostApplication, app.isActive, !app.isTerminated,
               let bundle = app.bundleIdentifier,
               let identity = Self(pid: app.processIdentifier, bundle: bundle, window: nil) else { return nil }
         guard AXIsProcessTrusted() else { return identity }
         let root = AXUIElementCreateApplication(identity.pid)
         guard AXUIElementSetMessagingTimeout(root, 0.2) == .success else { return nil }
-        return Self(pid: identity.pid, bundle: bundle,
-                    window: root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute))
+        return Self(pid: identity.pid, bundle: bundle, window: window(root))
     }
 }
 
@@ -2377,6 +2385,19 @@ public final class DesktopActionExecutor {
     // be supplied by a planner, socket client or a previous command.
     private var gestureAppearance: GestureAppearance?
     package var reviewGesture: (@MainActor (GesturePreview) async -> Bool)?
+    package var strokePoint: (@MainActor (CGPoint) -> Void)?
+    package var strokePanelID: (@MainActor () -> UInt32?)?
+
+    // The floating pointer is separate from the passive guidance window.
+    // Keep every other window, including Canopy's interactive panels.
+    static func excludingStrokePanel(_ rows: [[String: Any]], id: UInt32?) -> [[String: Any]] {
+        guard let id, id > 0 else { return rows }
+        return rows.filter {
+            ($0[kCGWindowNumber as String] as? UInt32) != id ||
+                ($0[kCGWindowOwnerPID as String] as? pid_t) != ProcessInfo.processInfo.processIdentifier
+        }
+    }
+
     package var passiveOverlayID: (@MainActor () -> UInt32?)?
     package var gestureConsent: (@MainActor () -> Bool)?
 
@@ -2923,6 +2944,28 @@ public final class DesktopActionExecutor {
             return .refused("The remaining drawing needs a fresh canvas action.")
         }
         if isolated, route == .mail, let isolatedMail {
+            #if DEBUG
+            if action.args.operation == "send", let draft = isolatedMail.offlineDraft {
+                guard let confirmAction, inputTargets.grant != nil else {
+                    return .refused("Mail needs local approval.")
+                }
+                let identity = binding
+                let result = await isolatedMail.simulateSend(action, draft: draft, authority: authority,
+                    repeated: repeated, pace: actionPace, sleep: paceSleep, risk: {
+                        guard self.isolatedMail?.offlineDraft === draft,
+                              self.manipulationCurrent(action, authority: authority, identity: identity),
+                              let reason = ActionRisk.danger(in: "Send") else { return .refuse("Mail review expired.") }
+                        return self.gated(.ask(reason), .press, on: nil, roles: [])
+                    }, confirm: { question, valid in
+                        await confirmAction(question) {
+                            valid() && self.isolatedMail?.offlineDraft === draft &&
+                                self.manipulationCurrent(action, authority: authority, identity: identity)
+                        }
+                    })
+                if result.dispatchCertainty != .notSent { approvedActionID = action.id }
+                return result
+            }
+            #endif
             return await performMail(action, using: isolatedMail, authority: authority, repeated: repeated)
         }
         if isolated, route == .manipulation, let boundary = isolatedManipulation {
@@ -3863,7 +3906,7 @@ public final class DesktopActionExecutor {
                           !self.hasSensitiveContent,
                           let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                               kCGNullWindowID) as? [[String: Any]] else { return false }
-                    return CanvasVerification.visible(area, rows: rows, scope: bound.scope,
+                    return CanvasVerification.visible(area, rows: Self.excludingStrokePanel(rows, id: self.strokePanelID?()), scope: bound.scope,
                                                       overlay: self.passiveOverlayID?())
                 }
                 image?.captureCanvas = { area in
@@ -3909,7 +3952,7 @@ public final class DesktopActionExecutor {
                 self.manipulationApproval(action, app: context.target.localizedName ?? context.bundle, title: title,
                                           detail: detail, picture: picture, authority: context.authority, identity: identity)
             }, forceReview: repeated || action.args.review != nil ||
-                self.gated(.run, .press, on: nil, roles: []).asks, speed: actionPace)
+                self.gated(.run, .press, on: nil, roles: []).asks, speed: actionPace, strokePoint: strokePoint)
     }
 
     private func manipulationWindows(named name: String, only allowed: NSRunningApplication? = nil)
@@ -3988,7 +4031,8 @@ public final class DesktopActionExecutor {
             guard display.containsPointSafely(point), bounds.contains(point),
                   let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                        kCGNullWindowID) as? [[String: Any]],
-                  GesturePreview.unobscured(at: point, rows: rows, scope: scope, passiveOverlayID: self.passiveOverlayID?())
+                  GesturePreview.unobscured(at: point, rows: Self.excludingStrokePanel(rows, id: self.strokePanelID?()),
+                                           scope: scope, passiveOverlayID: self.passiveOverlayID?())
             else { return nil }
             var result: AXUIElement?
             var owner: pid_t = 0

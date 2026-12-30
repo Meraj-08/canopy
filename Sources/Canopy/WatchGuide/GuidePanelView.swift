@@ -146,6 +146,9 @@ struct GuidePanelCard: View {
 
     private var stepHeader: some View {
         Text(state.stepTitle)
+            #if DEBUG
+            .preference(key: RenderedPanelLines.self, value: [state.stepTitle])
+            #endif
             .font(.canopyHeadline)
             .foregroundStyle(.canopyText)
             .fixedSize(horizontal: false, vertical: true)

@@ -155,7 +155,7 @@ struct SharingSessionTests {
         #expect(!session.stopIfBrainHasWithdrawnSharing())
     }
 
-    @Test(arguments: ["before", "window", "recipient", "unchanged"])
+    @Test(arguments: ["before", "staleBefore", "window", "recipient", "staleDuring", "unchanged"])
     func voiceAXReplyChecksWindowAndRecipientAcrossSuspension(_ change: String) async throws {
         defer { clean() }
         let session = session()
@@ -167,14 +167,18 @@ struct SharingSessionTests {
         session.boundTarget = first
         let scope = session.sharingScope
         if change == "before" { session.boundTarget = other }
+        let observation = session.observationGeneration
+        func captureIsCurrent() -> Bool { session.observationGeneration == observation }
+        if change == "staleBefore" { session.observationGeneration &+= 1 }
         var sent = 0
-        let valid = try await session.sendVoiceAXReply(scope: scope, stillCurrent: { true }) { _ in
+        let valid = try await session.sendVoiceAXReply(scope: scope, stillCurrent: { captureIsCurrent() }) { _ in
             sent += 1
             await Task.yield()
+            if change == "staleDuring" { session.observationGeneration &+= 1 }
             if change == "window" { session.boundTarget = other }
             if change == "recipient" { session.recordConnectedProviders(["gemini:replacement"]) }
         }
-        #expect(sent == (change == "before" ? 0 : 1))
+        #expect(sent == (change == "before" || change == "staleBefore" ? 0 : 1))
         #expect(valid == (change == "unchanged"))
     }
 
@@ -547,6 +551,7 @@ struct SharingSessionTests {
         }
     }
 
+    #if DEBUG
     @Test(.enabled(if: python != nil))
     func freshSetupAnswersFromSharedSyntheticNotesWithMicrophoneDenied() async throws {
         let mac = TestMac()
@@ -646,6 +651,7 @@ struct SharingSessionTests {
         #expect(relaunched.session.preferredPlannerModel == key.model)
         #expect(!relaunched.choices.listenOnOpen)
     }
+    #endif
 
     /// The real brain on this Mac. Requests to companies are only written to a file.
     func withRecordedBrain(voice: Bool = false, answer: Bool = false, localOnly: Bool = false, canvas: Bool = false,

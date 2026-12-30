@@ -5,11 +5,12 @@ import CoreGraphics
 package struct ConversationBubblePlacement: Equatable {
     private static let preferredWidth: CGFloat = 328
     private static let minimumWidth: CGFloat = 208
-    private static let chromeHeight: CGFloat = 144
-    private static let minimumBubbleHeight: CGFloat = 54
+    package static let chromeHeight: CGFloat = 144
+    package static let minimumBubbleHeight: CGFloat = 54
     private static let preferredBubbleHeight: CGFloat = 146
 
     private let region: CGRect
+    private var reference: CGRect? = nil
 
     package var bubbleSize: CGSize { bubbleSize(readingFullAnswer: false) }
 
@@ -57,11 +58,49 @@ package struct ConversationBubblePlacement: Equatable {
         }
     }
 
+    /// Prefer the side with the most reading width. Vertical space is shared
+    /// by the cloud and answer, so keep the entire panel clear as it grows.
+    package static func reply(display: CGRect, visible: CGRect, safeTopInset: CGFloat,
+                              window: CGRect?, reference: CGRect?) -> Self? {
+        guard let object = reference, usable(object), display.contains(object),
+              visible.intersects(object), let window, usable(window), window.contains(object) else {
+            return resolve(display: display, visible: visible, safeTopInset: safeTopInset, target: window)
+        }
+        guard let safe = resolve(display: display, visible: visible, safeTopInset: safeTopInset, target: nil) else { return nil }
+        let bounds = display.intersection(visible)
+        let left = bounds.minX + 8, right = bounds.maxX - 8
+        let gap: CGFloat = 12
+        let width = min(preferredWidth, max(right - object.maxX - gap, object.minX - left - gap)).rounded(.down)
+        if width >= minimumWidth {
+            let x = right - object.maxX - gap >= width ? object.maxX + gap : object.minX - gap - width
+            return Self(region: CGRect(x: x, y: safe.region.minY, width: width, height: safe.region.height),
+                        reference: object)
+        }
+        let above = safe.region.maxY - object.maxY - gap
+        let below = object.minY - gap - safe.region.minY
+        let height = max(above, below)
+        guard height >= chromeHeight + minimumBubbleHeight else { return nil }
+        let x = min(max(left, object.midX - safe.region.width / 2), right - safe.region.width)
+        let y = above > below ? object.maxY + gap : safe.region.minY
+        return Self(region: CGRect(x: x, y: y, width: safe.region.width, height: height), reference: object)
+    }
+
     package func panelFrame(size: CGSize) -> CGRect? {
         guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
         let width = min(size.width, region.width)
         let height = min(size.height, region.height)
-        return CGRect(x: region.midX - width / 2, y: region.maxY - height, width: width, height: height)
+        var x = region.midX - width / 2
+        var y = region.maxY - height
+        if let object = reference {
+            if region.minX >= object.maxX || region.maxX <= object.minX {
+                x = region.minX >= object.maxX ? region.minX : region.maxX - width
+                y = min(y, max(region.minY, object.midY + Self.chromeHeight - height))
+            } else {
+                x = min(max(region.minX, object.midX - width / 2), region.maxX - width)
+                if region.minY >= object.maxY { y = region.minY }
+            }
+        }
+        return CGRect(x: x, y: y, width: width, height: height)
     }
 
     private static func usable(_ rect: CGRect) -> Bool {

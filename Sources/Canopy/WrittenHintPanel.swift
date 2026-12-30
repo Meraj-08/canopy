@@ -65,8 +65,10 @@ struct WrittenHintPanel: View {
             } else if !session.isRunning, session.companion.state == .guiding,
                       let marker = session.annotationStore.items.last, let target = session.boundTarget {
                 let name = NSRunningApplication(processIdentifier: target.pid)?.localizedName ?? "Selected window"
+                // The outcome renders the filtered answer. The session status can still
+                // contain the original reply or a separate warning.
                 GuidePanelCard(state: .init(appName: name, stepNumber: marker.stepNumber,
-                                            instruction: marker.label ?? session.statusLine),
+                                            instruction: marker.label ?? "Look for the highlighted area."),
                                previewOnly: true, send: receive)
                     .task(id: marker.targetRevision) {
                         let remove = PipWatchFocus.install(pid: target.pid, observeElement: false,

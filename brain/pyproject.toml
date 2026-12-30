@@ -28,4 +28,4 @@ canopy-brain = "canopy_brain.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-canopy_brain = ["form_requests.json"]
+canopy_brain = ["form_requests.json", "claude_session.mjs"]

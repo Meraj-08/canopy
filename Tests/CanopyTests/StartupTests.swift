@@ -197,6 +197,8 @@ struct StartupTests {
         let open = event(AEEventID(kAEOpenApplication))
         #expect(CanopyOpenEvent.allowsListening(open, active: true))
         #expect(!CanopyOpenEvent.allowsListening(open, active: false))
+        open.setParam(NSAppleEventDescriptor(boolean: false), forKeyword: AEKeyword(kAEApplicationActivationExpected))
+        #expect(!CanopyOpenEvent.allowsListening(open, active: true))
         for key in [keyAELaunchedAsLogInItem, keyAELaunchedAsServiceItem] {
             let automatic = event(AEEventID(kAEOpenApplication))
             automatic.setParam(NSAppleEventDescriptor(boolean: true), forKeyword: AEKeyword(key))
@@ -425,6 +427,72 @@ struct StartupTests {
             let reopened = mac.launch()
             #expect(reopened.introduction == nil && reopened.session.hasPlannerModel)
             #expect(mac.asked.isEmpty && !reopened.session.preferences.value.driveConsent)
+        }
+    }
+
+    enum SetupPlanChange: CaseIterable, Sendable {
+        case none, failedCheck, disconnect, changedSelection
+    }
+
+    @Test(arguments: [ModelAccountCheck.codex, .antigravity], SetupPlanChange.allCases)
+    func voiceSettingsKeepsOnlyTheVerifiedSetupPlan(_ plan: ModelAccountCheck, change: SetupPlanChange) async throws {
+        try await mac { mac in
+            let ready = plan == .codex ? Self.readyCodex : Self.readyAntigravity
+            let unchecked = ScriptedChecks.connection(#"{"route_id":"\#(plan.rawValue)","name":"\#(plan.toolName)","recipient":"\#(plan.recipient)","local":false,"installed":true,"usable":false,"code":"consent_required","detail":"Not checked","models":[]}"#)
+            mac.checks.findings = ModelFindings(connections: [unchecked])
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+            host.send(.next)
+            await run.connections.look().value
+            mac.checks.findings = ModelFindings(connections: [ready])
+            await run.connections.look(askAbout: plan.rawValue).value
+            host.send(.choose(plan.rawValue))
+            host.send(.use(plan.rawValue, sendNamesAndText: false))
+            try #require(await until { host.screen.models.working != nil })
+            let model = try #require(run.session.preferredPlannerModel)
+            host.send(.next)
+            host.send(.next)
+            try #require(host.screen.showsActivation && host.screen.savedModelState == .ready)
+
+            let calls = mac.checks.asked
+            let lookups = mac.checks.lookups
+            mac.checks.findings = ModelFindings(connections: [unchecked])
+            host.openVoice = {
+                run.session.requestVoiceSettings()
+                run.settings.open()
+            }
+            host.send(.openVoice)
+            try #require(await until { !run.connections.discovering })
+            host.refresh()
+            #expect(run.session.requestedSettingsPage == .voice)
+            #expect(host.screen.showsActivation && host.screen.savedModelState == .ready)
+            #expect(run.connections.entry(plan.rawValue)?.row.state == .working)
+            #expect(mac.checks.asked == calls && mac.checks.lookups == lookups)
+            #expect(mac.asked.isEmpty)
+
+            switch change {
+            case .none: break
+            case .failedCheck:
+                let signedOut = ScriptedChecks.connection(#"{"route_id":"\#(plan.rawValue)","name":"\#(plan.toolName)","recipient":"\#(plan.recipient)","local":false,"installed":true,"usable":false,"code":"signed_out","detail":"Signed out","models":[]}"#)
+                mac.checks.findings = ModelFindings(connections: [signedOut])
+                await run.connections.look(askAbout: plan.rawValue).value
+                #expect(run.connections.entry(plan.rawValue)?.row.state == .signedOut)
+            case .disconnect:
+                await run.connections.disconnect(plan.recipient)?.value
+                try #require(await until { !run.connections.discovering })
+                #expect(run.session.preferredPlannerModel == nil)
+            case .changedSelection:
+                try #require(run.session.saveChosenModel(PlannerModelSelection(routeID: "ollama", modelID: "qwen3-vl:8b")))
+            }
+            host.refresh()
+            host.send(.activate)
+            if change == .none {
+                #expect(run.session.preferences.value.step == .finished)
+                #expect(run.session.preferredPlannerModel == model)
+            } else {
+                #expect(host.screen.step == .model && host.problem != nil)
+                #expect(run.session.preferences.value.step == .model)
+            }
         }
     }
 

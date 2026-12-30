@@ -354,10 +354,16 @@ final class ModelConnections: ObservableObject {
 
     enum Purpose { case main, backup }
 
+    func requiresClaudeSDKDisconnect(_ id: String, as purpose: Purpose = .main) -> Bool {
+        guard let model = entry(id)?.selection else { return false }
+        return !session.allowsClaudeSDKSelection(model, asBackup: purpose == .backup)
+    }
+
     /// `agreed` is true only when the user pressed Use on the sheet that names the company.
     @discardableResult
     func use(_ id: String, agreed now: Bool, as purpose: Purpose = .main) -> Task<Void, Never>? {
-        guard !isChecking, let entry = entry(id), entry.canUse, let model = entry.selection else { return nil }
+        guard !isChecking, let entry = entry(id), entry.canUse, let model = entry.selection,
+              session.allowsClaudeSDKSelection(model, asBackup: purpose == .backup) else { return nil }
         if let plan = ModelAccountCheck(rawValue: id), endings[plan] != nil { return nil }
         if let hosted = entry.hosted {
             guard purpose == .main, hosted == session.preferences.effective.approvedHostedModel,
@@ -379,7 +385,8 @@ final class ModelConnections: ObservableObject {
         // but cannot change the selection or retain a retry permission.
         let stillCurrent = { @MainActor [weak self] in
             guard let self, self.check?.id == token else { return false }
-            guard !Task.isCancelled, session.generation == generation, session.contextRevision == context,
+            guard !Task.isCancelled, session.allowsClaudeSDKSelection(model, asBackup: purpose == .backup),
+                  session.generation == generation, session.contextRevision == context,
                   session.activeEntryID == entryID, session.preferences.effective.revision == settings,
                   entry.keyAccount.flatMap({ session.keychain.setupKeyVersion(for: $0) }) == checkedVersion,
                   entry.keyAccount.flatMap({ session.keychain.keyRevision(for: $0) }) == keyRevision else {
@@ -583,6 +590,7 @@ final class ModelConnections: ObservableObject {
     /// touches Keychain or the selected route, including when replacing an active key.
     func testAndUse(_ candidate: APIKeyCandidate, key: String) async -> String? {
         let unavailable = "Finish the current task or check, then try again."
+        guard session.allowsClaudeSDKSelection(candidate.model) else { return LiveSessionController.claudeSDKDisconnectMessage }
         guard !isChecking, session.canApplySetup, !session.reviewedVoice.isActive else { return unavailable }
         guard !key.isEmpty, key.utf8.count <= 8192, !key.contains(where: { $0.isWhitespace }),
               !key.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return "Enter a valid API key." }
@@ -610,7 +618,9 @@ final class ModelConnections: ObservableObject {
             session.replyReservationsUSD += ((error as? ModelReplyCheckError)?.reservedUSD ?? 0) - hold
             return APIKeyCandidate.failure(error)
         }
-        guard !Task.isCancelled, !probe.isCancelled, session.activeEntryID == entryID, session.canApplySetup, session.generation == generation,
+        guard !Task.isCancelled, !probe.isCancelled else { return unavailable }
+        guard session.allowsClaudeSDKSelection(candidate.model) else { return LiveSessionController.claudeSDKDisconnectMessage }
+        guard session.activeEntryID == entryID, session.canApplySetup, session.generation == generation,
               session.contextRevision == context, session.preferences.effective.revision == revision,
               store.setupKeyVersion(for: account) == previousVersion,
               store.keyRevision(for: account) == version else { return unavailable }

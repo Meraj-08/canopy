@@ -4,6 +4,97 @@ import Testing
 @testable import CanopyOverlay
 
 struct ConversationBubbleTests {
+    @Test func contextualAnswerReflowsAndRespectsTheWindowAfterMarkerLoss() throws {
+        for display in [CGRect(x: -800, y: 500, width: 800, height: 600),
+                        CGRect(x: 200, y: -900, width: 310, height: 900)] {
+            let visible = display.insetBy(dx: 20, dy: 10)
+            func placement(_ object: CGRect?) -> ConversationBubblePlacement? {
+                .reply(display: display, visible: visible, safeTopInset: 44, window: display, reference: object)
+            }
+            for x in [visible.minX, visible.maxX - 80] {
+                for y in [visible.minY, visible.maxY - 60] {
+                    let marker = CGRect(x: x, y: y, width: 80, height: 60)
+                    let layout = try #require(placement(marker))
+                    for size in [CGSize(width: 160, height: 110), CGSize(width: 800, height: 1200)] {
+                        let frame = try #require(layout.panelFrame(size: size))
+                        #expect(visible.contains(frame))
+                        #expect(frame.maxY <= display.maxY - 49)
+                        #expect(!frame.intersects(marker))
+                    }
+                }
+            }
+            #expect(placement(display) == nil)
+            #expect(placement(nil) == nil)
+            #expect(placement(display.offsetBy(dx: 2000, dy: 0)) == nil)
+            let unbound = ConversationBubblePlacement.reply(display: display, visible: visible,
+                                                             safeTopInset: 44, window: nil, reference: nil)
+            #expect(unbound != nil)
+        }
+    }
+
+    @MainActor
+    @Test func referenceRequiresOneCurrentMarkerForTheSameEntry() throws {
+        let bounds = CGRect(x: -800, y: 500, width: 800, height: 600)
+        let display = OverlayDisplay(id: 2, frame: bounds, visibleFrame: bounds, safeTop: 0)
+        let state = OverlayRenderState()
+        let now = ContinuousClock.now
+        let entry = UUID()
+        state.refresh(on: [display], primaryTop: 700,
+                      axWindow: CGRect(x: -800, y: -400, width: 800, height: 600),
+                      identity: UUID(), now: now, show: true, invalidateGuidance: {})
+        let revision = try #require(state.beginGuidance(now: now))
+        let rect = CGRect(x: 100, y: 120, width: 90, height: 70)
+        let marker = ScreenAnnotation(kind: .circle, rect: rect, targetRevision: revision)
+        state.publish([marker])
+        state.bindReference(entry: entry, rect: rect)
+        #expect(state.conversationReference(for: entry, now: now) == CGRect(x: -700, y: 910, width: 90, height: 70))
+        #expect(state.conversationReference(for: UUID(), now: now) == nil)
+        #expect(state.conversationReference(for: entry, now: now + .seconds(6)) == nil)
+        state.publish([marker, ScreenAnnotation(kind: .circle, rect: rect, targetRevision: revision)])
+        state.bindReference(entry: entry, rect: rect)
+        #expect(state.conversationReference(for: entry, now: now) == nil)
+        state.publish([marker])
+        #expect(state.conversationReference(for: entry, now: now) == nil)
+    }
+
+    @MainActor
+    @Test func annotationsWithUnmeasuredTextUseWindowFallback() throws {
+        let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let display = OverlayDisplay(id: 1, frame: bounds, visibleFrame: bounds, safeTop: 0)
+        let state = OverlayRenderState()
+        let now = ContinuousClock.now
+        let entry = UUID()
+        state.refresh(on: [display], primaryTop: bounds.maxY, axWindow: bounds,
+                      identity: UUID(), now: now, show: true, invalidateGuidance: {})
+        let revision = try #require(state.beginGuidance(now: now))
+        let note = "Choose the account you want to use"
+        func check(_ kind: AnnotationKind, label: String? = nil, contextual: Bool, width: CGFloat = 40) {
+            let anchor = CGRect(x: bounds.midX - width / 2, y: 280, width: width, height: 40)
+            state.publish([ScreenAnnotation(kind: kind, rect: anchor, label: label, targetRevision: revision)])
+            state.bindReference(entry: entry, rect: anchor)
+            let reference = state.conversationReference(for: entry, now: now)
+            let layout = ConversationBubblePlacement.reply(display: bounds, visible: bounds,
+                                                           safeTopInset: 0, window: bounds, reference: reference)
+            if contextual {
+                #expect(reference == anchor && layout != nil)
+            } else {
+                #expect(reference == nil, "Unexpected contextual anchor for \(kind)")
+                #expect(layout == nil)
+            }
+        }
+        for kind in [AnnotationKind.card, .answer, .label] {
+            check(kind, contextual: false, width: 60)
+        }
+        check(.callout, contextual: false)
+        check(.callout, label: note, contextual: false)
+        for kind in [AnnotationKind.step, .box, .ellipse, .stroke, .spotlight, .fieldOutline] {
+            check(kind, contextual: true)
+            check(kind, label: note, contextual: false)
+        }
+        check(.circle, label: note, contextual: true)
+        check(.pen, label: note, contextual: true)
+    }
+
     @Test func growingPanelKeepsItsAnchorClearOfTargetOnOffsetDisplay() throws {
         let display = CGRect(x: -1400, y: 420, width: 1400, height: 850)
         let visible = CGRect(x: -1340, y: 448, width: 1340, height: 822)
@@ -59,6 +150,25 @@ struct ConversationBubbleTests {
         #expect(multiline.height > short.height)
         #expect(long.height > multiline.height)
         #expect(long.width <= Int(maximum.width) && long.height <= Int(maximum.height))
+    }
+
+    @MainActor
+    @Test func replyZoomReflowsPreviewAndFullTextInsideTheSameBounds() throws {
+        let maximum = CGSize(width: 238, height: 112)
+        func render(_ text: String, full: Bool, size: CGFloat) throws -> CGImage {
+            let bubble = ConversationBubble(text: text, maximumSize: maximum,
+                                            previewLines: full ? nil : 3, readingFullAnswer: full,
+                                            open: {}, dismiss: {})
+            return try #require(ImageRenderer(content: bubble.font(.system(size: size))).cgImage)
+        }
+        for full in [false, true] {
+            let original = try render("Zoom", full: full, size: 12)
+            let enlarged = try render("Zoom", full: full, size: 20)
+            #expect(enlarged.height > original.height)
+            let long = try render(String(repeating: "Second line दूसरी पंक्ति ", count: 48), full: full, size: 20)
+            #expect(long.width <= Int(maximum.width))
+            #expect(long.height <= Int(maximum.height))
+        }
     }
 
     @MainActor

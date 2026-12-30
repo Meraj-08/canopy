@@ -5,6 +5,25 @@ import Testing
 
 @MainActor
 struct ClaudeExternalAgentControllerTests {
+    #if DEBUG
+    @Test func sdkRequiresExactChoiceAndDisconnectRetiresIt() throws {
+        let domain = "canopy.test.sdk.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.selectClaudeSDK(true)
+        #expect(!session.claudeSDKSelected)
+        try #require(session.saveChosenModel(.init(routeID: "anthropic", modelID: "claude-sonnet-5-6")))
+        #expect(!session.claudeSDKSelected)
+        session.selectClaudeSDK(true)
+        #expect(session.claudeSDKSelected && session.requiresFreshSetupPlan)
+        let restored = LiveSessionController(defaults: defaults, foreground: { nil })
+        #expect(restored.claudeSDKSelected)
+        restored.selectClaudeSDK(false)
+        #expect(!restored.claudeSDKSelected && restored.preferredPlannerModel == nil)
+    }
+    #endif
+
     @Test func externalAgentDefaultsToDisabledOptInAndUnattachedMCP() {
         let suiteName = "canopy.test.claude.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!

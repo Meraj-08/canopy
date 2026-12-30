@@ -49,6 +49,7 @@ extension LiveSessionController {
             release(stopped: true)
             return false
         }
+        liveVoiceEntryID = currentTurn?.entryID
         replyTurn = ReplyTurn(id: requestID)
         isRunning = true
         progressConversation = conversations.selectedID

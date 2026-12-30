@@ -681,6 +681,7 @@ public actor BrainProcessManager {
         plan: BrainLaunchPlan,
         secrets: any SecretStoring,
         verifiedExternalModelPath: String? = nil,
+        claudeSDK: Bool = false,
         approvedHostedModel: HostedModel? = nil
     ) async throws {
         launchNumber += 1
@@ -703,7 +704,19 @@ public actor BrainProcessManager {
 
         // A plan runs a company's own tool below this process. It gets no key and nothing unlisted.
         let usesPlan = ModelAccountCheck.usesPlan(plan.providerChain)
-        var env = Self.inheritedEnvironment(usesPlan: usesPlan)
+        var env = Self.inheritedEnvironment(usesPlan: usesPlan || claudeSDK)
+        env["CANOPY_CLAUDE_SDK_KEY"] = nil
+        if claudeSDK {
+            #if DEBUG
+            guard plan.providerChain == "anthropic:claude-sonnet-5-6", !plan.localOnly,
+                  approvedHostedModel == nil, plan.maxSpendUSD > 0 else { throw HostedModelError.consentRequired }
+            guard let key = try secrets.getSecret(for: "ANTHROPIC_API_KEY"),
+                  !key.isEmpty, !key.contains(where: { $0.isWhitespace }) else { throw HostedModelError.keyRequired }
+            env["CANOPY_CLAUDE_SDK_KEY"] = key
+            #else
+            throw HostedModelError.consentRequired
+            #endif
+        }
         env["CANOPY_MCP_TOKEN"] = nil
         env["CANOPY_MCP_PAIRS"] = nil
         let brainSrc = URL(fileURLWithPath: plan.workingDirectory).appendingPathComponent("brain/src").path
@@ -721,7 +734,7 @@ public actor BrainProcessManager {
             managedVoiceRoutes: true
         )
         try Self.configureHostedAccount(in: &env, plan: plan, approved: approvedHostedModel, secrets: secrets)
-        for keyName in Self.knownKeyEnvVars where approvedHostedModel == nil && !usesPlan {
+        for keyName in Self.knownKeyEnvVars where approvedHostedModel == nil && !usesPlan && !claudeSDK {
             if let value = try? secrets.getSecret(for: keyName), !value.isEmpty {
                 env[keyName] = value
             }

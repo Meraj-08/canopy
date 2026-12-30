@@ -66,7 +66,8 @@ enum ManipulationDispatch {
         _ action: DesktopAction, boundary os: ManipulationBoundary, authority: LiveExecutionAuthority, ink: PartialInkEvidence? = nil,
         current: @escaping @MainActor () -> Bool,
         approval: @MainActor (String, String, ActionConfirmation.Picture?) -> ((String) async -> Bool)?,
-        forceReview: Bool, speed: CursorSpeedPreset
+        forceReview: Bool, speed: CursorSpeedPreset,
+        strokePoint: (@MainActor (CGPoint) -> Void)? = nil
     ) async -> DesktopResult {
         guard authority.mode == .drive, action.element == nil, !action.args.hasRepeat,
               !authority.hasUnresolvedWrite, current() else { return .refused("Manipulation requires current local Drive authority.") }
@@ -375,6 +376,7 @@ enum ManipulationDispatch {
                         if paths.isEmpty { firstMark = authority.lastWriteTimestamp }
                         if down { paths.append([point]) }
                         else { paths[paths.count - 1].append(point) }
+                        strokePoint?(point)
                     }, verifyPoint: { onCanvas($0) })
                 if expired { return .refused("The approval left too little time to finish writing. Ask again.") }
                 let check = CanvasVerification(window: image.binding.scope.bounds, canvas: bounds,

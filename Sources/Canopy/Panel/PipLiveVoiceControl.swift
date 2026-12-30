@@ -3,6 +3,7 @@ import SwiftUI
 
 /// Live requests use the menu's opt-in path. The composer's mic only makes drafts.
 struct PipLiveVoiceControl: View {
+    @Environment(\.pipTextZoom) private var zoom
     @ObservedObject private var session: LiveSessionController
     @ObservedObject private var choice: VoiceChoice
     // These publish independently of the session and both affect voiceStartIssue.
@@ -38,7 +39,7 @@ struct PipLiveVoiceControl: View {
             if session.voiceHandoff != nil { return "Reconnecting microphone…" }
             if session.hudControlsOnly { return "Mic on · " + session.takeoverInstructions }
             guard session.confirmedVoice != nil else { return "Starting live voice… Microphone off." + scope }
-            return "Listening. Say “Canopy” before each request. Say “Stop” to stop the task." + scope
+            return "Listening. " + LiveVoiceCopy.requests + scope
         }
         return "Live voice sends “Canopy…” requests directly. Dictation makes a draft."
     }
@@ -84,7 +85,7 @@ struct PipLiveVoiceControl: View {
             }
             .controlSize(.small)
             Text(hint)
-                .font(.caption)
+                .font(zoom.font(.caption, size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }

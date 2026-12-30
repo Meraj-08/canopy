@@ -216,8 +216,9 @@ extension LiveSessionController {
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             answerProvenance = AnswerProvenance()
             currentTurn?.receiveReply(text)
-            statusLine = text
-            companion.displayReply(text, listening: isLiveStreaming)
+            let display = replyDisplayText(text, streaming: true)
+            statusLine = display
+            companion.displayReply(display, listening: isLiveStreaming)
             overlayController.update(annotations: annotationStore.items, companion: companion)
 
         case .statusUpdate(let msg):
@@ -234,10 +235,12 @@ extension LiveSessionController {
             guard taskStarted, activeMode == .guide, let shape = AnnotationKind(rawValue: kind),
                   guidanceObservationIsCurrent(), let frame = executor?.guidanceFrame(ref: ref),
                   let rect = overlayController.elementRect(frame, revision: revision) else { return }
-            annotationStore.add(ScreenAnnotation(id: "element-\(ref)", kind: shape, rect: rect,
-                                                 elementRef: ref, targetRevision: revision))
+            let marker = ScreenAnnotation(id: "element-\(ref)", kind: shape, rect: rect,
+                                          elementRef: ref, targetRevision: revision)
+            guard case .success = annotationStore.add(marker) else { return }
             companion.transition(to: .guiding, text: "Guiding")
-            overlayController.update(annotations: annotationStore.items, companion: companion)
+            overlayController.update(annotations: annotationStore.items, companion: companion,
+                                     replyEntry: currentTurn?.entryID, reference: rect)
 
         case .drawInk(let ink):
             guard taskStarted, activeMode == .guide, guidanceObservationIsCurrent(),
@@ -248,13 +251,14 @@ extension LiveSessionController {
             guard let area = overlayController.inkTextArea(beside: anchor, characters: note?.count ?? 1,
                                                            revision: ink.revision),
                   let strokes = ink.strokes(anchor: anchor, textArea: area) else { return }
-            annotationStore.add(ScreenAnnotation(
+            guard case .success = annotationStore.add(ScreenAnnotation(
                 id: ink.id, kind: note == nil ? AnnotationKind(rawValue: ink.kind) ?? .pen : .pen,
                 rect: note == nil ? anchor : area, label: note, colorName: ink.color,
                 elementRef: ink.ref, targetRevision: ink.revision, strokes: strokes
-            ))
+            )) else { return }
             companion.transition(to: .guiding, text: note ?? "Guiding")
-            overlayController.update(annotations: annotationStore.items, companion: companion)
+            overlayController.update(annotations: annotationStore.items, companion: companion,
+                                     replyEntry: currentTurn?.entryID, reference: anchor)
 
         case .drawAnnotation(let revision, let id, let kind, let x, let y, let w, let h, let label):
             guard taskStarted, activeMode == .guide else { return }
@@ -264,10 +268,11 @@ extension LiveSessionController {
             let mappedKind = AnnotationKind(rawValue: kind.lowercased()) ?? .circle
             let ann = ScreenAnnotation(id: id, kind: mappedKind, rect: rect, label: label,
                                        targetRevision: revision)
-            _ = annotationStore.add(ann)
+            guard case .success = annotationStore.add(ann) else { return }
             annotationStore.pruneExpired(now: Date().timeIntervalSince1970)
             companion.transition(to: .guiding, text: label ?? "Guiding")
-            overlayController.update(annotations: annotationStore.items, companion: companion)
+            overlayController.update(annotations: annotationStore.items, companion: companion,
+                                     replyEntry: currentTurn?.entryID, reference: rect)
 
         case .clearOverlay(let revision):
             overlayController.clearGuidance(revision: revision)
@@ -499,8 +504,18 @@ extension LiveSessionController {
             isRunning = false
             taskView.canUndo = canRequestUndo
             if atLimit { return }
+            // Only answer text uses the reply filter. Preserve verification,
+            // interruption and recovery messages verbatim.
+            let display: String
+            if !unresolved, case .instantReply = event {
+                display = replyDisplayText(summary, streaming: false)
+            } else if !unresolved, status == "preview" || status == "response" || panelReplyText != nil {
+                display = replyDisplayText(statusLine, streaming: false)
+            } else {
+                display = statusLine
+            }
             if closeRecording {
-                return emergencyStop(reason: statusLine, interrupted: true)
+                return emergencyStop(reason: display, interrupted: true)
             }
             if isLiveStreaming {
                 livePartialTranscript = ""
@@ -510,9 +525,9 @@ extension LiveSessionController {
             if unresolved {
                 companion.finishTask(status: "unverified", text: statusLine, listening: isLiveStreaming)
             } else if case .instantReply = event {
-                companion.displayReply(summary, listening: isLiveStreaming)
+                companion.displayReply(display, listening: isLiveStreaming)
             } else if guided {
-                companion.transition(to: .guiding, text: statusLine)
+                companion.transition(to: .guiding, text: display)
             } else {
                 let companionStatus: String = switch taskView.state {
                 case .ended(.mayHaveChanged), .ended(.sentNotChecked), .ended(.partly):
@@ -526,7 +541,7 @@ extension LiveSessionController {
                 default:
                     status
                 }
-                companion.finishTask(status: companionStatus, text: statusLine, listening: isLiveStreaming)
+                companion.finishTask(status: companionStatus, text: display, listening: isLiveStreaming)
             }
             overlayController.update(annotations: annotationStore.items, companion: companion)
 

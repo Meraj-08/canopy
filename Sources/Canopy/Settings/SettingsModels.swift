@@ -4,6 +4,27 @@ import SwiftUI
 extension SettingsScreen {
     @ViewBuilder var models: some View {
         LocalModelManagerView()
+        #if DEBUG
+        CardSection("Local agent session") {
+            if content.claudeSDKSelected {
+                SettingRow("Selected · Anthropic API billing", detail: "Disconnect before switching models. This stops work and deselects Sonnet. Your key stays saved.") {
+                    Button("Disconnect") { send(.claudeSDK(false)) }
+                }
+            } else {
+                SettingRow("Run Claude Code through the Agent SDK for typed and spoken tasks",
+                           detail: "First choose Anthropic Sonnet 5.6 with your API key and remove any backup. Requires Claude Code 2.1.358, Node and claude-agent-acp with SDK 0.3.232 on macOS 26C62. Sends requests and permitted context to Anthropic. API charges apply. No plan access or automatic switch.") {
+                    Button("Use SDK until disconnected") { send(.claudeSDK(true)) }
+                        .disabled(!content.canSelectClaudeSDK)
+                }
+            }
+        }
+        #else
+        if content.claudeSDKSelected {
+            SettingRow("Claude Code SDK unavailable", detail: "Disconnect the saved development choice before selecting another model.") {
+                Button("Disconnect") { send(.claudeSDK(false)) }
+            }
+        }
+        #endif
         if let name = content.retired {
             MessageCard("\(name) is no longer available", message: "Its company has retired it, so Canopy can’t use it. Choose a new model.",
                         tone: .caution)

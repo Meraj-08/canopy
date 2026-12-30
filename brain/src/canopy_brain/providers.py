@@ -1247,6 +1247,11 @@ class SubscriptionPlannerAdapter(BaseAdapter):
 
 
 def validate_subscription_chain(specs: list[ProviderSpec]) -> bool:
+    if "CANOPY_CLAUDE_SDK_KEY" in os.environ and specs and specs != [
+        parse_provider_spec("anthropic:claude-sonnet-5-6")
+    ]:
+        raise ValueError("Claude SDK requires a single approved Anthropic route")
+
     if len(specs) > 1 and any(s.vendor in {"deepseek", "compatible"} for s in specs):
         raise ValueError("Choose this API account on its own.")
     has_subscription = any(s.vendor in subscription.SUBSCRIPTION_ROUTES for s in specs)
@@ -1628,6 +1633,10 @@ class ModelRouter:
             # and image tokenization can still vary.
             input_allowance = max(1, len(text.encode("utf-8")) + len(system.encode("utf-8"))) + image_allowance
 
+            sdk = "CANOPY_CLAUDE_SDK_KEY" in os.environ
+            if sdk:
+                validate_subscription_chain([adapter.spec])
+                input_allowance += 4096  # SDK framing, tool schema and CLI instructions.
             # 2. Reserve upper-bound spend before any bytes leave.
             async with asyncio.timeout_at(deadline):
                 res = await self.budget.reserve_recorded(
@@ -1745,7 +1754,24 @@ class ModelRouter:
 
             try:
                 check_turn()
-                if is_subscription:
+                if sdk:
+                    from .claude_session import ClaudeSession
+                    timing["transport"] = "claude-agent-sdk-api"
+                    async with asyncio.timeout_at(deadline):
+                        result = await ClaudeSession().plan(
+                            os.environ["CANOPY_CLAUDE_SDK_KEY"], text, system, frame_jpeg, before_prompt)
+                    check_prompt_guards()
+                    counts = [result.usage.get(k) for k in (
+                        "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")]
+                    if not all(type(n) is int and n >= 0 for n in counts):
+                        raise ValueError("Invalid SDK usage")
+                    record_usage(*counts)
+                    if capture is not None:
+                        capture.sent(name)
+                    complete()
+                    await fragment(result.summary)
+                    source = _batch_lines([result.summary])
+                elif is_subscription:
                     async with asyncio.timeout_at(deadline):
                         output = await adapter.plan(
                             prompt=text, system=system, frame=frame_jpeg,
