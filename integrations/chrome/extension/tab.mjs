@@ -1,3 +1,4 @@
+import {displayDigest, validatePNG} from "./png.mjs";
 import {inspect} from "./document.mjs";
 
 function requireSafe(ok) {
@@ -27,19 +28,38 @@ export async function active(api, bound) {
 
 // One popup owns one immutable PNG. Keep it outside every serialized binding.
 export class ChartPreview {
-  #png;
+  #frozen;
 
-  check(phase, png) {
-    requireSafe(typeof png === "string" && png.startsWith("data:image/png;base64,") &&
-      png.length > 22 && png.length <= 6000000);
+  async check(phase, {preview, intrinsic}, live) {
+    const {width, height} = intrinsic;
     if (phase === "prepare") {
-      requireSafe(!this.#png);
-      this.#png = png;
-    } else requireSafe(this.#png === png);
+      requireSafe(!this.#frozen);
+      const digest = await validatePNG(preview, width, height, live);
+      requireSafe(live() && !this.#frozen);
+      this.#frozen = {preview, width, height, digest};
+    } else {
+      const frozen = this.#frozen;
+      requireSafe(frozen && frozen.preview === preview && frozen.width === width && frozen.height === height);
+    }
   }
 
-  get source() { return this.#png; }
-  clear() { this.#png = undefined; }
+  async verifyDecoded(image) {
+    const frozen = this.#frozen;
+    this.verifyDisplay(image);
+    const digest = new Uint8Array(await displayDigest(image.currentSrc));
+    const expected = new Uint8Array(frozen.digest);
+    requireSafe(this.#frozen === frozen && digest.every((byte, i) => byte === expected[i]));
+    this.verifyDisplay(image);
+  }
+
+  verifyDisplay(image) {
+    const frozen = this.#frozen;
+    requireSafe(frozen && image.src === frozen.preview && image.currentSrc === frozen.preview &&
+      image.naturalWidth === frozen.width && image.naturalHeight === frozen.height);
+  }
+
+  get source() { return this.#frozen?.preview; }
+  clear() { this.#frozen = undefined; }
 }
 
 export async function probe(api, request, bound, phase, key, live, deadline = Date.now() + 4000, preview) {
@@ -59,9 +79,16 @@ export async function probe(api, request, bound, phase, key, live, deadline = Da
   requireSafe(live());
   if (request.action === "chart") {
     const chart = frame.result?.chart;
-    requireSafe(chart?.id && Date.now() <= deadline && (phase === "prepare" ||
+    // Only the existing selection UUID and CSS geometry may enter the port.
+    const geometry = ["x", "y", "width", "height", "viewportWidth", "viewportHeight"];
+    requireSafe(typeof chart?.id === "string" &&
+      /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(chart.id) &&
+      Object.keys(chart).length === geometry.length + 1 && geometry.every(k => Number.isFinite(chart[k])) &&
+      Date.now() <= deadline && (phase === "prepare" ||
       JSON.stringify(chart) === JSON.stringify(bound.chart)));
-    preview.check(phase, frame.result.preview);
+    await preview.check(phase, frame.result, () => live() && Date.now() <= deadline);
+    if (phase === "prepare") await active(api, current);
+    requireSafe(live() && Date.now() <= deadline);
     return {...current, document: frame.documentId, destination: null, chart};
   }
   if (phase === "landed") {

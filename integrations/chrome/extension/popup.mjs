@@ -76,12 +76,15 @@ async function run() {
     image.src = preview.source;
     await image.decode();
     if (!open) return;
+    await preview.verifyDecoded(image);
+    if (!open) return;
     image.hidden = false;
     get("status").textContent = "Review these frozen rendered pixels. The original JPEG bytes are unavailable. No image will be sent.";
     get("approve").textContent = "Confirm chart once";
   }
   get("approve").hidden = false;
   await new Promise(resolve => { approved = resolve; });
+  if (binding.chart) preview.verifyDisplay(get("preview"));
   const fresh = await probe(chrome, request, binding, "approve", key, live, undefined, preview);
   const deadline = Date.now() + 1500;
   await exchange({phase: "approve", binding: fresh, ticket: review.ticket}, "dispatch");

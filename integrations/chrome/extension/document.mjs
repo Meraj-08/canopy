@@ -42,7 +42,7 @@ export async function inspect(request, source, phase, key, expected, deadline) {
   const elements = [];
   const slot = "__canopyTabReview";
   const before = globalThis[slot];
-  let chart, preview;
+  let chart, preview, intrinsic;
   if (request.action === "chart") {
     const matches = Array.from(document.querySelectorAll("img"))
       .filter(el => clean(el.alt) === request.label);
@@ -104,6 +104,7 @@ export async function inspect(request, source, phase, key, expected, deadline) {
     context.drawImage(target, 0, 0, w, h);
     const pixels = context.getImageData(0, 0, w, h).data;
     for (let i = 3; i < pixels.length; i += 4) if (pixels[i] !== 255) refuse();
+    intrinsic = {width: w, height: h};
     preview = canvas.toDataURL("image/png");
     if (!preview.startsWith("data:image/png;base64,") || preview.length > 6000000) refuse();
     digest = JSON.stringify([resource.href, target.naturalWidth, target.naturalHeight, geometry]);
@@ -182,13 +183,13 @@ export async function inspect(request, source, phase, key, expected, deadline) {
     }
     globalThis[slot] = binding;
     if (!chart) setTimeout(() => { if (globalThis[slot] === binding) delete globalThis[slot]; }, 90000);
-    return {destination, chart, preview};
+    return {destination, chart, preview, intrinsic};
   }
   if (!before || before.key !== key || before.target.deref() !== target || before.digest !== digest ||
       before.elements.length !== elements.length ||
       elements.some((el, i) => before.elements[i].deref() !== el) ||
       before.destination !== destination || destination !== expected) refuse();
-  if (phase === "approve") return {destination, chart, preview};
+  if (phase === "approve") return {destination, chart, preview, intrinsic};
   if (phase !== "dispatch") refuse();
   delete globalThis[slot];
   before.disconnect?.();
@@ -199,5 +200,5 @@ export async function inspect(request, source, phase, key, expected, deadline) {
     current();
     if (!target.isConnected || !visible(target, true) || clean(target.innerText) !== request.label) refuse();
   }
-  return {excerpt, chart, preview};
+  return {excerpt, chart, preview, intrinsic};
 }
