@@ -72,7 +72,7 @@ struct ManipulationBoundary {
         private func current(requireAppearance: Bool) -> Bool {
             let binding = image.binding
             guard let stream = image.motionStream else { return false }
-            let reading = stream.localMotionReading(matching: requireAppearance ? binding : nil)
+            let reading = stream.localMotionReading(movement: (binding, goal, requireAppearance))
             guard reading.valid, stream.isStreaming,
                   stream.currentScope == binding.scope,
                   stream.currentGeneration == binding.captureGeneration,

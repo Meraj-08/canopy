@@ -165,6 +165,38 @@ final class WindowFrameCache: Sendable {
         let sample: [UInt8]
     }
 
+    /// Per-source vetoes in AX window coordinates. A stable sample can replace
+    /// latestMotion before the next checkpoint, even without a new publication.
+    private struct MotionHistory {
+        private var changes: [(time: Double, area: CGRect)] = []
+        private var invalidThrough = -Double.infinity
+
+        mutating func record(_ signal: LocalMotionSignal) {
+            switch signal.kind {
+            case .baseline, .staticScene: return
+            case .moving, .subtleChange:
+                if let area = signal.windowPointBounds, !area.isEmpty {
+                    // Never silently forget a change that an older binding needs.
+                    if changes.count == 128 { invalidThrough = changes.removeFirst().time }
+                    changes.append((signal.timestamp, area))
+                    return
+                }
+            case .invalidated, .largeSceneChange: break
+            }
+            // Unlocalized changes invalidate every older target.
+            invalidate(at: signal.timestamp)
+        }
+
+        mutating func invalidate(at time: Double) {
+            changes.removeAll(keepingCapacity: true)
+            invalidThrough = time
+        }
+
+        func permits(_ goal: CGPoint, since basis: Double) -> Bool {
+            basis >= invalidThrough && !changes.contains { $0.time > basis && $0.area.contains(goal) }
+        }
+    }
+
     private struct State {
         var stopped = false
         var newest = -Double.infinity
@@ -179,6 +211,7 @@ final class WindowFrameCache: Sendable {
         var latest: CapturedObservationFrame?
         var motionDetector: LocalMotionDetector
         var latestMotion: LocalMotionSignal?
+        var motionHistory = MotionHistory()
         var waiters: [UUID: Waiter] = [:]
         var admittedCount = 0
         var deduplicatedCount = 0
@@ -249,6 +282,7 @@ final class WindowFrameCache: Sendable {
             state.observedSample = []
             state.latest = nil
             state.latestMotion = nil
+            state.motionHistory = MotionHistory()
             state.motionDetector.stop()
             let drained = Array(state.waiters.values)
             state.waiters.removeAll(keepingCapacity: false)
@@ -286,6 +320,7 @@ final class WindowFrameCache: Sendable {
                 $0.observedSample = []
                 $0.latest = nil
                 $0.latestMotion = nil
+                $0.motionHistory.invalidate(at: timestamp)
                 $0.motionDetector.reset()
                 return (false, nil)
             }
@@ -310,6 +345,7 @@ final class WindowFrameCache: Sendable {
                     signal = signal.reportingMaterialChange(cells: change.cells, fraction: change.fraction)
                 }
             }
+            $0.motionHistory.record(signal)
             $0.latestMotion = signal
 
             if !$0.sample.isEmpty, now - $0.newest <= Self.maxAge {
@@ -669,12 +705,18 @@ final class WindowFrameCache: Sendable {
     }
 
     /// A movement checkpoint must not pair an earlier pixel match with later motion.
-    func matchingSnapshot(_ selection: VisualFrameBinding, now: Double, exactRevision: Bool = false)
+    func matchingSnapshot(_ selection: VisualFrameBinding, now: Double, exactRevision: Bool = false,
+                          goal: CGPoint? = nil, requireAppearance: Bool = true)
         -> (matches: Bool, signal: LocalMotionSignal?) {
         state.withLock {
             guard !$0.stopped, generation == selection.captureGeneration,
-                  layoutRevision == selection.layoutRevision, scope == selection.scope,
-                  let latest = $0.latest, latest.timestamp >= selection.timestamp,
+                  layoutRevision == selection.layoutRevision, scope == selection.scope else { return (false, nil) }
+            if let goal {
+                guard $0.motionHistory.permits(goal, since: selection.timestamp) else { return (false, nil) }
+                // Refresh may retry a missing publication, never a motion veto.
+                if !requireAppearance { return (true, $0.latestMotion) }
+            }
+            guard let latest = $0.latest, latest.timestamp >= selection.timestamp,
                   latest.timestamp <= now, now - latest.timestamp <= Self.maxAge else { return (false, nil) }
             // Pointing events belong to one publication, even when two samples look identical.
             // A live cache may start at generation zero. Match it directly under this lock.

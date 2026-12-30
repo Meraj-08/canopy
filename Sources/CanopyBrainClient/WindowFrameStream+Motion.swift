@@ -19,14 +19,15 @@ extension WindowFrameStream {
 
     /// Consent may block on AX while capture continues. Read the cache afterwards,
     /// even for a first sample, and never repeat the consent walk on an empty cache.
-    func localMotionReading(matching binding: VisualFrameBinding? = nil)
+    func localMotionReading(movement: (binding: VisualFrameBinding, goal: CGPoint, requireAppearance: Bool)? = nil)
         -> (valid: Bool, signal: LocalMotionSignal?) {
         guard !isStreamClosed, let cache = activeMotionCache else { return (false, nil) }
         let consented = consentIsCurrent
         guard cache === activeMotionCache else { return (false, nil) }
         let latest: LocalMotionSignal?
-        if let binding {
-            let snapshot = cache.matchingSnapshot(binding, now: Date().timeIntervalSince1970)
+        if let movement {
+            let snapshot = cache.matchingSnapshot(movement.binding, now: Date().timeIntervalSince1970,
+                                                  goal: movement.goal, requireAppearance: movement.requireAppearance)
             guard snapshot.matches else { return (false, nil) }
             latest = snapshot.signal
         } else {
