@@ -268,6 +268,8 @@ struct PanelContent<Approval: View>: View {
         return "\(place). \(recipients)"
     }
 
+    @Environment(\.pipHideStopsWork) private var hideStopsWork
+
     private var moreMenu: some View {
         Menu {
             Button("New task") { perform(.newTask) }.disabled(task.isRunning)
@@ -277,7 +279,7 @@ struct PanelContent<Approval: View>: View {
             Button("History") { perform(.openHistory) }
             Button("Undo last change") { perform(.undo) }.disabled(!task.canUndo)
             Divider()
-            Button("Hide Pip") { perform(.hidePip) }
+            Button(hideStopsWork || task.isRunning || state.isListening ? "Hide and stop" : "Hide Pip") { perform(.hidePip) }
             Button("Settings…") { perform(.openSettings) }
         } label: {
             Label("More", systemImage: "ellipsis")

@@ -268,7 +268,7 @@ struct PanelSessionFactsTests {
             .appending(path: "Sources/Canopy/CanopyHUD.swift"), encoding: .utf8)
         #expect(hud.contains("Button(\"Review voice suggestion\")"))
         #expect(hud.contains("liveSession.revealVoiceDraft()"))
-        #expect(hud.contains("Check the suggested command before submitting."))
+        #expect(hud.contains("Review before sending. This suggestion expires and clears if the target or access changes."))
         #expect(hud.contains("Button(\"Discard\", action: liveSession.discardVoiceDraft)"))
     }
 

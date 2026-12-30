@@ -9,7 +9,7 @@ struct PipMotionTests {
     private let animated = MascotExpression.allCases.filter { $0 != .listening && $0 != .thinking }
 
     @Test func everyLookButListeningAndThinkingMovesAndStartsInItsOwnPose() throws {
-        #expect(animated.count == 9)
+        #expect(animated.count == 10)
         for look in MascotExpression.allCases {
             #expect((PipMotion(look: look) != nil) == animated.contains(look))
         }
@@ -18,9 +18,11 @@ struct PipMotionTests {
         }
         let waiting = try #require(PipMotion(.waiting))
         let stopped = try #require(PipMotion(.stopped))
+        let unverified = try #require(PipMotion(.unverified))
         let done = try #require(PipMotion(.finished))
         #expect(waiting.pose(at: 0).down == 1)
         #expect(stopped.pose(at: 0).down == 0)
+        #expect(unverified.stillPose.turned == 1 && unverified.stillPose.roll > 0)
         #expect(done.pose(at: 0).wink == 0)
         // Guide glances aside at once. Watch looks down at the window.
         #expect(try #require(PipMotion(.guiding)).stillPose.turned == 1)

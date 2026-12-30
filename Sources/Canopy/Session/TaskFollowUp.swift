@@ -9,15 +9,20 @@ enum TaskFollowUp: Equatable {
     case keepNewest(Int)
 
     init?(_ text: String) {
-        let phrase = text.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isQuestion = raw.hasSuffix("?")
+        let phrase = raw.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
             .trimmingCharacters(in: CharacterSet(charactersIn: " .!?"))
-            .replacing(#/^(?:please |go ahead and )/#, with: "")
+            .replacing(#/^(?:(?:pip|canopy)[,.:! ]+)?(?:(?:actually|okay|ok)[, ]+|please |go ahead and )/#, with: "")
         switch phrase {
         case "what exactly did you change", "what did you change":
             self = .changeReport
         case "continue", "can we continue", "continue the task", "continue where we left off", "keep going", "resume the task":
             self = .continuation(nil)
-        case "do it", "go ahead", "do that", "let's do it", "do it now":
+        case "do it", "you do it", "do this", "you do this", "do this step", "you do this step",
+             "do it for me", "you do it for me", "do this for me", "you do this for me",
+             "take over", "you take over", "go ahead", "do that", "let's do it", "do it now":
+            guard !isQuestion else { return nil }
             self = .proceed
         default:
             if let match = phrase.wholeMatch(of: #/(?:wait,? )?keep (?:the )?(?:latest|newest|most recent) ([a-z]+|[0-9]{1,4})(?: messages| emails)?/#) {

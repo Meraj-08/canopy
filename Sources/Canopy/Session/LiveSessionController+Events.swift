@@ -207,7 +207,10 @@ extension LiveSessionController {
         case .statusUpdate(let msg):
             if !msg.isEmpty {
                 statusLine = msg
-                companion.transition(to: .thinking, text: msg)
+                if isRunning, pendingApproval == nil,
+                   companion.state != .guiding, companion.state != .confirming, companion.state != .acting {
+                    companion.transition(to: .thinking, text: msg)
+                }
                 overlayController.update(annotations: annotationStore.items, companion: companion)
             }
 
@@ -408,7 +411,7 @@ extension LiveSessionController {
             if status == "stopped" {
                 authority?.finishInterruption()
                 if authority?.hasUnresolvedWrite == true {
-                    emergencyStop(reason: "Interrupted", interrupted: true)
+                    emergencyStop(reason: "Interrupted")
                     return
                 }
             }
@@ -416,7 +419,9 @@ extension LiveSessionController {
                 handoffSummary = handoffDetail(summary.isEmpty ? status : summary)
                 handoffTarget = observedBundle ?? handoffTarget
             }
-            let unresolved = currentTurn?.uncertain == true || authority?.hasUnresolvedWrite == true
+            let pendingHistoryCheck: Bool
+            if case .check = historyCheck { pendingHistoryCheck = true } else { pendingHistoryCheck = false }
+            let unresolved = currentTurn?.uncertain == true || authority?.hasUnresolvedWrite == true || pendingHistoryCheck
             if let executor, executor.awaitingWindowRestore,
                !executor.finishWindowRestore(grant: grant, status: unresolved ? nil : status, command: restoreCommand),
                ["completed", "verified"].contains(status) {
@@ -471,7 +476,19 @@ extension LiveSessionController {
             } else if guided {
                 companion.transition(to: .guiding, text: statusLine)
             } else {
-                companion.finishTask(status: status, text: statusLine, listening: isLiveStreaming)
+                let companionStatus: String = switch taskView.state {
+                case .ended(.mayHaveChanged), .ended(.sentNotChecked), .ended(.partly):
+                    "unverified"
+                case .ended(.checked):
+                    "completed"
+                case .ended(.stopped), .ended(.takenOver):
+                    "stopped"
+                case .ended(.notPossible):
+                    "blocked"
+                default:
+                    status
+                }
+                companion.finishTask(status: companionStatus, text: statusLine, listening: isLiveStreaming)
             }
             overlayController.update(annotations: annotationStore.items, companion: companion)
 

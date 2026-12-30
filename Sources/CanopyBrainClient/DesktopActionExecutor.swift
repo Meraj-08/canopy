@@ -75,6 +75,42 @@ package struct WindowReadTarget: @unchecked Sendable {
     package func matches(_ candidate: AXUIElement) -> Bool { CFEqual(window, candidate) }
 }
 
+/// Verified, read-only identity of one live, enabled, non-sensitive Guide control.
+/// Holds only local AX identity checks (never a write permit, authority, or model prose) so
+/// post-stage Start and dispatch can prove the exact same control is still live and unchanged.
+package struct GroundedGuideControl {
+    package let target: DesktopTarget
+    package let label: String
+    package let role: String
+    package let frame: CGRect
+    private let verifier: @MainActor (DesktopTarget) -> Bool
+    private let handleMatcher: @MainActor (AXUIElement) -> Bool
+
+    package init(
+        target: DesktopTarget,
+        label: String,
+        role: String,
+        frame: CGRect,
+        verifier: @escaping @MainActor (DesktopTarget) -> Bool,
+        handleMatcher: @escaping @MainActor (AXUIElement) -> Bool = { _ in true }
+    ) {
+        self.target = target
+        self.label = label
+        self.role = role
+        self.frame = frame
+        self.verifier = verifier
+        self.handleMatcher = handleMatcher
+    }
+
+    @MainActor package func isCurrent(in currentTarget: DesktopTarget) -> Bool {
+        currentTarget == target && verifier(currentTarget)
+    }
+
+    @MainActor package func matchesHandle(_ candidate: AXUIElement) -> Bool {
+        handleMatcher(candidate)
+    }
+}
+
 /// A submission binds to a process and an AX window, never just a bundle name.
 /// A missing window can identify an app for Open but cannot authorize field edits.
 public struct DesktopTarget: Equatable {
@@ -1234,6 +1270,80 @@ public final class DesktopActionExecutor {
         return frame
     }
 
+    /// Verified live control identity for an enabled, non-sensitive Guide highlight.
+    /// Returns nil if the control moved, changed, is obscured/ambiguous, or cannot be read safely.
+    package func guidanceControl(ref: Int) -> GroundedGuideControl? {
+        guard activeLayer == nil,
+              let target = observedTarget, let window, target.window != nil,
+              let frame = guidanceFrame(ref: ref),
+              let handle = handles[ref], let snapshot = snapshots[ref],
+              let chain = ancestry[ref],
+              snapshot.enabled, !snapshot.secure, snapshot.ambiguous != true,
+              snapshot.role != kAXStaticTextRole,
+              handle.bool(kAXEnabledAttribute) == true,
+              !ActionRisk.disguised(snapshot.label),
+              !AXControlPolicy.humanCheck(in: snapshot.label),
+              !ScreenSecrets.blocksLabel(snapshot.label, words: true) else { return nil }
+        let label = snapshot.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !label.isEmpty else { return nil }
+        let fullName = fullNames[ref] ?? handle.rawLabel
+        let expectedRole = snapshot.role
+        let expectedLabel = snapshot.label
+        let expectedGroup = sameLabel[ref]
+        let filter = self.filter
+        let bundle = target.bundle
+        return GroundedGuideControl(
+            target: target,
+            label: label,
+            role: expectedRole,
+            frame: frame,
+            verifier: { currentTarget in
+                guard currentTarget == target,
+                      let liveWindow = currentTarget.window,
+                      CFEqual(liveWindow, window),
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid else { return false }
+                let appElement = AXUIElementCreateApplication(target.pid)
+                guard let focused = appElement.element(kAXFocusedWindowAttribute),
+                      CFEqual(focused, window) else { return false }
+                guard !handle.sensitive,
+                      handle.bool(kAXEnabledAttribute) == true,
+                      handle.string(kAXRoleAttribute) == expectedRole,
+                      AXTreeCrawler.frameAttribute(handle) == frame,
+                      handle.rawLabel == fullName else { return false }
+                var liveChain: [AXUIElement] = []
+                var cursor: AXUIElement? = handle
+                while let node = cursor, liveChain.count < AXAncestry.limit, !liveChain.contains(node) {
+                    AXUIElementSetMessagingTimeout(node, 0.04)
+                    guard node.bool("AXHidden") != true else { return false }
+                    liveChain.append(node)
+                    if CFEqual(node, window) { break }
+                    cursor = node.element(kAXParentAttribute)
+                }
+                guard liveChain == chain else { return false }
+                let deadline = ContinuousClock.now + .milliseconds(700)
+                let budget = AXReadBudget(deadline: deadline)
+                let cache = AXReadCache<AXUIElement>.window()
+                let scan = AXWindowScan.again(
+                    window,
+                    bundle: bundle,
+                    limit: Self.generalScanLimit,
+                    reader: budget.limiting(Self.liveReader(cache)),
+                    label: { budget.available ? filter.axDisplayLabel(cache.rawLabel($0)) : "" },
+                    withinBudget: { budget.available }
+                )
+                return budget.available && scan.keepsGuide(handle, named: expectedLabel, group: expectedGroup)
+            },
+            handleMatcher: { candidate in
+                CFEqual(candidate, handle)
+            }
+        )
+    }
+
+    package func matchesGroundedControl(ref: Int, control: GroundedGuideControl) -> Bool {
+        guard let live = handles[ref] else { return false }
+        return control.matchesHandle(live)
+    }
+
     package func lessonObservation(_ observation: DesktopObservation, workflow: LessonWorkflow?) -> DesktopObservation {
         guard workflow == .formField, !hasSecureControl, !requiresHuman else { return observation }
         let elements = observation.elements.filter { element in
@@ -1795,7 +1905,7 @@ public final class DesktopActionExecutor {
         return (observation, currentScope, unshaped, ancestries, !found.worded.isEmpty)
     }
 
-    private func children(_ element: AXUIElement, limit: Int) -> (nodes: [AXUIElement], status: AXScanStatus) {
+    private static func readChildren(_ element: AXUIElement, limit: Int) -> (nodes: [AXUIElement], status: AXScanStatus) {
         AXUIElementSetMessagingTimeout(element, 0.04)
         var count: CFIndex = 0
         let result = AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &count)
@@ -1814,10 +1924,18 @@ public final class DesktopActionExecutor {
         return (nodes, count > limit ? .truncated : .complete)
     }
 
-    private func reader(_ cache: AXReadCache<AXUIElement>) -> AXNodeReader<AXUIElement> {
+    private func children(_ element: AXUIElement, limit: Int) -> (nodes: [AXUIElement], status: AXScanStatus) {
+        Self.readChildren(element, limit: limit)
+    }
+
+    private static func liveReader(_ cache: AXReadCache<AXUIElement>) -> AXNodeReader<AXUIElement> {
         .init(text: { cache.string($0, $1) }, frame: { cache.frame($0) },
-              parent: { cache.element($0, kAXParentAttribute) }, children: children, acceptsText: { $0.acceptsText },
+              parent: { cache.element($0, kAXParentAttribute) }, children: Self.readChildren, acceptsText: { $0.acceptsText },
               selected: { Self.selected($0, attribute: $1, limit: $2) })
+    }
+
+    private func reader(_ cache: AXReadCache<AXUIElement>) -> AXNodeReader<AXUIElement> {
+        Self.liveReader(cache)
     }
 
     private static func selected(_ element: AXUIElement, attribute: String, limit: Int) -> AXSelectedNodes<AXUIElement>? {
@@ -2133,9 +2251,7 @@ public final class DesktopActionExecutor {
     }
 
     private func displayLabel(_ raw: String) -> String {
-        // A dynamic label can change between the traversal and this read.
-        guard WindowCaptureScope.allowsText(raw, words: false) else { return "" }
-        return String(filter.redactSecrets(raw).redactedText.prefix(96))
+        filter.axDisplayLabel(raw)
     }
 
     private func documentMatches(_ win: AXUIElement) -> Bool {

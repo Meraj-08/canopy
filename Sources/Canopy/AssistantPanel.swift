@@ -19,7 +19,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
     private var layoutPending = false
-    private var focusPending = false
+    private var focusPending = PipFocusRequest()
     private var display: NSScreen?
     private var motionTask: Task<Void, Never>?
     private var flightPanel: AssistantFlightPanel?
@@ -92,7 +92,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
         liveSession.setHUDVisible(false)
         liveSession.responseTiming.registerPresentationWindow(nil, for: .assistantPanel)
         isVisible = false
-        focusPending = false
+        focusPending = PipFocusRequest()
         revealPending = false
         panel?.allowsKey = false
         panel?.dismissHUD()
@@ -232,7 +232,13 @@ final class AssistantPanelController: NSObject, ObservableObject {
 
     private func makePanel() {
         let panel = AssistantPanel.makeHUDPanel()
-        panel.dismiss = { [weak self] in self?.setExpanded(false) }
+        panel.editor = state.editor
+        panel.dismiss = { [weak self] in
+            // Active sessions own double Escape. Do not hide their Stop control on the first press.
+            guard let self, !self.liveSession.pipNeedsSessionStop,
+                  !self.liveSession.reviewedVoice.isActive else { return }
+            self.setExpanded(false)
+        }
 
         state.editor.artwork = { [weak panel] in panel?.art.rootView = $0 }
         let host = AssistantHostingView(rootView: makeHUD())
@@ -246,20 +252,28 @@ final class AssistantPanelController: NSObject, ObservableObject {
     }
 
     fileprivate func setExpanded(_ value: Bool) {
-        guard isVisible, expanded != value, let panel else { return }
-        if value { display = pointerDisplay() }
+        guard isVisible, let panel else { return }
+        guard expanded != value else {
+            if value { liveSession.bringPendingReviewForward() }
+            return
+        }
+        if value {
+            liveSession.revalidatePipSuggestion()
+            display = pointerDisplay()
+        }
         // Establish key status before SwiftUI applies the composer's FocusState.
         panel.allowsKey = value
-        if value, panel.isVisible && !revealing {
+        if value, panel.isVisible && !revealing && liveSession.pendingApproval == nil {
             panel.makeKey()
         } else if panel.isKeyWindow {
             // Ordering out releases AppKit's nonactivating keyboard focus claim.
             panel.dismissHUD()
         }
-        focusPending = value && !panel.isKeyWindow
+        focusPending = PipFocusRequest(requested: value && !panel.isKeyWindow && liveSession.pendingApproval == nil)
         state.expanded = value
         // Reorder in this turn so focus release does not blink out the compact Pip.
         layout()
+        if value { liveSession.bringPendingReviewForward() }
         scheduleLayout()
     }
 
@@ -350,8 +364,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
         }
         if !panel.isVisible { panel.orderFrontRegardless() }
         panel.placeArtwork()
-        if focusPending {
-            focusPending = false
+        if focusPending.consume(reviewPending: liveSession.pendingApproval != nil) {
             panel.makeKey()
         }
     }
@@ -502,6 +515,7 @@ final class AssistantPanel: NSPanel {
         orderOut(nil)
     }
 
+    weak var editor: HUDEditor?
     var allowsKey = false
     var dismiss: (() -> Void)?
     override var canBecomeKey: Bool { allowsKey }
@@ -513,6 +527,42 @@ final class AssistantPanel: NSPanel {
             dismiss?()
             return
         }
+        // Keep native SwiftUI button tracking, including keyboard and VoiceOver.
+        // A drag that returns to its starting control must not hide or expand Pip.
+        switch event.type {
+        case .leftMouseDown: editor?.cloudPress.begin(convertPoint(toScreen: event.locationInWindow))
+        case .leftMouseDragged, .leftMouseUp:
+            editor?.cloudPress.move(convertPoint(toScreen: event.locationInWindow))
+        default: break
+        }
+        defer { if event.type == .leftMouseUp { editor?.cloudPress = PipPress() } }
         super.sendEvent(event)
+    }
+}
+
+struct PipPress {
+    private var origin: CGPoint?
+    private(set) var dragged = false
+
+    mutating func begin(_ point: CGPoint) {
+        origin = point
+        dragged = false
+    }
+
+    mutating func move(_ point: CGPoint) {
+        guard let origin else { return }
+        if hypot(point.x - origin.x, point.y - origin.y) >= 5 { dragged = true }
+    }
+}
+
+// Layout also runs on passive status changes. Only explicit expansion can request focus.
+struct PipFocusRequest {
+    private var pending: Bool
+
+    init(requested: Bool = false) { pending = requested }
+
+    mutating func consume(reviewPending: Bool) -> Bool {
+        defer { pending = false }
+        return pending && !reviewPending
     }
 }

@@ -255,6 +255,7 @@ extension LiveSessionController {
                         edit?.current == true) &&
                     (transfer == nil || self.paragraph === transfer && self.paragraphAllowed &&
                         (action.kind != "type" || self.foreground() == self.boundTarget)) &&
+                    self.groundedGuideStillValid &&
                     self.generalAccess(reviewing: true).allowed
             }
             executor.takeTurn = { [weak self, weak executor] step in
@@ -289,6 +290,9 @@ extension LiveSessionController {
                         (action.kind != "type" || transfer?.reviewCurrent != false)
                 }
                 conversation.recordReview(id: action.id, decision: approved ? .approved : .notApproved)
+                if approved, !self.validateActiveGroundedGuide(target: executor.observedTarget, action: action) {
+                    return false
+                }
                 if approved && !manipulationPointer { self.showAgentCursor(for: action) }
                 return approved
             }
@@ -344,6 +348,10 @@ extension LiveSessionController {
             latestSelectedLocalFrame = nil
             result = .pictureChanged
         } else {
+            if action.kind != "inspect", action.kind != "verify",
+               !validateActiveGroundedGuide(target: executor.observedTarget, action: action) {
+                return
+            }
             if !manipulationPointer {
                 showAgentCursorBeforeExecute(for: action, reviewGestureInstalled: executor.reviewGesture != nil)
             }
@@ -499,7 +507,9 @@ extension LiveSessionController {
             visionPump?.noteActionCompleted()
             if ["reviewed_click", "reviewed_drag", "cross_drag", "visual_act", "canvas"].contains(action.kind),
                result.dispatchCertainty == .possiblySent, connection === conn {
-                emergencyStop(reason: "Visual effect uncertain. Check the window before continuing.", interrupted: true)
+                let detail = result.message.trimmingCharacters(in: .whitespacesAndNewlines)
+                let reason = detail.isEmpty ? "Visual effect uncertain. Check the window before continuing." : detail
+                emergencyStop(reason: reason)
             }
         } catch {
             guard correctionPhase == .idle else { return }

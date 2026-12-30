@@ -24,15 +24,30 @@ GUIDE = (
 )
 TEACH = re.compile(r"teach me how to remove (?:the )?background in photoshop", re.I)
 HANDOFF = re.compile(r"actually,? you do it", re.I)
+ACTIVE_HANDOFF = re.compile(
+    r"(?:(?:actually|okay|ok)[, ]+|please )?"
+    r"(?:(?:you )?do (?:it|this(?: step)?)(?: for me)?|(?:you )?take over|go ahead and do (?:it|this))",
+    re.I,
+)
 
 
-def request(text: str) -> str | None:
+def is_handoff(text: str, *, active: bool = False) -> bool:
+    raw = text.strip()
+    if not raw or raw.endswith("?"):
+        return False
+    clean = adaptive.clean(raw)
+    if active:
+        return bool(ACTIVE_HANDOFF.fullmatch(clean))
+    return bool(HANDOFF.fullmatch(clean))
+
+
+def request(text: str, *, active: bool = False) -> str | None:
     clean = adaptive.clean(text)
     if adaptive.PREFIX.match(clean):
         return "teach"
     if clean.lower() in ("pause lesson", "pause the lesson", "resume lesson", "resume the lesson"):
         return clean.split()[0].lower()
-    if HANDOFF.fullmatch(clean):
+    if is_handoff(text, active=active):
         return "handoff"
     return None
 

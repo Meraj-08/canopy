@@ -1,5 +1,6 @@
 import CanopyBrainClient
 import CanopyCore
+import CanopySpeech
 import SwiftUI
 
 /// Local-only choices when more than one installed app matches the name the user gave.
@@ -70,7 +71,11 @@ struct PanelState: Equatable {
     var ambiguousApp: PanelAppChoice?
     /// False hides the microphone.
     var canSpeak = false
-    var isListening = false
+    var dictation: VoiceControlActivity = .idle
+    var hasPendingTranscript = false
+    var ownsDictation = false
+    var liveCapture = false
+    var isListening: Bool { dictation == .listening || liveCapture }
     /// The user asked to stop. The task stays in its running state until the
     /// session reports that it stopped. A pending stop is not "Stopped".
     var stopPending = false
@@ -297,47 +302,10 @@ extension TaskView {
 }
 
 extension PanelState {
-    /// Pip's look always stands for a real state.
+    /// Pip's look always stands for a real state, via the shared presentation mapping.
     func look(in mode: PipMode) -> MascotExpression {
-        if isListening { return .listening }
-        // Still working until the session confirms the stop.
-        if stopPending, task.isRunning { return .thinking }
-        if liveVoiceAsked, task.blocker == nil, !task.isRunning { return .blocked }
-        if let blocker = task.blocker {
-            switch blocker {
-            case .noModel: return .noModel
-            case .slow: return .thinking
-            case .busy: return .working
-            case .noWindow, .needsNamesAndText, .needsPointer: return .waitingApproval
-            case .modelRetired, .signedOut, .planUsedUp, .badKey, .chargesUnclear,
-                 .offline, .localServerOff, .spendingLimit, .priceUnknown,
-                 .noAccessibility, .permissionLost, .noScreenRecording, .noInputMonitoring,
-                 .unreadableWindow, .windowTooBig, .passwordOnScreen,
-                 .secretOnScreen, .secretInRequest, .humanCheck, .helperRestarted:
-                return .blocked
-            }
-        }
-        if ambiguousApp != nil, !task.isRunning { return .waitingApproval }
-        switch task.state {
-        case .idle: return model == nil ? .noModel : .idle
-        case .looking: return .thinking
-        case .asking: return .waitingApproval
-        case .working:
-            switch mode {
-            case .act: return .working
-            case .guide: return .guiding
-            case .watch: return .watching
-            }
-        case .ended(let end):
-            switch end {
-            case .reply: return .idle
-            case .checked: return .done
-            // Never the finished face for something nobody checked.
-            case .sentNotChecked, .question, .paused: return .waitingApproval
-            case .stopped, .takenOver: return .stopped
-            case .partly, .mayHaveChanged, .notPossible, .needsWholeRequest: return .blocked
-            }
-        }
+        PipPresentation.panelLook(state: self, mode: mode, dictation: dictation,
+                                  hasPendingTranscript: hasPendingTranscript)
     }
 
     var modelPlace: ModelTag.Place {
@@ -467,7 +435,9 @@ struct PanelPresentation: Equatable {
 
     /// False while an ambiguous app chooser is open, or the field is withheld,
     /// so Return never submits what the user is about to type elsewhere.
-    var composerAllowsDefaultAction: Bool { showsComposer && activeAmbiguousApp == nil }
+    var composerAllowsDefaultAction: Bool { showsComposer && activeAmbiguousApp == nil && composerCanSend }
+
+    var composerCanSend: Bool { !composerStopsDictation && !state.hasPendingTranscript }
 
     private var isPaused: Bool { if case .paused = task.end { true } else { false } }
 
@@ -485,9 +455,21 @@ struct PanelPresentation: Equatable {
         return "Start"
     }
 
+    var composerStopsDictation: Bool {
+        switch state.dictation {
+        case .preparing, .listening, .transcribing: true
+        default: false
+        }
+    }
+
     var composerSpeakLabel: String? {
         guard state.canSpeak else { return nil }
-        return state.isListening ? "Stop listening" : "Speak"
+        switch state.dictation {
+        case .preparing: return "Cancel microphone setup"
+        case .listening: return state.ownsDictation ? "Finish dictation and review" : "Cancel dictation"
+        case .transcribing: return "Cancel transcription"
+        default: return "Dictate a draft to review before sending"
+        }
     }
 
     /// VoiceOver labels of all controls currently shown in `PipWithPanel`.

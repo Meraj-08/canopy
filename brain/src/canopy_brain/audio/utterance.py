@@ -165,7 +165,7 @@ def classify_utterance(
     if context.bystander or _BYSTANDER.search(clean):
         return confirm("bystander")
     from ..lesson import request
-    lesson = request(transcript)
+    lesson = request(transcript, active=context.lesson_active)
     addressed = awake or bool(re.match(r"^pip[,.:! ]", transcript.strip(), re.I))
     lesson_turn = (lesson == "teach" and addressed) or (lesson in ("handoff", "pause", "resume") and context.lesson_active)
     if not (awake or context.push_to_talk or context.dictating or lesson_turn):
@@ -173,11 +173,10 @@ def classify_utterance(
     # An exact risky verb or unresolved target can only tighten the route.
     # Dictation without an address, recognized lesson turns, and explicitly supported
     # clear-overlay / app-close forms are exempt from the broad control-label table.
-    if (awake or context.push_to_talk) and (
+    if (awake or context.push_to_talk) and not (lesson_turn and not context.dictating) and (
         _UNRESOLVED_TARGET.fullmatch(clean)
         or (
             not _DICTATION_PREFIX.match(text)
-            and not (lesson_turn and not context.dictating)
             and not _is_explicitly_supported_safe_command(clean)
             and is_consequential_request(clean)
         )

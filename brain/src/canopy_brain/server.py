@@ -4016,7 +4016,7 @@ class CanopyBrainServer:
             elif app_notes is not None and app_notes.reviewed and not current_lesson:
                 worker = asyncio.create_task(run(text, app_notes=app_notes))
             else:
-                intent = lesson.request(text)
+                intent = lesson.request(text, active=current_lesson is not None)
                 if intent or current_lesson:
                     worker = asyncio.create_task(run_lesson(intent or "check", "voice" if speech else "typed", text))
                 else:

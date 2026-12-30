@@ -62,7 +62,7 @@ struct AXReadCacheTests {
         return rows + last.map { Row(role: $0.0, label: $0.1, parent: 0) }
     }
 
-    private func read(_ rows: [Row], growth: () -> Bool = { true }) -> (tree: AXTraversal<Int>, scan: AXWindowScan<Int>) {
+    private func read(_ rows: [Row], display: (String) -> String = { $0 }, growth: () -> Bool = { true }) -> (tree: AXTraversal<Int>, scan: AXWindowScan<Int>) {
         let children = Dictionary(grouping: rows.indices.dropFirst(), by: { rows[$0].parent })
         let reader = AXNodeReader<Int>(
             text: { $1 == kAXRoleAttribute ? rows[$0].role : $1 == kAXTitleAttribute ? rows[$0].label : "" },
@@ -74,7 +74,43 @@ struct AXReadCacheTests {
         let tree = AXTraversal.scanForForms(0, limit: 1_200, base: 400, withinBudget: { true }, withinGrowth: growth,
                                             withinDiscovery: { true }, role: { rows[$0].role }, children: reader.children)
         return (tree, AXWindowScan(tree, root: 0, bundle: "com.example.app", general: true, reader: reader,
-                                   label: { reader.rawLabel($0) }))
+                                   label: { display(reader.rawLabel($0)) }))
+    }
+
+    @Test func guideRescanUsesDisplayedNameForNewAndExistingGroups() throws {
+        let filter = PromptInjectionFilter()
+        func scan(_ labels: [String]) -> AXWindowScan<Int> {
+            let rows = [Row(role: "AXWindow", label: "Window", parent: -1)]
+                + labels.map { Row(role: "AXButton", label: $0, parent: 0) }
+            return read(rows, display: filter.axDisplayLabel).scan
+        }
+
+        #expect(scan(["Open", "Other"]).keepsGuide(1, named: "Open", group: nil))
+        #expect(!scan(["Other", "Open"]).keepsGuide(1, named: "Open", group: nil))
+        #expect(!scan(["Other"]).keepsGuide(1, named: "Open", group: nil))
+        let unrelated = scan(["Other", "Open", "Open"])
+        let otherGroup = try #require(unrelated.groups["Open"])
+        #expect(!unrelated.keepsGuide(1, named: "Open", group: otherGroup))
+
+        let prefix = String(repeating: "Open project ", count: 8)
+        let name = filter.axDisplayLabel(prefix + "A")
+        try #require(name.count == 96 && name == filter.axDisplayLabel(prefix + "B"))
+        #expect(scan([prefix + "A"]).keepsGuide(1, named: name, group: nil))
+        let pair = scan([prefix + "A", prefix + "B"])
+        #expect(!pair.keepsGuide(1, named: name, group: nil))
+        let group = try #require(pair.groups[name])
+        #expect(scan([prefix + "A", prefix + "B"]).keepsGuide(1, named: name, group: group))
+        #expect(!scan([prefix + "A", "Other"]).keepsGuide(1, named: name, group: group))
+        #expect(!scan([prefix + "A", prefix + "B", prefix + "C"]).keepsGuide(1, named: name, group: group))
+
+        let masked = "Open [redacted]"
+        let maskedGroup = try #require(scan([masked, masked]).groups[masked])
+        #expect(scan([masked, masked]).keepsGuide(1, named: masked, group: maskedGroup))
+        let privateLabel = prefix + "Visa 4111 1111 1111 1111"
+        #expect(filter.axDisplayLabel(privateLabel).isEmpty)
+        let blocked = scan([prefix + "A", privateLabel])
+        #expect(!blocked.keepsGuide(1, named: name, group: nil))
+        #expect(!blocked.groups.keys.contains(privateLabel))
     }
 
     private func allows(_ tree: AXTraversal<Int>) -> Bool {

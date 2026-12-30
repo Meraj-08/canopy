@@ -51,6 +51,10 @@ extension LiveSessionController {
                     ? .partly : .notPossible(summary)
             }
         }
+        taskView.notice = nil
+        if draft.notice == Self.unsupportedStrokeLengthClarification {
+            draft.notice = ""
+        }
         taskView.steps.removeAll { $0.mark == .working }
         taskView.state = .ended(end)
     }

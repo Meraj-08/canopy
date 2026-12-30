@@ -76,6 +76,8 @@ final class LiveSessionController: ObservableObject {
     var pendingSpokenPoints: [SpokenPoint]?
     let voiceChoice: VoiceChoice
     var requestedVoice: VoiceRoute?
+    // Keep the Start click's target only until the asynchronous route is confirmed.
+    var voiceStartupTarget: DesktopTarget?
     @Published var voiceDraftReview = VoiceDraftReview()
     @Published var livePartialTranscript = ""
     @Published var streamingReply: String?
@@ -217,7 +219,15 @@ final class LiveSessionController: ObservableObject {
         let localReply = destination == nil && voiceDraftReview.stage != .editing && requiresLocalMemoryReply(draft.text)
         if !localReply, reviewedWatchSubmission == nil, !correctionControlAvailable(draft.text), !asksLiveView(draft.text) {
             guard canBeginTyped() else { return false }
-            if activeMode == .drive, reviewUnresolvedDriveIntent() { return false }
+            if activeMode == .drive {
+                if case .check(let token, _, _) = historyCheck, let conn = connection,
+                   canCheckHistory(token, on: conn) {
+                    draft.notice = Self.pendingHistoryCheckDraftNotice
+                    statusLine = "Check the app and confirm above before sending a new request."
+                    return false
+                }
+                if reviewUnresolvedDriveIntent() { return false }
+            }
         }
         if pointing?.route == .paragraphSource {
             // This cue identifies text to read. Never submit it as a gesture.
@@ -286,13 +296,53 @@ final class LiveSessionController: ObservableObject {
             }
             do {
                 try broker.acknowledgeUnresolvedIntent(review, manuallyInspected: inspected)
-                self.clearSubmittedDraft()
-                self.statusLine = "Thanks. You can type a new task."
+                self.settleDraftAfterUnresolvedAcknowledgement(hasBlockingReceipts: broker.hasBlockingReceipts)
             } catch {
                 self.statusLine = "Could not acknowledge these receipts. Start a new review."
             }
         }
         return true
+    }
+
+    /// Protects an unrelated new typed draft after acknowledging an earlier unresolved write.
+    /// Clears only invalidated voice/follow-up/resume/sensitive data and never dispatches automatically.
+    func settleDraftAfterUnresolvedAcknowledgement(hasBlockingReceipts: Bool) {
+        let trimmed = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shouldClearText = !RequestGuard.allows(draft.text) ||
+            draft.reviewingVoice ||
+            draft.pendingTranscript != nil ||
+            draft.followUpReview != nil ||
+            trimmed.lowercased() == "resume"
+        draft.followUpReview = nil
+        draft.resetVoiceReview()
+        reviewedVoice.reset()
+        draft.notice = ""
+        if shouldClearText { draft.text = "" }
+        if hasBlockingReceipts {
+            statusLine = "Changes are still blocked. Start a new review."
+        } else {
+            let keptDraft = !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let status = keptDraft
+                ? "Thanks. Review your request and send it when ready."
+                : "Thanks. You can type a new task."
+            clearAcknowledgedUncertainty(status: status)
+        }
+    }
+
+    static let pendingHistoryCheckDraftNotice = "Confirm the pending check above before sending a new request."
+
+    /// Only called after explicit user acknowledgement confirms no blocking receipts remain.
+    /// Clears stale uncertainty without ever claiming the interrupted work succeeded.
+    func clearAcknowledgedUncertainty(status: String) {
+        if taskState == .ended(.mayHaveChanged) {
+            taskView = TaskView()
+        }
+        if draft.notice == Self.pendingHistoryCheckDraftNotice {
+            draft.notice = ""
+        }
+        statusLine = status
+        companion.transition(to: .idle, text: status)
+        overlayController.update(annotations: annotationStore.items, companion: companion)
     }
 
     func reviewAppNotes() -> AppNotes.Review? {
@@ -453,7 +503,12 @@ final class LiveSessionController: ObservableObject {
     @Published var requestedSettingsPage: SettingsScreen.Page?
     var liveVoiceQueries = Set<String>()
     @Published var micEnabled = false {
-        didSet { if !micEnabled { liveVoiceQueries.removeAll() } }
+        didSet {
+            if !micEnabled {
+                liveVoiceQueries.removeAll()
+                voiceStartupTarget = nil
+            }
+        }
     }
     @Published var screenCaptureEnabled = false
     var liveEnabled: Bool { micEnabled || screenCaptureEnabled }
@@ -609,7 +664,18 @@ final class LiveSessionController: ObservableObject {
     let pythonExecutable: String?
     let port: Int
     var connection: BrainConnection?
-    var windowStream: WindowFrameStream?
+    @Published private(set) var pipCaptureConfirmed = false
+    var windowStream: WindowFrameStream? {
+        didSet {
+            guard oldValue !== windowStream else { return }
+            oldValue?.publicationChanged = nil
+            let confirmed = windowStream?.hasPublishedFrame == true
+            if pipCaptureConfirmed != confirmed { pipCaptureConfirmed = confirmed }
+            windowStream?.publicationChanged = { [weak self] confirmed in
+                self?.pipCaptureConfirmed = confirmed
+            }
+        }
+    }
     let audio = AudioCaptureStreamer()
     lazy var overlayController = OverlayWindowController(
         target: { [weak self] in
@@ -673,6 +739,12 @@ final class LiveSessionController: ObservableObject {
     }
     var executor: DesktopActionExecutor?
     lazy var guidanceFrame: (Int) -> CGRect? = { [weak self] in self?.executor?.guidanceFrame(ref: $0) }
+    lazy var guidanceControl: (Int) -> GroundedGuideControl? = { [weak self] in self?.executor?.guidanceControl(ref: $0) }
+    lazy var groundedControlMatches: (Int, GroundedGuideControl) -> Bool = { [weak self] ref, control in
+        self?.executor?.matchesGroundedControl(ref: ref, control: control) == true
+    }
+    var followUpNow: () -> ContinuousClock.Instant = { .now }
+    var activeGroundedGuide: (control: GroundedGuideControl, deadline: ContinuousClock.Instant, generation: Int)?
     /// Lightweight click-through agent cursor shown only during Drive actions.
     let agentCursor = CursorOverlay()
     /// Outlives every executor and connection. See ReadContentGate.
@@ -781,6 +853,7 @@ final class LiveSessionController: ObservableObject {
     var connectionAttempt: Task<Void, Error>?
     var generation = 0 {
         didSet {
+            activeGroundedGuide = nil
             if let preview = memoryMutationPreview {
                 memoryMutationPreview = nil
                 clearLocalMemoryReply(matching: preview.message)
@@ -991,7 +1064,20 @@ final class LiveSessionController: ObservableObject {
     func selectMode(_ mode: BrainExecutionMode) {
         // A request that only planned can leave its own connection behind.
         guard mode != activeMode || (connectedMode != nil && connectedMode != mode) else { return }
+        let previousMode = activeMode
+        let priorGeneration = generation
+        let carryGroundedGuide =
+            draft.followUpReview?.groundedGuide != nil
+            && draft.followUpReview?.invalidated == false
+            && draft.followUpReview?.groundedGeneration == priorGeneration
+            && ((previousMode == .guide && (mode == .drive || mode == .background))
+                || (previousMode == .background && mode == .drive))
         emergencyStop(reason: "Changing mode")
+        if carryGroundedGuide {
+            draft.followUpReview?.groundedGeneration = generation
+        } else if draft.followUpReview?.groundedGuide != nil {
+            draft.followUpReview?.invalidated = true
+        }
         if mode == .dryRun { enterPlanOnly() } else { activeMode = mode }
         if taskView.blocker == .needsPointer { taskView.blocker = nil }
     }
@@ -1001,6 +1087,16 @@ final class LiveSessionController: ObservableObject {
         if mode == .watch {
             if isRunning || liveEnabled || nativeActionPending || grant != nil {
                 emergencyStop(reason: "Stopped to switch to Watch")
+            }
+            if draft.followUpReview?.groundedGuide != nil {
+                draft.followUpReview?.invalidated = true
+            }
+            if taskView.blocker == .needsPointer {
+                taskView.blocker = nil
+                if companion.outcome == .blocked {
+                    statusLine = "Ready"
+                    companion.transition(to: .idle, text: statusLine)
+                }
             }
             invalidateGuidance()
             pipWatch.prepare(pipWatchTarget())
@@ -1053,16 +1149,22 @@ final class LiveSessionController: ObservableObject {
         followPointerChoice()
         guard !isRunning, activeMode != .dryRun else { return true }
         let blocker: Blocker
+        let blockedLine: String
         if !accessibilityAllowed() {
             blocker = .noAccessibility
+            blockedLine = "Pip needs Accessibility before it can act."
         } else if activeMode == .drive, !preferences.effective.driveConsent {
             blocker = .needsPointer
+            blockedLine = "Pip needs your OK to use your pointer and keyboard."
         } else if activeMode == .drive, !inputMonitoringAllowed() {
             blocker = .noInputMonitoring
+            blockedLine = "Pip needs Input Monitoring before it can start."
         } else {
             return true
         }
         if pausedTask == nil { taskView = TaskView(blocker: blocker) } else { taskView.blocker = blocker }
+        statusLine = blockedLine
+        companion.finishTask(status: "blocked", text: blockedLine, listening: isLiveStreaming)
         return false
     }
 
@@ -1071,17 +1173,25 @@ final class LiveSessionController: ObservableObject {
         guard taskView.blocker == .needsPointer else { return false }
         guard preferences.update({ $0.driveConsent = true; $0.pointerAnswered = true }) else {
             statusLine = "Canopy couldn’t save your choice. Nothing was changed."
+            companion.finishTask(status: "blocked", text: statusLine, listening: isLiveStreaming)
             return false
         }
         taskView.blocker = nil
+        statusLine = "Ready"
+        companion.transition(to: .idle, text: statusLine)
         return true
     }
 
     /// Not now is remembered, so Pip asks once. It never turns the pointer on.
     func declinePointer() {
         guard taskView.blocker == .needsPointer else { return }
+        guard preferences.update({ $0.pointerAnswered = true }) else {
+            statusLine = "Canopy couldn’t save your choice. Nothing was changed."
+            companion.finishTask(status: "blocked", text: statusLine, listening: isLiveStreaming)
+            return
+        }
         taskView.blocker = nil
-        if preferences.update({ $0.pointerAnswered = true }) { followPointerChoice() }
+        followPointerChoice()
         statusLine = "Ready"
         companion.transition(to: .idle, text: statusLine)
     }

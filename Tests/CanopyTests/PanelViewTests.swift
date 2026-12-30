@@ -119,7 +119,7 @@ struct PanelViewTests {
         try shoot("idle-no-window", Sample.idle(app: nil))
         try shoot("idle-no-model", Sample.idle(model: nil))
         var listening = Sample.idle()
-        listening.isListening = true
+        listening.dictation = .listening
         try shoot("idle-listening", listening)
         try shoot("idle-act", Sample.idle(), looks: [.init(highContrast: true, reduceTransparency: true),
                                                      .init(dark: true, highContrast: true, reduceTransparency: true)])
@@ -232,7 +232,7 @@ struct PanelViewTests {
             let labels = presentation.controlLabels
             #expect(!labels.contains("Your request"))
             #expect(!labels.contains("Start"))
-            #expect(!labels.contains("Speak"))
+            #expect(!labels.contains("Dictate a draft to review before sending"))
             try shoot(name, state, text: "my password is blue horse")
         }
     }
@@ -680,7 +680,7 @@ struct PanelAccessibilityTests {
 
     @Test func everyControlHasAName() throws {
         let names = try controls(Sample.idle(), text: "x")
-        for name in ["Your request", "Speak", "Start", "Model", "More", "Close Pip's panel"] {
+        for name in ["Your request", "Dictate a draft to review before sending", "Start", "Model", "More", "Close Pip's panel"] {
             #expect(names.contains(name), "\(name) is missing from \(names)")
         }
     }

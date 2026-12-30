@@ -17,7 +17,7 @@ extension LiveSessionController {
         guard voiceStartIssue == nil else { return }
         let joiningTask = isRunning
         guard let route = voiceChoice.liveRoute() else {
-            voiceStartFailure = .whisper
+            voiceStartFailure = voiceChoice.selection.provider == .apple ? .reviewOnly : .whisper
             return
         }
         followPointerChoice()
@@ -47,6 +47,7 @@ extension LiveSessionController {
             // A new recording starts with a fresh read gate. Joining a task keeps its history.
             readGate.beginTask()
         }
+        voiceStartupTarget = target
         requestedVoice = route
         micEnabled = true
         statusLine = "Confirming local \(route.modelTitle)…"
@@ -62,12 +63,14 @@ extension LiveSessionController {
             var failure = VoiceStartIssue.connection
             do {
                 if !joiningTask { try await ensureConnected(mode: activeMode) }
-                guard current == generation, currentMedia == mediaGeneration, let conn = connection else { return }
+                guard current == generation, currentMedia == mediaGeneration else { return }
+                guard let conn = connection else { return stopVoiceStart(.connection) }
                 failure = .target
                 if !joiningTask { try await observeTarget(on: conn, target: target) }
                 guard current == generation, currentMedia == mediaGeneration else { return }
                 let verifiedLocal = await conn.routeHandshake?.localOnly == true
                 guard current == generation, currentMedia == mediaGeneration, connection === conn else { return }
+                guard voiceStartupTargetIsCurrent else { return stopVoiceStart(.target) }
                 let reviewDraft = !joiningTask && verifiedLocal && prepareVoiceDraftRecovery(route: route, target: boundTarget)
                 failure = .confirmation
                 try await conn.setLive(true, route: route, reviewDraft: reviewDraft,
@@ -195,9 +198,13 @@ extension LiveSessionController {
         }
     }
 
+    func activeVoiceGeneration(on conn: BrainConnection) -> Int? {
+        connection === conn && isLiveStreaming ? mediaGeneration : nil
+    }
+
     func forwardCapturedAudio(_ pcm: Data, seq: UInt32, generation: Int, on conn: BrainConnection) async {
         await Self.sendCapturedAudio(generation: generation, activeGeneration: {
-            self.connection === conn && self.isLiveStreaming ? self.mediaGeneration : nil
+            self.activeVoiceGeneration(on: conn)
         }, send: {
             try await conn.sendAudioPCM16(pcm, seq: seq)
         }, onFailure: {
@@ -205,12 +212,32 @@ extension LiveSessionController {
         })
     }
 
+    // Joining a running task skips observation. Its window can still change while
+    // the helper confirms the route, even if the app and task stay the same.
+    var voiceStartupTargetIsCurrent: Bool {
+        guard let target = voiceStartupTarget else { return activeMode == .dryRun && boundTarget == nil }
+        return boundTarget == target && foreground() == target
+    }
+
+    func connectionForVoiceConfirmation(_ route: VoiceRoute) -> BrainConnection? {
+        // A queued event from a retired recording cannot stop its replacement.
+        // The socket still rejects any mismatch on its own pending route.
+        guard micEnabled, let requestedVoice, requestedVoice.recording == route.recording else { return nil }
+        guard !isLiveStreaming, requestedVoice == route,
+              voiceChoice.liveRoute(recording: route.recording) == route, let conn = connection else {
+            stopVoiceStart(.confirmation)
+            return nil
+        }
+        guard voiceStartupTargetIsCurrent else {
+            stopVoiceStart(.target)
+            return nil
+        }
+        return conn
+    }
+
     // A missing speech provider must never leave the microphone running.
     func beginCapture(_ route: VoiceRoute) async throws {
-        guard micEnabled, !isLiveStreaming, requestedVoice == route,
-              voiceChoice.liveRoute(recording: route.recording) == route, let conn = connection else {
-            return stopVoiceStart(.confirmation)
-        }
+        guard let conn = connectionForVoiceConfirmation(route) else { return }
         let current = mediaGeneration
         do {
             if !isRunning {
@@ -224,12 +251,13 @@ extension LiveSessionController {
             guard authority?.isActive == true, voiceChoice.liveRoute(recording: route.recording) == route else {
                 return stopVoiceStart(.confirmation)
             }
+            guard voiceStartupTargetIsCurrent else { return stopVoiceStart(.target) }
             guard microphoneAllowed() else { return stopVoiceStart(.microphone) }
             let selectedUID = voiceChoice.selectedMicrophoneUID
             let selectedDeviceID: AudioDeviceID?
             if let selectedUID {
                 guard let resolved = VoiceInputDeviceMonitor.inputDevice(forUID: selectedUID) else {
-                    throw BrainProtocolError.invalidEnvelope(VoiceInputDeviceMonitor.selectedUnavailableMessage)
+                    return stopVoiceStart(.device)
                 }
                 selectedDeviceID = resolved
                 guard inputMonitor.start(targetDevice: {
@@ -238,7 +266,7 @@ extension LiveSessionController {
                     guard let self, self.connection === conn, current == self.mediaGeneration else { return }
                     self.emergencyStop(reason: VoiceInputDeviceMonitor.interruptionMessage)
                 }) else {
-                    throw BrainProtocolError.invalidEnvelope(VoiceInputDeviceMonitor.selectedUnavailableMessage)
+                    return stopVoiceStart(.device)
                 }
             } else {
                 selectedDeviceID = nil
@@ -246,12 +274,12 @@ extension LiveSessionController {
                     guard let self, self.connection === conn, current == self.mediaGeneration else { return }
                     self.emergencyStop(reason: VoiceInputDeviceMonitor.interruptionMessage)
                 }) else {
-                    throw BrainProtocolError.invalidEnvelope(VoiceInputDeviceMonitor.interruptionMessage)
+                    return stopVoiceStart(.device)
                 }
             }
             // The privacy indicator must be visible before capture. Confirm the
             // live session to the menu only after the engine starts successfully.
-            companion.transition(to: .listening, text: "Local \(route.modelTitle) · Listening")
+            companion.transition(to: .listening, text: "Starting microphone…")
             overlayController.show()
             overlayController.update(annotations: [], companion: companion)
             try overlayController.startWhileListening {
@@ -285,7 +313,10 @@ extension LiveSessionController {
                 }
             }
             localVoicePause.startRecording()
+            voiceStartupTarget = nil
             isLiveStreaming = true
+            companion.transition(to: .listening, text: "Local \(route.modelTitle) · Listening")
+            overlayController.update(annotations: annotationStore.items, companion: companion)
             statusLine = "Listening · Local \(route.modelTitle) · \(VoiceRoute.revision.prefix(8))"
             voiceWatch?.cancel()
             lastAudio = .now

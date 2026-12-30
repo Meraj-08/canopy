@@ -152,9 +152,7 @@ struct WorkspaceTranscript: View {
     }
 
     private var activity: HUDActivity {
-        HUDActivity.resolve(companion: session.companion, running: session.isRunning,
-                            liveMic: session.micEnabled && session.isLiveStreaming,
-                            sharing: session.screenCaptureEnabled, reduceMotion: reduceMotion)
+        session.hudActivity(reduceMotion: reduceMotion)
     }
 
     private var emptyState: some View {

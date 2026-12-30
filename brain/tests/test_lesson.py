@@ -279,3 +279,65 @@ class TestLesson(VoiceSessionFixture):
         await self.read("error")
         self.submit("ax.invalidated")
         await self.outcome("blocked")
+
+    async def test_natural_handoff_phrases_typed_and_voice_and_rejections(self):
+        from canopy_brain import lesson as lesson_mod
+
+        # Outside an active lesson, short phrases do not hijack normal traffic into run_lesson.
+        for phrase in ("You do it", "Do it", "Do this step", "Take over"):
+            self.assertIsNone(lesson_mod.request(phrase, active=False))
+            self.assertEqual(lesson_mod.request(phrase, active=True), "handoff")
+
+        # Quoted, negated, questioned, partial, compound, and generic catch-all inputs are rejected.
+        for rejected in (
+            '"You do it"',
+            "“Do it”",
+            "Say do it",
+            "Don't do it",
+            "Do not take over",
+            "You do it?",
+            "Do it?",
+            "Can you do it?",
+            "You do",
+            "Do",
+            "Do it and save",
+            "Continue",
+            "Click",
+            "OK",
+            "Go ahead",
+        ):
+            self.assertIsNone(lesson_mod.request(rejected, active=True), rejected)
+
+        # Real typed entry point: "You do it" reaches the existing reviewed approval without retyping.
+        await self.teach(1)
+        await self.begin("You do it", 1)
+        approval = await self.read("lesson.approval")
+        self.assertEqual(approval.data["label"], LABELS[1])
+        self.submit("confirm.reply", review_id=approval.data["review_id"], approved=False)
+        await self.outcome("blocked")
+        self.assertEqual(self.session._cmd_counter, 0)
+
+    async def test_voice_natural_handoff_and_repeated_handoff_blocked(self):
+        await self.listen()
+        for seq, text in enumerate((TEACH, "Canopy, do this step."), 1):
+            self.stt.transcribe.return_value = STTResult(text, "en", 0, "fake", confidence=.99)
+            self.feed(seq)
+            self.assertEqual((await self.read("task.started")).data["origin"], "voice")
+            await self.scan(2)
+            if seq == 1:
+                await self.outcome("waiting_user")
+        approval = await self.approve(2)
+        action = (await self.read("action.execute")).data
+        self.assertEqual(action["args"]["value"], approval["review_id"])
+        self.submit("ax.elements", cmd_id=action["cmd_id"], **self.snapshot(2))
+        self.submit("action.result", cmd_id=action["cmd_id"], ok=True, verified=True,
+                    evidence="unchanged")
+        await self.outcome("blocked")
+        # Repeated handoff via "Do it" on the already-attempted step must remain blocked.
+        await self.begin("Do it", 2)
+        await self.outcome("blocked")
+        # Partial voice transcripts must never trigger a lesson handoff.
+        from canopy_brain.audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
+        partial = classify_utterance("Canopy, do this step", VoiceContext(lesson_active=True), is_final=False)
+        self.assertEqual(partial.kind, VoiceIntentKind.WRITTEN_CONFIRMATION)
+        self.assertEqual(self.session._cmd_counter, 0)

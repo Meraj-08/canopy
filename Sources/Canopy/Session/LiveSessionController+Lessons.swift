@@ -186,7 +186,11 @@ extension LiveSessionController {
             return emergencyStop(reason: "The control changed before handoff. Check the window and try again.")
         }
         guard driveLessonEnabled else {
-            statusLine = "Let Pip use your pointer and keyboard in Settings before it takes over."
+            if !preferences.effective.driveConsent {
+                statusLine = "Turn on “Let Pip use my pointer and keyboard” in Settings > Safety before Pip presses “\(sample.control.label)” in \(sample.appName)."
+            } else {
+                statusLine = "Turn on confirmations in Settings before Pip presses “\(sample.control.label)” in \(sample.appName)."
+            }
             return
         }
         guard sample.workflow == .photoshop || executor?.nativeLessonControl(ref: sample.control.ref) == true else {

@@ -77,7 +77,10 @@ extension LiveSessionController {
 
     func correctionControlAvailable(_ text: String) -> Bool {
         if paragraph != nil, ParagraphIntent(text) == .other || CommandIntentParser.isBareStop(text) { return true }
-        if admitsInFlightStrokeRevision, StrokeRevisionParser.parse(text) != nil { return true }
+        if admitsInFlightStrokeRevision,
+           StrokeRevisionParser.parse(text) != nil || Self.isUnsupportedStrokeLengthRequest(text) {
+            return true
+        }
         guard isRunning || pausedTask != nil || correctionPhase != .idle,
               let command = LiveCorrectionCommand(text, recognizesCorrection: Self.isMidTaskCorrection) else {
             return false
@@ -117,7 +120,8 @@ extension LiveSessionController {
     }
 
     func handleLiveCorrection(_ text: String, mode: BrainExecutionMode,
-                              spoken: Bool = false, stopInputMs: Double? = nil) -> LiveCorrectionHandling {
+                              spoken: Bool = false, stopInputMs: Double? = nil,
+                              confirmedResume: Bool = false) -> LiveCorrectionHandling {
         if !spoken, !SpokenInterrupt.matches(text), !CommandIntentParser.isBareStop(text),
            let handled = handleTypedStrokeRevision(text, mode: mode) {
             return handled
@@ -196,7 +200,7 @@ extension LiveSessionController {
                 } else if text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "resume" {
                     return .unrecognized // The submission path owns the checkpoint checks.
                 }
-                _ = submitCommand("Resume", mode: mode, notes: nil)
+                _ = submitCommand("Resume", mode: mode, notes: nil, confirmedResume: confirmedResume)
             } else if correctionPhase == .parked || isRunning {
                 statusLine = correctionPhase == .parked ? "No safe checkpoint. Check the window and start a new request."
                     : "The task is already running."
@@ -226,6 +230,10 @@ extension LiveSessionController {
         settleLiveAnswer()
         livePartialTranscript = ""
         clearStreamingReply()
+        taskView.notice = nil
+        if draft.notice == Self.unsupportedStrokeLengthClarification {
+            draft.notice = ""
+        }
         correctionPhase = .draining
         correctionScreenTarget = screenCaptureEnabled ? boundTarget : nil
         nativeExecution?.cancel()
@@ -286,7 +294,7 @@ extension LiveSessionController {
             if heldParagraph != nil { takeoverDetector?.disarm() }
             release(stopped: true)
             statusLine = message
-            companion.finishTask(status: "stopped", text: message, listening: true)
+            companion.finishTask(status: unresolved ? "unverified" : "stopped", text: message, listening: true)
             // A selection already has its own (possibly earlier) expiry.
             if heldParagraph != nil { return }
             correctionTimeout = Task { [weak self] in

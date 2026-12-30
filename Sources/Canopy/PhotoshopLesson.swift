@@ -230,8 +230,12 @@ struct PhotoshopLesson {
     }
 
     static func acceptsTypedHandoff(_ text: String, waitingForClick: Bool) -> Bool {
-        waitingForClick &&
-            text.range(of: #"(?i)^\s*(?:pip[, ]+)?actually,?\s+you do it[.!]?\s*$"#, options: .regularExpression) != nil
+        guard waitingForClick else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasSuffix("?") else { return false }
+        let collapsed = trimmed.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let pattern = #"(?i)^(?:(?:pip|canopy)[,.:! ]+)?(?:(?:actually|okay|ok)[, ]+|please\s+)?(?:(?:you\s+)?do\s+(?:it|this(?:\s+step)?)(?:\s+for\s+me)?|(?:you\s+)?take\s+over|go\s+ahead\s+and\s+do\s+(?:it|this))[.!]?$"#
+        return collapsed.range(of: pattern, options: .regularExpression) != nil
     }
 
     mutating func observe(_ fresh: LessonSample, revalidate: Bool = false) -> Bool {

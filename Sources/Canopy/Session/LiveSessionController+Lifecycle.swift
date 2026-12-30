@@ -169,9 +169,19 @@ extension LiveSessionController {
         isLiveStreaming = false
         isRunning = false
         statusLine = reason
-        if stoppedWrite != nil {
-            historyCheck = nil
-            retainHistorySocket(dismiss: true)
+        if let stoppedWrite {
+            let alreadyMatching: Bool
+            if case .check(_, _, let command?) = historyCheck {
+                alreadyMatching = localWriter?.matches(stoppedWrite, command: command) == true
+            } else {
+                alreadyMatching = false
+            }
+            if alreadyMatching {
+                retainHistorySocket(dismiss: false)
+            } else {
+                historyCheck = nil
+                retainHistorySocket(dismiss: true)
+            }
         } else {
             closeSessionSocket(preservingTask: pausedTask != nil)
         }

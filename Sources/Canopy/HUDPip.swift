@@ -46,6 +46,7 @@ struct PipMotion {
         case .watching:        (turn, tilt, dip, first, pace) = (0.24, 2, 0.52, 2, 1.7)
         case .waitingApproval: (turn, tilt, dip, first, pace) = (0.86, -10, 0.9, 2, 1.04)
         case .stopped:         (turn, tilt, dip, first, pace) = (-0.54, 6, 0.65, 0, 1.31)
+        case .unverified:      (turn, tilt, dip, first, pace) = (0.71, 9, 0.23, 1, 0.98)
         case .blocked:         (turn, tilt, dip, first, pace) = (-0.64, 4, 0.41, 0, 1.09)
         case .done:            (turn, tilt, dip, first, pace) = (0.47, -5, -0.21, 0, 0.94)
         case .noModel:         (turn, tilt, dip, first, pace) = (0.36, 7, 0.3, 1, 1.5)
@@ -90,7 +91,7 @@ struct PipMotion {
             (from == index ? 1 - blend : 0) + (to == index ? blend : 0)
         }
         let b = weight(1), c = weight(2)
-        let rollDown: CGFloat = look == .done ? 7 : look == .waitingApproval ? 3 : 0
+        let rollDown: CGFloat = look == .unverified ? -6 : look == .done ? 7 : look == .waitingApproval ? 3 : 0
         let settle = pulse(time, 0.53, 0.8, 1)
         let direction: CGFloat = (to == 1 ? 1 : 0) - (from == 1 ? 1 : 0)
         let vertical: CGFloat = (to == 2 ? 1 : 0) - (from == 2 ? 1 : 0)

@@ -18,18 +18,20 @@ extension HUDActivity {
     /// The one place that turns an activity into a look.
     var look: MascotExpression {
         switch self {
-        case .idle: .idle
+        case .idle, .reply: .idle
         case .listening, .microphone: .listening
-        // Checking the microphone and asking for the screen are not yet doing.
-        case .preparing, .requesting, .thinking: .thinking
+        // Checking the microphone and asking for capture are not yet doing.
+        case .preparing, .requesting, .requestingScreen, .thinking: .thinking
         case .working, .transcribing: .working
         case .guiding: .guiding
-        case .sharing: .watching
+        case .watching, .sharing: .watching
         case .waiting, .reviewing: .waitingApproval
-        case .finished, .reply: .done
-        // Not confirmed is not finished, so it must not look finished.
-        case .blocked, .unverified: .blocked
+        // Verified-only success looks finished; typed replies and unverified outcomes never do.
+        case .finished: .done
+        case .unverified, .stoppedUnverified: .unverified
+        case .blocked: .blocked
         case .stopped: .stopped
+        case .noModel: .noModel
         }
     }
 }
