@@ -41,8 +41,55 @@ struct ManipulationBoundary {
         let current: () -> Bool
         let matchingTimestamp: () -> Double?
         let refresh: () async -> Bool
+        var motionStream: WindowFrameStream?
+        var now: () -> Double = { Date().timeIntervalSince1970 }
         var captureCanvas: @MainActor (CGRect) async -> CanvasPixels? = { _ in nil }
         var cachedCanvas: @MainActor (CGRect, Double) async -> (CanvasPixels, CanvasPixels)? = { _, _ in nil }
+    }
+
+    /// Command-local, so a refresh retry cannot clear a veto.
+    @MainActor
+    final class MovementCheck {
+        private let image: Image
+        private let goal: CGPoint
+        private var observed = false
+        private(set) var stopped = false
+
+        init(image: Image, goal: CGPoint) {
+            self.image = image
+            self.goal = goal
+        }
+
+        func stop() {
+            stopped = true
+        }
+
+        func allowsRevalidation(requireAppearance: Bool = false) -> Bool {
+            if !stopped { stopped = !current(requireAppearance: requireAppearance) }
+            return !stopped
+        }
+
+        private func current(requireAppearance: Bool) -> Bool {
+            let binding = image.binding
+            guard let stream = image.motionStream else { return false }
+            let reading = stream.localMotionReading(matching: requireAppearance ? binding : nil)
+            guard reading.valid, stream.isStreaming,
+                  stream.currentScope == binding.scope,
+                  stream.currentGeneration == binding.captureGeneration,
+                  stream.currentLayoutRevision == binding.layoutRevision else { return false }
+            // A still can precede the first sample. Losing an existing reading
+            // cannot restore that initial state.
+            guard let signal = reading.signal else { return !observed }
+            observed = true
+            switch signal.kind {
+            case .invalidated, .largeSceneChange: return false
+            case .baseline, .staticScene: return true
+            case .moving, .subtleChange:
+                // Detector bounds already include the window origin in AX points.
+                guard let area = signal.windowPointBounds, !area.isEmpty else { return false }
+                return !area.contains(goal)
+            }
+        }
     }
 
     let source: Window?
@@ -207,11 +254,19 @@ enum ManipulationDispatch {
                 startPixel = point
             }
             guard let start = map(startPixel, image.binding) else { return .refused("Point is outside the window image.") }
+            let movement = action.kind == "visual_act" && a.operation == "move"
+                ? ManipulationBoundary.MovementCheck(image: image, goal: start) : nil
+            func refresh() async -> Bool {
+                guard movement?.allowsRevalidation() != false else { return false }
+                let refreshed = await image.refresh()
+                // Check even on failure, before the driver can retry.
+                return movement?.allowsRevalidation() != false && refreshed
+            }
             func ready() -> Bool {
                 current() && os.canPost() && source.current() && image.current() && os.displays() == displays &&
                     (authority.hasUnresolvedWrite || image.matchingTimestamp() != nil)
             }
-            guard await image.refresh(), ready() else { return .refused("Window image changed.", refresh: true) }
+            guard await refresh(), ready() else { return .refused("Window image changed.", refresh: true) }
             let name = a.target ?? "Canvas \(a.canvas_op ?? "")"
             var description = [source.title, name, a.operation, a.value, a.modifiers].compactMap { $0 }
             if let count = a.count, count > 1 { description.append("\(count) clicks") }
@@ -229,7 +284,7 @@ enum ManipulationDispatch {
             let prompt = approval(action.kind == "canvas" ? "Apply this canvas gesture?" : "Use the marked point?",
                                   description.joined(separator: " · "), picture)
             let ask: (String) async -> Bool = { reason in
-                guard ready(), let prompt, await prompt(reason), current(), await image.refresh() else { return false }
+                guard ready(), let prompt, await prompt(reason), current(), await refresh() else { return false }
                 return ready()
             }
             if action.kind == "visual_act" {
@@ -249,7 +304,7 @@ enum ManipulationDispatch {
                 outcome = await os.driver.performVisualCoordinate(request, authority: authority, displays: displays,
                     sampleSnapshot: {
                         guard ready() else { return nil }
-                        let scanStart = Date().timeIntervalSince1970
+                        let scanStart = image.now()
                         guard !moving || source.motionScan(), let hit = source.hit(start) else { return nil }
                         if moving {
                             guard let identity = hit.motionIdentity, identity.frame.contains(start),
@@ -263,7 +318,10 @@ enum ManipulationDispatch {
                             named = named || last.namedControl
                         }
                         let timestamp = authority.hasUnresolvedWrite && !moving ? nil : image.matchingTimestamp()
-                        let now = Date().timeIntervalSince1970
+                        // The motion lookup can walk AX and list windows to check consent.
+                        // Include that time in both evidence ages and the validator snapshot.
+                        guard !moving || movement?.allowsRevalidation(requireAppearance: true) == true else { return nil }
+                        let now = image.now()
                         if moving {
                             guard let timestamp, timestamp >= cutoff,
                                   (0...BoundedMotionPolicy.maxAllowedAXAgeSeconds).contains(now - scanStart),
@@ -277,9 +335,15 @@ enum ManipulationDispatch {
                             framePixelsUnchanged: timestamp != nil, matchingFrameTimestamp: timestamp)
                     }, confirm: ask, displaySelector: a.display, displaysProvider: { os.displays() },
                     allowAppearanceChangeAfterWrite: !moving, refreshMovement: {
-                        guard current(), os.canPost(), source.current(), image.current() else { return false }
-                        cutoff = Date().timeIntervalSince1970
-                        return await image.refresh()
+                        guard let movement, !movement.stopped else { return false }
+                        guard current(), os.canPost(), source.current(), image.current() else {
+                            // A missing frame can be retried. Lost scope or authority
+                            // ends this move even if the next lookup succeeds.
+                            movement.stop()
+                            return false
+                        }
+                        cutoff = image.now()
+                        return await refresh()
                     })
             } else {
                 guard let operation = canvas(a, start: start, end: end, image: image.binding, mods: mods, speed: speed),

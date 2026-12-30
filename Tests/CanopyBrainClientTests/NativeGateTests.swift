@@ -79,6 +79,12 @@ struct NativeGateTests {
     }
 
     @Test(arguments: [
+        "move_scope_step", "move_scope_arrival",
+        "move_pixels_step", "move_pixels_arrival",
+        "move_consent_step", "move_consent_arrival",
+        "move_lookup_fresh", "move_lookup_step", "move_lookup_arrival",
+        "move_static", "move_noise", "move_unrelated", "move_preflight", "move_motion", "move_arrival",
+        "move_consent", "move_expired", "move_pause", "move_during_scan", "move_takeover", "move_refresh",
         "move_budget", "move_stale", "move_scan", "move_wait_stop", "move_no_identity",
         "move_drift", "move_stop", "move_replaced", "move_recover", "move_stalled",
         "move", "click", "double", "triple", "right", "middle", "drag", "scroll", "display_click",
@@ -116,14 +122,86 @@ struct NativeGateTests {
         let bounds = CGRect(x: -450, y: 50, width: 300, height: 250)
         let scope = WindowCaptureScope(pid: 100, bundle: bundle, windowID: 51, bounds: bounds, display: geometry)
         let generation = executor.bindObservationScope(scope, mediaRequirement: .imageRequired)
-        let frame = CapturedObservationFrame(seq: 1, jpeg: Data([1]), captureGeneration: generation,
-            scope: scope, imageSizePx: CGSize(width: 600, height: 500))
-        let image = VisualFrameBinding(frame, layoutRevision: 3)
-        let transport = RecordingEventTransport(initialCursor: CGPoint(x: -410, y: 100))
         let trajectory = primitive.hasPrefix("move_")
+        var consent = true
+        var simulatedTime: Double?
+        var lookupPending = false
+        var lookupRan = false
+        var duringConsent: (() -> Void)?
+        let consentCheck: @MainActor @Sendable () -> Bool = {
+            if let change = duringConsent {
+                duringConsent = nil
+                lookupRan = true
+                change()
+            }
+            if lookupPending {
+                lookupPending = false
+                lookupRan = true
+                simulatedTime? += primitive == "move_lookup_fresh" ? 0.05 : 0.2
+            }
+            return consent
+        }
+        let stream = trajectory || primitive == "move"
+            ? try LocalMotionDetectorTests().makeStream(scope: scope, authorized: consentCheck) : nil
+        defer { stream?.close() }
+        var stamp = Date().timeIntervalSince1970 - 0.2
+        let pixels = [UInt8](repeating: 80, count: 256)
+        let frame = CapturedObservationFrame(seq: 1, jpeg: Data([1]), captureGeneration: stream?.currentGeneration ?? generation,
+            scope: scope, sample: stream == nil ? [] : pixels, timestamp: stream == nil ? Date().timeIntervalSince1970 : stamp,
+            imageSizePx: CGSize(width: 600, height: 500))
+        let image = VisualFrameBinding(frame, layoutRevision: stream?.currentLayoutRevision ?? 3)
+        let transport = RecordingEventTransport(initialCursor: CGPoint(x: -410, y: 100))
         let origin = CGPoint(x: -218, y: 100)
         let goal = CGPoint(x: -410, y: 100)
         if trajectory { transport.cursorLocation = origin }
+
+        // Vary only detector input. The signed preview, matching timestamp source,
+        // AX identity and cursor path stay identical across the paired runs.
+        if primitive == "move_expired" { stamp -= WindowFrameCache.maxAge }
+        func sample(at column: Int? = nil, delta: UInt8 = 100, changedPixels: Bool = false) {
+            guard let cache = stream?.activeMotionCache else { return }
+            var grid = [UInt8](repeating: 80, count: 1024)
+            if let column {
+                for row in 4...8 {
+                    for x in column..<(column + 5) { grid[row * 32 + x] += delta }
+                }
+            }
+            stamp += 1.0 / 30
+            let observed = changedPixels
+                ? LocalMotionGridExtractor.downsample16x16(from: grid, width: 32, height: 32) : pixels
+            let admitted = cache.admit(timestamp: stamp, sample: observed,
+                                       motionGrid: grid, gridWidth: 32, gridHeight: 32, now: stamp)
+            if changedPixels {
+                #expect(admitted && observed != pixels)
+                #expect(cache.latestMotionSignal?.windowPointBounds?.contains(goal) == false)
+                #expect(!cache.matches(image, now: stamp))
+            } else if admitted {
+                // Keep appearance valid when testing the detector veto in isolation.
+                let publication = CapturedObservationFrame(seq: frame.seq, jpeg: frame.jpeg,
+                    captureGeneration: frame.captureGeneration, scope: scope, sample: observed,
+                    timestamp: stamp, imageSizePx: frame.imageSizePx)
+                #expect(cache.publish(publication))
+            }
+        }
+        func targetChange() {
+            sample(at: 2)
+            #expect(stream?.latestLocalMotionSignal?.windowPointBounds?.contains(goal) == true)
+        }
+        if let stream {
+            let output = stream.makeOutput(for: scope)
+            stream.deliver(from: output, scope: scope)
+            if !trajectory { #expect(output.cache.publishStill(frame)) }
+            if trajectory {
+                sample()
+                sample()
+                if primitive == "move_expired" {
+                    #expect(stream.latestLocalMotionSignal?.kind == .invalidated)
+                } else {
+                    #expect(stream.latestLocalMotionSignal?.kind == .staticScene)
+                }
+                if primitive == "move_preflight" { targetChange() }
+            }
+        }
         var injected = false
         var distances: [Double] = []
         var previous = origin
@@ -144,6 +222,22 @@ struct NativeGateTests {
         transport.onPost = { event, _ in
             if case .mouseMoved(let point, _) = event, trajectory {
                 distances.append(hypot(point.x - previous.x, point.y - previous.y))
+                if distances.count == 1 {
+                    switch primitive {
+                    case "move_motion": targetChange()
+                    case "move_consent": consent = false
+                    case "move_pause": stream?.pause()
+                    case "move_takeover": transport.cursorLocation.x += 9
+                    case "move_noise":
+                        sample(at: 2, delta: 1)
+                        #expect(stream?.latestLocalMotionSignal?.kind == .staticScene)
+                    case "move_unrelated":
+                        sample(at: 24)
+                        #expect(stream?.latestLocalMotionSignal?.windowPointBounds?.contains(goal) == false)
+                    default: break
+                    }
+                }
+                if primitive == "move_arrival", point == goal { targetChange() }
                 if primitive == "move_stop" { authority.revoke() }
                 if primitive == "move_budget", point == goal { transport.cursorLocation.x += 8 }
                 if primitive == "move_stalled" { transport.cursorLocation = origin }
@@ -182,6 +276,7 @@ struct NativeGateTests {
             title: "Source", current: { !drop || !["draw_lost", "draw_moved", "draw_resized"].contains(primitive) },
             hit: { point in
                 if covered || (primitive == "handwriting_off_canvas" && point.y > 140) { return nil }
+                if primitive == "move_during_scan", distances.count == 1 { targetChange() }
                 let replaced = primitive == "move_replaced" && !distances.isEmpty
                 let identity = ManipulationBoundary.MotionIdentity(element: replaced ? 2 : 1, role: "AXCanvas", frame: bounds)
                 return .init(motionIdentity: primitive == "move_no_identity" ? nil : identity,
@@ -200,12 +295,55 @@ struct NativeGateTests {
         // Keep synthetic raster generation outside the bounded verification retries.
         let offPath = primitive == "draw_off_path" ? CanvasVerificationTests.frame { x, _ in x == 400 } : nil
         var reads = 0
+        var scopeChecksAfterLoss = 0
+        func currentImage() -> Bool {
+            guard let stream else { return true }
+            if lookupRan && primitive.hasPrefix("move_scope_") { scopeChecksAfterLoss += 1 }
+            if !lookupRan && ((primitive == "move_scope_step" && distances.count == 1) ||
+                              (primitive == "move_scope_arrival" && distances.count == 5)) {
+                // Only this scope check fails. The next consent read would succeed.
+                lookupRan = true
+                consent = false
+                defer { consent = true }
+                return stream.consentIsCurrent
+            }
+            return stream.consentIsCurrent
+        }
         executor.isolatedManipulation = ManipulationBoundary(source: source,
-            image: .init(binding: image, preview: frame, current: { true }, matchingTimestamp: {
-                             primitive == "move_stale" && !distances.isEmpty ? frame.timestamp : Date().timeIntervalSince1970
+            image: .init(binding: image, preview: frame, current: currentImage, matchingTimestamp: {
+                             // After a post, matchingTimestamp runs at the final checkpoint.
+                             // Keep the frame fresh while the capture queue changes the goal.
+                             if !lookupRan && ((primitive == "move_consent_step" && distances.count == 1) ||
+                                               (primitive == "move_consent_arrival" && distances.count == 5)) {
+                                 duringConsent = targetChange
+                             }
+                             if !lookupRan && ((primitive == "move_pixels_step" && distances.count == 1) ||
+                                               (primitive == "move_pixels_arrival" && distances.count == 5)) {
+                                 #expect(stream?.activeMotionCache?.matches(image, now: Date().timeIntervalSince1970) == true)
+                                 duringConsent = { sample(at: 24, changedPixels: true) }
+                             }
+                             if let now = simulatedTime, !lookupRan {
+                                 // Scan begins 0.5s after capture and takes 0.9s. Only the
+                                 // frame crosses 1.5s during the final consent lookup.
+                                 simulatedTime = now + 0.9
+                                 lookupPending = true
+                                 return now - 0.5
+                             }
+                             return primitive == "move_stale" && !distances.isEmpty
+                                 ? frame.timestamp : (simulatedTime ?? Date().timeIntervalSince1970)
                          },
                          refresh: {
                              refreshed += 1
+                             if primitive.hasPrefix("move_lookup_"), !lookupRan,
+                                distances.count == (primitive == "move_lookup_arrival" ? 5 : 1) {
+                                 simulatedTime = Date().timeIntervalSince1970 + 0.5
+                             }
+                             if primitive == "move_refresh", !distances.isEmpty, !injected {
+                                 injected = true
+                                 targetChange()
+                                 return false
+                             }
+                             if primitive == "move_refresh", injected { sample() }
                              if primitive == "move_wait_stop", !distances.isEmpty { authority.recordStopRequested() }
                              if primitive == "move_recover", !distances.isEmpty, !injected {
                                  injected = true
@@ -213,6 +351,7 @@ struct NativeGateTests {
                              }
                              return primitive != "image_drift" || refreshed == 1
                          },
+                         motionStream: stream, now: { simulatedTime ?? Date().timeIntervalSince1970 },
                          captureCanvas: { _ in
                              reads += 1
                              if reads == 1 { return blank }
@@ -347,6 +486,25 @@ struct NativeGateTests {
                     && authority.hasUnresolvedWrite && broker.hasBlockingReceipts && approved == 1 && penDowns == 1, "\(result)")
             let drawn = transport.events.count { if case .mouseDragged = $0 { true } else { false } }
             #expect(drawn == 3)
+        case "move_lookup_step", "move_lookup_arrival", "move_consent_step", "move_consent_arrival",
+             "move_pixels_step", "move_pixels_arrival", "move_scope_step", "move_scope_arrival":
+            #expect(lookupRan && !result.ok && !result.verified && !result.retryable)
+            #expect(result.dispatchCertainty == .possiblySent && authority.hasUnresolvedWrite)
+            #expect(distances.count == (primitive.hasSuffix("_arrival") ? 5 : 1))
+            if primitive.hasPrefix("move_scope_") {
+                #expect(stream?.consentIsCurrent == true && scopeChecksAfterLoss == 0)
+                #expect(transport.events.count == distances.count)
+            }
+        case "move_static", "move_noise", "move_unrelated", "move_lookup_fresh":
+            if primitive == "move_lookup_fresh" { #expect(lookupRan) }
+            #expect(result.dispatchCertainty == .dispatched && approved == 1 && transport.cursorLocation == goal)
+            #expect(distances.count == 5 && transport.events.count == distances.count)
+        case "move_preflight", "move_expired":
+            #expect(result.dispatchCertainty == .notSent && transport.events.isEmpty && !authority.hasUnresolvedWrite)
+        case "move_motion", "move_arrival", "move_consent", "move_pause", "move_during_scan", "move_takeover", "move_refresh":
+            #expect(result.dispatchCertainty == .possiblySent && !result.ok && !result.retryable && authority.hasUnresolvedWrite)
+            #expect(distances.count == (primitive == "move_arrival" ? 5 : 1))
+            #expect(transport.events.count == distances.count && approved == 1)
         case "move_drift", "move_recover":
             #expect(result.dispatchCertainty == .dispatched && approved == 1 && injected)
             #expect(transport.cursorLocation == goal)
