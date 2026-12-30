@@ -295,6 +295,12 @@ struct ActionRiskTests {
             ("articles/pay-equity/pay", .refuse), ("articles/pay-transparency-report/checkout", .refuse),
             ("articles/pay-gap-report", .ask), ("articles/pay-gap-report/pay", .refuse),
             ("articles/pay-gap-report/checkout", .refuse), ("?route=articles%2Fpay-gap-report", .ask),
+            ("account/complete-order-history", .ask), ("?route=account%2Fcomplete-order-history", .ask),
+            ("account/complete-order-history/checkout", .refuse),
+            ("account/complete-order-history/complete-order", .refuse),
+            ("complete-order/account/complete-order-history", .refuse),
+            ("account/complete-order-history-and-complete-order", .refuse),
+            ("account/complete-order-history?action=complete_order", .refuse),
             ("account/purchase-history?q=checkout", .ask), ("account/purchase-history/checkout", .refuse),
             ("checkout", .refuse), ("search?route=checkout", .refuse),
             ("search?q=cart&route=help&Route=%2Fpa%79", .refuse), ("check%6Fut?q=help", .refuse)
@@ -338,6 +344,7 @@ struct ActionRiskTests {
         let base = "https://shop.example/"
         for (title, slug) in [
             ("Purchase history", "account/purchase-history"),
+            ("View complete order history", "account/complete-order-history"),
             ("Check out our blog", "check-out-our-blog"),
             ("Check out this guide", "articles/check-out-this-guide"),
             ("How to pay with a gift card", "help/how-to-pay-with-a-gift-card")
@@ -586,6 +593,9 @@ struct ActionRiskTests {
         for title in ["View complete order history", "View my complete order history", "Show the complete order history"] {
             let slug = title.lowercased().replacingOccurrences(of: " ", with: "-")
             #expect(link(title, "/account/orders") == .ask)
+            #expect(link(title, "/account/complete-order-history") == .ask)
+            #expect(link(title, "/account/complete-order-history/checkout") == .refuse)
+            #expect(link(title + " and complete order", "/account/complete-order-history") == .refuse)
             #expect(link("Read more", "/account/" + slug) == .ask)
             #expect(link(title, "/checkout") == .refuse)
             #expect(link(title + " and complete your order", "/account/orders") == .refuse)

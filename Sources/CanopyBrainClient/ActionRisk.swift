@@ -500,9 +500,18 @@ extension ActionRisk {
             if !tokens.isDisjoint(with: paymentWords),
                context == .action || paymentInstruction(name) { return true }
             if tokens.contains("checkout") { return true }
-            for terms in sequences {
-                if tokens.contains("order") {
-                    if !tokens.isDisjoint(with: ["place", "confirm", "submit"]) { return true }
+            if tokens.contains("order") {
+                if !tokens.isDisjoint(with: ["place", "confirm", "submit"]) { return true }
+                // A route can omit “view” from “view complete order history”.
+                // Only that entire segment is informational, never a neighboring command.
+                var orderSequences = sequences
+                if context == .route && tokens.contains("complete") {
+                    let route = name.components(separatedBy: "/").map { segment in
+                        segment.lowercased() == "complete-order-history" ? "order-history" : segment
+                    }
+                    orderSequences = wordSequences(route.joined(separator: "/"))
+                }
+                for terms in orderSequences {
                     // “Complete” can describe the history being viewed. Check every
                     // occurrence so a separate command still requires handoff.
                     for index in terms.indices where terms[index] == "complete" {

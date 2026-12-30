@@ -957,6 +957,8 @@ extension GeneralActionTests {
         let base = "https://shop.example"
         let history = RiskControl(role: "AXLink", label: "View complete order history", bundle: "com.apple.Safari",
                                   web: true, url: base + "/account/orders", page: base)
+        var completeHistory = history
+        completeHistory.url = base + "/account/complete-order-history"
         let search = RiskControl(role: "AXButton", label: "Search", hints: ["Search Best Buy"],
                                  bundle: "com.apple.Safari", web: true, page: base + "/search", form: .search)
         let guide = RiskControl(role: "AXLink", label: "Check out our MacBook guide", bundle: "com.apple.Safari",
@@ -978,18 +980,25 @@ extension GeneralActionTests {
                                   web: true, url: base + "/help", page: base)
         let billingSlug = RiskControl(role: "AXLink", label: "Read more", bundle: "com.apple.Safari",
                                       web: true, url: base + "/help/how-to-pay-your-bill", page: base)
-        for control in [history, search, guide, report, article, stores, help, filters, blog, billing, billingSlug] {
+        let field = RiskControl(role: "AXSearchField", label: "Search", bundle: "com.apple.Safari",
+                                web: true, page: completeHistory.url, focusOnly: true)
+        for control in [history, completeHistory, field, search, guide, report, article, stores, help,
+                        filters, blog, billing, billingSlug] {
+            let returning = control.role == "AXSearchField"
             for checkout in [false, true] {
                 var target = control
-                if checkout { target.url = base + "/checkout" }
+                if checkout {
+                    if returning { target.page = base + "/account/complete-order-history/checkout" }
+                    else { target.url = base + "/checkout" }
+                }
                 for answer in [true, false] {
                     let app = App()
-                    app.risk = .drivePress(target)
+                    app.risk = returning ? .shortcut("return", bundle: target.bundle, field: target) : .drivePress(target)
                     app.answer = answer
                     app.effect = .changed
                     var effects = 0
                     app.onEffect = { effects += 1 }
-                    let result = try await run(app)
+                    let result = try await run(app, kind: returning ? "press" : "ax_press")
                     #expect(app.asked.count == (checkout ? 0 : 1))
                     if answer && !checkout {
                         #expect(result.ok && app.writes == 1 && effects > 0)
