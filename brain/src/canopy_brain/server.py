@@ -100,7 +100,7 @@ from .task_plan import Result, TaskPlan
 from .task_correction import Correction, Intent
 from .native_references import CAPABILITY as REFERENCE_CAPABILITY, NativeReferences
 from .task_lifecycle import OwnerSnapshot, TaskLifecycle
-from .task_progress import fingerprint, target_context
+from .task_progress import fingerprint, input_identity, target_context
 from .streaming_risk import escalate
 from .routines import PLACEHOLDER, RoutineEngine
 from .reply_stream import CAPABILITY as REPLY_CAPABILITY, ReplyStream, previewing, safe_reply
@@ -388,7 +388,7 @@ class PendingEffect:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _PreliminaryOpen:
-    fingerprint: str
+    identity: tuple
     cmd_id: str
     before: str
     evidence: str
@@ -3810,7 +3810,7 @@ class CanopyBrainServer:
                       app_notes_rejected=False, speech_start_ns: int | None = None,
                       preliminary_receipts: list[dict] | None = None, early: bool = False) -> _PreliminaryOpen | None:
             nonlocal last_active_model
-            before = session.active_app
+            admission = session._plan_target() if early else None
             initial = session.local_command(text) if early else None
             if early and initial is None:
                 return  # The fresh window no longer fits. Say nothing and wait for the whole request.
@@ -3818,12 +3818,21 @@ class CanopyBrainServer:
             last_active_model = None
             if task_events:
                 await emit("task.started", {"mode": session.mode.value, "target_app": session.active_app})
+            before = session.active_app
+            # An activation changes the foreground app and window. Capture the
+            # replay key on the same observation used to admit the instant open.
+            open_identity = None
+            if (initial and before and admission == session._plan_target()
+                    and [c.kind for c in initial.commands] == [CommandKind.OPEN, CommandKind.DONE]):
+                open_identity = input_identity(before, session.observed_window_id, initial.commands[0],
+                                               None, session.elements)
             if preliminary_receipts and (proof := preliminary_receipts[0].pop("_open_proof", None)):
                 if session.observation_id != proof.revision + 1 or open_binding() != proof.binding:
                     await emit("task.updated", {"task": {"status": "stale", "summary":
                         "The opened window changed. Check the target and repeat the request."}})
                     return
                 preliminary_receipts[0]["_open_cmd_id"] = proof.cmd_id
+                preliminary_receipts[0]["effect_identity"] = proof.identity
             try:
                 if app_notes_rejected:
                     await notes_bypassed()
@@ -3891,8 +3900,7 @@ class CanopyBrainServer:
             # Only the worker that sent this instant open can attest its ID.
             # Capture before publishing the result (which can suspend).
             opened = None
-            if (initial and before and [c.kind for c in initial.commands] == [CommandKind.OPEN, CommandKind.DONE]
-                    and outcome.get("route") == "instant" and outcome["task"]["status"] == "completed"
+            if (open_identity and outcome.get("route") == "instant" and outcome["task"]["status"] == "completed"
                     and session.observation_id == observation + 1 and len(outcome["results"]) == 2
                     and normalize_app(initial.commands[0]) == session.active_app
                     and (binding := open_binding())):
@@ -3904,7 +3912,7 @@ class CanopyBrainServer:
                         and result.get("dispatch_certainty") == DispatchCertainty.OBSERVED_EFFECT
                         and not result.get("partial_change")
                         and evidence in (expected + "no)", expected + "unknown)")):
-                    opened = _PreliminaryOpen(initial.commands[0].fingerprint, result["cmd_id"], before, evidence,
+                    opened = _PreliminaryOpen(open_identity, result["cmd_id"], before, evidence,
                                               session.observation_id, binding)
             await report_result(outcome)
             return opened
@@ -4499,7 +4507,8 @@ class CanopyBrainServer:
                     if (action.kind == PreliminaryKind.OPEN_APP and session.general_act
                             and session.mode == ExecutionMode.DRIVE):
                         opened = None if step[0].cancelled() or step[0].exception() else step[0].result()
-                        if not opened or opened.fingerprint != action.command.fingerprint:
+                        if (not opened or opened.identity !=
+                                ((opened.before, action.command.fingerprint), None, frozenset())):
                             await voice_error("Could not verify the opened window. Check it before continuing.")
                             return
                         row["before"] = row["app_before"] = opened.before

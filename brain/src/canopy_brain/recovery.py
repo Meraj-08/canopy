@@ -2034,22 +2034,23 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     if not resuming and preliminary_receipts:
         extra_prior: list[tuple] = list(prior_inputs)
         for row in preliminary_receipts:
-            # Keep the original wire ID out of goal review and checkpoints.
+            # Keep wire IDs and replay keys out of goal review and checkpoint receipts.
             row = row.copy()
             preliminary_open_id = row.pop("_open_cmd_id", None)
+            eff = row.pop("effect_identity", None)
             receipts.append(row)
             cursor = account(task.steps, cursor, row)
             # An incidental activation still suppresses replay, but is not a
             # verified checklist step for a later correction.
             if not preliminary_open_id or (cursor == 1 and task.steps[0]["state"] == "verified"):
                 task.verified_prefix.append(row)
+                if eff:
+                    extra_prior.append(eff)
+                    task.verified_inputs.append(eff)
             if fp := row.get("fingerprint"):
                 preliminary_fingerprints.add((row["action"], fp))
                 completed.add((row.get("app_before"), fp, ()))
                 completed.add((row.get("after"), fp, ()))
-            if eff := row.get("effect_identity"):
-                extra_prior.append(eff)
-                task.verified_inputs.append(eff)
             if row.get("action") == "open" and row.get("app_before") != row.get("after"):
                 activation_revision += 1
             history.append(dict(
