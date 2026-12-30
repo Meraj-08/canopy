@@ -1,0 +1,146 @@
+"""Offline paired Drive requests with scripted planning and command-tagged scans."""
+from dataclasses import replace
+from unittest.mock import AsyncMock, patch
+
+if __package__:
+    from .test_preliminary_voice import PairedOpenFixture
+else:
+    from test_preliminary_voice import PairedOpenFixture
+
+from canopy_brain.dispatch import validate_registered_command
+
+OPEN = 'plan 1 [[],[["app","TextEdit",[]],["window","move TextEdit left",[1]]]] :: open TextEdit'
+MOVE = 'node 2 :: move_window TextEdit left'
+
+
+class WindowFixture(PairedOpenFixture):
+    goal = "open TextEdit, move TextEdit left"
+    script = (OPEN + "\nminimize TextEdit", MOVE, 'done "Placed"')
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.process = self.session.process_command = AsyncMock(wraps=self.session.process_command)
+        self.validate = self.enterContext(patch("canopy_brain.recovery.validate_registered_command",
+                                                wraps=validate_registered_command))
+
+    async def start_open(self):
+        self.submit("ax.elements", **self.initial)
+        self.submit("input.text.append", text=self.goal)
+        await self.read("task.started")
+        return (await self.read("action.execute")).data["cmd_id"]
+
+
+class TestLiveWindowPlan(WindowFixture):
+
+    async def check_move(self, spoken):
+        opened = await self.begin(spoken)
+        move = (await self.read("action.execute")).data
+        self.assertEqual(move["kind"], "move_window")
+        self.assertNotEqual(move["cmd_id"], opened)
+        self.assertIn("permit", move)
+        self.edited(move["cmd_id"])
+        self.submit("action.result", cmd_id=move["cmd_id"], ok=True, verified=True,
+                    evidence="AX position and size matched")
+        task = (await self.read("task.updated")).data["task"]
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual([c.args[0]["kind"] for c in self.validate.call_args_list],
+                         ["move_window"] if spoken else ["open", "move_window"])
+        self.assertEqual(len(self.prompts), 2)
+        self.assertTrue(any(plan and [r.cmd_id for r in plan.results] == [opened, move["cmd_id"]]
+                            for (_, plan, _), _ in self.observe.call_args_list))
+
+    async def test_typed(self):
+        await self.check_move(False)
+
+    async def test_spoken(self):
+        await self.check_move(True)
+
+    async def test_plain_commands(self):
+        self.script = ("open TextEdit", "move_window TextEdit left")
+        await self.begin(False)
+        move = (await self.read("action.execute")).data
+        self.validate.assert_not_called()
+        self.edited(move["cmd_id"])
+        self.submit("action.result", cmd_id=move["cmd_id"], ok=True, verified=True,
+                    evidence="AX position and size matched")
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "completed")
+
+    async def test_busy_endpoint_and_unverified_open(self):
+        key = await self.start_open()
+        self.submit("capability.plan.execute", steps=[])
+        self.assertEqual((await self.read("error")).data["code"], "busy")
+        self.observation("ax.elements", self.opened, cmd_id=key)
+        self.submit("action.result", cmd_id=key, ok=True, verified=False, dispatch_certainty="dispatched")
+        task = (await self.read("task.updated")).data["task"]
+        self.assertNotEqual(task["status"], "completed")
+        self.assertFalse(task["steps"][1]["done"])
+        self.process.assert_awaited_once()
+
+    async def test_voice_endpoint(self):
+        await self.listen()
+        self.submit("capability.plan.execute", steps=[])
+        self.assertEqual((await self.read("error")).data["code"], "inactive")
+        self.process.assert_not_awaited()
+
+
+class TestWindowRejections(WindowFixture):
+    async def rejected(self, child, *, first=OPEN, status="blocked"):
+        self.script = (first, child)
+        await self.begin(False)
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], status)
+        self.process.assert_awaited_once()
+
+    async def test_unrelated_action(self):
+        await self.rejected("node 2 :: type amber")
+
+    async def test_wrong_window_action(self):
+        await self.rejected("node 2 :: minimize TextEdit")
+
+    async def test_wrong_app(self):
+        await self.rejected("node 2 :: move_window Safari left")
+
+    async def test_wrong_position(self):
+        await self.rejected("node 2 :: move_window TextEdit right")
+
+    async def test_missing_dependency(self):
+        await self.rejected(MOVE, first=OPEN.replace("[1]", "[]"))
+
+    async def test_plain_child_cannot_bypass_structured_open(self):
+        await self.rejected("move_window TextEdit left")
+
+    async def test_lost_open_proof(self):
+        publish = self.session.on_progress
+
+        async def lose_proof(task):
+            if publish:
+                await publish(task)
+            if task.verified_prefix:
+                task.verified_prefix[0]["evidence"] = ""
+
+        self.session.on_progress = lose_proof
+        await self.rejected(MOVE, status="stale")
+
+    async def test_wrong_node(self):
+        await self.rejected(MOVE.replace("node 2", "node 1"))
+
+    async def test_stale_window_between_turns(self):
+        publish = self.session.on_progress
+
+        async def drift(task):
+            if publish:
+                await publish(task)
+            if task.verified_prefix:
+                self.session.observed_window_id += 1
+
+        self.session.on_progress = drift
+        await self.rejected(MOVE, status="stale")
+
+    async def test_registry_requires_observed_window(self):
+        context = self.session.capability_execution_context
+
+        def missing_window(**kwargs):
+            return replace(context(**kwargs), observed_facts=frozenset())
+
+        self.session.capability_execution_context = missing_window
+        await self.rejected(MOVE, status="stale")
+        self.assertEqual(self.validate.call_count, 2)

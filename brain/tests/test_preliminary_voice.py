@@ -746,6 +746,8 @@ class PairedOpenFixture(VoiceSessionFixture):
     options = {"mode": "drive", "drive_consent": True, "capabilities": [
         "task.started", "voice.observe", "capture.invalidation", "act.general.v1",
     ]}
+    script = ('plan 1 [[],[["app","{objective}",[]],["text","amber",[1]]]] :: open TextEdit',
+              'node 2 :: type amber', 'say "Check the field"')
     pause_before_edit = False
     literal = "amber"
     app_objective = "TextEdit"
@@ -763,8 +765,6 @@ class PairedOpenFixture(VoiceSessionFixture):
         self.assertTrue(self.session.general_act)
         self.prompts = []
         self.waiting = asyncio.Event()
-        lines = iter(['plan 1 [[],[["app","{objective}",[]],["text","amber",[1]]]] :: open TextEdit',
-                      'node 2 :: type amber', 'say "Check the field"'])
 
         async def respond(request):
             if len(self.prompts) == 1 and self.pause_before_edit:
@@ -772,7 +772,7 @@ class PairedOpenFixture(VoiceSessionFixture):
                 await asyncio.Future()
             content = json.loads(request.content)["messages"][-1]["content"]
             self.prompts.append(content[0]["text"] if isinstance(content, list) else content)
-            line = next(lines).format(objective=self.app_objective).replace("amber", self.literal)
+            line = self.script[len(self.prompts) - 1].format(objective=self.app_objective).replace("amber", self.literal)
             return httpx.Response(200, stream=Body(delta(line), DONE))
 
         self.session.router = AppNotesRouter([parse_provider_spec("ollama:fixture")], budget=self.session.budget,
