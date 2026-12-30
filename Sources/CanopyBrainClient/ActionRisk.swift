@@ -437,10 +437,12 @@ extension ActionRisk {
                 (["apple", "google"].contains(word) && next == "pay") ||
                     (paymentWords.contains(word) && next.first?.isNumber == true)
             }) { return true }
-            // Only the word immediately before “history” describes past activity.
-            // Check every other payment or order cue in the same title or slug.
+            // Skip only the informational phrase. Another cue in the same
+            // title or slug can still be a payment instruction.
             for index in terms.indices where ["purchase", "payment", "order"].contains(terms[index]) {
-                if terms.dropFirst(index + 1).first != "history" { return true }
+                let next = terms.dropFirst(index + 1).first
+                if next == "history" || (terms[index] == "order" && next == "status") { continue }
+                return true
             }
             // A help title or slug can end in “how to pay”. A separate /pay
             // segment is still checked on its own, as are explicit instructions above.

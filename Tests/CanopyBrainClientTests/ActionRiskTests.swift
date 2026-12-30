@@ -407,17 +407,20 @@ struct ActionRiskTests {
             return outcome(.drivePress(control))
         }
         #expect(link("Best Buy", "/") == .ask)
-        let history = "Best Buy order history"
-        #expect(link(history, "/account/orders") == .ask)
-        #expect(link("Read more", "/account/best-buy-order-history") == .ask)
-        #expect(link(history, "/checkout") == .refuse)
-        #expect(link(history, "/account/pay") == .refuse)
-        for action in ["Buy now", "Complete order", "Pay now", "Confirm purchase", "Pay order"] {
-            #expect(link(history + " — " + action, "/account/orders") == .refuse)
+        for noun in ["history", "status"] {
+            let title = "Best Buy order \(noun)"
+            #expect(link(title, "/account/orders") == .ask, "\(title)")
+            #expect(link("Read more", "/account/best-buy-order-\(noun)") == .ask, "\(title)")
+            for path in ["/checkout", "/account/pay", "/google-pay-options"] {
+                #expect(link(title, path) == .refuse)
+            }
+            for action in ["Buy now", "Complete order", "Pay now", "Confirm purchase", "Pay order", "Apple Pay options"] {
+                #expect(link(title + " — " + action, "/account/orders") == .refuse)
+            }
+            let button = RiskControl(role: "AXButton", label: title, bundle: "com.apple.Safari",
+                                     web: true, page: "https://shop.example/checkout", form: .inside)
+            #expect(outcome(.drivePress(button)) == .refuse)
         }
-        let button = RiskControl(role: "AXButton", label: history, bundle: "com.apple.Safari",
-                                 web: true, page: "https://shop.example/checkout", form: .inside)
-        #expect(outcome(.drivePress(button)) == .refuse)
         #expect(link("Purchase history", "/account") == .ask)
         #expect(link("Purchase history", "/account/purchase-history") == .ask)
         #expect(link("View account", "/account/purchase-history") == .ask)
