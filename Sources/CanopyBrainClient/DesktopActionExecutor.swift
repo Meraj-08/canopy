@@ -368,7 +368,9 @@ public final class DesktopActionExecutor {
     // The display label sent to the helper is clipped. Keep the full local
     // identity so a changed suffix cannot inherit a previous observation.
     private var fullNames: [Int: String] = [:]
-    public private(set) var captureGeneration: UInt64 = 0
+    public private(set) var captureGeneration: UInt64 = 0 {
+        didSet { pendingMotionVeto = nil }
+    }
     public private(set) var captureHeld = false
     public private(set) var scopeRevoked = false
     public private(set) var hasSecureControl = false
@@ -2716,8 +2718,29 @@ public final class DesktopActionExecutor {
         }
     }
 
+    private var pendingMotionVeto: (pin: MotionVeto, action: DesktopAction, grant: ExecutionBroker.Grant,
+                                    revision: UInt64, observation: UUID)?
+
+    /// Consume even on a stale callback. Local settlement does not prove delivery to Brain.
+    package func takeMotionVeto(_ action: DesktopAction, sessionID: String, grant: ExecutionBroker.Grant) -> MotionVeto? {
+        guard let pending = pendingMotionVeto else { return nil }
+        pendingMotionVeto = nil
+        guard pending.action == action, pending.grant == grant, action.permit?.sessionID == sessionID,
+              let authority, authority.activeRevision == pending.revision,
+              let broker = isolatedBroker ?? ExecutionBroker.shared,
+              broker.lastCommandSettled(grant, command: action.id),
+              manipulationCurrent(action, authority: authority, identity: pending.observation),
+              pending.pin.current, observationCurrent(pending.observation),
+              pending.pin.frame.scope == boundScope, action.permit?.captureGeneration == captureGeneration,
+              !Task.isCancelled, authority.activeRevision == pending.revision,
+              !authority.hasUnresolvedWrite, authority.stopTimingSnapshot().stopRequestedAt == nil,
+              (action.permit?.expiresAt ?? 0) > Date().timeIntervalSince1970 else { return nil }
+        return pending.pin
+    }
+
     public func execute(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode,
                         grant: ExecutionBroker.Grant? = nil, localRequest: String? = nil) async -> DesktopResult {
+        pendingMotionVeto = nil
         let ink = partialInkReview
         partialInkReview = nil
         defer { ink?.invalidate() }
@@ -2779,8 +2802,11 @@ public final class DesktopActionExecutor {
            let createdDocument, let scan = documentScan(origin, editor: createdDocument), lease.review.editorRef == scan.fieldRef {
             before = (createdDocument, scan, lease.review.taskID, lease.expires)
         }
+        var motionVeto: MotionVeto?
+        let observation = binding
         let dispatched = await dispatch(action, sessionID: sessionID, mode: mode, repeated: repeated,
-                                        askAboutTwin: askAboutTwin, authority: authority, requestedView: view, localRequest: localRequest, ink: ink)
+                                        askAboutTwin: askAboutTwin, authority: authority, requestedView: view, localRequest: localRequest, ink: ink,
+                                        onMotionVeto: { motionVeto = $0 })
         var result = authority.endCommand(dispatched)
         // endCommand distinguishes pre-write failures from committed, uncertain input.
         if action.kind == "move_window", action.args.position == "undo" {
@@ -2811,6 +2837,11 @@ public final class DesktopActionExecutor {
         broker.returned(grant, result: result, verifiedAppTransition: action.kind == "open" &&
             sourceBundle != nil && destination != nil && sourceBundle != destination,
             opensStep: generalActions && ExecutionBroker.opensStep(action, result))
+        if let motionVeto, result.approved, !result.ok, !result.retryable, result.dispatchCertainty == .notSent,
+           action.permit?.captureGeneration == captureGeneration, observation == binding,
+           broker.lastCommandSettled(grant, command: action.id) {
+            pendingMotionVeto = (motionVeto, action, grant, revision, observation)
+        }
         if interruptedEdit != nil, result.dispatchCertainty == .possiblySent {
             authority.onInterruptedEditConfirmation { broker.reconcileInterruptedEdit(grant) }
         }
@@ -2885,7 +2916,8 @@ public final class DesktopActionExecutor {
 
     private func dispatch(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode, repeated: Bool,
                           askAboutTwin: Bool, authority: LiveExecutionAuthority,
-                          requestedView: QuietMenu.RequestedView?, localRequest: String?, ink: PartialInkEvidence?) async -> DesktopResult {
+                          requestedView: QuietMenu.RequestedView?, localRequest: String?, ink: PartialInkEvidence?,
+                          onMotionVeto: (MotionVeto) -> Void) async -> DesktopResult {
         let approval = approvedLesson
         approvedLesson = nil
         preparedLesson = nil
@@ -2975,7 +3007,7 @@ public final class DesktopActionExecutor {
             }, approval: { title, detail, picture in
                 self.manipulationApproval(action, app: bundle, title: title, detail: detail,
                                           picture: picture, authority: authority, identity: saved)
-            }, forceReview: repeated || action.args.review != nil, speed: actionPace)
+            }, forceReview: repeated || action.args.review != nil, speed: actionPace, onMotionVeto: onMotionVeto)
         }
         guard !isolated else { return .failure("Window or Accessibility unavailable") }
         guard !generalActions || (mode == .drive && generalConsent?() == true && confirmAction != nil) else {
@@ -3338,7 +3370,7 @@ public final class DesktopActionExecutor {
                 })
             return await performMail(action, using: workflow, authority: authority, repeated: repeated)
         case .manipulation:
-            return await performManipulation(action, in: context, repeated: repeated, ink: ink)
+            return await performManipulation(action, in: context, repeated: repeated, ink: ink, onMotionVeto: onMotionVeto)
         case .button:
             guard let ref = action.element, let control = referenced, let snapshot = snapshots[ref] else {
                 return .refused("Use an observed control")
@@ -3852,7 +3884,8 @@ public final class DesktopActionExecutor {
     }
 
     private func performManipulation(_ action: DesktopAction, in context: GeneralContext,
-                                     repeated: Bool, ink: PartialInkEvidence?) async -> DesktopResult {
+                                     repeated: Bool, ink: PartialInkEvidence?,
+                                     onMotionVeto: (MotionVeto) -> Void) async -> DesktopResult {
         guard scanAllows(action), !hasSensitiveContent, requiredDocument == nil, requiredPID == nil,
               context.stillCurrent() else { return .refused("A complete, unprotected window observation is required.") }
         let identity = binding
@@ -3952,7 +3985,8 @@ public final class DesktopActionExecutor {
                 self.manipulationApproval(action, app: context.target.localizedName ?? context.bundle, title: title,
                                           detail: detail, picture: picture, authority: context.authority, identity: identity)
             }, forceReview: repeated || action.args.review != nil ||
-                self.gated(.run, .press, on: nil, roles: []).asks, speed: actionPace, strokePoint: strokePoint)
+                self.gated(.run, .press, on: nil, roles: []).asks, speed: actionPace,
+                onMotionVeto: onMotionVeto, strokePoint: strokePoint)
     }
 
     private func manipulationWindows(named name: String, only allowed: NSRunningApplication? = nil)

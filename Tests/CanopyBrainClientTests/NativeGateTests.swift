@@ -79,6 +79,8 @@ struct NativeGateTests {
     }
 
     @Test(arguments: [
+        "move_read_relocated", "move_read_closed", "move_read_late_stop", "move_read_late_consent",
+        "move_read_wrong_session", "move_read_duplicate", "move_read_rebound", "move_read_newer",
         "move_read_cancel", "move_read_takeover", "move_read_same", "move_read_changed", "move_read_ambiguous", "move_read_stop",
         "move_read_revoked", "move_read_stale", "move_read_again", "move_read_pixels", "move_read_superseded",
         "move_scope_step", "move_scope_arrival",
@@ -300,7 +302,9 @@ struct NativeGateTests {
                 }
                 let replaced = (primitive == "move_replaced" && !distances.isEmpty) ||
                     (primitive == "move_read_changed" && requestedFrame)
-                let identity = ManipulationBoundary.MotionIdentity(element: replaced ? 2 : 1, role: "AXCanvas", frame: bounds)
+                let relocated = primitive == "move_read_relocated" && requestedFrame
+                let identity = ManipulationBoundary.MotionIdentity(element: replaced ? 2 : 1, role: "AXCanvas",
+                    frame: relocated ? bounds.offsetBy(dx: 1, dy: 0) : bounds)
                 return .init(motionIdentity: primitive == "move_no_identity" ? nil : identity,
                              namedControl: primitive == "ax_first", canvas: bounds.insetBy(dx: 10, dy: 10),
                              scroll: { drop && primitive == "draw_scrolled" ? [0.3] : [] })
@@ -508,9 +512,41 @@ struct NativeGateTests {
             #expect(result.message.contains("Movement cancelled") == cancelled)
             let scanned = !cancelled && !["move_read_stale", "move_read_pixels"].contains(primitive)
             #expect(freshHits == (scanned ? 1 : 0))
-            #expect(result.message.contains("same accessible element") == (primitive == "move_read_same"))
+            let same = ["move_read_same", "move_read_closed", "move_read_late_stop", "move_read_late_consent",
+                        "move_read_wrong_session", "move_read_duplicate", "move_read_rebound", "move_read_newer"].contains(primitive)
+            #expect(result.message.contains("same accessible element") == same)
+            if primitive == "move_read_closed" { broker.finish(grant) }
+            if primitive == "move_read_late_stop" { authority.recordStopRequested() }
+            if primitive == "move_read_late_consent" { consent = false }
+            if primitive == "move_read_rebound" { executor.bindObservationScope(scope, mediaRequirement: .imageRequired) }
+            if primitive == "move_read_newer" {
+                let newer = CapturedObservationFrame(seq: 3, jpeg: frame.jpeg,
+                    captureGeneration: frame.captureGeneration, scope: scope, sample: pixels,
+                    timestamp: Date().timeIntervalSince1970, imageSizePx: frame.imageSizePx)
+                #expect(stream?.activeMotionCache?.publishStill(newer) == true)
+            }
+            if primitive == "move_read_duplicate" {
+                let duplicate = await executor.execute(command, sessionID: "ss", mode: .drive, grant: grant)
+                #expect(!duplicate.ok && duplicate.dispatchCertainty == .notSent)
+            }
+            let session = primitive == "move_read_wrong_session" ? "other" : "ss"
+            let pin = executor.takeMotionVeto(command, sessionID: session, grant: grant)
+            if primitive == "move_read_same" {
+                let proof = try #require(pin)
+                #expect(proof.target.element == AnyHashable(1) && proof.target.frame == bounds)
+                #expect(proof.goal == goal && proof.frame.seq == 2 && proof.frame.scope == scope)
+                #expect(executor.takeMotionVeto(command, sessionID: "ss", grant: grant) == nil)
+                let replay = try signed(kind, args: args, bundle: bundle, bound: true, id: "new-id")
+                let refused = await executor.execute(replay, sessionID: "ss", mode: .drive, grant: grant)
+                #expect(!refused.ok && refused.dispatchCertainty == .notSent)
+            } else {
+                #expect(pin == nil)
+            }
+            #expect(executor.takeMotionVeto(command, sessionID: "ss", grant: grant) == nil)
+            #expect(transport.events.isEmpty && approved == 1)
             return
         }
+        #expect(executor.takeMotionVeto(command, sessionID: "ss", grant: grant) == nil)
         if ["move_motion", "move_arrival", "move_hidden_step", "move_refresh_hidden", "move_preflight"].contains(primitive) {
             #expect(result.message.contains("Motion at the target") && !result.retryable)
             if !distances.isEmpty { #expect(broker.hasBlockingReceipts) }

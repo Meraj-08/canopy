@@ -521,6 +521,13 @@ public final class ExecutionBroker {
         catch { receipts[grant.id]?.state = .unresolved; throw error }
     }
 
+    /// Read only. Neither the command nor a declined input is reopened.
+    func lastCommandSettled(_ grant: Grant, command: String) -> Bool {
+        guard healthy, active == grant, !draining, let receipt = receipts[grant.id],
+              receipt.state == .admitted, let lastCommand else { return false }
+        return lastCommand == fingerprint(Data(command.utf8)) && receipt.commands[lastCommand] != nil
+    }
+
     /// A native refusal leaves the goal available for a fresh command.
     /// The refused command and its digest remain spent.
     func returned(_ grant: Grant, result: DesktopResult, verifiedAppTransition: Bool = false, opensStep: Bool = false) {

@@ -1,5 +1,27 @@
 import AppKit
 
+/// Historical evidence only. No grant, permit, image or input closures leave dispatch.
+/// A later action would still need its own approval and a new frame and AX scan.
+@MainActor
+package struct MotionVeto {
+    let target: ManipulationBoundary.MotionIdentity
+    let goal: CGPoint
+    let frame: VisualFrameBinding
+    let appearance: GestureAppearance
+    fileprivate weak var stream: WindowFrameStream?
+    fileprivate let consent: UInt64
+
+    var current: Bool {
+        guard let stream, stream.isStreaming, stream.consentRevision == consent,
+              stream.currentGeneration == frame.captureGeneration,
+              stream.currentLayoutRevision == frame.layoutRevision,
+              stream.currentScope == frame.scope, !stream.hasPendingLocalNotice else { return false }
+        let reading = stream.localMotionReading(movement: (frame, goal, true), exactRevision: true)
+        return reading.valid && !reading.targetMotion && reading.signal?.kind != .invalidated &&
+            stream.consentRevision == consent && !stream.hasPendingLocalNotice
+    }
+}
+
 /// OS observations and effects used by the signed desktop manipulation route.
 @MainActor
 struct ManipulationBoundary {
@@ -72,22 +94,23 @@ struct ManipulationBoundary {
             return !stopped
         }
 
-        enum Observation { case sameTarget, unconfirmed, cancelled }
+        enum Observation { case sameTarget(MotionVeto), unconfirmed, cancelled }
 
         // Observation only. Never clear the command veto or replace its signed binding.
         func observe(_ pinned: MotionIdentity, in source: Window, allowed: () -> Bool) async -> Observation {
             guard allowed(), let stream = image.motionStream, let cache = stream.activeMotionCache,
                   !stream.hasPendingLocalNotice else { return .cancelled }
             // Only wait on this source. The normal refresh can restart capture or request a still.
+            let consent = stream.consentRevision
             let cutoff = image.now()
             let publication = await cache.awaitFreshFrame(since: cutoff, now: cutoff, timeout: .milliseconds(160))
             guard allowed(), stream.activeMotionCache === cache else { return .cancelled }
+            let appearance = GestureAppearance(image.preview, revision: image.binding.layoutRevision)
             guard let frame = publication, frame.timestamp >= cutoff,
                   frame.seq > image.preview.seq, frame.timestamp > image.preview.timestamp,
                   image.binding.canAdvance(to: frame, layoutRevision: stream.currentLayoutRevision),
                   frame.sample == image.binding.sample,
-                  GestureAppearance(image.preview, revision: image.binding.layoutRevision)
-                    .matches(frame, revision: stream.currentLayoutRevision) else { return .unconfirmed }
+                  appearance.matches(frame, revision: stream.currentLayoutRevision) else { return .unconfirmed }
             guard !stream.hasPendingLocalNotice, stream.isCurrent(frame), allowed() else { return .cancelled }
             let scanStart = image.now()
             guard source.motionScan(), allowed() else { return .cancelled }
@@ -96,7 +119,9 @@ struct ManipulationBoundary {
             let fresh = VisualFrameBinding(frame, layoutRevision: image.binding.layoutRevision)
             guard check(fresh, requireAppearance: true, exactRevision: true) == .proceed,
                   Self.fresh(now: image.now(), scanStart: scanStart, timestamp: frame.timestamp) else { return .unconfirmed }
-            return .sameTarget
+            guard stream.consentRevision == consent, allowed() else { return .cancelled }
+            return .sameTarget(MotionVeto(target: pinned, goal: goal, frame: fresh,
+                appearance: appearance, stream: stream, consent: consent))
         }
 
         static func fresh(now: Double, scanStart: Double, timestamp: Double) -> Bool {
@@ -152,6 +177,7 @@ enum ManipulationDispatch {
         current: @escaping @MainActor () -> Bool,
         approval: @MainActor (String, String, ActionConfirmation.Picture?) -> ((String) async -> Bool)?,
         forceReview: Bool, speed: CursorSpeedPreset,
+        onMotionVeto: (MotionVeto) -> Void = { _ in },
         strokePoint: (@MainActor (CGPoint) -> Void)? = nil
     ) async -> DesktopResult {
         guard authority.mode == .drive, action.element == nil, !action.args.hasRepeat,
@@ -401,10 +427,16 @@ enum ManipulationDispatch {
                         active() && current() && source.current() && image.current() &&
                             os.displays() == displays && !authority.hasUnresolvedWrite && active()
                     }
-                    guard active(), observed != .cancelled else { return .refused("Movement cancelled or scope lost.") }
-                    return .refused(observed == .sameTarget
-                        ? "\(veto) A fresh check found the same accessible element at that point. Verify and authorize a new action."
-                        : "\(veto) The target could not be confirmed. Verify and authorize a new action.")
+                    guard active() else { return .refused("Movement cancelled or scope lost.") }
+                    switch observed {
+                    case .cancelled:
+                        return .refused("Movement cancelled or scope lost.")
+                    case .unconfirmed:
+                        return .refused("\(veto) The target could not be confirmed. Verify and authorize a new action.")
+                    case .sameTarget(let pin):
+                        onMotionVeto(pin)
+                        return .refused("\(veto) A fresh check found the same accessible element at that point. Verify and authorize a new action.")
+                    }
                 }
             } else {
                 guard let operation = canvas(a, start: start, end: end, image: image.binding, mods: mods, speed: speed),
