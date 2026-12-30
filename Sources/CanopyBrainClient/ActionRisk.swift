@@ -496,6 +496,21 @@ extension ActionRisk {
         }
     }
 
+    private static func orderInstruction(_ terms: [String]) -> Bool {
+        for index in terms.indices where terms[index] == "order" {
+            let after = terms.dropFirst(index + 1)
+            let object = ["it", "yours"].contains(after.first ?? "")
+            let when = object ? after.dropFirst().first : after.first
+            guard when == "now" || when == "today" else { continue }
+            // In “track your order now”, order is the object of the lookup.
+            let before = terms.prefix(index)
+            if !object, ["my", "your", "the", "this"].contains(before.last ?? ""),
+               ["track", "view", "show", "find", "check"].contains(before.dropLast().last ?? "") { continue }
+            return true
+        }
+        return false
+    }
+
     enum RiskText { case action, search, link, route }
 
     // AX names can require a handoff, never grant permission. Do not infer a
@@ -514,6 +529,15 @@ extension ActionRisk {
             if tokens.contains("checkout") { return true }
             if tokens.contains("order") {
                 if !tokens.isDisjoint(with: ["place", "confirm", "submit"]) { return true }
+                if tokens.contains("now") || tokens.contains("today") {
+                    if sequences.contains(where: orderInstruction) { return true }
+                    // A lookup prefix in another segment cannot qualify /order-now.
+                    if context == .route {
+                        for segment in name.split(separator: "/") {
+                            if wordSequences(String(segment)).contains(where: orderInstruction) { return true }
+                        }
+                    }
+                }
                 for terms in sequences {
                     for index in terms.indices where terms[index] == "complete" {
                         if context == .action || !viewingHistory(terms, completeAt: index) { return true }

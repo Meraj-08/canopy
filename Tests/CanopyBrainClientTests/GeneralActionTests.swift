@@ -929,6 +929,9 @@ extension GeneralActionTests {
                                    url: buy.url, menuBar: "Bookmarks")
         cases.append(("Purchase bookmark", "menu", QuietMenu.risk(bookmark, appleSigned: true,
             windowClear: true, privateFolder: false)))
+        let orderNow = RiskControl(role: "AXButton", label: "Order now", bundle: safari, web: true,
+                                   page: "https://shop.example/cart", form: .inside)
+        cases.append(("Order now on cart", "ax_press", .drivePress(orderNow)))
         let order = RiskControl(role: "AXButton", label: "Complete order", bundle: safari, web: true,
                                 page: "https://shop.example/cart", form: .unknown)
         cases.append(("Complete order outside checkout", "ax_press", .drivePress(order)))
@@ -992,6 +995,7 @@ extension GeneralActionTests {
             ("Read more", "/help/how-to-buy-with-a-gift-card"),
             ("View complete purchase history", "/account/purchase-history"),
             ("View complete payment history", "/account/payment-history"),
+            ("Order tracking", "/account/order-tracking"),
             ("Best Buy Order Lookup", "/account/orders")
         ].map { title, path in
             RiskControl(role: "AXLink", label: title, bundle: "com.apple.Safari",
@@ -1027,7 +1031,7 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 37)
+        #expect(cases.count == 38)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()

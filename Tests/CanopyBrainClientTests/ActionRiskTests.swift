@@ -302,6 +302,10 @@ struct ActionRiskTests {
             ("account/complete-order-history-and-complete-order", .refuse),
             ("account/complete-order-history?action=complete_order", .refuse),
             ("account/purchase-history?q=checkout", .ask), ("account/purchase-history/checkout", .refuse),
+            ("track-your/order-now", .refuse), ("cart/order/now", .refuse),
+            ("account/track-your-order-now", .ask), ("account/order-lookup", .ask),
+            ("cart/order-yours-now", .refuse), ("cart/order-now", .refuse), ("cart?action=order_now", .refuse),
+            ("account/order-history", .ask), ("account/order-tracking", .ask),
             ("checkout", .refuse), ("search?route=checkout", .refuse),
             ("search?q=cart&route=help&Route=%2Fpa%79", .refuse), ("check%6Fut?q=help", .refuse)
         ] {
@@ -424,6 +428,17 @@ struct ActionRiskTests {
         var button = RiskControl(role: "AXButton", label: "Next", bundle: "com.apple.Safari", web: true,
                                  page: "https://shop.example/cart", form: .inside)
         #expect(outcome(.drivePress(button)) == .ask)
+        for label in ["Order now", "ORDER NOW!", "OrderNow", "Review cart — Order now",
+                      "Order now", "Order：now", "Ｏｒｄｅｒ　Ｎｏｗ", "Order yours now", "Order it now",
+                      "Order today", "Order yours today", "Track your order now and order now"] {
+            button.label = label
+            #expect(outcome(.drivePress(button)) == .refuse)
+        }
+        for label in ["Order history", "Order tracking", "Order lookup", "Order information",
+                      "Track your order now", "View order history now", "Next"] {
+            button.label = label
+            #expect(outcome(.drivePress(button)) == .ask)
+        }
         button.page = "https://shop.example/#/checkout"
         #expect(outcome(.drivePress(button)) == .refuse)
         button.form = .outside
@@ -598,6 +613,12 @@ struct ActionRiskTests {
                                       web: true, url: "https://www.bestbuy.com" + path, page: "https://example.org/")
             return outcome(.drivePress(control))
         }
+        for command in ["Order now", "Order yours now", "Order it today", "Order：now"] {
+            #expect(link(command, "/cart") == .refuse)
+        }
+        #expect(link("Track your order now", "/account/order-tracking") == .ask)
+        #expect(link("View order history and order now", "/account/orders") == .refuse)
+        #expect(link("View order history now", "/account/orders") == .ask)
         #expect(link("Best Buy", "/") == .ask)
         for subject in ["order", "purchase", "payment"] {
             let path = "/account/complete-\(subject)-history"
