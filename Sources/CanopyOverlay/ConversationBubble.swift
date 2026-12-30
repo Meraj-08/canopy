@@ -4,6 +4,15 @@ import SwiftUI
 /// A compact preview within the existing companion panel. Keep the text and
 /// scroll identity stable while the producer replaces its snapshot.
 package struct ConversationBubble: View {
+    private static let verticalPadding: CGFloat = 5
+    private static let controlHeight: CGFloat = 26
+    private static let rowSpacing: CGFloat = 2
+
+    package static func minimumReadableHeight(for font: NSFont) -> CGFloat {
+        let line = NSLayoutManager().defaultLineHeight(for: font).rounded(.up)
+        return 2 * verticalPadding + controlHeight + rowSpacing + line
+    }
+
     package let text: String
     package let maximumSize: CGSize
     package let isStreaming: Bool
@@ -31,7 +40,7 @@ package struct ConversationBubble: View {
     package var body: some View {
         let shape = RoundedRectangle(cornerRadius: 13)
         ConversationBubbleLayout(maximumSize: maximumSize) {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: Self.rowSpacing) {
                 ViewThatFits(in: .vertical) {
                     reply.fixedSize(horizontal: false, vertical: true)
                     ScrollView(.vertical) {
@@ -42,7 +51,7 @@ package struct ConversationBubble: View {
                 HStack(spacing: 4) {
                     Button(action: open) {
                         Image(systemName: readingFullAnswer ? "arrow.down.left" : "arrow.up.right")
-                            .frame(width: 28, height: 26)
+                            .frame(width: 28, height: Self.controlHeight)
                             .contentShape(Rectangle())
                     }
                     .accessibilityLabel(readingFullAnswer ? "Collapse answer" : "Expand answer")
@@ -50,7 +59,7 @@ package struct ConversationBubble: View {
                     Spacer(minLength: 0)
                     Button(action: dismiss) {
                         Image(systemName: "xmark")
-                            .frame(width: 28, height: 26)
+                            .frame(width: 28, height: Self.controlHeight)
                             .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Dismiss reply")
@@ -61,7 +70,7 @@ package struct ConversationBubble: View {
                 .layoutPriority(1)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 5)
+            .padding(.vertical, Self.verticalPadding)
         }
         .background {
             if reduceTransparency || contrast == .increased {

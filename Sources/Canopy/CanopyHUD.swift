@@ -313,8 +313,7 @@ struct CanopyHUD: View {
                                        readingFullAnswer: readingFullAnswer,
                                        open: { editor.toggleReply(reply.id) },
                                        dismiss: { editor.dismissedReply = reply.id })
-                        .font(editor.textZoom.font(.callout, size: 12))
-                        .pipReadableReply().id(reply.id)
+                        .pipReadableReply(zoom: editor.textZoom).id(reply.id)
                         .onChange(of: editor.textZoom) { _, _ in compactReplyGeometryChanged() }
                 } else if let reply, !reply.isStreaming {
                     replyReadyPill.buttonStyle(.plain)
@@ -797,18 +796,30 @@ private struct PipReplyOverflow: PreferenceKey {
     static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
 }
 
-extension View {
-    func pipReadableReply() -> some View {
-        let minimum = ConversationBubblePlacement.minimumBubbleHeight
-        // Prefer the natural reply, then a scrolling reply that can shrink to
-        // the placement minimum. Never leave clipped buttons beneath a disclosure.
-        return ViewThatFits(in: .vertical) {
-            self.frame(minHeight: minimum).pipRegion()
-            self.frame(minHeight: minimum, idealHeight: minimum).pipRegion()
-            Color.clear.frame(height: 0).allowsHitTesting(false).preference(key: PipReplyOverflow.self, value: true)
+extension ConversationBubble {
+    @ViewBuilder func pipReadableReply(zoom: PipTextZoom) -> some View {
+        let pointSize: CGFloat = 12
+        let font = NSFont.systemFont(ofSize: pointSize + CGFloat(zoom.extraPoints))
+        let minimum = max(ConversationBubblePlacement.minimumBubbleHeight,
+                          Self.minimumReadableHeight(for: font))
+        // Keep the fallback beside the cloud even when there is no disclosure.
+        let overflow = Color.clear.frame(width: maximumSize.width, height: 0)
+            .allowsHitTesting(false).preference(key: PipReplyOverflow.self, value: true)
+        if maximumSize.height < minimum {
+            overflow
+        } else {
+            // A disclosure can leave less than one line even when the cap is ample.
+            ViewThatFits(in: .vertical) {
+                self.frame(minHeight: minimum).pipRegion()
+                self.frame(minHeight: minimum, idealHeight: minimum).pipRegion()
+                overflow
+            }
+            .font(zoom.font(.callout, size: pointSize))
         }
     }
+}
 
+extension View {
     func pipReplyFallback<ButtonView: View>(@ViewBuilder button: @escaping () -> ButtonView) -> some View {
         overlayPreferenceValue(PipReplyOverflow.self, alignment: .topTrailing) { overflow in
             if overflow {

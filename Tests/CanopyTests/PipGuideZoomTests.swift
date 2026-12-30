@@ -31,6 +31,61 @@ struct GuideReplyStyle: PrimitiveButtonStyle {
 @MainActor
 struct PipGuideZoomTests {
     @Test(arguments: [false, true])
+    func zoomedReplyNeedsOneLineWithinBothHeightLimits(full: Bool) throws {
+        _ = NSApplication.shared
+        let editor = HUDEditor()
+        for _ in 0..<4 { editor.textZoom.apply(.larger) }
+        let font = editor.textZoom.font(.callout, size: 12)
+        let line = NSHostingView(rootView: Text("Ag").font(font).fixedSize()).fittingSize.height
+        try #require(line > 16)
+        // With a 72pt cap the 99pt row leaves 56pt after cloud and spacing.
+        for (cap, row, fallback) in [(54, 0, true), (54, 32, true), (72, 99, true), (72, 32, false)] {
+            let size = CGSize(width: 208, height: CGFloat(cap))
+            let probe = GuideReplyProbe()
+            defer { probe.trigger = nil }
+            let content = VStack(spacing: 2) {
+                Color.clear.frame(width: 72, height: 57)
+                if row > 0 { Color.clear.frame(width: size.width, height: CGFloat(row)).fixedSize() }
+                ConversationBubble(text: String(repeating: "Find the route. ", count: 30),
+                                   maximumSize: size, previewLines: full ? nil : 3,
+                                   readingFullAnswer: full, open: {}, dismiss: {})
+                    .pipReadableReply(zoom: editor.textZoom)
+            }
+            .pipReplyBudget(size)
+            .pipReplyFallback {
+                PipOverflowReplyButton(expanded: probe.binding).buttonStyle(GuideReplyStyle(probe: probe))
+            }
+            .fixedSize()
+            .pipInput(editor)
+            let panel = AssistantPanel.makeHUDPanel()
+            let host = AssistantHostingView(rootView: content)
+            panel.editor = editor
+            host.editor = editor
+            panel.contentView = host
+            defer { panel.contentView = nil }
+            panel.setContentSize(host.fittingSize)
+            host.layoutSubtreeIfNeeded()
+            let image = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: image)
+            try #require(editor.hitRegions.count == 1)
+            let region = try #require(editor.hitRegions.first)
+            #expect(host.bounds.contains(region) && !panel.isVisible && !panel.isKeyWindow)
+            if fallback {
+                #expect(region.size == CGSize(width: 36, height: 36), "cap \(cap), row \(row), region \(region)")
+                #expect(region.minX >= host.bounds.midX + 36 && region.maxY <= 57)
+                let center = CGPoint(x: region.midX, y: region.midY)
+                #expect(host.hitTest(host.convert(center, to: host.superview)) != nil)
+                probe.trigger?()
+                #expect(probe.expanded && probe.expansions == 1)
+            } else {
+                let viewport = region.height - 38
+                #expect(viewport >= line && region.height <= size.height)
+                #expect(probe.trigger == nil)
+            }
+        }
+    }
+
+    @Test(arguments: [false, true])
     func reconnectingGuideKeepsDisclosureAndAnswerInPassivePanel(minimumRegion: Bool) throws {
         _ = NSApplication.shared
         let display = CGRect(x: 0, y: 0, width: minimumRegion ? 224 : 500, height: 560)
@@ -69,8 +124,7 @@ struct PipGuideZoomTests {
                 ConversationBubble(text: full ? reply.fullText : reply.text,
                                    maximumSize: size, previewLines: full ? nil : 3,
                                    readingFullAnswer: full, open: { editor.toggleReply(id) }, dismiss: {})
-                    .font(editor.textZoom.font(.callout, size: 12))
-                    .pipReadableReply().id(reply.id)
+                    .pipReadableReply(zoom: editor.textZoom).id(reply.id)
             }
             .pipReplyBudget(size)
             .pipReplyFallback {
