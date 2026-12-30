@@ -362,14 +362,19 @@ struct ActionRiskTests {
                                       web: true, url: "https://example.org" + path, page: "https://example.org/")
             return outcome(.drivePress(control))
         }
-        for separator in [" • ", " · ", " ▪ ", " ‣ ", " - ", " – ", " — ", "  -  ", "\t-\t"] {
+        for separator in [", ", ",", ". ", "! ", "? ", "… ", "，", "。", "！", "？", ": ", "; ", " | ", "\n", "\r\n",
+                          " • ", " · ", " ▪ ", " ‣ ", " - ", " – ", " — ", "  -  ", "\t-\t"] {
             let festival = "Summer festival" + separator
+            #expect(link(festival + "buy tickets now", "/tickets") == .refuse)
             #expect(link(festival + "Buy tickets now", "/tickets") == .refuse)
             #expect(link(festival + "Pay remaining balance", "/tickets") == .refuse)
             #expect(link(festival + "Where to buy tickets", "/tickets") == .ask)
             #expect(link(festival + "Schedule", "/checkout") == .refuse)
         }
         #expect(link("Read more", "/where-to-buy-tickets") == .ask)
+        #expect(link("Best Buy laptops under $1,500", "/laptops") == .ask)
+        #expect(link("Summer festival, pay $1,500.00", "/tickets") == .refuse)
+        #expect(link("Festival, where to buy tickets", "/tickets?do=buy_now") == .refuse)
         #expect(link("Where to buy", "/stores") == .ask)
         #expect(link("Where to buy Apple products", "/stores") == .ask)
         #expect(link("Read more", "/where-to-buy-google-pixel") == .ask)

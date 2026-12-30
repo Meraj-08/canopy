@@ -415,9 +415,11 @@ extension ActionRisk {
     // history page. A new clause or route segment can start an independent
     // instruction, even when the preceding text is informational.
     private static func paymentInstruction(_ name: String) -> Bool {
-        // A spaced dash separates clauses. Keep hyphenated words and route slugs intact.
-        let text = name.replacingOccurrences(of: #"\s-\s"#, with: "—", options: .regularExpression)
-        return text.split(whereSeparator: { "/:;|—–•·▪‣".contains($0) || $0.isNewline }).contains { part in
+        // Keep hyphenated slugs and punctuation between digits (1,500.00) intact.
+        // Other commas, sentence stops and spaced dashes can start a new instruction.
+        let boundaries = #"\s-\s|(?<!\d)[,.]|[,.](?!\d)"#
+        let text = name.replacingOccurrences(of: boundaries, with: "—", options: .regularExpression)
+        return text.split(whereSeparator: { "/:;!?…，。！？|—–•·▪‣".contains($0) || $0.isNewline }).contains { part in
             let terms = words(String(part))
             let tokens = Set(terms)
             guard !tokens.isDisjoint(with: paymentWords) else { return false }
