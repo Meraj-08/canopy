@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Metadata only. No edit lease, AX objects, content or resume identifier.
 package struct DraftReview: Sendable, Equatable {
@@ -133,6 +134,7 @@ enum DraftExchange {
 package final class DraftComparison {
     package let expires: ContinuousClock.Instant
     struct Match: Sendable {
+        let request = DraftRequest()
         let review: DraftReview
         let deadline: ContinuousClock.Instant
 
@@ -141,7 +143,7 @@ package final class DraftComparison {
             self.deadline = deadline
         }
 
-        var current: Bool { review.current && .now < deadline }
+        var current: Bool { request.current && review.current && .now < deadline }
 
         func isCurrent(for gate: LiveExecutionAuthority) -> Bool {
             gate.mode == .drive && !gate.takeoverVetoed && !gate.hasUnresolvedWrite &&
@@ -151,7 +153,7 @@ package final class DraftComparison {
     }
 
     private let review: DraftReview
-    private enum Phase { case ready, matched, spent }
+    private enum Phase { case ready, matched(String), spent }
     private var phase = Phase.ready
     private let check: () -> Bool
 
@@ -170,30 +172,72 @@ package final class DraftComparison {
     package func consume(_ replacement: Substring) -> Bool {
         let prior = phase
         phase = .spent
-        guard prior == .ready, replacement.hashValue != review.declinedHash,
+        guard case .ready = prior, replacement.hashValue != review.declinedHash,
               .now < expires, check(), .now < expires else { return false }
-        phase = .matched
+        phase = .matched(String(replacement))
         return true
     }
 
     func takeMatch() -> Match? {
         defer { phase = .spent }
-        guard phase == .matched, review.current, .now < expires else { return nil }
+        guard case .matched = phase, review.current, .now < expires else { return nil }
         return Match(review, deadline: expires)
     }
 
-    package func confirmBlank(on connection: BrainConnection, current: @MainActor () -> Bool) async -> Bool {
-        guard let match = takeMatch(), let gate = connection.authority else { return false }
+    package func confirmBlank(on connection: BrainConnection,
+                              current: @MainActor () -> Bool) async -> DraftCorrectionReview? {
+        guard case .matched(let literal) = phase, let match = takeMatch(),
+              let gate = connection.authority else { return nil }
         @MainActor func valid() -> Bool { current() && match.isCurrent(for: gate) }
-        guard valid(), await connection.checkDraft(match), valid() else { return false }
-        return check() && valid()
+        guard valid(), await connection.checkDraft(match), valid(), check(), valid() else { return nil }
+        return DraftCorrectionReview(match, gate, literal, check)
+    }
+}
+
+/// The ordered reader can retire the question without holding its text or AX handles.
+final class DraftRequest: Sendable {
+    let id = UUID().uuidString.lowercased()
+    private let live = OSAllocatedUnfairLock(initialState: true)
+    var current: Bool { live.withLock { $0 } }
+    func invalidate() { live.withLock { $0 = false } }
+}
+
+/// A private read-only continuation. The historical receipt is never a permit.
+@MainActor
+package final class DraftCorrectionReview {
+    private let match: DraftComparison.Match
+    private let gate: LiveExecutionAuthority
+    private var check: (() -> Bool)?
+    package let literal: String
+    package var windowID: UInt32 { match.review.fresh.origin.windowID }
+    package var deadline: ContinuousClock.Instant { match.deadline }
+    package var current: Bool { check != nil && match.isCurrent(for: gate) }
+
+    fileprivate init(_ match: DraftComparison.Match, _ gate: LiveExecutionAuthority,
+                     _ literal: String, _ check: @escaping () -> Bool) {
+        self.match = match
+        self.gate = gate
+        self.literal = literal
+        self.check = check
+    }
+
+    package func invalidate() {
+        check = nil
+        match.request.invalidate()
+    }
+
+    package func consume(current: () -> Bool) -> Bool {
+        guard let check else { return false }
+        self.check = nil
+        defer { invalidate() }
+        return current() && match.isCurrent(for: gate) && check() && current() && match.isCurrent(for: gate)
     }
 }
 
 /// The ordered reader alone supplies the reply. A send acknowledgement alone
 /// cannot complete the exchange, and the first unrelated frame retires it.
 final class DraftCheck {
-    let id = UUID().uuidString.lowercased()
+    var id: String { match.request.id }
     let match: DraftComparison.Match
     var review: DraftReview { match.review }
     let completion: CheckedContinuation<Bool, Never>

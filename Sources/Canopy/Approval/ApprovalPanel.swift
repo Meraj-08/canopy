@@ -7,6 +7,9 @@ import SwiftUI
 final class ApprovalPanel {
     private var panel: NSPanel?
     private var session: ApprovalSession?
+    #if DEBUG
+    var syntheticHost: ((ApprovalSession) -> Int)?
+    #endif
     // Pointer settling must finish within the same budget, even after close.
     private(set) var deadline: ContinuousClock.Instant?
 
@@ -26,6 +29,14 @@ final class ApprovalPanel {
             self?.close()
             reply(answer)
         }
+        #if DEBUG
+        if let syntheticHost {
+            self.session = session
+            guard beforeShowing(syntheticHost(session)) else { return session.withdraw() }
+            session.start()
+            return
+        }
+        #endif
         let host = FirstClickHost(rootView: ApprovalCardView(session: session))
         let size = host.fittingSize
         host.sizingOptions = []

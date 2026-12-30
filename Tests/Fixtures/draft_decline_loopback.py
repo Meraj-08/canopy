@@ -50,7 +50,7 @@ async def run(case):
                         request = Envelope.from_json(wire)
                         data = request.data
                         if checked and receipts:
-                            if case == "check-outbound" and request.type == "ax.invalidated":
+                            if case in ("check-outbound", "check-card-outbound") and request.type == "ax.invalidated":
                                 yield wire
                                 continue
                             assert request.type == "draft.correction.check"

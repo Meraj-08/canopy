@@ -70,7 +70,7 @@ extension LiveSessionController {
     // Spend the attempt without inspecting the target or changing the refusal.
     func retireRejectedDraftCorrection(_ text: String) {
         guard Self.draftCorrectionRequested(text) else { return }
-        draftCheckTask = nil
+        cancelDraftCheck()
         pendingDraftCorrection = nil
         currentTurn?.invalidateDraftComparison()
         pendingMotion = nil
@@ -78,7 +78,7 @@ extension LiveSessionController {
 
     /// Never route a correction to the planner, even if the local or remote check fails.
     func handleDraftCorrection(_ text: String, typed: Bool) -> Bool {
-        draftCheckTask = nil
+        cancelDraftCheck()
         let pending = pendingDraftCorrection
         let edited = pending.map { takeoverDetector?.endComposer(.draft($0.entry)) == true } == true
         pendingDraftCorrection = nil
@@ -106,16 +106,18 @@ extension LiveSessionController {
               let conn = connection, let gate = authority, conn.authority === gate else { return true }
         draftCheckTask = Task { @MainActor [weak self, weak conn, weak gate] in
             guard let self, let conn, let gate else { return }
-            defer { if !Task.isCancelled { self.draftCheckTask = nil } }
-            @MainActor func current() -> Bool {
-                !Task.isCancelled && self.connection === conn && self.authority === gate && !conn.isHistoryOnly &&
+            let reviewing = "Review the proposed correction in the private card. Nothing will be typed."
+            let current: @MainActor () -> Bool = { [weak self] in
+                guard let self else { return false }
+                let notice = self.draftQuestion == nil ? unavailable : reviewing
+                return !Task.isCancelled && self.connection === conn && self.authority === gate && !conn.isHistoryOnly &&
                     self.draft.revision == revision && self.draft.isTypedSubmission(text) &&
                     self.draft.text.utf8.elementsEqual(text.utf8) && self.draft.followUpReview == nil &&
                     self.draft.spokenRequest == nil && !self.reviewedVoice.isActive && self.voiceDraftReview.stage == .idle &&
                     self.activeEntryID == pending.entry &&
                     self.conversations.selectedConversation?.entries.last?.id == pending.entry &&
                     self.conversations.selectedConversation?.entries.last?.status == .refused &&
-                    self.draft.notice == unavailable && self.statusLine == unavailable &&
+                    self.draft.notice == notice && self.statusLine == notice &&
                     !self.liveEnabled && !self.isLiveStreaming && !self.external && !self.conversations.isPrivate &&
                     self.activeMode == .drive && !self.isRunning && !self.taskStarted && self.currentTurn == nil &&
                     self.grant == nil && !self.nativeActionPending && self.pendingApproval == nil &&
@@ -123,10 +125,51 @@ extension LiveSessionController {
                     self.pendingMotion == nil && self.pendingDraftCorrection == nil &&
                     self.composerFocused && pending.current()
             }
-            guard await comparison.confirmBlank(on: conn, current: current) else { return }
-            self.draft.notice = "The original draft was blank when checked. Correction approval is unavailable. Nothing was sent."
-            self.statusLine = self.draft.notice
+            let question = await comparison.confirmBlank(on: conn, current: current)
+            guard !Task.isCancelled else { return }
+            self.draftCheckTask = nil
+            guard let question, question.current, current(), let detector = self.takeoverDetector,
+                  Self.draftReplacement(text)?.utf8.elementsEqual(question.literal.utf8) == true,
+                  ApprovalText.exact(question.literal).utf8.elementsEqual(question.literal.utf8) else {
+                question?.invalidate()
+                return
+            }
+            self.draftQuestion = question
+            self.draft.notice = reviewing
+            self.statusLine = reviewing
+            self.presentDraftReview(question, detector: detector, current: current) { [weak self] reviewed in
+                guard let self, self.draft.notice == reviewing, self.statusLine == reviewing else { return }
+                let line = reviewed ? "Correction reviewed. Nothing was sent or changed." : unavailable
+                self.draft.notice = line
+                self.statusLine = line
+            }
         }
         return true
+    }
+
+    private func presentDraftReview(_ question: DraftCorrectionReview, detector: HumanTakeoverDetector,
+                                    current: @escaping @MainActor () -> Bool,
+                                    completion: @escaping @MainActor (Bool) -> Void) {
+        let card = ApprovalCard(situation: .draftCorrection(question.literal), app: "TextEdit",
+                                window: "Original unsaved document (window \(question.windowID))")
+        var registration: UUID?
+        let valid: @MainActor () -> Bool = { [weak self] in
+            current() && self?.draftQuestion === question && self?.takeoverDetector === detector
+        }
+        draftReviewPanel.present(card, deadline: question.deadline, editCurrent: {
+            valid() && question.current
+        }, beforeShowing: { window in
+            guard valid(), question.current else { return false }
+            registration = detector.openReview(window: window, overlay: nil)
+            return true
+        }) { [weak self] answer in
+            defer { if let registration { detector.cancelReview(registration) } }
+            guard let self, self.draftQuestion === question else { return }
+            // Acknowledgment only. This answer must never authorize insertion.
+            let reviewed = answer == .checked && question.consume(current: valid)
+            guard self.draftQuestion === question else { return }
+            self.draftQuestion = nil
+            completion(reviewed)
+        }
     }
 }
