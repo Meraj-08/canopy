@@ -123,17 +123,33 @@ class TestWindowRejections(WindowFixture):
     async def test_wrong_node(self):
         await self.rejected(MOVE.replace("node 2", "node 1"))
 
-    async def test_stale_window_between_turns(self):
+    async def test_missing_opened_window(self):
+        self.opened = dict(self.opened)
+        del self.opened["window_id"]
+        await self.rejected(MOVE, status="stale")
+
+    async def test_ambiguous_opened_window(self):
+        self.opened = dict(self.opened, scan_status="ambiguous")
+        await self.rejected(MOVE, status="stale")
+
+    async def check_focus_change(self, bundle):
         publish = self.session.on_progress
 
         async def drift(task):
             if publish:
                 await publish(task)
             if task.verified_prefix:
+                self.session.active_app = bundle
                 self.session.observed_window_id += 1
 
         self.session.on_progress = drift
         await self.rejected(MOVE, status="stale")
+
+    async def test_stale_window_between_turns(self):
+        await self.check_focus_change("com.apple.TextEdit")
+
+    async def test_unrelated_window_takes_focus(self):
+        await self.check_focus_change("com.apple.Safari")
 
     async def test_registry_requires_observed_window(self):
         context = self.session.capability_execution_context
