@@ -135,7 +135,14 @@ public struct DesktopTarget: Equatable {
     }
 
     @MainActor public static func foreground() -> Self? {
-        foreground { $0.element(kAXFocusedWindowAttribute) ?? $0.element(kAXMainWindowAttribute) }
+        foreground { root in
+            if let deadline = MotionComparison.deadline {
+                let reader = MotionAXReader(budget: .init(deadline: deadline))
+                // A main window can remain onscreen after losing focus.
+                return reader.element(root, kAXFocusedWindowAttribute)
+            }
+            return root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute)
+        }
     }
 
     /// Read exactly the requested window attribute, without substituting the main window.
@@ -877,6 +884,7 @@ public final class DesktopActionExecutor {
         var observation: DesktopObservation
         var sensitive = false
         var readScope: (@MainActor () -> WindowCaptureScope)?
+        var motionReader: AXNodeReader<AXUIElement>?
         var hitTest: (@MainActor (Int, CGPoint) -> Bool)?
         var openApp: (@MainActor (String) -> DesktopResult)?
         var reviewPress: (@MainActor (DesktopAction) async -> Bool)?
@@ -2124,23 +2132,47 @@ public final class DesktopActionExecutor {
         return element.bool(kAXSelectedAttribute) ?? element.bool(kAXValueAttribute)
     }
 
-    private func readSurface(root: AXUIElement, window: AXUIElement, pid: pid_t) -> Surface {
-        let focused = root.element(kAXFocusedUIElementAttribute)
-        let frame = path(focused)?.first { $0.string(kAXRoleAttribute) == "AXWebArea" }
+    private func readSurface(root: AXUIElement, window: AXUIElement, pid: pid_t,
+                             motion: MotionAXReader? = nil) -> Surface {
+        func read(_ node: AXUIElement, _ key: String) -> CFTypeRef? {
+            if let motion { return motion.value(node, key) }
+            return node.read(key)
+        }
+        func string(_ node: AXUIElement, _ key: String) -> String {
+            if let motion { return motion.text(node, key) }
+            return node.string(key)
+        }
+        let frame: AXUIElement?
+        if let motion {
+            frame = motion.focusedArea(root, window: window)
+        } else {
+            let focused = root.element(kAXFocusedUIElementAttribute)
+            frame = path(focused)?.first { $0.string(kAXRoleAttribute) == "AXWebArea" }
+        }
         let webArea: AXUIElement?
         if ActionRisk.isBrowser(app?.bundleIdentifier ?? "") {
             let deadline = ContinuousClock.now + .milliseconds(150)
-            webArea = BrowserPage.resolve(window: window, withinBudget: { .now < deadline },
-                role: { $0.string(kAXRoleAttribute) }, hidden: { $0.bool("AXHidden") == true },
-                children: children)
+            webArea = BrowserPage.resolve(window: window, withinBudget: { .now < deadline && motion?.available != false },
+                role: { string($0, kAXRoleAttribute) }, hidden: { node in
+                    if let motion { return motion.flag(node, "AXHidden") == true }
+                    return node.bool("AXHidden") == true
+                }, children: { node, limit in
+                    if let motion { return motion.children(node, limit) }
+                    return self.children(node, limit: limit)
+                })
         } else {
             webArea = frame
         }
         let profile = [root, window].flatMap { node in
-            ["AXProfile", "AXProfileName", kAXIdentifierAttribute, kAXTitleAttribute].map { node.string($0) }
+            ["AXProfile", "AXProfileName", kAXIdentifierAttribute, kAXTitleAttribute].map { string(node, $0) }
         }
         func address(_ area: AXUIElement?) -> String {
-            (area?.read(kAXURLAttribute) as? URL)?.absoluteString ?? area?.string(kAXURLAttribute) ?? ""
+            if motion == nil {
+                return (area?.read(kAXURLAttribute) as? URL)?.absoluteString ?? area?.string(kAXURLAttribute) ?? ""
+            }
+            guard let area else { return "" }
+            let value = read(area, kAXURLAttribute)
+            return (value as? URL)?.absoluteString ?? value as? String ?? ""
         }
         let url = address(webArea)
         let focusedFrame = BrowserPage.Frame(area: frame, url: frame == webArea ? url : address(frame))
@@ -2148,11 +2180,23 @@ public final class DesktopActionExecutor {
             Display(id: $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
                     frame: $0.frame, scale: $0.backingScaleFactor)
         }
-        return Surface(pid: pid, window: window, document: window.documentReference,
+        let document = read(window, kAXDocumentAttribute)
+        return Surface(pid: pid, window: window, document: (document as? URL)?.absoluteString ?? document as? String ?? "",
                        profile: profile, webArea: webArea, url: url, focusedFrame: focusedFrame, displays: displays)
     }
 
-    private func scopeMatches(root: AXUIElement, window: AXUIElement) -> Bool {
+    private func scopeMatches(root: AXUIElement, window: AXUIElement, motion: MotionAXReader? = nil) -> Bool {
+        if let motion {
+            guard motion.available, let app, app.isActive, !app.isTerminated, let surface,
+                  (!ActionRisk.isBrowser(app.bundleIdentifier ?? "") || surface.webArea != nil),
+                  motion.element(root, kAXFocusedWindowAttribute) == window else { return false }
+            if let requiredDocument,
+               !AXEditorEvidence.matchesDocument(motion.value(window, kAXDocumentAttribute), required: requiredDocument) {
+                return false
+            }
+            return readSurface(root: root, window: window, pid: app.processIdentifier, motion: motion) == surface &&
+                motion.tabsMatch(selectedTabs)
+        }
         guard let app, !app.isTerminated, let surface,
               (root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute)) == window,
               documentMatches(window), readSurface(root: root, window: window, pid: app.processIdentifier) == surface
@@ -4137,6 +4181,47 @@ public final class DesktopActionExecutor {
                 onMotionVeto: onMotionVeto, strokePoint: strokePoint)
     }
 
+    /// A fresh, read-only comparison in the still-bound Drive window. Never reacquire by point.
+    package func compareMotion(_ reference: MotionReference, in target: DesktopTarget,
+                               readAllowed: @MainActor () -> Bool) -> Bool {
+        let revision = binding
+        guard let deadline = MotionComparison.deadline else { return false }
+        let budget = AXReadBudget(deadline: deadline)
+        guard let window = target.window, observedTarget == target,
+              !ActionRisk.protected(target.bundle) else { return false }
+        func current() -> Bool {
+            budget.available && observationCurrent(revision) && authority?.isActive == true &&
+                authority?.takeoverVetoed == false && authority?.stopTimingSnapshot().stopRequestedAt == nil
+        }
+        func authorized() -> Bool {
+            current() && generalActions && readAllowed() && activeLayer == nil &&
+                !hasSensitiveContent && observedTarget == target && current()
+        }
+        guard authorized() else { return false }
+        #if DEBUG
+        if let syntheticWindow {
+            guard let reader = syntheticWindow.motionReader else { return false }
+            return reference.matches(window: window, limit: Self.generalScanLimit, current: current,
+                                     readRole: reader.role, parent: reader.parent, children: reader.children) && authorized()
+        }
+        #endif
+        guard let app, app.isActive, AXIsProcessTrusted() else { return false }
+        let root = AXUIElementCreateApplication(target.pid)
+        let reader = MotionAXReader(budget: budget)
+        func sameWindow() -> Bool {
+            current() && scopeMatches(root: root, window: window, motion: reader) &&
+                reader.clearAttachments(root: root, window: window) && current()
+        }
+        guard sameWindow() else { return false }
+        return reference.matches(window: window, limit: Self.generalScanLimit, current: current, readRole: { node in
+            var owner: pid_t = 0
+            guard reader.call(node, { AXUIElementGetPid($0, &owner) }) == .success,
+                  owner == target.pid else { return nil }
+            return reader.safeRole(node, bundle: target.bundle)
+        }, parent: { reader.element($0, kAXParentAttribute) }, children: reader.children) &&
+            sameWindow() && authorized()
+    }
+
     private func manipulationWindows(named name: String, only allowed: NSRunningApplication? = nil)
         -> [ManipulationBoundary.Window] {
         let matches = NSWorkspace.shared.runningApplications.filter { candidate in
@@ -4240,7 +4325,8 @@ public final class DesktopActionExecutor {
                       "AXTextField", "AXTextArea", "AXComboBox", "AXPopUpButton", "AXTab"].contains(node.string(kAXRoleAttribute)))
             }
             let motionIdentity = AXTreeCrawler.frameAttribute(hit).map {
-                ManipulationBoundary.MotionIdentity(element: AnyHashable(hit), role: hit.string(kAXRoleAttribute), frame: $0)
+                ManipulationBoundary.MotionIdentity(element: AnyHashable(hit), role: hit.string(kAXRoleAttribute),
+                                                    frame: $0, parents: chain.dropFirst().map(AnyHashable.init))
             }
             // Generic AX supplies bounds and scroll, but cannot attest to a pen or
             // document transform. Never infer either from control titles.
@@ -6164,6 +6250,19 @@ extension AXUIElement {
 struct AXReadBudget {
     let deadline: ContinuousClock.Instant?
     var available: Bool { deadline.map { .now < $0 && !Task.isCancelled } ?? true }
+
+    func motionRead<Node, Value>(of node: Node, now: () -> ContinuousClock.Instant = { .now },
+                            configure: (Node, Float) -> Bool, read: (Node) -> Value?) -> Value? {
+        // AX timeouts are per handle. A child or freshly returned ancestor may never
+        // have had its role read. Never pass zero (the default timeout) on expiry.
+        guard let deadline, !Task.isCancelled else { return nil }
+        let remaining = min(now().duration(to: deadline), .milliseconds(40))
+        guard remaining > .zero else { return nil }
+        let seconds = Float(Double(remaining.components.attoseconds) / 1e18)
+        guard configure(node, seconds), !Task.isCancelled, now() < deadline,
+              let result = read(node), !Task.isCancelled, now() < deadline else { return nil }
+        return result
+    }
 
     func limiting<Node>(_ reader: AXNodeReader<Node>) -> AXNodeReader<Node> {
         guard deadline != nil else { return reader }

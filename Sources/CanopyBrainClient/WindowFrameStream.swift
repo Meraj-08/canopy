@@ -202,7 +202,11 @@ final class WindowFrameCache: Sendable {
         var stopped = false
         var newest = -Double.infinity
         var lastSeen = -Double.infinity
-        var observedSample: [UInt8] = []
+        // Invalidate local AX comparisons on drift, even if the original sample returns.
+        var comparisonRevision: UInt64 = 0
+        var observedSample: [UInt8] = [] {
+            didSet { if observedSample != oldValue { comparisonRevision &+= 1 } }
+        }
         var sample: [UInt8] = []
         var observedPicture: StreamPicture?
         /// The stream frame that `sample` stands for. A still is reduced differently, so after one
@@ -346,6 +350,7 @@ final class WindowFrameCache: Sendable {
                     signal = signal.reportingMaterialChange(cells: change.cells, fraction: change.fraction)
                 }
             }
+            if signal.kind != .baseline && signal.kind != .staticScene { $0.comparisonRevision &+= 1 }
             $0.motionHistory.record(signal)
             $0.latestMotion = signal
 
@@ -606,6 +611,7 @@ final class WindowFrameCache: Sendable {
             state.newest = frame.timestamp
             state.sample = frame.sample
             state.referencePicture = state.observedPicture
+            state.comparisonRevision &+= 1
             state.sampleIsStill = true
             state.latest = frame
             state.publishedCount += 1
@@ -636,6 +642,11 @@ final class WindowFrameCache: Sendable {
         }
         state.wakeupCount += continuations.count
         return continuations
+    }
+
+    /// A veto only. Static stream refreshes need no old image or extended frame lifetime.
+    var comparisonRevision: UInt64? {
+        state.withLock { $0.stopped ? nil : $0.comparisonRevision }
     }
 
     func latest(now: Double, since: Double = 0) -> CapturedObservationFrame? {

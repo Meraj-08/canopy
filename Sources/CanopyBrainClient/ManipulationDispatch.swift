@@ -8,7 +8,7 @@ package struct MotionVeto {
     let goal: CGPoint
     let frame: VisualFrameBinding
     let appearance: GestureAppearance
-    fileprivate weak var stream: WindowFrameStream?
+    private(set) weak var stream: WindowFrameStream?
     fileprivate let consent: UInt64
 
     var current: Bool {
@@ -29,6 +29,7 @@ struct ManipulationBoundary {
         let element: AnyHashable
         let role: String
         let frame: CGRect
+        var parents: [AnyHashable] = []
     }
 
     struct InkControls {

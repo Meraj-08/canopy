@@ -30,21 +30,13 @@ public struct MotionReceipt: Equatable, Sendable {
 /// One local request about a historical target. Never a permit or an executable action.
 @MainActor
 package final class MotionRefusal {
-    package struct Intent {
-        package let id: UUID
-        let target: ManipulationBoundary.MotionIdentity
-        let goal: CGPoint
-    }
-
     private enum Phase { case awaiting, acknowledged(UUID, ContinuousClock.Instant), spent }
     private var phase = Phase.awaiting
-    // Drop the AX object and the closure over the frame independently of HUD typing.
-    private struct Evidence {
-        let target: ManipulationBoundary.MotionIdentity
-        let goal: CGPoint
-        let pinCurrent: @MainActor () -> Bool
-    }
-    private var evidence: Evidence?
+    private var reference: MotionReference?
+    private var pinCurrent: (@MainActor () -> Bool)?
+    private let comparisonNow: () -> ContinuousClock.Instant
+    private let sourceCurrent: @MainActor () -> Bool
+    private let cacheCurrent: @MainActor () -> Bool
     package let frameDeadline: ContinuousClock.Instant
     private let session, command: String
     private let expiry: Double
@@ -56,15 +48,32 @@ package final class MotionRefusal {
               result.dispatchCertainty == .notSent, !result.partialChange, !result.changeObserved,
               result.evidence.isEmpty, let pin = executor.takeMotionVeto(action, sessionID: session, grant: grant)
         else { return nil }
-        self.init(target: pin.target, goal: pin.goal, session: session, command: action.id,
-                  expiry: permit.expiresAt, frameDeadline: pin.frame.boundAt + .seconds(WindowFrameCache.maxAge)) {
-            pin.current
-        }
+        guard let stream = pin.stream, let cache = stream.activeMotionCache,
+              let revision = cache.comparisonRevision else { return nil }
+        let consent = stream.consentRevision
+        let generation = executor.captureGeneration
+        self.init(target: pin.target, session: session, command: action.id, expiry: permit.expiresAt,
+                  frameDeadline: pin.frame.boundAt + .seconds(WindowFrameCache.maxAge),
+                  sourceCurrent: { [weak stream] in stream?.consentIsCurrent == true },
+                  cacheCurrent: { [weak stream, weak cache, weak executor] in
+            guard executor?.captureGeneration == generation, let stream, let cache, stream.isStreaming,
+                  !stream.hasPendingLocalNotice, stream.consentRevision == consent,
+                  stream.activeMotionCache === cache else { return false }
+            return cache.comparisonRevision == revision
+        }) { pin.current }
     }
 
-    init(target: ManipulationBoundary.MotionIdentity, goal: CGPoint, session: String, command: String,
-         expiry: Double, frameDeadline: ContinuousClock.Instant, pinCurrent: @escaping @MainActor () -> Bool) {
-        evidence = Evidence(target: target, goal: goal, pinCurrent: pinCurrent)
+    init(target: ManipulationBoundary.MotionIdentity, session: String, command: String,
+         expiry: Double, frameDeadline: ContinuousClock.Instant,
+         comparisonNow: @escaping () -> ContinuousClock.Instant = { .now },
+         sourceCurrent: @escaping @MainActor () -> Bool = { true },
+         cacheCurrent: @escaping @MainActor () -> Bool = { true },
+         pinCurrent: @escaping @MainActor () -> Bool) {
+        reference = MotionReference(target)
+        self.pinCurrent = pinCurrent
+        self.comparisonNow = comparisonNow
+        self.sourceCurrent = sourceCurrent
+        self.cacheCurrent = cacheCurrent
         self.session = session
         self.command = command
         self.expiry = expiry
@@ -83,37 +92,39 @@ package final class MotionRefusal {
 
     private var current: Bool {
         // Consent checks can block on AX. Check both clocks again on return.
-        withinLimits && evidence?.pinCurrent() == true && withinLimits
+        withinLimits && pinCurrent?() == true && withinLimits
     }
 
     package func acknowledge(_ event: BrainServerEvent, draft: UUID) -> Bool {
         let previous = phase
         phase = .spent
-        guard case .awaiting = previous, case .plannerResult("failed", _, let receipt?) = event,
+        defer { pinCurrent = nil }
+        guard case .awaiting = previous, reference != nil, case .plannerResult("failed", _, let receipt?) = event,
               receipt.session == session, receipt.command == command, current else { return false }
         phase = .acknowledged(draft, .now + .seconds(30))
-        let remaining = max(0, min(expiry - Date().timeIntervalSince1970, WindowFrameCache.maxAge))
-        let retireAt = min(frameDeadline, ContinuousClock.now + .seconds(remaining))
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(until: retireAt)
-            self?.evidence = nil
-        }
         return true
     }
 
-    package func expiredHistory(for draft: UUID) -> Bool {
-        guard case .acknowledged(let old, let deadline) = phase, old != draft,
-              !Task.isCancelled, .now < deadline else { return false }
-        return Date().timeIntervalSince1970 >= expiry || .now >= frameDeadline
-    }
-
-    package func request(_ text: String, typed: Bool, draft: UUID) -> Intent? {
+    /// A comparison consumes the reference before any blocking read, including on failure.
+    package func request(_ text: String, typed: Bool, draft: UUID,
+                         authorityCurrent: @MainActor () -> Bool, compare: (MotionReference) -> Bool) -> Bool {
         let previous = phase
         phase = .spent
-        defer { evidence = nil }
+        let original = reference
+        reference = nil
+        pinCurrent = nil
         guard case .acknowledged(let old, let deadline) = previous, old != draft, typed,
-              Self.matches(text), .now < deadline, current, .now < deadline, let evidence else { return nil }
-        return Intent(id: draft, target: evidence.target, goal: evidence.goal)
+              Self.matches(text), let original else { return false }
+        return MotionComparison.bounded(start: comparisonNow(), until: deadline) {
+            guard let limit = MotionComparison.deadline else { return false }
+            @MainActor func available() -> Bool { !Task.isCancelled && comparisonNow() < limit }
+            @MainActor func valid() -> Bool {
+                // The output queue can advance during either consent or foreground AX reads.
+                available() && cacheCurrent() && sourceCurrent() && available() && cacheCurrent()
+                    && authorityCurrent() && cacheCurrent() && available()
+            }
+            return valid() && compare(original) && valid()
+        }
     }
 
     package static func matches(_ text: String) -> Bool {
