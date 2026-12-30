@@ -1,6 +1,30 @@
+import CanopyOverlay
 import CoreGraphics
 
 enum AssistantPlacement {
+    struct Screen: Equatable {
+        let frame: CGRect
+        let visible: CGRect
+        let safeTop: CGFloat
+
+        var available: CGSize {
+            AssistantPlacement.availableSize(display: frame, visible: visible, safeTopInset: safeTop)
+        }
+
+        func placement(window: CGRect?, reference: CGRect?) -> ConversationBubblePlacement? {
+            .reply(display: frame, visible: visible, safeTopInset: safeTop, window: window, reference: reference)
+        }
+    }
+
+    static func replyLayout(fallback: Screen, screens: [Screen], window: CGRect?, reference: CGRect?)
+        -> (screen: Screen, bubble: ConversationBubblePlacement?) {
+        // Keep the host and the full-answer scroll viewport on the same display.
+        guard let reference, !reference.isEmpty, window?.contains(reference) == true,
+              let screen = screens.first(where: { $0.frame.contains(reference) && $0.visible.intersects(reference) })
+        else { return (fallback, fallback.placement(window: window, reference: nil)) }
+        return (screen, screen.placement(window: window, reference: reference))
+    }
+
     static let topGap: CGFloat = 5
 
     static func availableSize(display: CGRect, visible: CGRect, safeTopInset: CGFloat) -> CGSize {

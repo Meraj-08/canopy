@@ -232,10 +232,12 @@ extension LiveSessionController {
             guard taskStarted, activeMode == .guide, let shape = AnnotationKind(rawValue: kind),
                   guidanceObservationIsCurrent(), let frame = executor?.guidanceFrame(ref: ref),
                   let rect = overlayController.elementRect(frame, revision: revision) else { return }
-            annotationStore.add(ScreenAnnotation(id: "element-\(ref)", kind: shape, rect: rect,
-                                                 elementRef: ref, targetRevision: revision))
+            let marker = ScreenAnnotation(id: "element-\(ref)", kind: shape, rect: rect,
+                                          elementRef: ref, targetRevision: revision)
+            guard case .success = annotationStore.add(marker) else { return }
             companion.transition(to: .guiding, text: "Guiding")
-            overlayController.update(annotations: annotationStore.items, companion: companion)
+            overlayController.update(annotations: annotationStore.items, companion: companion,
+                                     replyEntry: currentTurn?.entryID, reference: rect)
 
         case .drawInk(let ink):
             guard taskStarted, activeMode == .guide, guidanceObservationIsCurrent(),
@@ -246,13 +248,14 @@ extension LiveSessionController {
             guard let area = overlayController.inkTextArea(beside: anchor, characters: note?.count ?? 1,
                                                            revision: ink.revision),
                   let strokes = ink.strokes(anchor: anchor, textArea: area) else { return }
-            annotationStore.add(ScreenAnnotation(
+            guard case .success = annotationStore.add(ScreenAnnotation(
                 id: ink.id, kind: note == nil ? AnnotationKind(rawValue: ink.kind) ?? .pen : .pen,
                 rect: note == nil ? anchor : area, label: note, colorName: ink.color,
                 elementRef: ink.ref, targetRevision: ink.revision, strokes: strokes
-            ))
+            )) else { return }
             companion.transition(to: .guiding, text: note ?? "Guiding")
-            overlayController.update(annotations: annotationStore.items, companion: companion)
+            overlayController.update(annotations: annotationStore.items, companion: companion,
+                                     replyEntry: currentTurn?.entryID, reference: anchor)
 
         case .drawAnnotation(let revision, let id, let kind, let x, let y, let w, let h, let label):
             guard taskStarted, activeMode == .guide else { return }
@@ -262,10 +265,11 @@ extension LiveSessionController {
             let mappedKind = AnnotationKind(rawValue: kind.lowercased()) ?? .circle
             let ann = ScreenAnnotation(id: id, kind: mappedKind, rect: rect, label: label,
                                        targetRevision: revision)
-            _ = annotationStore.add(ann)
+            guard case .success = annotationStore.add(ann) else { return }
             annotationStore.pruneExpired(now: Date().timeIntervalSince1970)
             companion.transition(to: .guiding, text: label ?? "Guiding")
-            overlayController.update(annotations: annotationStore.items, companion: companion)
+            overlayController.update(annotations: annotationStore.items, companion: companion,
+                                     replyEntry: currentTurn?.entryID, reference: rect)
 
         case .clearOverlay(let revision):
             overlayController.clearGuidance(revision: revision)
