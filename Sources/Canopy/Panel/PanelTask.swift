@@ -3,6 +3,7 @@ import SwiftUI
 
 /// What was asked, where, and for how long. Stop is always here while Pip works.
 struct TaskHeader: View {
+    @Environment(\.pipTextZoom) private var zoom
     let task: TaskView
     /// True after Stop is pressed and before the session confirms it.
     var stopPending = false
@@ -11,7 +12,7 @@ struct TaskHeader: View {
     var body: some View {
         HStack(alignment: .top, spacing: Theme.Space.m) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(task.request).font(.canopyHeadline).foregroundStyle(.canopyText)
+                Text(task.request).font(zoom.font(.canopyHeadline, size: 14, weight: .semibold)).foregroundStyle(.canopyText)
                     .lineLimit(3)
                     .help(task.request)
                     .accessibilityAddTraits(.isHeader)
@@ -91,6 +92,7 @@ struct TaskSteps: View {
 /// A step, with words beside every mark except checked. A step that was only
 /// sent can then never be taken for a checked one.
 private struct MarkedStep: View {
+    @Environment(\.pipTextZoom) private var zoom
     let step: TaskStepItem
     let saysMark: Bool
 
@@ -108,7 +110,7 @@ private struct MarkedStep: View {
         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
             StepRow(step.text, mark: step.mark)
             if saysMark, let words {
-                Text(words).font(.canopyCaption)
+                Text(words).font(zoom.font(.canopyCaption, size: 11, weight: .medium))
                     .foregroundStyle(step.mark == .sent || step.mark == .skipped ? .canopyTextSecondary : step.mark.ink)
                     .fixedSize()
                     .accessibilityHidden(true)
@@ -117,8 +119,17 @@ private struct MarkedStep: View {
     }
 }
 
+#if DEBUG
+/// Hidden hosts have no AX children. Expose the actual rows for offline rendering tests.
+struct RenderedPanelLines: PreferenceKey {
+    static let defaultValue: [String] = []
+    static func reduce(value: inout [String], nextValue: () -> [String]) { value += nextValue() }
+}
+#endif
+
 /// How the task ended.
 struct TaskOutcome: View {
+    @Environment(\.pipTextZoom) private var zoom
     let message: PanelMessage
 
     var body: some View {
@@ -127,9 +138,12 @@ struct TaskOutcome: View {
                 .frame(width: 18)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(message.title).font(.canopyTitle).foregroundStyle(.canopyText).accessibilityAddTraits(.isHeader)
+                Text(message.title).font(zoom.font(.canopyTitle, size: 17, weight: .semibold)).foregroundStyle(.canopyText).accessibilityAddTraits(.isHeader)
                 if let line = message.line {
-                    Text(line).font(.canopyBody).foregroundStyle(.canopyTextSecondary).textSelection(.enabled)
+                    Text(verbatim: line).font(zoom.font(.canopyBody, size: 13)).foregroundStyle(.canopyTextSecondary).textSelection(.enabled)
+                        #if DEBUG
+                        .preference(key: RenderedPanelLines.self, value: [line])
+                        #endif
                 }
             }
             .fixedSize(horizontal: false, vertical: true)

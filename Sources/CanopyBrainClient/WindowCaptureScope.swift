@@ -56,8 +56,12 @@ public struct WindowCaptureScope: Sendable, Equatable {
         }
     }
 
+    private var isExternalProcess: Bool {
+        pid > 0 && pid != ProcessInfo.processInfo.processIdentifier
+    }
+
     public func match(_ candidates: [Candidate], filter: CapturePrivacyFilter) -> Int? {
-        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier,
+        guard isExternalProcess,
               filter.allowsWindow(bundleID: bundle), !bounds.isEmpty,
               !bounds.isInfinite, !bounds.isNull else { return nil }
         let indices = candidates.indices.filter { index in
@@ -86,7 +90,7 @@ public struct WindowCaptureScope: Sendable, Equatable {
     }
 
     public func invalidationReason(comparedTo other: WindowCaptureScope) -> CaptureInvalidationReason? {
-        if pid != other.pid || bundle != other.bundle {
+        if !isExternalProcess || pid != other.pid || bundle != other.bundle {
             return .scopeRevoked
         }
         if windowID != 0, other.windowID != 0, windowID != other.windowID {
@@ -108,7 +112,7 @@ public struct WindowCaptureScope: Sendable, Equatable {
     /// Returns true only when `candidate` represents the exact same consented single window
     /// (`pid`, `bundle`, non-zero `windowID`) with valid non-broadened bounds and display geometry.
     public func canRecoverLayout(to candidate: WindowCaptureScope) -> Bool {
-        guard pid > 0, pid == candidate.pid,
+        guard isExternalProcess, pid == candidate.pid,
               !bundle.isEmpty, bundle == candidate.bundle,
               windowID != 0, candidate.windowID == windowID,
               !bounds.isEmpty, !bounds.isNull, !bounds.isInfinite,
@@ -125,7 +129,7 @@ public struct WindowCaptureScope: Sendable, Equatable {
     /// Verifies a live candidate window matches the exact same consented window ID without broadening.
     public func canRecoverLayout(against candidate: Candidate, filter: CapturePrivacyFilter) -> Bool {
         guard candidate.layer == 0,
-              pid > 0, candidate.pid == pid,
+              isExternalProcess, candidate.pid == pid,
               !bundle.isEmpty, candidate.bundle == bundle,
               windowID != 0, candidate.windowID == windowID,
               !candidate.hasSecureContent,
@@ -164,7 +168,7 @@ public struct WindowCaptureScope: Sendable, Equatable {
     }
 
     public func diagnoseMismatch(against candidates: [Candidate], filter: CapturePrivacyFilter) -> CaptureInvalidationReason {
-        guard pid > 0, filter.allowsWindow(bundleID: bundle) else {
+        guard isExternalProcess, filter.allowsWindow(bundleID: bundle) else {
             return .scopeRevoked
         }
         let ownerCandidates = candidates.filter { item in
@@ -308,7 +312,7 @@ public struct WindowCaptureScope: Sendable, Equatable {
     }
 
     @MainActor private static func pairedAXWindow(_ target: DesktopTarget, includeDescription: Bool) throws -> PairedAXWindow {
-        guard let window = target.window,
+        guard target.pid != ProcessInfo.processInfo.processIdentifier, let window = target.window,
               let app = NSRunningApplication(processIdentifier: target.pid),
               !app.isTerminated, !app.isHidden, app.bundleIdentifier == target.bundle,
               CapturePrivacyFilter().allowsWindow(bundleID: target.bundle) else {

@@ -58,6 +58,20 @@ struct PanelConnection {
         return state
     }
 
+    /// Both command surfaces render this copy. Actions still use the original session.
+    fileprivate var displayedState: PanelState {
+        var state = self.state
+        if let text = session.panelReplyText, session.activeEntryID != nil {
+            let display = session.replyDisplayText(text, streaming: false)
+            if case .ended(.checked) = state.task.state {
+                state.task.state = .ended(.checked(display))
+            } else {
+                state.task.state = .ended(.reply(display))
+            }
+        }
+        return state
+    }
+
     var draftText: Binding<String> {
         session.draft.editorText
     }
@@ -391,7 +405,8 @@ struct ConnectedCommandPanel: View {
 
     var body: some View {
         let link = connection
-        let panelWidth = min(link.state.task.state == .asking ? link.state.approvalWidth : Theme.Size.panelWidth,
+        let state = link.displayedState
+        let panelWidth = min(state.task.state == .asking ? state.approvalWidth : Theme.Size.panelWidth,
                              availableWidth)
         VStack(alignment: .leading, spacing: 4) {
             PipLiveVoiceControl(session: session, openSettings: openSettings)
@@ -405,7 +420,7 @@ struct ConnectedCommandPanel: View {
             }
             LessonPanelControls(session: session)
             RestartRecoveryReview(session: session)
-            CommandPanel(state: link.state, mode: panelMode, text: link.draftText,
+            CommandPanel(state: state, mode: panelMode, text: link.draftText,
                      notesLine: PanelNotesLine.sentence(session.appNotes.activeTaskAppName),
                      notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice),
                      width: panelWidth,
@@ -492,7 +507,7 @@ struct ConnectedMenuBar: View {
                 }
             }
             RestartRecoveryReview(session: session)
-            MenuBarPanel(state: link.state, mode: panelMode, text: link.draftText, perform: { action in
+            MenuBarPanel(state: link.displayedState, mode: panelMode, text: link.draftText, perform: { action in
             if handleVoice(action) { return }
             let next = link.perform(action)
             stopPending = next.stopPending

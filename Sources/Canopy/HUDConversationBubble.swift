@@ -80,3 +80,47 @@ extension LiveSessionController {
         return executor.overlayTarget(background: activeMode == .background)?.frame
     }
 }
+
+// A plan-only turn can restore Guide before the answer is read. Prefer the
+// mode that actually produced the entry over the mode of the next request.
+extension LiveSessionController {
+    var hasGuidePanelReply: Bool {
+        // Display-only local memory answers deliberately have no conversation entry.
+        guard let activeEntryID else { return false }
+        guard let entry = conversations.selectedConversation?.entries.last, entry.id == activeEntryID else {
+            return activeMode == .guide
+        }
+        return entry.mode == BrainExecutionMode.guide.rawValue
+    }
+
+    var panelReplyText: String? {
+        switch taskState {
+        case .ended(.reply(let text)): text
+        case .ended(.checked(let text)) where activeEntryID != nil && activeEntryID == instantReplyEntryID: text
+        default: nil
+        }
+    }
+
+    /// Filter the display copy even when the buddy is hidden. Its caption is
+    /// still exposed to accessibility clients. Keep the wire snapshot intact.
+    func replyDisplayText(_ text: String, streaming: Bool) -> String {
+        let unavailable = "This reply couldn’t be displayed safely."
+        guard let entry = activeEntryID else { return unavailable }
+        let answer = hasGuidePanelReply
+            ? guidePanelText(text, streaming: streaming)
+            : HUDConversationBubble(id: entry, text: text, isStreaming: streaming)?.fullText
+        return answer ?? unavailable
+    }
+
+    func guidePanelText(_ text: String, streaming: Bool) -> String? {
+        guard let entry = conversations.selectedConversation?.entries.last,
+              entry.id == activeEntryID, entry.mode == BrainExecutionMode.guide.rawValue,
+              entry.id != hiddenConversationReplyID, executor?.hasSensitiveContent != true else { return nil }
+        if streaming {
+            guard entry.status == .running, currentTurn?.entryID == entry.id else { return nil }
+        } else {
+            guard entry.status == .completed || entry.status == .preview else { return nil }
+        }
+        return HUDConversationBubble(id: entry.id, text: text, isStreaming: streaming)?.fullText
+    }
+}

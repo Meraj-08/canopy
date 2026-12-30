@@ -153,6 +153,25 @@ struct ConversationBubbleTests {
     }
 
     @MainActor
+    @Test func replyZoomReflowsPreviewAndFullTextInsideTheSameBounds() throws {
+        let maximum = CGSize(width: 238, height: 112)
+        func render(_ text: String, full: Bool, size: CGFloat) throws -> CGImage {
+            let bubble = ConversationBubble(text: text, maximumSize: maximum,
+                                            previewLines: full ? nil : 3, readingFullAnswer: full,
+                                            open: {}, dismiss: {})
+            return try #require(ImageRenderer(content: bubble.font(.system(size: size))).cgImage)
+        }
+        for full in [false, true] {
+            let original = try render("Zoom", full: full, size: 12)
+            let enlarged = try render("Zoom", full: full, size: 20)
+            #expect(enlarged.height > original.height)
+            let long = try render(String(repeating: "Second line दूसरी पंक्ति ", count: 48), full: full, size: 20)
+            #expect(long.width <= Int(maximum.width))
+            #expect(long.height <= Int(maximum.height))
+        }
+    }
+
+    @MainActor
     @Test func existingOverlayReportsCurrentTargetInGlobalAppKitPointsAndClearsIt() {
         let screen = OverlayDisplay(id: 1, frame: CGRect(x: 0, y: 0, width: 800, height: 700),
             visibleFrame: CGRect(x: 0, y: 0, width: 800, height: 670), safeTop: 30)
