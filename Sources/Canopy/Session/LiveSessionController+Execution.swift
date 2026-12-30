@@ -228,6 +228,7 @@ extension LiveSessionController {
                 return emergencyStop(reason: "Missing or stale lesson approval")
             }
         }
+        var declinedDraft: DesktopAction?
         nativeActionPending = true
         defer {
             executor.generalConsent = nil
@@ -333,7 +334,9 @@ extension LiveSessionController {
                 self.companion.transition(to: .confirming, text: line)
                 defer { if self.connection === conn { self.pendingApproval = nil } }
                 let notice = ParagraphHandoff.formattingNotice(for: action.kind, transfer: transfer)
-                let approved = await self.reviewPanel.confirmAction(request, notice: notice, pointer: {
+                let approved = await self.reviewPanel.confirmAction(request, notice: notice, onDecline: {
+                    if action.args.expect == "new_document" { declinedDraft = action }
+                }, pointer: {
                     self.approvalPointer(detector, window: $0)
                 }) {
                     executor.generalConsent?() == true && valid() &&
@@ -554,7 +557,7 @@ extension LiveSessionController {
                 }
                 if let created { try? await conn.sendCreation(created) }
             }
-            try await conn.sendActionResult(id: action.id, result: result)
+            try await conn.sendActionResult(id: action.id, result: result, declinedDraft: declinedDraft)
             guard connection === conn, generation == actionGeneration, currentTurn === conversation,
                   authority === gate, gate?.activeRevision == revision,
                   correctionPhase == .idle, !Task.isCancelled else { return }

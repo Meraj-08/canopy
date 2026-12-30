@@ -1327,8 +1327,8 @@ public actor BrainConnection {
     }
 #endif
 
-    public func sendActionResult(id: String, result: DesktopResult) async throws {
-        try await sendEnvelope(type: "action.result", data: result.wire(id: id))
+    public func sendActionResult(id: String, result: DesktopResult, declinedDraft: DesktopAction? = nil) async throws {
+        try await sendEnvelope(type: "action.result", data: result.wire(id: id, declinedDraft: declinedDraft))
     }
 
     package func pauseTask() async throws {

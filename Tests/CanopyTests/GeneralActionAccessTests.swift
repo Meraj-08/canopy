@@ -40,6 +40,33 @@ struct GeneralActionAccessTests {
         #expect(replies == [false, true])
     }
 
+    @Test func draftDeclineNeedsExplicitCurrentAnswerAndCleanUnsentResult() throws {
+        let json = #"{"cmd_id":"draft","kind":"type","args":{"text":"AmBeR","expect":"new_document","review":"required"}}"#
+        let action = try JSONDecoder().decode(DesktopAction.self, from: Data(json.utf8))
+        let refusal = DesktopResult.refused("Review ended")
+        var declined: DesktopAction?
+        func answer(_ value: ApprovalAnswer, deadline: ContinuousClock.Instant = .now + .seconds(10)) {
+            EditReviewPanel.resolve(value, pointer: nil, requiresRest: true, deadline: deadline,
+                                    onDecline: { declined = action }) { allowed in
+                #expect(!allowed)
+            }
+        }
+        answer(.withdrawn)
+        answer(.expired)
+        answer(.allowed)
+        answer(.declined, deadline: .now - .seconds(1))
+        #expect(declined == nil)
+        #expect(refusal.wire(id: action.id, declinedDraft: declined)["decision"] == nil)
+        answer(.declined)
+        #expect(refusal.wire(id: action.id, declinedDraft: declined)["decision"] as? String == "draft_declined")
+        #expect(refusal.wire(id: "other", declinedDraft: declined)["decision"] == nil)
+        var approved = refusal
+        approved.approved = true
+        for unsafe in [approved, .pictureChanged, .failure("Unknown"), .success("Written")] {
+            #expect(unsafe.wire(id: action.id, declinedDraft: declined)["decision"] == nil)
+        }
+    }
+
     @Test func everyMissingConditionDisablesGeneralActions() {
         let access = GeneralActionAccess(drive: true, consent: true, localOwner: true, localTurn: true,
                                          localPlanner: true, unpaired: true, monitor: true, risk: true,
