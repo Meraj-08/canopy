@@ -271,6 +271,8 @@ struct ActionRiskTests {
         var button = RiskControl(role: "AXButton", label: "Next", bundle: safari, web: true, form: .unknown)
         for (route, expected) in [
             ("search?q=checkout", Outcome.ask), ("search?q=pay%26route%3Dcheckout", .ask),
+            ("articles/pay-gap-report", .ask), ("articles/pay-gap-report/pay", .refuse),
+            ("articles/pay-gap-report/checkout", .refuse), ("?route=articles%2Fpay-gap-report", .ask),
             ("account/purchase-history?q=checkout", .ask), ("account/purchase-history/checkout", .refuse),
             ("checkout", .refuse), ("search?route=checkout", .refuse),
             ("search?q=cart&route=help&Route=%2Fpa%79", .refuse), ("check%6Fut?q=help", .refuse)
@@ -379,6 +381,7 @@ struct ActionRiskTests {
         #expect(link("Where to buy", "/checkout") == .refuse)
         #expect(link("Guide to the gender pay gap", "/pay") == .refuse)
         for (title, path) in [
+            ("Pay gap report", "/articles/42"),
             ("Best Buy 4K TVs", "/tvs"),
             ("Best Buy 65 inch TVs", "/tvs"),
             ("Check if an item is out of stock", "/availability"),
@@ -401,6 +404,12 @@ struct ActionRiskTests {
             #expect(link(title + " — Buy tickets now", path) == .refuse)
             #expect(link(title + ": Pay remaining balance", path) == .refuse)
         }
+        let report = "/articles/pay-gap-report"
+        #expect(link("Read more", report) == .ask)
+        #expect(link("Pay gap report", report) == .ask)
+        #expect(link("Pay gap report", report + "/pay") == .refuse)
+        #expect(link("Read more", report + "-pay-now") == .refuse)
+        #expect(link("Pay now — Pay gap report", report) == .refuse)
         let article = "/articles/gender-pay-gap"
         #expect(link("The gender pay gap", article) == .ask)
         #expect(link("The gender pay gap", "/articles/42") == .ask)

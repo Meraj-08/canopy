@@ -457,9 +457,10 @@ extension ActionRisk {
                 }
                 return true
             }
-            // A help title or slug can end in “how to pay”. A separate /pay
-            // segment is still checked on its own, as are explicit instructions above.
-            return terms.first == "buy" || terms.first == "pay" ||
+            // “Pay gap” and “how to pay” are informational at the edges of a
+            // title or slug. A separate /pay segment still stands on its own.
+            return terms.first == "buy" ||
+                (terms.first == "pay" && !terms.starts(with: ["pay", "gap"])) ||
                 (terms.last == "pay" && terms.suffix(3) != ["how", "to", "pay"])
         }
     }
