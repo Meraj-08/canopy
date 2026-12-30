@@ -188,6 +188,10 @@ enum GeneralAction {
         let role: String
         let label: String
         let identifier: String
+
+        var saveScope: ApprovedSaveScope {
+            .init(bundle: bundle, scope: scope, windowTitle: windowTitle, documentURL: documentURL)
+        }
     }
 
     /// Exact scope for a document save after an approved edit in that same document.
@@ -262,6 +266,7 @@ enum GeneralAction {
                         requestDeadline: ContinuousClock.Instant? = nil,
                         grounded: () -> Bool = { true }, openedWindow: () -> Bool = { false },
                         precommit: () -> DesktopResult? = { nil },
+                        pixelImageMatches: (() -> Bool)? = nil,
                         write: () async -> Delivery, effect: () -> Effect,
                         evidence: String, timing: Timing = .init()) async -> DesktopResult {
         guard let turn = authority.activeRevision, !authority.hasUnresolvedWrite, current() else {
@@ -353,10 +358,19 @@ enum GeneralAction {
         // Approval and the Calm pause are both awaits. A cover or a layout notice
         // during either one is still a reason to look again, before any input.
         if let refusal = precommit() { return refusal }
+        // Hit testing and frame ancestry can block on AX. A clear hit alone
+        // cannot authorize a replacement control, window or document.
+        guard current(), grounded() else {
+            return .refused("The destination changed before the action. Nothing was sent.", refresh: !asked)
+        }
         guard let permit = action.permit, permit.cmdID == action.id,
               permit.expiresAt > Date().timeIntervalSince1970, authority.activeRevision == turn,
-              requestDeadline.map({ .now < $0 }) ?? true,
-              authority.commitWrite() else { return .refused("Action expired or stopped") }
+              requestDeadline.map({ .now < $0 }) ?? true else { return .refused("Action expired or stopped") }
+        // Grounding can outlast the approved frame even when the document is unchanged.
+        if action.kind == "pixel_click", pixelImageMatches?() != true {
+            return .refused("The window image changed or expired. Nothing was sent.")
+        }
+        guard authority.commitWrite() else { return .refused("Action expired or stopped") }
         let delivery = await write()
         if case .abandoned(let reason) = delivery, !asked, !Task.isCancelled, authority.activeRevision == turn {
             return .dispatched(reason, changed: false)

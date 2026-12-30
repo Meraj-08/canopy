@@ -132,10 +132,18 @@ extension LiveSessionController {
         return watch
     }
 
+    /// A fallback may receive text within an approved chain, but cannot inherit
+    /// a native decision pending for another recipient or observation.
+    func actionScopeIsCurrent(_ scope: SharingScope) -> Bool {
+        sharingScope == scope && windowStream?.consentIsCurrent != false &&
+            sharingGate.withdrawnSinceGiven(saved: preferences.effective.sharing ?? SharingChoices()).companies.isEmpty
+    }
+
     func executeServerAction(_ action: DesktopAction) async {
+        let actionScope = sharingScope
         guard let executor, let conn = connection, let sid = await conn.sessionID else { return }
         let allowHints = appExperience.hints.enabled ? await conn.allowsAppHints : false
-        guard connection === conn, !Task.isCancelled else { return }
+        guard connection === conn, self.executor === executor, !Task.isCancelled else { return }
         overlayController.clearGuidance()
         companion.transition(to: .acting, text: action.kind)
         overlayController.update(annotations: annotationStore.items, companion: companion)
@@ -253,6 +261,7 @@ extension LiveSessionController {
                     return false
                 }
                 return self.connection === conn && self.authority === gate && gate.isActive &&
+                    self.executor === executor && self.actionScopeIsCurrent(actionScope) &&
                     self.screenCaptureEnabled && self.activeMode == .drive &&
                     self.preferences.effective.driveConsent && detector.isArmed && detector.isMonitoring
             }
@@ -286,12 +295,12 @@ extension LiveSessionController {
                   taskStarted, generalAccess().allowed else {
                 return emergencyStop(reason: "Your approval expired. Pip can’t type or click.")
             }
-            executor.generalConsent = { [weak self] in
-                guard let self else { return false }
+            executor.generalConsent = { [weak self, weak executor] in
+                guard let self, let executor, self.executor === executor else { return false }
                 return self.connection === conn && self.authority === gate && self.takeoverDetector === detector &&
                     self.grant == grant && self.currentTurn === conversation && self.generation == actionGeneration &&
                     self.taskStarted && gate.activeRevision == revision && revision != nil &&
-                    self.windowStream?.consentIsCurrent != false &&
+                    self.actionScopeIsCurrent(actionScope) &&
                     (edit == nil || self.paragraphEdit === edit && self.paragraphAllowed &&
                         edit?.current == true) &&
                     (transfer == nil || self.paragraph === transfer && self.paragraphAllowed &&
@@ -355,7 +364,7 @@ extension LiveSessionController {
                         !self.external && self.activeMode == mode && self.takeoverDetector === detector &&
                         (mode == .background || (mode == .drive && detector != nil && self.preferences.effective.driveConsent)) &&
                         !self.preferences.unreadable && self.preferences.effective.confirmations &&
-                        self.windowStream?.consentIsCurrent != false && self.boundTarget == target &&
+                        self.actionScopeIsCurrent(actionScope) && self.boundTarget == target &&
                         self.targetIsCurrent && valid()
                 }
                 guard current() else { return false }

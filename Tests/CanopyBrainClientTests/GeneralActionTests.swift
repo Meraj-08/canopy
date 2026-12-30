@@ -71,6 +71,56 @@ struct GeneralActionTests {
         return gate.endCommand(result)
     }
 
+    enum PixelChange: CaseIterable { case expired, changed, unchanged }
+
+    @Test(arguments: PixelChange.allCases)
+    func pixelFrameDuringFinalGrounding(_ change: PixelChange) async throws {
+        let scope = WindowCaptureScope(pid: 42, bundle: "com.example.app", windowID: 15,
+                                       bounds: CGRect(x: 0, y: 0, width: 640, height: 480), display: nil)
+        let cache = WindowFrameCache(scope: scope, generation: 8)
+        let frame = CapturedObservationFrame(seq: 1, jpeg: Data([12]), captureGeneration: 8,
+            scope: scope, sample: Array(repeating: 12, count: 256), timestamp: 1)
+        try #require(cache.publishStill(frame))
+        let bound = VisualFrameBinding(frame, layoutRevision: 0)
+        var now = 1.0
+        func matches() -> Bool { cache.matches(bound, now: now) }
+        let gate = try gate()
+        let click = try action(kind: "pixel_click")
+        try #require(gate.beginCommand(revision: #require(gate.activeRevision),
+                                       expiresAt: Date().timeIntervalSince1970 + 60))
+        var checkedCover = false
+        var writes = 0
+        let result = await GeneralAction.perform(click, authority: gate, risk: .ask("Click?"),
+            confirm: { _ in true }, current: matches, recheck: { .ask("Click?") },
+            grounded: {
+                guard checkedCover, writes == 0 else { return true }
+                switch change {
+                case .expired: now = frame.timestamp + WindowFrameCache.maxAge + 0.1
+                case .changed:
+                    now = 2
+                    #expect(cache.admit(timestamp: now, sample: Array(repeating: 160, count: 256), now: now))
+                case .unchanged: break
+                }
+                return true
+            }, precommit: {
+                checkedCover = true
+                return nil
+            }, pixelImageMatches: matches, write: {
+                writes += 1
+                return .delivered
+            }, effect: { .verified("Clicked") }, evidence: "Clicked")
+        let outcome = gate.endCommand(result)
+        #expect(checkedCover)
+        #expect(writes == (change == .unchanged ? 1 : 0))
+        if change == .unchanged {
+            #expect(outcome.verified)
+        } else {
+            #expect(outcome.dispatchCertainty == .notSent)
+            #expect(!outcome.retryable)
+        }
+        #expect(!gate.hasUnresolvedWrite)
+    }
+
     @Test func staleOrAmbiguousWindowAfterApprovalNeverWrites() async throws {
         let changes: [(App) -> Void] = [
             { $0.windows = [2] }, { $0.windows = [1, 1] }, { $0.windows = [] },
