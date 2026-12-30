@@ -291,7 +291,7 @@ struct DeclinedDraftCorrectionTests {
                                    session: "ss", command: "move-task_12345678-c",
                                    expiry: Date.distantFuture.timeIntervalSince1970,
                                    frameDeadline: .now + .seconds(1)) { true }
-        session.pendingMotion = .init(refusal: motion, grantID: UUID(), authorityCurrent: { false },
+        session.pendingMotion = .init(refusal: motion, grantID: UUID(), validate: { false }, authorityCurrent: { false },
                                       foregroundCurrent: { false }, compare: { _ in false }) { true }
     }
 

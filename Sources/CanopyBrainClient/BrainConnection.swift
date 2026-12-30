@@ -471,6 +471,64 @@ public actor BrainConnection {
     private var draftExchange = DraftExchange.idle
     private var draftDeclined: (@MainActor @Sendable (DraftReview) -> Void)?
 
+    // Only the original failed task followed by its budget settlement can be checked.
+    private var settlingMotion: MotionReceipt?
+    private var deferredMotion: MotionReceipt?
+    private var motionCheck: MotionCheck?
+
+    private func retireMotionCheck(matched: Bool = false) {
+        settlingMotion = nil
+        deferredMotion = nil
+        guard let check = motionCheck else { return }
+        motionCheck = nil
+        check.timeout?.cancel()
+        check.completion.resume(returning: matched)
+    }
+
+    package func checkMotion(_ receipt: MotionReceipt, until limit: ContinuousClock.Instant) async -> Bool {
+        guard deferredMotion == receipt else { return false }
+        deferredMotion = nil
+        let deadline = min(limit, .now + .seconds(1))
+        guard let revision = draftRevision, let request = receipt.request, deadline > .now,
+              sessionID == receipt.session, voiceGate == .idle,
+              authority?.motionComparisonCurrent(revision: revision, command: receipt.command) == true else { return false }
+        let matched = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let check = MotionCheck(receipt: receipt, completion: continuation)
+                motionCheck = check
+                check.timeout = Task {
+                    do { try await Task.sleep(until: deadline, clock: .continuous) }
+                    catch { return }
+                    if motionCheck === check { retireMotionCheck() }
+                }
+                Task {
+                    guard motionCheck === check else { return }
+                    guard .now < deadline, draftRevision == revision, sessionID == receipt.session,
+                          authority?.motionComparisonCurrent(revision: revision, command: receipt.command) == true
+                    else { return retireMotionCheck() }
+                    do {
+                        try await sendEnvelope(type: "motion.check", data: [
+                            "request_id": request, "task_id": receipt.task, "cmd_id": receipt.command
+                        ])
+                        guard motionCheck === check else { return }
+                        check.sent = true
+                        if check.matched { retireMotionCheck(matched: true) }
+                    } catch {
+                        if motionCheck === check { retireMotionCheck() }
+                    }
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelMotionCheck(receipt) }
+        }
+        return matched && .now < deadline && draftRevision == revision && sessionID == receipt.session &&
+            authority?.motionComparisonCurrent(revision: revision, command: receipt.command) == true
+    }
+
+    private func cancelMotionCheck(_ receipt: MotionReceipt) {
+        if motionCheck?.receipt == receipt { retireMotionCheck() }
+    }
+
     private var settlingDraft: DraftReview?
     private var deferredDraft: DraftReview?
     private var draftCheck: DraftCheck?
@@ -535,6 +593,7 @@ public actor BrainConnection {
     }
 
     package func onDraftDecline(_ callback: @escaping @MainActor @Sendable (DraftReview) -> Void) {
+        retireMotionCheck()
         retireDraftCheck()
         draftExchange = .idle
         draftDeclined = callback
@@ -922,6 +981,7 @@ public actor BrainConnection {
     }
 
     private func closeTransportHealth() {
+        retireMotionCheck()
         retireDraftCheck()
         draftExchange = .idle
         draftDeclined = nil
@@ -972,6 +1032,7 @@ public actor BrainConnection {
         onStroke: (@MainActor @Sendable (String, UInt32, String?, ClosedRange<UInt32>?) -> Void)? = nil
     ) -> AsyncStream<BrainServerEvent> {
         AsyncStream { continuation in
+            retireMotionCheck()
             retireDraftCheck()
             draftExchange = .idle
             self.receiveLoopTask?.cancel()
@@ -987,6 +1048,13 @@ public actor BrainConnection {
                     do {
                         let message = try await ws.receive()
                         guard self.task === ws, !Task.isCancelled else { break }
+                        if let check = motionCheck, check.accepts(message) {
+                            check.matched = true
+                            if check.sent { retireMotionCheck(matched: true) }
+                            continue
+                        }
+                        let priorMotion = settlingMotion
+                        retireMotionCheck()
                         if let check = draftCheck, check.accepts(message) {
                             check.matched = true
                             if check.sent { retireDraftCheck(matched: true) }
@@ -1006,11 +1074,15 @@ public actor BrainConnection {
                             if let event = BrainServerEvent.parse(jsonString: text, expectedSession: self.sessionID) {
                                 // Typed Drive ends with task.updated then exactly one budget.update.
                                 // Deliver settlement normally. No other frame can keep the receipt.
-                                if let settling, case .budgetUpdate(let budget) = event,
+                                if case .plannerResult("failed", _, let receipt?) = event, receipt.request != nil {
+                                    settlingMotion = receipt
+                                }
+                                if case .budgetUpdate(let budget) = event, (settling != nil || priorMotion != nil),
                                    budget.remainingUSD > 0, budget.maxUSD > 0, budget.spentUSD >= 0,
                                    let frame = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
-                                   frame["type"] as? String == "budget.update", currentDraft(settling) {
-                                    deferredDraft = settling
+                                   frame["type"] as? String == "budget.update" {
+                                    if let settling, currentDraft(settling) { deferredDraft = settling }
+                                    deferredMotion = priorMotion
                                 }
                                 if case .sessionCreated = event { continue }
                                 if case .assistantPartial = event, !supportsReplyStream { continue }
@@ -1320,6 +1392,7 @@ public actor BrainConnection {
         guard !Task.isCancelled, authority?.isActive != false else { throw CancellationError() }
         let frame = BinaryMediaFrame(kind: .screenFrame, timestamp: timestamp, seq: seq, payload: jpeg)
         guard !isHistoryOnly else { throw CancellationError() }
+        retireMotionCheck()
         retireDraftCheck()
         draftExchange = .idle
         try await task.send(.data(frame.encode()))
@@ -1364,6 +1437,7 @@ public actor BrainConnection {
               authority?.allowsLiveAudio == true else { throw CancellationError() }
         let frame = BinaryMediaFrame(kind: .audioIn, timestamp: timestamp, seq: seq, payload: pcm)
         guard !isHistoryOnly else { throw CancellationError() }
+        retireMotionCheck()
         retireDraftCheck()
         draftExchange = .idle
         try await task.send(.data(frame.encode()))
@@ -1521,6 +1595,7 @@ public actor BrainConnection {
     private func sendEnvelope(type: String, data: [String: Any], observation: DesktopObservation? = nil,
                               binding: CaptureGrantBinding? = nil, declined: DesktopAction? = nil) async throws {
         var data = data
+        if type != "motion.check" { retireMotionCheck() }
         if type != "draft.correction.check" { retireDraftCheck() }
         if draftExchange.pending {
             draftExchange.outgoing(type: type, data: &data, observation: observation, binding: binding,

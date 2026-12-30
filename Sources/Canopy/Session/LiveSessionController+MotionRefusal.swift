@@ -6,6 +6,7 @@ extension LiveSessionController {
     struct PendingMotion {
         let refusal: MotionRefusal
         let grantID: UUID
+        let validate: @MainActor () async -> Bool
         let authorityCurrent: @MainActor () -> Bool
         let foregroundCurrent: @MainActor () -> Bool
         let compare: @MainActor (MotionReference) -> Bool
@@ -25,10 +26,13 @@ extension LiveSessionController {
         guard let executor, let grant,
               let refusal = MotionRefusal(executor: executor, action: action, result: result,
                                           session: session, grant: grant) else { return false }
-        return stageMotionRefusal(refusal, command: action.id)
+        return stageMotionRefusal(refusal, command: action.id) { connection in
+            await refusal.checkConnection(connection)
+        }
     }
 
-    func stageMotionRefusal(_ refusal: MotionRefusal, command: String) -> Bool {
+    func stageMotionRefusal(_ refusal: MotionRefusal, command: String,
+                            validate: @escaping @MainActor (BrainConnection) async -> Bool) -> Bool {
         guard let executor, let conn = connection, let stream = windowStream, let target = boundTarget,
               target.window != nil, stream.target == target, let gate = authority, let revision = gate.activeRevision,
               let turn = currentTurn, !turn.uncertain, !turn.hasVerifiedAction, !turn.usedAppNotes,
@@ -68,7 +72,10 @@ extension LiveSessionController {
                 authorityCurrent()
         }
         guard current() else { return false }
-        let pending = PendingMotion(refusal: refusal, grantID: grant.id, authorityCurrent: authorityCurrent,
+        let pending = PendingMotion(refusal: refusal, grantID: grant.id, validate: { [weak conn] in
+            guard let conn else { return false }
+            return await validate(conn)
+        }, authorityCurrent: authorityCurrent,
                                     foregroundCurrent: { [weak self] in self?.foreground() == target },
                                     compare: { [weak executor] reference in
             executor?.compareMotion(reference, in: target, readAllowed: current) == true
@@ -205,7 +212,8 @@ extension LiveSessionController {
                 statusLine = result
             }
         }
-        guard current(), !detector.reviewPending else { return }
+        guard current(), !detector.reviewPending, await pending.validate(),
+              current(), !detector.reviewPending else { return }
         let question = MotionRefusal.confirmation(for: target)
         var declined = false
         let approved = await reviewPanel.confirmAction(question, deadline: deadline, onDecline: { declined = true }, pointer: { number in

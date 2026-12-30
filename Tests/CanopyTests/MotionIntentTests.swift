@@ -22,6 +22,7 @@ struct MotionIntentTests {
 
     #if DEBUG
     @Test(.serialized, arguments: ["idless", "original", "replacement", "revoked", "expired", "superseded", "duringScan",
+                      "checkDenied", "checkWriter", "checkScope", "checkStop", "checkConnection",
                       "finalStop", "finalRevoke", "finalRegrant", "finalRevision",
                       "finalOtherWindow", "finalOtherApp", "finalMissingFocus", "finalFocusStop", "finalFocusRevoke", "finalFocusLate",
                       "approvedFocusDrift", "approvedFocusStatic", "approvedOtherWindow", "approve", "settlingExpiry", "decline", "missing", "changed", "outside", "stop", "newDraft",
@@ -332,7 +333,22 @@ struct MotionIntentTests {
                 }
                 return consent
             }, cacheCurrent: { cache.comparisonRevision == revision }) { true }
-        try #require(session.stageMotionRefusal(refusal, command: action.id))
+        var checked = false
+        let staged = session.stageMotionRefusal(refusal, command: action.id) { [weak session] connection in
+            #expect(session?.connection === connection && !checked && prompts == 0 && captures == 0)
+            checked = true
+            await Task.yield()
+            switch scenario {
+            case "checkDenied": return false
+            case "checkWriter": supersedeWriter()
+            case "checkScope": _ = executor.revokeCaptureScope()
+            case "checkStop": gate.recordStopRequested()
+            case "checkConnection": session?.connection = BrainConnection(authority: gate)
+            default: break
+            }
+            return true
+        }
+        try #require(staged)
         session.finishNativeAction(executor)
         session.motionComposerFocusChanged(true)
         await session.handleServerEvent(try receipt(includeID: scenario != "idless"))
@@ -365,10 +381,17 @@ struct MotionIntentTests {
             }
             #expect(captures == 0)
             let end = ContinuousClock.now + .seconds(3)
-            while ContinuousClock.now < end && (!answered || session.pendingMotion != nil) {
+            let blockedBeforePanel = scenario.hasPrefix("check")
+            while ContinuousClock.now < end && ((!answered && !blockedBeforePanel) || session.pendingMotion != nil) {
                 try await Task.sleep(for: .milliseconds(10))
             }
-            #expect(prompts == 1 && answered)
+            if blockedBeforePanel {
+                #expect(checked && !answered && prompts == 0 && captures == 0 && scans == 1)
+                #expect(session.pendingMotion == nil && session.grant == nil && session.currentTurn == nil)
+                #expect(gate.lastWriteTimestamp == nil && transport.events.isEmpty)
+                return
+            }
+            #expect(checked && prompts == 1 && answered)
             let rescanned = ["approvedFocusStatic", "approve", "changed", "offWindow", "reparented", "ambiguous", "slowApproval", "grew", "timeout"].contains(scenario)
             let captured = rescanned || ["writerDuringCapture", "missing", "wrongSize", "revokedAfter", "overlayDuringCapture"].contains(scenario)
             #expect(scans == (rescanned ? 2 : 1))
@@ -492,7 +515,7 @@ struct MotionIntentTests {
                                     frameDeadline: input == .lateReceipt ? .now : .now + .seconds(1.5)) { true }
         var inScope = true
         var scans = 0
-        let pending = LiveSessionController.PendingMotion(refusal: refusal, grantID: grant.id,
+        let pending = LiveSessionController.PendingMotion(refusal: refusal, grantID: grant.id, validate: { false },
             authorityCurrent: { gate.isActive }, foregroundCurrent: { inScope }, compare: { reference in
             scans += 1
             if input == .revokedDuringScan { inScope = false }

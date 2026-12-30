@@ -3,6 +3,8 @@ import Foundation
 /// Correlation only. No target data or authority comes from the planner.
 public struct MotionReceipt: Equatable, Sendable {
     let session: String
+    let task: String
+    let request: String?
     package let command: String
 
     init?(_ data: [String: Any], session: String?) {
@@ -22,6 +24,13 @@ public struct MotionReceipt: Equatable, Sendable {
               let retry = row["retryable"] as? NSNumber, CFGetTypeID(retry) == CFBooleanGetTypeID(), !retry.boolValue,
               let sent = row["dispatched"] as? NSNumber, CFGetTypeID(sent) == CFBooleanGetTypeID(), sent.boolValue
         else { return nil }
+        self.task = taskID
+        if let id = data["motion_check"] as? String,
+           id.wholeMatch(of: /[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/) != nil {
+            request = id
+        } else {
+            request = nil
+        }
         self.session = session
         command = id
     }
@@ -32,6 +41,7 @@ public struct MotionReceipt: Equatable, Sendable {
 package final class MotionRefusal {
     private enum Phase { case awaiting, acknowledged(UUID, ContinuousClock.Instant), reviewing(ContinuousClock.Instant), spent }
     private var phase = Phase.awaiting
+    private var receipt: MotionReceipt?
     private var reference: MotionReference?
     private var pinCurrent: (@MainActor () -> Bool)?
     private let comparisonNow: () -> ContinuousClock.Instant
@@ -104,6 +114,7 @@ package final class MotionRefusal {
         defer { pinCurrent = nil }
         guard case .awaiting = previous, reference != nil, case .plannerResult("failed", _, let receipt?) = event,
               receipt.session == session, receipt.command == command, current else { return false }
+        self.receipt = receipt
         phase = .acknowledged(draft, .now + editorLimit)
         return true
     }
@@ -132,10 +143,17 @@ package final class MotionRefusal {
     }
 
     package func reviewCurrent(authorityCurrent: @MainActor () -> Bool, windowCurrent: () -> Bool) -> Bool {
-        guard let reviewDeadline else { return false }
+        guard let reviewDeadline, Date().timeIntervalSince1970 < expiry else { return false }
         return MotionComparison.bounded(until: reviewDeadline) {
-            windowCurrent() && comparisonCurrent(authorityCurrent)
+            windowCurrent() && comparisonCurrent(authorityCurrent) && Date().timeIntervalSince1970 < expiry
         }
+    }
+
+    package func checkConnection(_ connection: BrainConnection) async -> Bool {
+        guard let receipt, let deadline = reviewDeadline, cacheCurrent(), Date().timeIntervalSince1970 < expiry else { return false }
+        self.receipt = nil
+        guard await connection.checkMotion(receipt, until: deadline) else { return false }
+        return reviewDeadline == deadline && cacheCurrent() && .now < deadline && Date().timeIntervalSince1970 < expiry
     }
 
     package func finishReview() {
@@ -159,5 +177,34 @@ package final class MotionRefusal {
 
     package static func matches(_ text: String) -> Bool {
         text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "move the pointer to that same target"
+    }
+}
+
+/// Actor-confined. A reply can reach the reader before the send resumes.
+final class MotionCheck {
+    let receipt: MotionReceipt
+    let completion: CheckedContinuation<Bool, Never>
+    var sent = false
+    var matched = false
+    var timeout: Task<Void, Never>?
+
+    init(receipt: MotionReceipt, completion: CheckedContinuation<Bool, Never>) {
+        self.receipt = receipt
+        self.completion = completion
+    }
+
+    func accepts(_ message: URLSessionWebSocketTask.Message) -> Bool {
+        guard !matched, case .string(let text) = message,
+              let envelope = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+              Set(envelope.keys) == ["type", "id", "session", "ts", "data"],
+              envelope["type"] as? String == "motion.checked",
+              envelope["session"] as? String == receipt.session,
+              let frame = envelope["id"] as? String, frame.wholeMatch(of: /[0-9a-f]{16}/) != nil,
+              let timestamp = envelope["ts"] as? NSNumber, CFGetTypeID(timestamp) != CFBooleanGetTypeID(),
+              let data = envelope["data"] as? [String: Any], data.count == 2,
+              data["request_id"] as? String == receipt.request,
+              let result = data["matched"] as? NSNumber, CFGetTypeID(result) == CFBooleanGetTypeID()
+        else { return false }
+        return result.boolValue
     }
 }

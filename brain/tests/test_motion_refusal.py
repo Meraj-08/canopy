@@ -126,6 +126,98 @@ class MotionConnectionTests(ReviewFixture):
         row, = data["results"]
         return row
 
+    async def stage_check(self):
+        reply = await self.start_move()
+        self.post("action.result", **reply)
+        terminal = (await self.read("task.updated")).data
+        await self.read("budget.update")
+        return dict(request_id=terminal["motion_check"], task_id=terminal["task"]["task_id"],
+                    cmd_id=reply["cmd_id"])
+
+    async def check(self, request, matched):
+        self.post("motion.check", **request)
+        self.assertEqual((await self.read("motion.checked")).data,
+                         dict(request_id=request["request_id"], matched=matched))
+        task = next(reversed(self.session.tasks.values()))
+        self.assertEqual(task.status, "failed")
+        self.assertFalse(task.resumable)
+        self.session.router.stream_plan.assert_awaited_once()
+
+    async def test_motion_check_is_consumed_once(self):
+        request = await self.stage_check()
+        await self.check(request, True)
+        await self.check(request, False)
+
+    async def test_wrong_command_spends_check(self):
+        request = await self.stage_check()
+        await self.check(dict(request, cmd_id=request["cmd_id"] + "-other"), False)
+        await self.check(request, False)
+
+    async def test_wrong_task_spends_check(self):
+        request = await self.stage_check()
+        await self.check(dict(request, task_id="task_00000000"), False)
+        await self.check(request, False)
+
+    async def test_wrong_request_spends_check(self):
+        request = await self.stage_check()
+        await self.check(dict(request, request_id="00000000-0000-4000-8000-000000000000"), False)
+        await self.check(request, False)
+
+    async def test_malformed_id_is_not_echoed(self):
+        request = await self.stage_check()
+        self.post("motion.check", **dict(request, request_id="x" * 36))
+        self.assertEqual((await self.read("motion.checked")).data, dict(request_id=None, matched=False))
+        await self.check(request, False)
+
+    async def test_no_extra_fields(self):
+        request = await self.stage_check()
+        await self.check(dict(request, approved=True), False)
+        await self.check(request, False)
+
+    async def test_recheck_after_expiry(self):
+        request = await self.stage_check()
+        with patch("canopy_brain.server.time.time", return_value=10**12):
+            await self.check(request, False)
+
+    async def test_recheck_after_generation_change(self):
+        request = await self.stage_check()
+        self.session.capture_generation += 1
+        await self.check(request, False)
+
+    async def test_recheck_after_window_change(self):
+        request = await self.stage_check()
+        self.session.observed_window_id += 1
+        await self.check(request, False)
+
+    async def test_recheck_stop_clears_pending(self):
+        await self.stage_check()
+        timer = self.session._motion_timer
+        self.session.stop_all()
+        self.assertTrue(timer.cancelled())
+        self.assertIsNone(self.session._motion_check)
+
+    async def test_recheck_after_monotonic_expiry(self):
+        request = await self.stage_check()
+        self.session._motion_check[1].deadline = 0
+        await self.check(request, False)
+
+    async def test_recheck_after_scope_change(self):
+        request = await self.stage_check()
+        self.session.scope_id = "other"
+        await self.check(request, False)
+
+    async def test_recheck_after_revoke_and_restore(self):
+        request = await self.stage_check()
+        self.session.set_mode(self.session.mode, drive_consent=False)
+        self.session.set_mode(self.session.mode, drive_consent=True)
+        await self.check(request, False)
+
+    async def test_wrong_session_spends_check(self):
+        request = await self.stage_check()
+        self.incoming.put_nowait(Envelope("motion.check", request, session="other").to_json())
+        await self.read("error")
+        await self.check(request, False)
+
     async def test_clean_move_retains_native_correlation(self):
         reply = await self.start_move()
         self.assertEqual(await self.finish(reply), dict(cmd_id=reply["cmd_id"], dispatched=True,

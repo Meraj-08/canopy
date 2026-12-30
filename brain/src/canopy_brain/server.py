@@ -645,6 +645,8 @@ class BrainSession:
         self.pending_effect: PendingEffect | None = None
         self._document_origin: CreatedDocument | None = None
         self._motion_refusal: _MotionRefusal | None = None
+        self._motion_check: tuple[str, _MotionRefusal] | None = None
+        self._motion_timer: asyncio.TimerHandle | None = None
         self._draft_decline: DraftDecline | None = None
         self._deferred_draft: DraftDecline | None = None
         self._draft_timer: asyncio.TimerHandle | None = None
@@ -1032,6 +1034,38 @@ class BrainSession:
         if expected == plan:
             self._plan_observation = _PlanObservation(task, plan, target, result)
 
+    def take_motion_check(self) -> tuple[str, _MotionRefusal] | None:
+        pending, self._motion_check = self._motion_check, None
+        if self._motion_timer:
+            self._motion_timer.cancel()
+            self._motion_timer = None
+        return pending
+
+    def defer_motion_check(self, motion: _MotionRefusal) -> str:
+        self.take_motion_check()
+        request = str(uuid.uuid4())
+        self._motion_check = (request, motion)
+        self._motion_timer = asyncio.get_running_loop().call_later(
+            motion.deadline - time.monotonic(), self.take_motion_check)
+        return request
+
+    def check_motion(self, data: dict, *, idle: bool) -> dict:
+        pending = self.take_motion_check()
+        request = data.get("request_id")
+        try:
+            parsed = uuid.UUID(request) if isinstance(request, str) and len(request) == 36 else None
+        except ValueError:
+            parsed = None
+        if not parsed or parsed.version != 4 or str(parsed) != request:
+            return dict(request_id=None, matched=False)
+        task = next(reversed(self.tasks.values()), None)
+        matched = False
+        if idle and pending and task:
+            key, motion = pending
+            matched = (data == dict(request_id=key, task_id=motion.task_id, cmd_id=motion.command)
+                       and motion.current(self, task, motion.command))
+        return dict(request_id=request, matched=matched)
+
     def take_deferred_draft(self) -> DraftDecline | None:
         draft, self._deferred_draft = self._deferred_draft, None
         if self._draft_timer:
@@ -1050,6 +1084,7 @@ class BrainSession:
         self._forget_task_plan()
         self._document_origin = None
         self._motion_refusal = None
+        self.take_motion_check()
         self._draft_decline = None
         self.take_deferred_draft()
         self.stopped = True
@@ -1087,6 +1122,7 @@ class BrainSession:
         self.scroll_memory = ScrollFollowupMemory()
         if mode != self.mode or drive_consent is False:
             self._motion_refusal = None
+            self.take_motion_check()
             self.take_deferred_draft()
             self._forget_task_plan()
             self.close_local_planner()
@@ -1098,6 +1134,7 @@ class BrainSession:
 
     def invalidate_observation(self) -> None:
         self._motion_refusal = None
+        self.take_motion_check()
         self._draft_decline = None
         self.take_deferred_draft()
         if self._deferred_step:
@@ -1619,6 +1656,7 @@ class BrainSession:
         """Run a single Command through StreamGuard -> SafetyGate -> PermitIssuer -> Telemetry."""
         # Never carry a creation or approval through another command attempt.
         self._motion_refusal = None
+        self.take_motion_check()
         self._draft_decline = None
         self.take_deferred_draft()
         origin, self._document_origin = self._document_origin, None
@@ -3789,6 +3827,9 @@ class CanopyBrainServer:
                         # Only the wire copy loses MotionReceipt correlation. Preserve
                         # the ordinary failure, internal history and all uncertain IDs.
                         data = dict(data, results=[{k: v for k, v in row.items() if k != "cmd_id"}])
+                    elif len(self.sessions) == 1 and session.journal is self.journal:
+                        # Wire only. This is a read-only check, never a resume token.
+                        data = dict(data, motion_check=session.defer_motion_check(motion))
             await websocket.send(Envelope(kind, data, session=sid).to_json())
 
         # No paid submission until the authenticated owner has recorded its
@@ -4891,6 +4932,7 @@ class CanopyBrainServer:
                            task_stop: bool = False) -> None:
             nonlocal voice, current_lesson, checkpoint_on_disconnect
             session._motion_refusal = None
+            session.take_motion_check()
             session._draft_decline = None
             session.take_deferred_draft()
             checkpoint_on_disconnect = reason == "disconnect" and not correction_paused and not session.scoped_background
@@ -4978,6 +5020,8 @@ class CanopyBrainServer:
                     env = None
                 # The very next inbound frame spends the opportunity, even
                 # malformed input, a different session ID, or an early check.
+                if session and (env is None or env.type != "motion.check" or env.session != session.session_id):
+                    session.take_motion_check()
                 if session and (env is None or env.type != "draft.correction.check"
                                 or env.session != session.session_id):
                     session.take_deferred_draft()
@@ -5097,6 +5141,14 @@ class CanopyBrainServer:
                 if (session is None or env.session not in (None, session.session_id)
                         or (task_events and env.session is None)):
                     await emit("error", {"code": "no_session", "message": "Session mismatch"})
+                    continue
+                if env.type == "motion.check":
+                    idle = (self.owner_token and self.host in LOOPBACK_HOSTS and len(self.sessions) == 1
+                            and self.sessions.get(env.session) is session and session.journal is self.journal
+                            and worker and worker.done() and not worker.cancelled() and not worker.exception()
+                            and not (voice or current_lesson or hints or correction_paused
+                                     or session.review or session.history_offer or session.scoped_background))
+                    await emit("motion.checked", session.check_motion(env.data, idle=bool(idle)))
                     continue
                 if env.type == "draft.correction.check" and not session.scoped_background:
                     idle = (self.owner_token and self.host in LOOPBACK_HOSTS and len(self.sessions) == 1
