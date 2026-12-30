@@ -231,6 +231,7 @@ extension LiveConversationTests {
                     #expect(probe.lines == [expected, warning])
                     try checkCompactMenuReply(session, expected: expected)
                     #expect(session.statusLine == warning && session.confirmedVoice == recording)
+                    try checkCompactWarning(session, warning: warning, bundle: target.bundle)
                     session.statusLine = answer
                     probe.expanded = false
                 }
@@ -263,6 +264,109 @@ extension LiveConversationTests {
             #expect(probe.lines == ["This reply couldn’t be displayed safely."])
             session.showLocalMemoryReply("A local answer")
             #expect(session.activeEntryID == nil && !session.hasGuidePanelReply)
+        }
+    }
+}
+
+@MainActor
+private final class CompactMeasurement {
+    var frames: [CompactHUDFrames.Item] = []
+}
+
+@MainActor
+private func checkCompactWarning(_ session: LiveSessionController, warning: String, bundle: String) throws {
+    let running = session.isRunning
+    let handoff = session.voiceHandoff
+    let sharing = session.screenCaptureEnabled
+    defer {
+        session.isRunning = running
+        session.voiceHandoff = handoff
+        session.screenCaptureEnabled = sharing
+    }
+    session.isRunning = true
+    session.voiceHandoff = Task {}
+    session.screenCaptureEnabled = true
+    let title = "Guiding · Mic on · Reconnecting · Window capture requested"
+    try #require(session.hudPresentation().startupAwareTitle == title)
+    try #require(session.compactConversationBubble(dismissed: nil) != nil)
+
+    for (width, height, zoom) in [(208, 54, 8), (208, 54, 0), (328, 146, 8)] {
+        let editor = HUDEditor()
+        editor.hoveringPanel = true
+        for _ in 0..<(zoom / 2) { editor.textZoom.apply(.larger) }
+        let size = CGSize(width: width, height: height)
+        let panel = AssistantPanel.makeHUDPanel()
+        let probe = GuideReplyProbe()
+        var hud = CanopyHUD(liveSession: session, expanded: probe.binding, openWorkspace: {},
+                            openSettings: {}, editor: editor, hideAssistant: {}, maximumCompactBubbleSize: size)
+        hud.activeAppBundle = { bundle }
+        let measurement = CompactMeasurement()
+        let root = hud.defaultAppStorage(session.defaults)
+            .onPreferenceChange(CompactHUDFrames.self) { items in
+                MainActor.assumeIsolated { measurement.frames = items }
+            }
+        let host = AssistantHostingView(rootView: AnyView(root))
+        host.editor = editor
+        panel.editor = editor
+        panel.contentView = host
+        defer { panel.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        panel.setContentSize(host.fittingSize)
+        host.layoutSubtreeIfNeeded()
+        let image = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: image)
+        #expect(host.bounds.height <= size.height + ConversationBubblePlacement.chromeHeight)
+        #expect(!panel.isVisible && !panel.isKeyWindow)
+        func checkHit(_ rect: CGRect) {
+            #expect(!rect.isEmpty && host.bounds.contains(rect), "Child \(rect) in \(host.bounds), zoom \(zoom)")
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            #expect(host.hitTest(host.convert(center, to: host.superview)) != nil)
+        }
+        let frames = measurement.frames
+        let cloud = try #require(frames.first { $0.part == .cloud })
+        let hide = try #require(frames.first { $0.part == .hide })
+        let disclosure = try #require(frames.first { $0.part == .disclosure })
+        let message = try #require(frames.first { $0.part == .message })
+        #expect(disclosure.text == title && message.text == warning)
+        #expect(hide.text == "Hide and stop")
+        checkHit(cloud.rect)
+        checkHit(hide.rect)
+        checkHit(message.rect)
+        #expect(host.bounds.contains(disclosure.rect))
+        let mic = try #require(editor.hitRegions.first { $0.size == CGSize(width: 26, height: 27) })
+        let stop = try #require(editor.hitRegions.first { $0.size == CGSize(width: 27, height: 27) })
+        checkHit(mic)
+        checkHit(stop)
+        #expect(disclosure.rect.contains(mic) && disclosure.rect.contains(stop))
+        if width == 208 && zoom == 8 {
+            let fallback = try #require(editor.hitRegions.first {
+                $0.size == CGSize(width: 36, height: 36) && $0.midX > host.bounds.midX
+            })
+            checkHit(fallback)
+            #expect(message.rect.size == CGSize(width: 36, height: 36))
+            #expect(!message.rect.intersects(cloud.rect) && !message.rect.intersects(fallback))
+            #expect(!message.rect.intersects(disclosure.rect) && !fallback.intersects(disclosure.rect))
+            // The hidden panel cannot receive physical clicks. Exercise the configured
+            // status action separately, then check the scrollable panel it opens.
+            defer { probe.trigger = nil }
+            host.rootView = AnyView(PipStatusButton(message: message.text, expanded: probe.binding)
+                .buttonStyle(GuideReplyStyle(probe: probe)))
+            host.layoutSubtreeIfNeeded()
+            let trigger = try #require(probe.trigger)
+            trigger()
+            try #require(probe.expanded && probe.expansions == 1)
+            host.rootView = AnyView(hud.defaultAppStorage(session.defaults)
+                .onPreferenceChange(RenderedPanelLines.self) { lines in
+                    MainActor.assumeIsolated { probe.lines = lines }
+                })
+            host.layoutSubtreeIfNeeded()
+            panel.setContentSize(host.fittingSize)
+            host.layoutSubtreeIfNeeded()
+            let expandedImage = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: expandedImage)
+            #expect(probe.lines.contains(warning))
+        } else {
+            #expect(message.rect.minY >= disclosure.rect.maxY)
         }
     }
 }

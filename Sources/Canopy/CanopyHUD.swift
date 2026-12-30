@@ -297,7 +297,7 @@ struct CanopyHUD: View {
                             .padding(.top, 3)
                     }
                     if showsCompactDetails {
-                        compactDetails.pipStatusFrame(bubbleSize).pipRegion()
+                        compactDetails(bubbleSize).pipStatusFrame(bubbleSize).pipRegion()
                     }
                 }
             }
@@ -323,6 +323,7 @@ struct CanopyHUD: View {
         }
         .pipReplyBudget(bubbleSize)
         .pipReplyFallback { overflowReplyButton.buttonStyle(.plain) }
+        .pipStatusFallback(expanded: $expanded)
         .fixedSize(horizontal: true, vertical: !expanded)
         .onChange(of: reply, initial: true) { _, _ in compactReplyGeometryChanged() }
         .onChange(of: editor.expandedReply) { _, _ in compactReplyGeometryChanged() }
@@ -381,19 +382,44 @@ struct CanopyHUD: View {
                            ? { liveSession.setMicrophoneEnabled(false) } : nil)
     }
 
-    private var compactDetails: some View {
-        VStack(spacing: 2) {
-            if let compactStatusTitle, canStop {
-                capturePill(title: compactStatusTitle)
-                    .buttonStyle(.plain)
-                    // Pip's 60×45 canvas extends a little beyond the neutral 56×42 body.
-                    .padding(.top, phase.expression == .neutral ? -11 : -9)
-            } else if let activity {
-                pill {
-                    Label(activity.title, systemImage: activity.icon)
-                        .font(editor.textZoom.font(.caption.weight(.medium), size: 11, weight: .medium))
+    @ViewBuilder
+    private func compactDetails(_ bubble: CGSize?) -> some View {
+        let voiceMessage = voiceStatus == activity?.title ? nil : voiceStatus
+        let messages = [voiceMessage, compactSessionStatus, launchVoiceIssue?.message].compactMap { $0 }
+        if let bubble, !messages.isEmpty {
+            PipStatusBudget(bubble: bubble) {
+                ViewThatFits(in: .vertical) {
+                    allCompactDetails.fixedSize(horizontal: false, vertical: true)
+                    VStack(spacing: 0) { compactDisclosure }
+                        .preference(key: PipStatusOverflow.self, value: messages.joined(separator: "\n"))
                 }
             }
+        } else {
+            allCompactDetails
+        }
+    }
+
+    @ViewBuilder
+    private var compactDisclosure: some View {
+        if let compactStatusTitle, canStop {
+            capturePill(title: compactStatusTitle)
+                .buttonStyle(.plain)
+                #if DEBUG
+                .reportCompactFrame(.disclosure, compactStatusTitle)
+                #endif
+                // Pip's 60×45 canvas extends a little beyond the neutral 56×42 body.
+                .padding(.top, phase.expression == .neutral ? -11 : -9)
+        } else if let activity {
+            pill {
+                Label(activity.title, systemImage: activity.icon)
+                    .font(editor.textZoom.font(.caption.weight(.medium), size: 11, weight: .medium))
+            }
+        }
+    }
+
+    private var allCompactDetails: some View {
+        VStack(spacing: 2) {
+            compactDisclosure
             if liveSession.showsLiveRequestHint && (phase == .listening || phase == .microphone) {
                 pill { Text("Say “Canopy” before each request").accessibilityHint(LiveVoiceCopy.requests) }
             }
@@ -403,6 +429,9 @@ struct CanopyHUD: View {
             }
             if let compactSessionStatus {
                 detailPill(compactSessionStatus, icon: nil).buttonStyle(.plain)
+                    #if DEBUG
+                    .reportCompactFrame(.message, compactSessionStatus)
+                    #endif
             }
             if let issue = launchVoiceIssue {
                 VStack(spacing: 3) {
@@ -703,6 +732,62 @@ struct PipOverflowReplyButton: View {
     }
 }
 
+// AppKit asks for an ideal height before it sizes the host. Give ViewThatFits
+// the real vertical budget even during that unconstrained measurement.
+struct PipStatusBudget: Layout {
+    let bubble: CGSize
+
+    private var proposal: ProposedViewSize {
+        // The cloud is 57 points high with two 2-point gaps around the status.
+        .init(width: bubble.width, height: bubble.height + ConversationBubblePlacement.chromeHeight - 57 - 4)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        subviews[0].sizeThatFits(self.proposal)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews[0].place(at: bounds.origin, proposal: self.proposal)
+    }
+}
+
+struct PipStatusOverflow: PreferenceKey {
+    static let defaultValue = ""
+    static func reduce(value: inout String, nextValue: () -> String) {
+        if value.isEmpty { value = nextValue() }
+    }
+}
+
+struct PipStatusButton: View {
+    let message: String
+    @Binding var expanded: Bool
+
+    var body: some View {
+        Button { expanded = true } label: {
+            Image(systemName: "exclamationmark.bubble")
+                .frame(width: 36, height: 36)
+                .background(.regularMaterial, in: Circle())
+        }
+        .accessibilityLabel("Open status details")
+        .accessibilityValue(Text(verbatim: message))
+        .help(Text(verbatim: message))
+        .pipRegion()
+        #if DEBUG
+        .reportCompactFrame(.message, message)
+        #endif
+    }
+}
+
+extension View {
+    func pipStatusFallback(expanded: Binding<Bool>) -> some View {
+        overlayPreferenceValue(PipStatusOverflow.self, alignment: .topLeading) { message in
+            if !message.isEmpty {
+                PipStatusButton(message: message, expanded: expanded).buttonStyle(.plain).padding(6)
+            }
+        }
+    }
+}
+
 private struct PipReplyOverflow: PreferenceKey {
     static let defaultValue = false
     static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
@@ -730,6 +815,27 @@ extension View {
 }
 
 #if DEBUG
+struct CompactHUDFrames: PreferenceKey {
+    enum Part { case cloud, hide, disclosure, message }
+    struct Item: Equatable {
+        let part: Part
+        let text: String
+        let rect: CGRect
+    }
+    static let defaultValue: [Item] = []
+    static func reduce(value: inout [Item], nextValue: () -> [Item]) { value += nextValue() }
+}
+
+private extension View {
+    func reportCompactFrame(_ part: CompactHUDFrames.Part, _ text: String = "") -> some View {
+        background(GeometryReader { proxy in
+            Color.clear.preference(key: CompactHUDFrames.self, value: [
+                .init(part: part, text: text, rect: proxy.frame(in: .named("assistant")))
+            ])
+        })
+    }
+}
+
 /// Hidden hosts have no AX children. Report the laid-out button in the same
 /// coordinates as the input regions, including its visible Text when expanded.
 struct RenderedStopControl: PreferenceKey {
@@ -820,6 +926,9 @@ struct PipButton: View {
 
     var body: some View {
         cloudButton
+            #if DEBUG
+            .reportCompactFrame(.cloud)
+            #endif
             .accessibilityAction(named: Text("Larger text")) { editor.textZoom.apply(.larger) }
             .accessibilityAction(named: Text("Smaller text")) { editor.textZoom.apply(.smaller) }
             .overlay(alignment: .topLeading) {
@@ -869,6 +978,9 @@ struct PipButton: View {
         .accessibilityLabel(hideLabel)
         .accessibilityHint("Reopen Canopy with the shortcut or Dock icon.")
         .help(hideLabel)
+        #if DEBUG
+        .reportCompactFrame(.hide, hideLabel)
+        #endif
         .padding(.leading, 5)
     }
 }
