@@ -116,17 +116,71 @@ struct DeclinedDraftCorrectionTests {
         }
     }
 
+    private func stageMotion(_ session: LiveSessionController) {
+        let motion = MotionRefusal(target: .init(element: 1, role: "AXButton", frame: .zero), goal: .zero,
+                                   session: "ss", command: "move-task_12345678-c",
+                                   expiry: Date.distantFuture.timeIntervalSince1970,
+                                   frameDeadline: .now + .seconds(1)) { true }
+        session.pendingMotion = .init(refusal: motion, grantID: UUID()) { true }
+    }
+
+    @Test(arguments: ["workspace", "draft", "command"], [false, true])
+    func rejectedCorrectionRetiresPendingState(_ route: String, motion: Bool) throws {
+        try fixture { session in
+            var reads = 0
+            let detector = HumanTakeoverDetector(probe: .init(frontmostPID: { getpid() }, windows: { [] })) { _ in }
+            if motion {
+                detector.arm()
+                session.takeoverDetector = detector
+                stageMotion(session)
+                detector.beginMotionComposer(until: .now + .seconds(10))
+            } else {
+                try stage(session) { reads += 1; return true }
+            }
+
+            let blocked = "Correct declined draft to OTP 123456"
+            session.draft.editorText.wrappedValue = blocked
+            let sent = switch route {
+            case "workspace": WorkspaceDraftGate.submit(session, destination: nil, openAssistant: nil)
+            case "draft": session.submitDraft()
+            default: session.submitCommand(blocked, mode: .drive, notes: nil, typed: true)
+            }
+            #expect(!sent)
+            let refusal = route == "workspace" ? session.draft.notice : session.statusLine
+            #expect(refusal == RequestGuard.refusal)
+            #expect(session.pendingDraftCorrection == nil && session.pendingMotion == nil)
+            #expect(reads == 0 && session.draft.text == blocked)
+            if motion {
+                let event = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true))
+                event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(getpid()))
+                detector.receive(.keyDown, event)
+                #expect(!detector.isArmed)
+            }
+            session.draft.editorText.wrappedValue = "Correct declined draft to Blue"
+            #expect(!session.submitDraft())
+            #expect(session.statusLine == "Draft correction unavailable. Nothing was sent.")
+            #expect(reads == 0 && session.currentTurn == nil && session.grant == nil)
+            #expect(!session.isRunning && session.pendingApproval == nil && session.connection == nil)
+        }
+    }
+
+    @Test func unrelatedRequestKeepsOrdinaryAdmission() throws {
+        try fixture { session in
+            try stage(session) { Issue.record("Unexpected comparison"); return false }
+            session.draft.editorText.wrappedValue = "Describe this window"
+            #expect(!WorkspaceDraftGate.submit(session, destination: nil, openAssistant: nil))
+            #expect(session.taskView.blocker == .noAccessibility)
+            #expect(session.pendingDraftCorrection == nil && !session.isRunning)
+        }
+    }
+
     @Test func reservedRequestsRetireEachOther() throws {
         try fixture { session in
             try stage(session) { Issue.record("Unexpected draft read"); return true }
             session.draft.editorText.wrappedValue = "Move the pointer to that same target"
             #expect(!session.sendCommand(session.draft.text, mode: .drive))
             #expect(session.pendingDraftCorrection == nil)
-            let motion = MotionRefusal(target: .init(element: 1, role: "AXButton", frame: .zero), goal: .zero,
-                                       session: "ss", command: "move-task_12345678-c",
-                                       expiry: Date.distantFuture.timeIntervalSince1970,
-                                       frameDeadline: .now + .seconds(1)) { true }
-            session.pendingMotion = .init(refusal: motion, grantID: UUID()) { true }
+            stageMotion(session)
             session.draft.editorText.wrappedValue = "Correct declined draft to Blue"
             #expect(!session.submitDraft())
             #expect(session.pendingMotion == nil && !session.isRunning)
