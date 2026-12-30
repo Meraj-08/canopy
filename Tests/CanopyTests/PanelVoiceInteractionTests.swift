@@ -48,6 +48,20 @@ struct PanelVoiceInteractionTests {
         #expect(!session.isRunning && !session.liveEnabled)
     }
 
+    @Test func activityStopCancelsReviewedDictationAndKeepsTypedDraft() throws {
+        let id = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: id))
+        defer { defaults.removePersistentDomain(forName: id) }
+        let session = session(defaults)
+        let talk = PanelTalk()
+        session.draft.editorText.wrappedValue = "Typed draft"
+        try #require(talk.begin(session.reviewedVoice) { _ in Issue.record("Unexpected transcript") })
+        #expect(session.pipStopLabel == "Stop recording")
+        session.stopPipActivity(on: .workspace)
+        #expect(!session.reviewedVoice.isActive && session.reviewedVoice.activity == .cancelled)
+        #expect(session.draft.isTypedSubmission("Typed draft"))
+    }
+
     @Test func closingAnOldPanelCannotCancelANewerTake() throws {
         let voice = VoiceSession()
         let original = PanelTalk()
