@@ -349,6 +349,9 @@ struct CanopyHUD: View {
                     Label(activity.title, systemImage: activity.icon)
                 }
             }
+            if liveSession.showsLiveRequestHint && (phase == .listening || phase == .microphone) {
+                pill { Text("Say “Canopy” before each request").accessibilityHint(LiveVoiceCopy.requests) }
+            }
             if let voiceStatus, voiceStatus != activity?.title {
                 detailPill(voiceStatus, icon: voice.activity == .blocked ? "exclamationmark.circle" : "waveform")
                     .buttonStyle(.plain)
@@ -357,8 +360,14 @@ struct CanopyHUD: View {
                 detailPill(compactSessionStatus, icon: nil).buttonStyle(.plain)
             }
             if let issue = launchVoiceIssue {
-                pill { Label("Mic off", systemImage: "mic.slash") }
-                    .accessibilityHint(issue.message)
+                VStack(spacing: 3) {
+                    Label("Mic off", systemImage: "mic.slash").fontWeight(.medium)
+                    Text(issue.message).multilineTextAlignment(.center)
+                        .frame(maxWidth: 270).fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.caption)
+                .padding(8)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
                 HStack {
                     Button("Type instead") {
                         if liveSession.preparePreviewTyping() { expanded = true }

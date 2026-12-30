@@ -685,10 +685,12 @@ class VoiceInput:
         return (self._enabled and self._epoch == epoch
                 and self.live.state not in {LiveState.STOPPED, LiveState.IDLE})
 
-    def _context(self, result: STTResult, speech_rms: float, noise_floor: float) -> VoiceContext:
+    def _context(self, result: STTResult, speech_rms: float, noise_floor: float, *,
+                 guide: bool = False) -> VoiceContext:
         goal = self.live.goal
         return VoiceContext(
             evidence=VoiceEvidence(result.confidence, speech_rms, noise_floor),
+            guide=guide,
             active_goal=bool(goal and not goal.cancelled and (goal.running or goal.pending or goal.remaining)),
             dictating=self._dictating,
             lesson_active=bool(self.lesson_active and self.lesson_active()),
@@ -719,7 +721,8 @@ class VoiceInput:
         if not self._current(epoch):
             return
         goal = self.live.goal
-        context = self._context(result, speech_rms, noise_floor)
+        context = self._context(result, speech_rms, noise_floor,
+                                guide=not result.partial and self._preliminary_ctx()[0] == ExecutionMode.GUIDE)
         if not result.partial and result.text.casefold().strip().rstrip(".!?") in {
             "mic off", "microphone off", "canopy mic off", "canopy, mic off",
         }:

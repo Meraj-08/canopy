@@ -39,10 +39,16 @@ extension LiveSessionController {
 
     func compactConversationBubble(dismissed: UUID?) -> HUDConversationBubble? {
         let isStreaming = streamingReply != nil
+        let activity = hudActivity()
+        // Keeping the same recording open for follow-ups must not hide its answer.
+        let listeningToFollowUp = hudLiveMic && voiceHandoff == nil && pausedTask == nil &&
+            (activity == .listening || activity == .microphone) && !isRunning &&
+            activeEntryID != nil && activeEntryID == liveVoiceEntryID && draft.pendingTranscript == nil &&
+            !reviewedVoice.isActive
         guard hudVisible != false, !conversations.isPrivate, pipWatch.screen == nil,
               executor?.hasSensitiveContent != true,
-              !hudActivity().hidesConversationBubble(isStreaming: isStreaming, voice: reviewedVoice.activity,
-                                                     localVoiceAvailable: hudLocalVoiceAvailable),
+              listeningToFollowUp || !activity.hidesConversationBubble(
+                isStreaming: isStreaming, voice: reviewedVoice.activity, localVoiceAvailable: hudLocalVoiceAvailable),
               let id = activeEntryID, id != dismissed, id != hiddenConversationReplyID,
               companion.state != .stopped,
               let text = conversationBubbleText,

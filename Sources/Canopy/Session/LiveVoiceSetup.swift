@@ -2,7 +2,8 @@ enum LiveVoiceCopy {
     static let start = "Start live voice"
     static let setup = "Set up live voice…"
     static let verified = "Choose \(start) in Canopy or Live microphone in the leaf menu. The panel mic dictates a draft."
-    static let instructions = "Set up Whisper and allow the microphone below. Say “Canopy” before each request and “Stop” to stop the task. \(verified)"
+    static let requests = "Say “Canopy” before each request, including follow-ups. Say “Stop” to stop the task or “Mic off” to stop listening."
+    static let instructions = "Set up Whisper and allow the microphone below. \(requests) \(verified)"
 }
 
 /// Separate from the current task's status and draft. A failed attempt to join a task
@@ -21,11 +22,11 @@ enum VoiceStartIssue: Equatable {
         case .helper: "Use a build of Canopy with the Whisper tool for live listening. You can still type or use Apple voice typing when available."
         case .reviewOnly: "Apple Speech is for drafts. Use the panel mic to dictate, or choose Whisper in Voice settings for live requests."
         case .whisper: "Live listening needs Whisper. In Voice settings, verify, import or download Whisper Base."
-        case .microphone: "In Voice settings, choose Allow next to Microphone. Then start live voice again."
+        case .microphone: "Check microphone access in Voice settings, then start live voice again."
         case .device: "Connect a microphone or choose another input device in Voice settings."
-        case .accessibility: "Allow Accessibility in General settings, then focus a window outside Canopy."
-        case .pointer: "Choose Guide for written help, or allow pointer and keyboard control in Safety settings for Act."
-        case .monitoring: "Choose Guide or allow Input Monitoring in General settings for Act."
+        case .accessibility: "Allow Accessibility in Permissions settings, then focus a window outside Canopy."
+        case .pointer: "Choose Guide for written help, or allow pointer and keyboard control in Advanced settings for Act."
+        case .monitoring: "Choose Guide or allow Input Monitoring in Permissions settings for Act."
         case .target: "Focus the intended window outside Canopy, then start live voice again."
         case .planner: "Check your model and online access in Settings before trying again."
         case .connection: "Couldn’t connect to Canopy’s local helper. Check your model or reopen Canopy and try again."
@@ -37,8 +38,8 @@ enum VoiceStartIssue: Equatable {
     var settings: SettingsScreen.Page? {
         switch self {
         case .helper, .whisper, .reviewOnly, .microphone, .device, .confirmation, .capture: .voice
-        case .accessibility, .monitoring: .general
-        case .pointer: .safety
+        case .accessibility, .monitoring: .privacy
+        case .pointer: .advanced
         case .planner, .connection: .model
         default: nil
         }
@@ -53,8 +54,20 @@ extension LiveSessionController {
               historyCheck == nil, !unresolvedIntentPanel.isPresenting, pendingApproval == nil,
               pausedTask == nil, correctionPhase == .idle, pipWatch.screen == nil,
               taskState != .ended(.mayHaveChanged) else { return }
-        launchVoiceAttempted = true
         setMicrophoneEnabled(true)
+        launchVoiceAttempted = true
+    }
+
+    var showsLiveRequestHint: Bool {
+        hudLiveMic && voiceHandoff == nil && pausedTask == nil && correctionPhase == .idle &&
+            !isRunning && !taskStarted && lesson == nil && lessonResume == nil &&
+            pendingApproval == nil && conversationBubbleText == nil && draft.pendingTranscript == nil
+    }
+
+    func cancelPendingLaunchListening() {
+        guard launchVoiceAttempted else { return }
+        launchVoiceAttempted = false
+        if hudMicRequested { setMicrophoneEnabled(false) }
     }
 
     func requestVoiceSettings() {

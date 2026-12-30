@@ -37,6 +37,7 @@ class VoiceContext:
     dictating: bool = False
     lesson_active: bool = False
     focused_editor: str | None = None  # Caller supplies a verified editor identity.
+    guide: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +63,12 @@ _BYSTANDER = re.compile(
 _UNCERTAIN = re.compile(
     r"^(?:maybe|perhaps|i think|शायद|shayad|शायद ही)(?=$|[\s,.!?।])|"
     r"\[(?:noise|inaudible|unclear|music|silence)\]|…|\.\.\.", re.I,
+)
+# Only final, explicitly addressed Guide questions. Never treat a question
+# mark on an imperative as permission to execute it.
+_GUIDE_QUESTION = re.compile(
+    r"(?:(?:how (?:long|far|much)|what|where|when|who) (?:is|are)|what about) "
+    r"(?:[a-z0-9'-]+ ){0,15}[a-z0-9][a-z0-9'-]*", re.ASCII | re.I,
 )
 _COMMAND_START = re.compile(
     r"^(?:(?:please|कृपया) )?"
@@ -230,6 +237,12 @@ def classify_utterance(
             "क्या आपका मतलब बीता परसों है या आने वाला परसों? कृपया तारीख़ लिखें।",
             "Beeta parso ya aane wala parso? Kripya exact date likhein.",
         ), "ambiguous_relative_date")
+
+    question = clean.removesuffix("?").strip()
+    if (context.guide and awake and not context.active_goal and not context.dictating
+            and not context.lesson_active and not _COMPOUND_COMMAND.search(text)
+            and not TRAILING_INCOMPLETE_RE.search(question) and _GUIDE_QUESTION.fullmatch(question)):
+        return VoiceIntent(VoiceIntentKind.DESKTOP_COMMAND, language, "", "guide_question", payload=text)
 
     if (not directed or clean.endswith("?") or TRAILING_INCOMPLETE_RE.search(clean)
             or _COMMAND_NEGATION.search(clean)):

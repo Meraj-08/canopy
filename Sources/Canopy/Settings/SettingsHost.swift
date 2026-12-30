@@ -390,6 +390,7 @@ final class SettingsHost: ObservableObject {
             if next.listenOnOpen { permissions.refresh() }
             if !next.listenOnOpen || (permissions.state(.microphone).isAllowed && session.voiceChoice.liveRoute() != nil) {
                 choices.setListenOnOpen(next.listenOnOpen)
+                if !next.listenOnOpen { session.cancelPendingLaunchListening() }
             } else {
                 notice = "Allow microphone access and verify a Whisper model before enabling listening on open."
             }

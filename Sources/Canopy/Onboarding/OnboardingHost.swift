@@ -170,6 +170,7 @@ final class OnboardingHost: ObservableObject {
                 guard permissions.state(.microphone).isAllowed, session.voiceChoice.liveRoute() != nil else { return }
             }
             choices?.setListenOnOpen(enabled)
+            if !enabled { session.cancelPendingLaunchListening() }
         case .back:
             guard !screen.task.isRunning else { return }
             phase = .choosing

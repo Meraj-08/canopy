@@ -197,6 +197,8 @@ struct StartupTests {
         let open = event(AEEventID(kAEOpenApplication))
         #expect(CanopyOpenEvent.allowsListening(open, active: true))
         #expect(!CanopyOpenEvent.allowsListening(open, active: false))
+        open.setParam(NSAppleEventDescriptor(boolean: false), forKeyword: AEKeyword(kAEApplicationActivationExpected))
+        #expect(!CanopyOpenEvent.allowsListening(open, active: true))
         for key in [keyAELaunchedAsLogInItem, keyAELaunchedAsServiceItem] {
             let automatic = event(AEEventID(kAEOpenApplication))
             automatic.setParam(NSAppleEventDescriptor(boolean: true), forKeyword: AEKeyword(key))
