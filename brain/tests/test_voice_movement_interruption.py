@@ -122,6 +122,35 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
         self.feed(11)
         self.assertEqual((await self.read("live.state")).data["control"], "mic_off")
 
+    async def test_controls_drain_rejects_unfinished_speech(self):
+        self.submit("live.start", **request(), controls_only=True, takeover_controls=True)
+        await self.read("live.state")
+        self.feed(1, SPEECH)
+        self.submit("live.controls.drain", token=str(uuid4()))
+        self.assertEqual((await self.read("error")).data["code"], "voice_unavailable")
+        self.assertTrue(self.socket.sent.empty())
+
+    async def test_controls_drain_settles_positive_without_dispatch(self):
+        self.submit("live.start", **request(), controls_only=True, takeover_controls=True)
+        await self.read("live.state")
+        self.stt.canned_text = "Continue"
+        self.feed(1)
+        token = str(uuid4())
+        self.submit("live.controls.drain", token=token)
+        self.assertEqual((await self.read("live.takeover")).data["control"], "resume")
+        self.assertEqual((await self.read("live.controls.drained")).data, {"token": token})
+        self.assertFalse(self.session.tasks)
+
+    async def test_controls_drain_never_acknowledges_pending_stop(self):
+        self.submit("live.start", **request(), controls_only=True, takeover_controls=True)
+        await self.read("live.state")
+        self.stt.canned_text = "Stop"
+        self.feed(1)
+        self.submit("live.controls.drain", token=str(uuid4()))
+        self.assertEqual((await self.read("live.state")).data["control"], "stop_task")
+        self.assertEqual((await self.read("error")).data["code"], "voice_unavailable")
+        self.assertTrue(self.socket.sent.empty())
+
     async def test_controls_only_stop_supersedes_unsettled_continue(self):
         self.submit("live.start", **request(), controls_only=True, takeover_controls=True)
         await self.read("live.state")

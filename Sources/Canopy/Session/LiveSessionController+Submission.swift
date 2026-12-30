@@ -117,7 +117,7 @@ extension LiveSessionController {
             if mode == .drive, reviewUnresolvedDriveIntent() { return false }
             emergencyStop(reason: "Starting a new request.")
         }
-        guard hudVisible != false, correctionPhase == .idle, !trimmed.isEmpty, !isRunning, !nativeActionPending,
+        guard retiringVoice == nil, hudVisible != false, correctionPhase == .idle, !trimmed.isEmpty, !isRunning, !nativeActionPending,
               grant == nil, !reviewedVoice.isActive else { return false }
         let localReply = requiresLocalMemoryReply(trimmed)
         if localReply {
@@ -134,18 +134,14 @@ extension LiveSessionController {
         if let (speech, _) = spokenTakeover {
             guard continuation, canSpeakContinue, let source = connection,
                   source.authority === authority, pausedTask == speech.checkpoint else { return false }
-            // Keep only the authenticated reader. No media, positive events or
-            // desktop authority may transfer to the next connection.
-            let reader = eventLoopTask
-            eventLoopTask = nil
-            connection = nil
-            setMicrophoneEnabled(false)
-            retiringVoice = (source, reader, speech.checkpoint)
+            retireTakeoverControls(source, speech: speech)
         } else if listeningWhileTakenOver { setMicrophoneEnabled(false) }
         defer {
-            if spokenTakeover != nil && !drivePause.isResuming { _ = finishRetiringVoice() }
+            if spokenTakeover != nil && retiringVoice != nil && !drivePause.isResuming {
+                emergencyStop(reason: "Voice continuation cancelled.", preservingCorrection: true)
+            }
         }
-        if micEnabled && (voiceHandoff != nil || !isLiveStreaming || mode != activeMode || continuation) {
+        if spokenTakeover == nil && micEnabled && (voiceHandoff != nil || !isLiveStreaming || mode != activeMode || continuation) {
             emergencyStop(reason: "Switched to typed input")
         }
         let target = routedTarget ?? foreground()
@@ -491,7 +487,7 @@ extension LiveSessionController {
                     }
                 } else if let resumeID {
                     if let spokenStart {
-                        guard retiringVoice?.connection.authority?.takeoverVetoed == false,
+                        guard controlsCaptureCurrent, retiringVoice?.connection.authority?.takeoverVetoed == false,
                               ContinuousClock.now - spokenStart < .seconds(10), takeoverHandsOff(spokenStart),
                               !confirmedResume, foreground() == target else { throw CancellationError() }
                     }

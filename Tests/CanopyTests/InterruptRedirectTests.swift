@@ -57,6 +57,7 @@ struct InterruptRedirectTests {
         let session = LiveSessionController(defaults: defaults, foreground: foreground, voiceChoice: choice,
                                             isolatedWriter: try ExecutionBroker(directory: home))
         defer { session.emergencyStop() }
+        session.registerEscapeMonitor = { _ in }
         try #require(session.preferences.update {
             $0.driveConsent = true
             $0.confirmations = true
@@ -590,7 +591,8 @@ struct InterruptRedirectTests {
     @Test(.enabled(if: brainPython != nil, "Requires the brain test environment"), .timeLimit(.minutes(1)),
           arguments: ["earlyStop", "earlyMicOff", "earlyDisconnect", "earlyUnavailable",
                       "lateStop", "lateMicOff", "lateDisconnect", "lateUnavailable", "stopped",
-                      "blocked", "fast", "fast-ready", "timeout", "success"])
+                      "blocked", "fast", "fast-ready", "timeout", "success",
+                      "observeStop", "observeMicOff", "startupStop", "startupMicOff", "startupDeviceLost", "inFlightStop", "inFlightSendStop", "transfer"])
     func retiringVoiceCancelsAcrossObservation(_ scenario: String) async throws {
         try await SharingSessionTests().withRecordedBrain(voice: true) { url, token, requests in
             let folder = requests.deletingLastPathComponent()
@@ -599,8 +601,14 @@ struct InterruptRedirectTests {
                 let text = try? String(contentsOf: folder.appending(path: name), encoding: .utf8)
                 return (text ?? "").split(separator: "\n").map(String.init)
             }
+            let duringObservation = scenario.hasPrefix("observe")
+            let duringStartup = scenario.hasPrefix("startup") || scenario.hasPrefix("inFlight") || scenario == "transfer"
+            let pcm = duringObservation || duringStartup
+            if duringStartup { try mark("hold-start") }
+            if duringStartup && scenario != "transfer" { try mark("early-action") }
+            defer { try? mark("release-start"); try? mark("release-final") }
             try mark("ordered-stop")
-            if scenario.hasSuffix("MicOff") { try mark("ordered-mic-off") }
+            if !pcm && scenario.hasSuffix("MicOff") { try mark("ordered-mic-off") }
             if scenario.hasSuffix("Disconnect") { try mark("disconnect") }
             if scenario.hasSuffix("Unavailable") { try mark("unavailable") }
             if ["blocked", "fast-ready", "stopped"].contains(scenario) { try mark(scenario) }
@@ -630,6 +638,20 @@ struct InterruptRedirectTests {
                 var observations = 0
                 var fenced = false
                 var cleaned = false
+                var device: UUID?
+                @MainActor func capture(_ text: String, seq: UInt32) async throws {
+                    let id = try #require(device)
+                    try #require(session.captureID == id && session.micEnabled && session.isLiveStreaming)
+                    try text.write(to: folder.appending(path: "utterance"), atomically: true, encoding: .utf8)
+                    // 200 ms voiced PCM16 at 24 kHz followed by 520 ms of silence.
+                    var samples = [Float](repeating: 0, count: 36 * 480)
+                    if !text.isEmpty {
+                        for i in 0..<(10 * 480) { samples[i] = 0.42 * sin(Float(i) * .pi / 40) }
+                    }
+                    let (data, rms) = PCM16Resampler.encodeFloat32ToPCM16(samples)
+                    let packet = AudioCaptureChunk(seq: seq, generation: 1, pcm16: data, rms: rms, captureStart: .now)
+                    await session.deliverCapturedAudio(packet, deviceSession: id)
+                }
                 session.submissionFixture = .init(connect: { owner, mode in
                     owner.connection = replacement
                     owner.authority = b
@@ -646,7 +668,12 @@ struct InterruptRedirectTests {
                         observation: DesktopObservation(bundleID: target.bundle, elements: []))
                     owner.executor = executor
                     await owner.installEventReader(on: conn)
-                    if stalled {
+                    if duringObservation {
+                        try #require(!b.commitWrite() && !b.hasUnresolvedWrite)
+                        try await capture(scenario.hasSuffix("MicOff") ? "Mic off" : "Stop", seq: 2)
+                        try await waitForBridge { owner.connection == nil && !owner.micEnabled }
+                        cleaned = true
+                    } else if stalled {
                         fenced = sendWhileDeliveryHeld(source, gate: a) && !b.commitWrite()
                         try await waitForBridge { owner.retiringVoice == nil && owner.connection == nil }
                         cleaned = true
@@ -678,9 +705,70 @@ struct InterruptRedirectTests {
                 let reader = try #require(session.eventLoopTask)
                 try await source.setLive(true, route: first, controlsOnly: true)
                 try await waitForBridge { session.canSpeakContinue }
-                session.takeoverSpeech?.observe(1, captured: .now)
-                try await source.pauseTask()
-                if early {
+                device = session.captureID
+                if pcm {
+                    try await capture("Canopy, continue", seq: 1)
+                } else {
+                    session.takeoverSpeech?.observe(1, captured: .now)
+                    try await source.pauseTask()
+                }
+                if pcm {
+                    if duringObservation {
+                        try await waitForBridge { cleaned }
+                    } else {
+                        try await waitForBridge { !lines("restarts").isEmpty }
+                        if scenario != "transfer" {
+                            try await waitForBridge { session.retiringVoice?.heldAction != nil }
+                        }
+                        try #require(session.confirmedVoice == first && !b.commitWrite() && !b.hasUnresolvedWrite)
+                        try FileManager.default.removeItem(at: folder.appending(path: "heard"))
+                        if scenario == "inFlightStop" { try mark("delay-final") }
+                        let word = scenario.hasSuffix("MicOff") ? "Mic off" : "Stop"
+                        if scenario == "inFlightSendStop" {
+                            session.sendVoicePCM = { [weak session] conn, bytes, seq in
+                                try #require(conn === source && seq == 2)
+                                try mark("release-start")
+                                try await waitForBridge { session?.retiringVoice?.draining == true }
+                                #expect(!FileManager.default.fileExists(atPath: folder.appending(path: "draining").path))
+                                #expect(!b.commitWrite())
+                                try await conn.sendAudioPCM16(bytes, seq: seq)
+                            }
+                        }
+                        if scenario == "startupDeviceLost" { session.captureDeviceCurrent = { false } }
+                        try await capture(scenario == "transfer" ? "Canopy, actually, use Monday" : word, seq: 2)
+                        if scenario != "startupDeviceLost" {
+                            try await waitForBridge { FileManager.default.fileExists(atPath: folder.appending(path: "heard").path) }
+                        }
+                        if scenario == "transfer" || scenario == "inFlightStop" {
+                            try mark("release-start")
+                            if scenario == "inFlightStop" {
+                                try await waitForBridge { FileManager.default.fileExists(atPath: folder.appending(path: "draining").path) }
+                                try #require(!b.commitWrite() && !b.hasUnresolvedWrite)
+                                try mark("release-final")
+                            }
+                        }
+                    }
+                    if scenario == "transfer" {
+                        try await waitForBridge { session.confirmedVoice == next && session.retiringVoice == nil }
+                        #expect(session.pendingCorrection == nil && reader.isCancelled && b.isActive)
+                        #expect(lines("recognized") == ["resume", "actually, use Monday"])
+                        let permitsInput = b.consume { true }
+                        #expect(permitsInput)
+                        try await capture("", seq: 3)
+                        try await waitForBridge { lines("packets").count == 3 }
+                        #expect(lines("packets") == ["controls 1", "controls 2", "replacement 3"])
+                    } else {
+                        try await waitForBridge { session.connection == nil && !session.micEnabled }
+                        if scenario == "startupDeviceLost" {
+                            #expect(lines("packets") == ["controls 1"])
+                        } else {
+                            #expect(lines("packets") == ["controls 1", "controls 2"])
+                            #expect(a.takeoverVetoed)
+                        }
+                        #expect(!b.isActive && reader.isCancelled && !b.commitWrite())
+                        #expect(session.captureID == nil && !session.isRunning && b.lastWriteTimestamp == nil)
+                    }
+                } else if early {
                     try await waitForBridge { fenced && !session.micEnabled }
                     #expect(observations == 0 && session.submissionFixture?.task == nil)
                 } else if stalled {
@@ -690,7 +778,7 @@ struct InterruptRedirectTests {
                     try await waitForBridge { session.confirmedVoice == next && session.retiringVoice == nil }
                     #expect(b.isActive && reader.isCancelled && session.taskStarted)
                 } else if scenario == "fast-ready" {
-                    try await waitForBridge { !session.isRunning && session.confirmedVoice == next }
+                    try await waitForBridge { !session.isRunning && session.confirmedVoice == next && session.retiringVoice == nil }
                     #expect(b.isActive && reader.isCancelled && session.retiringVoice == nil)
                 } else if scenario == "timeout" {
                     try await waitForBridge { session.voiceStartFailure == .confirmation && session.connection == nil }
@@ -705,10 +793,10 @@ struct InterruptRedirectTests {
                     try await waitForBridge { session.connection == nil && !session.micEnabled }
                     #expect(!b.isActive && reader.isCancelled)
                 }
-                #expect(lines("resumes") == (early || stalled ? [] : [id.uuidString.lowercased()]))
-                #expect(lines("restarts") == (["success", "fast", "fast-ready", "timeout"].contains(scenario) ? [next.recording.uuidString] : []))
+                #expect(lines("resumes") == (early || stalled || duringObservation ? [] : [id.uuidString.lowercased()]))
+                #expect(lines("restarts") == (duringStartup || ["success", "fast", "fast-ready", "timeout"].contains(scenario) ? [next.recording.uuidString] : []))
                 #expect(session.retiringVoice == nil && session.pendingApproval == nil && !b.hasUnresolvedWrite)
-                if !["success", "fast-ready"].contains(scenario) { #expect(!session.isLiveStreaming) }
+                if !["success", "fast-ready", "transfer"].contains(scenario) { #expect(!session.isLiveStreaming) }
                 session.emergencyStop()
                 await replacement.stopAndDisconnect()
                 await source.stopAndDisconnect()
@@ -919,7 +1007,8 @@ struct InterruptRedirectTests {
             let submitted = try #require(session.submissionFixture?.task)
             await submitted.value
             #expect(observations == 1 && !oldGate.commitWrite())
-            #expect(!session.micEnabled && !session.screenCaptureEnabled && session.pendingApproval == nil)
+            #expect(session.micEnabled == (session.retiringVoice != nil))
+            #expect(!session.screenCaptureEnabled && session.pendingApproval == nil)
             let sent = await connection.loopbackEnvelopes
             let frames = try #require(sent)
             if ["stopDuringObservation", "spokenStopDuringObservation", "spokenChanged", "motionDuringObservation"].contains(scenario) {
@@ -941,8 +1030,8 @@ struct InterruptRedirectTests {
             try checkResume(frames, checkpoint: id, confirmed: needsReview,
                             correction: scenario == "replaceVoice" ? "actually, use Monday" : "")
             if scenario == "restartRefused" {
-                // Accepted progress attempts to rejoin voice. This offline fixture has no helper,
-                // so setMicrophoneEnabled returns synchronously without starting its watchdog.
+                // No replacement route is available. Refuse synchronously even though
+                // the original controls-only capture is still active.
                 session.taskStarted = true
                 try #require(session.isRunning && gate.isActive && session.voiceStartIssue == .helper)
                 try #require(session.retiringVoice?.connection.authority?.takeoverVetoed == false)

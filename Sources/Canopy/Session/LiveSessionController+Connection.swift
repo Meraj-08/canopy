@@ -100,6 +100,22 @@ extension LiveSessionController {
         if micEnabled || isLiveStreaming {
             return emergencyStop(reason: "Voice session closed.", interrupted: true)
         }
+        detachSessionState(preservingHistoryCheck: preservingHistoryCheck)
+    }
+
+    // Only a confirmed controls-only reader may keep the capture while its
+    // desktop session is detached. Its paused gate cannot post input.
+    func retireTakeoverControls(_ source: BrainConnection, speech: TakeoverSpeech) {
+        retiringVoice = RetiringVoice(connection: source, reader: eventLoopTask, speech: speech)
+        takeoverSpeech = nil
+        eventLoopTask = nil
+        connection = nil
+        authority = nil
+        clearStreamingReply()
+        detachSessionState(preservingHistoryCheck: false)
+    }
+
+    private func detachSessionState(preservingHistoryCheck: Bool) {
         stopPairedObservationWindow()
         editReviews = EditReviewAdmission()
         revokeVoiceDraftRecovery()
@@ -125,7 +141,11 @@ extension LiveSessionController {
         executor?.clearMailReview()
         executor = nil
         boundTarget = nil
-        inputDriver.removeEscapeMonitors()
+        if retiringVoice != nil {
+            registerEscapeMonitor { [weak self] in self?.doubleEscape(inputMs: $0) }
+        } else {
+            inputDriver.removeEscapeMonitors()
+        }
         connectionState = .disconnected
         // A stopped queue can still settle its one notice on the originating socket.
         // No executor or writer survives, and a new request must connect afresh.

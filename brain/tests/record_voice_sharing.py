@@ -5,8 +5,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 from canopy_brain import server, subscription
-from canopy_brain.audio.stt import LocalWhisperSTT
-from canopy_brain.protocol import Envelope
+from canopy_brain.audio.stt import LocalWhisperSTT, STTResult
+from canopy_brain.protocol import Envelope, decode_media_frame
 from canopy_brain.providers import parse_provider_spec
 from test_subscription_runtime import adapter
 
@@ -29,11 +29,23 @@ def recorded_voice_brain(token):
         return mock
 
     subscription.make_adapter = recorded_adapter
-    server.route.prepare = AsyncMock(return_value=Mock(spec=LocalWhisperSTT))
+    async def transcribe(clip, **kwargs):
+        Path("heard").touch()
+        if Path("delay-final").exists():
+            while not Path("release-final").exists():
+                await asyncio.sleep(.005)
+        text = Path("utterance").read_text()
+        return STTResult(text, "en", 0, "whisper.cpp", confidence=1)
+
+    stt = Mock(spec=LocalWhisperSTT)
+    stt.transcribe = AsyncMock(side_effect=transcribe)
+    server.route.prepare = AsyncMock(return_value=stt)
+    original_start = server.VoiceInput.start
 
     def start(voice, *args, **kwargs):
-        if not Path("ordered-stop").exists():
-            asyncio.create_task(voice.on_command("Find the weather widget"))
+        if Path("ordered-stop").exists():
+            return original_start(voice, *args, **kwargs)
+        asyncio.create_task(voice.on_command("Find the weather widget"))
         return True
 
     handle = brain.handle_connection
@@ -44,12 +56,25 @@ def recorded_voice_brain(token):
 
         class OrderedSocket:
             async def send(self, message):
+                if isinstance(message, str):
+                    event = parse(message)
+                    if event.type == "live.takeover":
+                        with open("recognized", "a") as out:
+                            print(event.data["control"], file=out)
                 await socket.send(message)
 
             async def __aiter__(self):
                 recording = None
+                role = "unconfirmed"
                 async for raw in socket:
+                    if isinstance(raw, bytes):
+                        with open("packets", "a") as out:
+                            print(role, decode_media_frame(raw).seq, file=out)
+                        yield raw
+                        continue
                     event = Envelope.from_json(raw)
+                    if event.type == "live.controls.drain":
+                        Path("draining").touch()
                     if event.type == "task.resume":
                         with open("resumes", "a") as out:
                             print(event.data["resume_id"], file=out)
@@ -66,10 +91,18 @@ def recorded_voice_brain(token):
                         continue
                     if event.type == "live.start":
                         if event.data.get("takeover_controls"):
+                            role = "controls"
                             recording = event.data["voice_route"]["recording_id"]
                         else:
+                            role = "replacement"
                             with open("restarts", "a") as out:
                                 print(event.data["voice_route"]["recording_id"], file=out)
+                            if Path("hold-start").exists():
+                                if Path("early-action").exists():
+                                    action = dict(cmd_id="held", kind="canvas", args={"canvas_op": "pan"})
+                                    await socket.send(Envelope("action.execute", action, session=event.session).to_json())
+                                while not Path("release-start").exists():
+                                    await asyncio.sleep(.005)
                             if Path("fast").exists():
                                 data = dict(task=dict(status="completed", summary="Finished"))
                                 await socket.send(Envelope("task.updated", data, session=event.session).to_json())

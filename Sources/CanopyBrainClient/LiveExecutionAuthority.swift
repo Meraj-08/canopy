@@ -47,7 +47,8 @@ public final class LiveExecutionAuthority: Sendable {
         var takeoverVeto = false
         var replacement: LiveExecutionAuthority?
         var canvasDispatched = false
-        var inputAllowed: Bool { active && !controlsOnly && !lessonWaiting && !reviewWaiting }
+        var awaitingVoice = false
+        var inputAllowed: Bool { active && !awaitingVoice && !controlsOnly && !lessonWaiting && !reviewWaiting }
         var unresolved = false
         var lastWrite: Double?
         var lastWriteMonotonic: ContinuousClock.Instant?
@@ -161,6 +162,7 @@ public final class LiveExecutionAuthority: Sendable {
         guard !gate.state.withLock({ $0.controlsOnly }) else { return false }
         return state.withLock {
             guard $0.controlsOnly, !$0.takeoverVeto, $0.replacement == nil, gate !== self else { return false }
+            gate.state.withLock { $0.awaitingVoice = true }
             $0.replacement = gate
             return true
         }
@@ -168,8 +170,11 @@ public final class LiveExecutionAuthority: Sendable {
 
     package var takeoverVetoed: Bool { state.withLock { $0.takeoverVeto } }
 
-    package func finishReplacement() -> Bool {
+    package func finishReplacement(confirmed: Bool = true) -> Bool {
         state.withLock {
+            if confirmed && !$0.takeoverVeto {
+                $0.replacement?.state.withLock { $0.awaitingVoice = false }
+            }
             $0.replacement = nil
             return !$0.takeoverVeto
         }

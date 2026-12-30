@@ -3506,6 +3506,7 @@ class CanopyBrainServer:
         background_scope = None
         revocations_processed = False
         voice: VoiceInput | None = None
+        takeover_controls = False
         task_events = False
         app_notes_enabled = False
         teaching = False
@@ -4449,7 +4450,7 @@ class CanopyBrainServer:
                 preparation = None
 
         async def begin_voice(data: dict) -> None:
-            nonlocal voice, preparation, stroke_changes, correction_sequences
+            nonlocal voice, preparation, stroke_changes, correction_sequences, takeover_controls
             selected = None
             try:
                 if self.host not in LOOPBACK_HOSTS:
@@ -4568,6 +4569,7 @@ class CanopyBrainServer:
                 if controls_only:
                     state.data["controls_only"] = True
                     if data.get("takeover_controls") is True and session.mode == ExecutionMode.DRIVE:
+                        takeover_controls = True
                         state.data["takeover_controls"] = True
             await emit("live.state", state.data)
 
@@ -4811,6 +4813,15 @@ class CanopyBrainServer:
                         return
                     if env.type == "input.text.append":
                         scoped_request = True
+                if env.type == "live.controls.drain":
+                    token = env.data.get("token")
+                    if (takeover_controls and voice and session.mic_authorized and not session.stopped
+                            and env.session == session.session_id and isinstance(token, str) and len(token) == 36
+                            and await voice.drain_controls()):
+                        await emit("live.controls.drained", {"token": token})
+                    else:
+                        await emit("error", {"code": "voice_unavailable", "message": "Voice controls interrupted"})
+                    continue
                 if env.type in ("task.dismiss", "live.stop"):
                     token = env.data.get("resume_id") if self.owner_token else None
                     if text_only_hints:

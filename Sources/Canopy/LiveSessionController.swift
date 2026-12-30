@@ -92,7 +92,7 @@ final class LiveSessionController: ObservableObject {
     var voiceWatch: Task<Void, Never>?
     var voiceStartupTask: Task<Void, Never>?
     var liveVoiceEntryID: UUID?
-    var retiringVoice: (connection: BrainConnection, reader: Task<Void, Never>?, checkpoint: UUID)?
+    var retiringVoice: RetiringVoice?
     var takeoverSpeech: TakeoverSpeech?
     var takeoverHandsOff: (ContinuousClock.Instant) -> Bool = { TakeoverSpeech.handsOff(since: $0) }
     var localVoicePause = LocalVoicePause()

@@ -338,6 +338,23 @@ class VoiceInput:
     def is_discarding(self) -> bool:
         return self._discard
 
+    async def drain_controls(self) -> bool:
+        """Settle prior PCM on the ordered reader before retiring a controls route."""
+        if not self._enabled or self._discard or self._utterance or self._attack_seq is not None:
+            return False
+        # A partial 20 ms window may contain the start of another command.
+        if self._partial:
+            self._window(bytes(self._partial).ljust(_WINDOW_BYTES, b"\0"), self._last_seq, self._last_seq)
+            self._partial.clear()
+            self._partial_seq = None
+        if self._utterance or self._attack_seq is not None:
+            return False
+        if self._recognition is not None:
+            result, = await asyncio.gather(self._recognition, return_exceptions=True)
+            if isinstance(result, BaseException):
+                return False
+        return self._enabled and not self._discard
+
     def damaged(self, seq: int, pcm: bytes) -> bool:
         distance = 1 if self._last_seq is None else (seq - self._last_seq) & 0xFFFFFFFF
         return 1 < distance < 0x80000000 or not pcm or len(pcm) % 2 != 0 or len(pcm) > _RATE * 2

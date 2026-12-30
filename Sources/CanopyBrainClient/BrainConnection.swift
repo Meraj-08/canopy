@@ -87,6 +87,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case taskPausing
     case taskPaused(resumeID: UUID?, uncertain: Bool)
     case takeoverControl(UUID, String, ClosedRange<UInt32>)
+    case controlsDrained(UUID)
     case liveCorrection(String, packets: ClosedRange<UInt32>? = nil)
     case liveReply(LiveReply)
     case liveView(LiveViewReport)
@@ -340,6 +341,10 @@ public enum BrainServerEvent: Sendable, Equatable {
             guard expectedSession != nil, let uncertain = data["uncertain"] as? Bool else { return nil }
             return .taskPaused(resumeID: (data["resume_id"] as? String).flatMap(UUID.init(uuidString:)),
                                uncertain: uncertain)
+        case "live.controls.drained":
+            guard expectedSession != nil, data.count == 1, let token = data["token"] as? String,
+                  let id = UUID(uuidString: token) else { return nil }
+            return .controlsDrained(id)
         case "live.takeover":
             guard expectedSession != nil, data.count == 4, let packets = speechPackets(data),
                   let raw = data["recording_id"] as? String, let recording = UUID(uuidString: raw),
@@ -1215,6 +1220,11 @@ public actor BrainConnection {
         // Permission can be withdrawn while the description is on its way.
         guard await authorized() else { throw CancellationError() }
         try await sendScreenFrame(jpeg: frame.jpeg, seq: frame.seq, timestamp: frame.timestamp)
+    }
+
+    package func drainControls(_ token: UUID) async throws {
+        guard case .listening = voiceGate, authority?.allowsLiveAudio == true else { throw CancellationError() }
+        try await sendEnvelope(type: "live.controls.drain", data: ["token": token.uuidString])
     }
 
     public func sendAudioPCM16(_ pcm: Data, seq: UInt32, timestamp: Double = Date().timeIntervalSince1970) async throws {

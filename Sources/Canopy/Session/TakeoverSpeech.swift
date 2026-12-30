@@ -2,8 +2,16 @@ import CanopyBrainClient
 import CoreGraphics
 import Foundation
 
+/// Shared by the paused and retiring phases of one capture.
+@MainActor final class ControlAudioSends {
+    nonisolated init() {}
+    var count = 0
+    let finished = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+}
+
 /// Bound at controls-only confirmation. Never hold PCM, transcripts or a pending Resume.
 struct TakeoverSpeech {
+    let sends = ControlAudioSends()
     let recording: UUID
     let checkpoint: UUID
     let target: DesktopTarget
@@ -106,20 +114,121 @@ extension LiveSessionController {
     }
 }
 
+/// The original recording stays authoritative for negative controls only.
+@MainActor final class RetiringVoice {
+    let connection: BrainConnection
+    let reader: Task<Void, Never>?
+    let checkpoint: UUID
+    let token = UUID()
+    let drained = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    let sends: ControlAudioSends
+    var next: VoiceRoute?
+    var draining = false
+    var timeout: Task<Void, Never>?
+    var heldAction: BrainServerEvent?
+
+    init(connection: BrainConnection, reader: Task<Void, Never>?, speech: TakeoverSpeech) {
+        self.connection = connection
+        self.reader = reader
+        checkpoint = speech.checkpoint
+        sends = speech.sends
+    }
+}
+
 extension LiveSessionController {
+    var controlsCaptureCurrent: Bool {
+        guard captureID != nil, captureDeviceCurrent(), liveAudioIsCurrent(), hudVisible != false,
+              let route = confirmedVoice else { return false }
+#if DEBUG
+        if submissionFixture != nil { return true }
+#endif
+        return voiceAccessBlocker() == nil && voiceChoice.liveRoute(recording: route.recording) == route
+    }
+
+    // Only accepted progress can start the replacement. Keep the device watchdog
+    // running independently from the confirmation timeout.
+    func startReplacementVoice(_ old: RetiringVoice) {
+        guard controlsCaptureCurrent, old.connection.authority?.takeoverVetoed == false,
+              let conn = connection, let target = boundTarget, foreground() == target else {
+            return emergencyStop(reason: "Voice continuation cancelled.")
+        }
+        guard old.next == nil else { return }
+        var route = voiceChoice.liveRoute()
+        var timeout = Duration.seconds(30)
+#if DEBUG
+        if let fixture = submissionFixture {
+            route = fixture.simulatedMicrophone
+            timeout = fixture.confirmationTimeout ?? timeout
+        }
+#endif
+        guard let route, route.recording != requestedVoice?.recording else {
+            return stopVoiceStart(.confirmation)
+        }
+        old.next = route
+        old.timeout = Task { [weak self, weak old] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            guard let self, let old, retiringVoice === old else { return }
+            stopVoiceStart(.confirmation)
+        }
+        Task { [weak self, weak old] in
+            guard let self, let old, retiringVoice === old, connection === conn else { return }
+            do { try await conn.setLive(true, route: route, liveCorrections: true, strokeRevisions: true) }
+            catch { if retiringVoice === old { stopVoiceStart(.connection) } }
+        }
+    }
+
+    func confirmReplacementVoice(_ route: VoiceRoute, retiring old: RetiringVoice) async {
+        guard old.next == route, !old.draining, controlsCaptureCurrent,
+              let conn = connection, let target = boundTarget, foreground() == target,
+              authority?.isActive == true, old.connection.authority?.takeoverVetoed == false else {
+            return stopVoiceStart(.confirmation)
+        }
+        // The new socket can now receive PCM. The prior socket still fences
+        // writes until it has settled everything sent before this boundary.
+        old.draining = true
+        requestedVoice = route
+        localVoicePause.startRecording()
+        if old.sends.count != 0 {
+            for await _ in old.sends.finished.stream where old.sends.count == 0 { break }
+            guard retiringVoice === old else { return }
+        }
+        do { try await old.connection.drainControls(old.token) }
+        catch {
+            if retiringVoice === old { stopVoiceStart(.connection) }
+            return
+        }
+        for await _ in old.drained.stream {
+            guard retiringVoice === old else { return }
+            guard connection === conn, authority?.isActive == true, controlsCaptureCurrent,
+                  foreground() == target, boundTarget == target, finishRetiringVoice(confirmed: true) else {
+                return stopVoiceStart(.confirmation)
+            }
+            inputDriver.removeEscapeMonitors()
+            if let action = old.heldAction { await handleServerEvent(action) }
+            return
+        }
+        if retiringVoice === old { stopVoiceStart(.confirmation) }
+    }
+
     func receiveRetiringVoice(_ event: BrainServerEvent, on source: BrainConnection) {
-        guard retiringVoice?.connection === source else { return }
+        guard let old = retiringVoice, old.connection === source else { return }
         switch event {
+        case .controlsDrained(let token) where old.draining && token == old.token:
+            old.drained.continuation.yield()
         case .spokenTaskStop, .spokenMicOff, .voiceStopped, .disconnected, .voiceUnavailable, .liveState, .terminalBudget:
             emergencyStop(reason: event == .spokenMicOff ? "Microphone off." : "Stopped")
         default: break
         }
     }
 
-    func finishRetiringVoice() -> Bool {
+    func finishRetiringVoice(confirmed: Bool = false) -> Bool {
         guard let retired = retiringVoice else { return true }
         retiringVoice = nil
-        let accepted = retired.connection.authority?.finishReplacement() == true
+        retired.timeout?.cancel()
+        retired.sends.finished.continuation.finish()
+        retired.drained.continuation.finish()
+        let accepted = retired.connection.authority?.finishReplacement(confirmed: confirmed) == true
+        retired.connection.authority?.revoke()
         retired.reader?.cancel()
         Task.detached { await retired.connection.stopAndDisconnect(preservingTask: true) }
         return accepted
