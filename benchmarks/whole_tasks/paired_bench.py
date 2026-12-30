@@ -1111,6 +1111,8 @@ def comparison(report):
             or (not policy and (not isinstance(planner.get("model"), str) or not planner["model"].strip()))):
         raise ValueError("Conflicting planner evidence")
     products = measured["products"]
+    if not policy and (tools.BU in products or tools.PW in products):
+        raise ValueError("Tool campaigns require the fixed policy planner")
     if products and (not measured["tasks"] or not measured["runs"]):
         raise ValueError("Missing paired design or trials")
     if (products and "Canopy" not in products) or len(products) > 2 or not set(products) <= {*PRODUCTS, tools.BU, tools.PW}:

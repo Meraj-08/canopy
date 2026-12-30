@@ -104,6 +104,19 @@ class ComparisonScopeTests(unittest.TestCase):
                 self.assertIn("unknown resubmissions (0/4 correction trials measured)",
                               live_bench.render_markdown_report(empty, matched_scorecard=card))
 
+    def test_tool_campaigns_reject_local_model_planners(self):
+        empty = live_bench.build_report("all", [], [], max_usd=None, max_tokens=1, max_calls=1)
+        for adapter in ("browser-use", "playwright-mcp"):
+            path = compare_approvals.ARCHIVE.with_name(f"paired-2026-12-26-{adapter}.json")
+            report = json.loads(path.read_text())
+            self.assertEqual(bench.comparison(report)["jointly_verified"], 12)
+            report.update(planner={"kind": "local_model", "model": "fixture"}, evidence_tier=bench.LOCAL_MODEL)
+            for render in (bench.markdown, live_bench.normalize_paired_report):
+                with self.subTest(adapter=adapter, render=render), self.assertRaisesRegex(ValueError, "planner"):
+                    render(report)
+            with self.subTest(adapter=adapter), self.assertRaisesRegex(ValueError, "planner"):
+                live_bench.build_matched_scorecard(empty, paired_reports=[report])
+
     def test_simulated_schedule_identity(self):
         spec = live_bench.parse_provider_spec("openai:gpt-6-luna")
         cases = live_bench.select_cases("all")[:2]
