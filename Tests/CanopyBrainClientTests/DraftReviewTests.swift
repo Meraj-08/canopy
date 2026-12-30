@@ -98,7 +98,9 @@ struct DraftReviewTests {
     func comparisonConsumesOriginalHandlesOnce(_ scenario: String) throws {
         let card = review()
         var exchange = DraftExchange.refused(card)
-        let receipt = try #require(exchange.receive(terminal(card), session: "session", revision: 4))
+        let wire = try terminal(card)
+        let received = exchange.receive(wire, session: "session", revision: 4)
+        let receipt = try #require(received)
         var reads = 0
         let comparison = DraftComparison(review: scenario == "expired" ? review(expired: true) : receipt, window: 10, field: 20) {
             reads += 1

@@ -599,7 +599,7 @@ class TestDraftProgress(DocumentSession, PairedOpenFixture):
         calls = len(self.prompts)
         for token in (receipt["review_id"], self.progress[-1]):
             self.submit("task.resume", text="resume", resume_id=token,
-                        correction="Correct declined draft: Blue")
+                        correction="Correct declined draft to Blue")
             await self.read("task.started")
             self.assertEqual((await self.closed(3))["status"], "blocked")
             await self.read("budget.update")

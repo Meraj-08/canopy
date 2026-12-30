@@ -5,8 +5,9 @@ import Foundation
 final class PendingDraftCorrection {
     let entry: UUID
     let revision: UUID
-    let compare: () -> Bool
-    init(entry: UUID, revision: UUID, compare: @escaping () -> Bool) {
+    let compare: @MainActor () -> Bool
+
+    init(entry: UUID, revision: UUID, compare: @escaping @MainActor () -> Bool) {
         self.entry = entry
         self.revision = revision
         self.compare = compare
@@ -23,7 +24,7 @@ extension LiveSessionController {
         let pending = PendingDraftCorrection(entry: turn.entryID, revision: draft.revision) {
             [weak self, weak conn, weak gate, weak executor, weak detector] in
             guard let self, let conn, let gate, let executor, let detector else { return false }
-            func current() -> Bool {
+            @MainActor func current() -> Bool {
                 self.accessibilityAllowed() && self.inputMonitoringAllowed() &&
                     self.connection === conn && self.connectionState == .connected && self.authority === gate &&
                     self.executor === executor && self.takeoverDetector === detector && !gate.takeoverVetoed &&
@@ -47,7 +48,7 @@ extension LiveSessionController {
     }
 
     static func draftReplacement(_ text: String) -> Substring? {
-        let prefix = "Correct declined draft: "
+        let prefix = "Correct declined draft to "
         guard text.hasPrefix(prefix) else { return nil }
         let literal = text.dropFirst(prefix.count)
         guard !literal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
@@ -60,7 +61,9 @@ extension LiveSessionController {
         pendingDraftCorrection = nil
         currentTurn?.draftComparison = nil
         guard Self.draftCorrectionRequested(text) else { return false }
-        let matched = typed && draft.isTypedSubmission(text) && draft.text.utf8.elementsEqual(text.utf8) &&
+        let conflicting = pendingMotion != nil
+        pendingMotion = nil
+        let matched = !conflicting && typed && draft.isTypedSubmission(text) && draft.text.utf8.elementsEqual(text.utf8) &&
             Self.draftReplacement(text) != nil && draft.followUpReview == nil && draft.spokenRequest == nil &&
             !liveEnabled && !isLiveStreaming && !external && !conversations.isPrivate && activeMode == .drive &&
             !isRunning && !taskStarted && currentTurn == nil && grant == nil && !nativeActionPending &&
