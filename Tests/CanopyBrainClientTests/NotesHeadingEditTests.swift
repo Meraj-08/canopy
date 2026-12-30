@@ -1,0 +1,104 @@
+import Foundation
+import Testing
+@testable import CanopyBrainClient
+
+@MainActor
+struct NotesHeadingEditTests {
+    typealias Edit = NotesHeadingEdit<Int>
+    let prior = "Plan 📓\nFriday\nBody\nFriday"
+    let expected = "Plan 📓\nSaturday\nBody\nFriday"
+
+    private func note(_ text: String, row: Int = 3, editor: Int = 4) -> Edit.Observation {
+        let state = NoteState(folder: "Work", titles: ["Plan 📓"], selected: "Plan 📓", text: text,
+                              range: NSRange(location: 8, length: 6), items: [:], style: .heading,
+                              fonts: [.init(name: "Helvetica", size: 18)])
+        return .init(folder: 1, list: 2, row: row, editor: editor, state: state)
+    }
+
+    @Test(arguments: ["success", "selection", "row", "editor", "style", "body", "locked", "shared",
+                      "replacement", "revoked", "expired", "stop", "lost", "wrongNote", "collateral"])
+    func approvedReplacement(_ change: String) async throws {
+        let now = Date().timeIntervalSince1970
+        let wire: [String: Any] = [
+            "kind": "type", "cmd_id": "edit", "args": ["text": "Saturday", "review": "required"],
+            "permit": ["cmd_id": "edit", "permit_id": "p", "session_id": "fixture",
+                       "target_app": "com.apple.Notes", "frame_seq": 1, "issued_at": now - 2,
+                       "expires_at": now + (change == "expired" ? -1 : 60), "signature": "fixture"]
+        ]
+        let action = try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: wire))
+        let authority = LiveExecutionAuthority(mode: .background)
+        try #require(authority.admit(detector: nil))
+        let revision = try #require(authority.activeRevision)
+        try #require(authority.beginCommand(revision: revision, expiresAt: now + 60))
+        let original = note(prior)
+        var live: Edit.Observation? = original
+        var writes = 0, asks = 0
+        let edit = try #require(Edit(original: original, prior: prior, selection: original.state.range,
+                                     replacement: "Saturday", observe: { _ in live }))
+        let raw = await GeneralAction.perform(action, authority: authority, risk: .run, confirm: { _ in
+            asks += 1
+            if change == "stop" { authority.revoke() }
+            return true
+        }, current: { true }, recheck: { .run }, requireVerification: true, precommit: {
+            // Simulate changes during the final cover hold, after confirmation.
+            var state = original.state
+            switch change {
+            case "selection": state.range.location = 20
+            case "style": state.style = nil
+            case "body": state.text += "!"
+            case "locked": state.locked = true
+            case "shared": state.shared = true
+            default: break
+            }
+            live = .init(folder: 1, list: 2, row: change == "row" ? 9 : 3,
+                         editor: change == "editor" ? 9 : 4, state: state)
+            if change == "revoked" { live = nil }
+            return edit.precommit(change == "replacement" ? "Sunday" : "Saturday")
+        }, write: {
+            writes += 1
+            let text = (prior as NSString).replacingCharacters(in: original.state.range, with: "Saturday")
+            live = note(text)
+            if change == "wrongNote" { live = note(text, row: 9) }
+            if change == "lost" { live = nil }
+            if change == "collateral" { live = note(text + "!") }
+            return .delivered
+        }, effect: edit.effect, evidence: "Synthetic note",
+        timing: .init(settle: .zero, interval: .milliseconds(1)))
+        let result = authority.endCommand(raw)
+        #expect(asks == 1 && !result.retryable)
+        switch change {
+        case "success":
+            #expect(result.verified && writes == 1 && live?.state.text == expected)
+            #expect(edit.precommit("Saturday") != nil)
+        case "wrongNote", "lost", "collateral":
+            #expect(!result.verified && result.dispatchCertainty == .possiblySent && writes == 1)
+            #expect(authority.hasUnresolvedWrite)
+            live = note(expected)
+            #expect(edit.effect() == .none)
+            #expect(edit.precommit("Saturday") != nil)
+        default:
+            #expect(result.dispatchCertainty == .notSent && writes == 0)
+        }
+    }
+
+    @Test func ordinaryEditsKeepTheirExistingRoute() {
+        let range = note(prior).state.range
+        func unexpected() -> Bool { Issue.record("Read heading format for an unrelated edit"); return true }
+        #expect(!Edit.applies(bundle: "com.apple.TextEdit", role: "AXTextArea", selection: range, marked: unexpected))
+        #expect(!Edit.applies(bundle: "com.apple.Notes", role: "AXTextField", selection: range, marked: unexpected))
+        #expect(!Edit.applies(bundle: "com.apple.Notes", role: "AXTextArea", selection: NSRange(), marked: unexpected))
+        #expect(!Edit.applies(bundle: "com.apple.Notes", role: "AXTextArea", selection: range, marked: { false }))
+        #expect(Edit.applies(bundle: "com.apple.Notes", role: "AXTextArea", selection: range, marked: { true }))
+    }
+
+    @Test func exactParagraphOnly() {
+        let original = note(prior)
+        for selection in [NSRange(location: 8, length: 3), NSRange(location: 8, length: 0)] {
+            var state = original.state
+            state.range = selection
+            let partial = Edit.Observation(folder: 1, list: 2, row: 3, editor: 4, state: state)
+            #expect(Edit(original: partial, prior: prior, selection: selection, replacement: "Tea",
+                         observe: { _ in partial }) == nil)
+        }
+    }
+}

@@ -3409,19 +3409,7 @@ public final class DesktopActionExecutor {
                 return .refused("Use one exact request in a clear Notes, Finder or TextEdit window.")
             }
             let identity = binding, task = readGate.task
-            let adapter = EverydayAccessibility(root: root, window: window, scanWindow: { [self] window in
-                let budget = AXReadBudget(deadline: .now + .milliseconds(350))
-                let scan = AXTraversal.scan([window], limit: Self.generalScanLimit,
-                    withinBudget: { budget.available }, children: children)
-                return scan.status == .complete ? scan.nodes : nil
-            }, name: { [self] row in
-                AXScreenReading.name(of: row, focused: focused, reader: reader(.window()))
-            }, nativeInWindow: { [self] node, owner in
-                var pid: pid_t = 0
-                guard AXUIElementGetPid(node, &pid) == .success, pid == target.processIdentifier,
-                      node.element(kAXWindowAttribute) == owner, let chain = path(node, through: owner) else { return false }
-                return ReadContentGate.Place(roles: chain.map { $0.string(kAXRoleAttribute) }) == .native
-            })
+            let adapter = everydayAccessibility(context)
             return await adapter.run(intent, action: action, authority: authority, pace: actionPace, sleep: paceSleep,
                 confirm: { step in confirmation(action, title: step.title, detail: step.detail, text: step.text, in: context) },
                 current: context.stillCurrent, selectionReady: context.selectionReady,
@@ -4447,6 +4435,23 @@ public final class DesktopActionExecutor {
         return TextEditSaveProof.stamp(owner: ownerToken, window: windowID, document: reference, text: text)
     }
 
+    private func everydayAccessibility(_ context: GeneralContext) -> EverydayAccessibility {
+        let root = context.root, window = context.window, target = context.target
+        return EverydayAccessibility(root: root, window: window, scanWindow: { [self] window in
+            let budget = AXReadBudget(deadline: .now + .milliseconds(350))
+            let scan = AXTraversal.scan([window], limit: Self.generalScanLimit,
+                withinBudget: { budget.available }, children: children)
+            return scan.status == .complete ? scan.nodes : nil
+        }, name: { [self] row in
+            AXScreenReading.name(of: row, focused: focused, reader: reader(.window()))
+        }, nativeInWindow: { [self] node, owner in
+            var pid: pid_t = 0
+            guard AXUIElementGetPid(node, &pid) == .success, pid == target.processIdentifier,
+                  node.element(kAXWindowAttribute) == owner, let chain = path(node, through: owner) else { return false }
+            return ReadContentGate.Place(roles: chain.map { $0.string(kAXRoleAttribute) }) == .native
+        })
+    }
+
     private func textGeneral(_ action: DesktopAction, field: AXUIElement, lease: EditLease?, line: String? = nil,
                              in context: GeneralContext) async -> DesktopResult {
         let window = context.window, identity = binding, inserting = line != nil || action.kind == "type"
@@ -4506,6 +4511,39 @@ public final class DesktopActionExecutor {
         guard let destination = editDestination, let title = destination.name else {
             return .refused("Pip couldn’t identify the document. Nothing was typed.")
         }
+        // Only a marked native Notes heading gets this additional veto.
+        // Never turn a heading match into approval or a different write path.
+        var heading: NotesHeadingEdit<AXUIElement>?
+        if context.mode == .drive, !context.behind, action.kind == "type", line == nil, let selection,
+           NotesHeadingEdit<AXUIElement>.applies(bundle: context.bundle, role: snapshot.role, selection: selection,
+               marked: {
+                   guard let command = everydayAccessibility(context).format(.heading) else { return false }
+                   return !command.string(kAXMenuItemMarkCharAttribute).isEmpty
+               }) {
+            let adapter = everydayAccessibility(context)
+            guard !context.repeated, readsText, !hasSensitiveContent, context.target.isActive,
+                  isAppleSigned(context.target, bundle: context.bundle),
+                  let gate = readGate, gate.isConnected(to: self) else {
+                return .refused("Check the Notes heading before replacing it.")
+            }
+            let task = gate.task
+            func observe(_ beforeWrite: Bool) -> NotesHeadingEdit<AXUIElement>.Observation? {
+                func authorized() -> Bool {
+                    readsText && !hasSensitiveContent && gate.task == task && gate.isConnected(to: self) &&
+                        generalConsent?() == true && context.target.isActive && observationCurrent(identity)
+                }
+                guard authorized(), context.owns(field), context.grounded(),
+                      let observation = adapter.headingObservation(field: field, beforeWrite: beforeWrite),
+                      authorized() else { return nil }
+                return observation
+            }
+            guard let original = observe(true),
+                  let edit = NotesHeadingEdit(original: original, prior: prior, selection: selection,
+                                              replacement: text, observe: observe) else {
+                return .refused("Select one complete heading in an unlocked, unshared note.")
+            }
+            heading = edit
+        }
         let label = field.rawLabel
         guard let revision = context.authority.activeRevision else { return .refused("Stopped") }
         let createdBlank = createdDocument?.window == window && createdDocument?.field == field
@@ -4558,7 +4596,7 @@ public final class DesktopActionExecutor {
             return paragraph == nil ? decision : decision.raised(to: .ask("Review the selected paragraph."))
         }
         let stepRisk = reviewed()
-        let listCovered = paragraph == nil && !context.repeated && lease == nil &&
+        let listCovered = heading == nil && paragraph == nil && !context.repeated && lease == nil &&
             consumeListGrant(action: action, target: context.target, bundle: context.bundle,
                              window: window, control: field, currentText: prior, risk: stepRisk)
         var didAsk = false
@@ -4594,7 +4632,7 @@ public final class DesktopActionExecutor {
             grounded: { context.owns(field) && context.grounded() },
             precommit: {
                 self.coverHold(field, role: snapshot.role, observed: snapshot.frame, kind: action.kind,
-                               mode: context.mode, window: window)
+                               mode: context.mode, window: window) ?? heading?.precommit(text)
             },
             write: {
                 guard paragraph?.begin() != false,
@@ -4605,6 +4643,7 @@ public final class DesktopActionExecutor {
                 }
                 return .delivered
             }, effect: {
+                if let heading { return heading.effect() }
                 if paragraph != nil {
                     return ParagraphWrite.readback(editor: field, focused: context.root.element(kAXFocusedUIElementAttribute),
                                                    expected: expected, text: field.editorText)

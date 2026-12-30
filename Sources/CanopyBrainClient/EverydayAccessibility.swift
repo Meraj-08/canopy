@@ -291,6 +291,25 @@ struct EverydayAccessibility {
                     editor: editor, boxes: boxes, rows: list.rows)
     }
 
+    /// A heading replacement can collapse the selection. Read the same note
+    /// after dispatch without requiring the original formatted range to survive.
+    func headingObservation(field: AXUIElement, beforeWrite: Bool) -> NotesHeadingEdit<AXUIElement>.Observation? {
+        guard let current = note(beforeWrite ? .heading : .insert("")),
+              let row = current.selected, current.editor == field,
+              root.element(kAXFocusedWindowAttribute) == window,
+              root.element(kAXFocusedUIElementAttribute) == field else { return nil }
+        if beforeWrite {
+            let state = current.state
+            guard let range = AXPresentationPolicy.editorRange(state.range, in: state.text),
+                  TextEditSelection(range: state.range, text: String(state.text[range]),
+                                    replacementField: state.text).current(field)
+            else { return nil }
+        }
+        guard let selected = current.list.read(kAXSelectedRowsAttribute) as? [AXUIElement],
+              selected == [row] else { return nil }
+        return .init(folder: current.folderRow, list: current.list, row: row, editor: field, state: current.state)
+    }
+
     func notesStep(_ intent: EverydayIntent) throws -> Step {
         let missing = EverydayFailure("Choose one unlocked note and check the selection.")
         guard let before = note(intent), before.state.allows(intent) else { throw missing }
