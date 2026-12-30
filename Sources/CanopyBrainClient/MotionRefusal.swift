@@ -36,11 +36,15 @@ package final class MotionRefusal {
         let goal: CGPoint
     }
 
-    private enum Phase { case awaiting, acknowledged(UUID), spent }
+    private enum Phase { case awaiting, acknowledged(UUID, ContinuousClock.Instant), spent }
     private var phase = Phase.awaiting
-    private let target: ManipulationBoundary.MotionIdentity
-    private let goal: CGPoint
-    private let pinCurrent: @MainActor () -> Bool
+    // Drop the AX object and the closure over the frame independently of HUD typing.
+    private struct Evidence {
+        let target: ManipulationBoundary.MotionIdentity
+        let goal: CGPoint
+        let pinCurrent: @MainActor () -> Bool
+    }
+    private var evidence: Evidence?
     package let frameDeadline: ContinuousClock.Instant
     private let session, command: String
     private let expiry: Double
@@ -60,24 +64,26 @@ package final class MotionRefusal {
 
     init(target: ManipulationBoundary.MotionIdentity, goal: CGPoint, session: String, command: String,
          expiry: Double, frameDeadline: ContinuousClock.Instant, pinCurrent: @escaping @MainActor () -> Bool) {
-        self.target = target
-        self.goal = goal
+        evidence = Evidence(target: target, goal: goal, pinCurrent: pinCurrent)
         self.session = session
         self.command = command
         self.expiry = expiry
         self.frameDeadline = frameDeadline
-        self.pinCurrent = pinCurrent
     }
 
+    /// Typing is local and cannot renew a permit or prove the target.
     package var editorDeadline: ContinuousClock.Instant? {
-        guard case .acknowledged = phase, current else { return nil }
-        let remaining = expiry - Date().timeIntervalSince1970
-        return min(frameDeadline, ContinuousClock.now + .seconds(min(remaining, WindowFrameCache.maxAge)))
+        guard case .acknowledged(_, let deadline) = phase, .now < deadline else { return nil }
+        return deadline
+    }
+
+    private var withinLimits: Bool {
+        !Task.isCancelled && Date().timeIntervalSince1970 < expiry && .now < frameDeadline
     }
 
     private var current: Bool {
-        !Task.isCancelled && Date().timeIntervalSince1970 < expiry &&
-            .now < frameDeadline && pinCurrent()
+        // Consent checks can block on AX. Check both clocks again on return.
+        withinLimits && evidence?.pinCurrent() == true && withinLimits
     }
 
     package func acknowledge(_ event: BrainServerEvent, draft: UUID) -> Bool {
@@ -85,16 +91,29 @@ package final class MotionRefusal {
         phase = .spent
         guard case .awaiting = previous, case .plannerResult("failed", _, let receipt?) = event,
               receipt.session == session, receipt.command == command, current else { return false }
-        phase = .acknowledged(draft)
+        phase = .acknowledged(draft, .now + .seconds(30))
+        let remaining = max(0, min(expiry - Date().timeIntervalSince1970, WindowFrameCache.maxAge))
+        let retireAt = min(frameDeadline, ContinuousClock.now + .seconds(remaining))
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(until: retireAt)
+            self?.evidence = nil
+        }
         return true
+    }
+
+    package func expiredHistory(for draft: UUID) -> Bool {
+        guard case .acknowledged(let old, let deadline) = phase, old != draft,
+              !Task.isCancelled, .now < deadline else { return false }
+        return Date().timeIntervalSince1970 >= expiry || .now >= frameDeadline
     }
 
     package func request(_ text: String, typed: Bool, draft: UUID) -> Intent? {
         let previous = phase
         phase = .spent
-        guard case .acknowledged(let old) = previous, old != draft, typed,
-              Self.matches(text), current else { return nil }
-        return Intent(id: draft, target: target, goal: goal)
+        defer { evidence = nil }
+        guard case .acknowledged(let old, let deadline) = previous, old != draft, typed,
+              Self.matches(text), .now < deadline, current, .now < deadline, let evidence else { return nil }
+        return Intent(id: draft, target: evidence.target, goal: evidence.goal)
     }
 
     package static func matches(_ text: String) -> Bool {

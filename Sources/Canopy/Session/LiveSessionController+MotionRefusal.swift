@@ -20,6 +20,10 @@ extension LiveSessionController {
         let entry = turn.entryID
         let scope = sharingScope
         let observation = observationGeneration
+        let consent = stream.consentRevision
+        let capture = stream.currentGeneration
+        let layout = stream.currentLayoutRevision
+        let window = stream.currentScope
         let pending = PendingMotion(refusal: refusal, grantID: grant.id) {
             [weak self, weak conn, weak stream, weak executor, weak gate] in
             guard let self, let conn, let stream, let gate, let executor else { return false }
@@ -28,7 +32,10 @@ extension LiveSessionController {
                 self.activeMode == .drive && !self.external && !self.micEnabled && !self.isLiveStreaming &&
                 self.executor === executor &&
                 !executor.captureHeld && !executor.scopeRevoked && !executor.hasSensitiveContent &&
-                self.windowStream === stream && self.boundTarget == target && self.targetIsCurrent &&
+                self.windowStream === stream && stream.isStreaming && !stream.hasPendingLocalNotice &&
+                stream.consentRevision == consent && stream.currentGeneration == capture &&
+                stream.currentLayoutRevision == layout && stream.currentScope == window &&
+                self.boundTarget == target && self.targetIsCurrent &&
                 self.screenCaptureEnabled && self.picturesAllowed && self.actionScopeIsCurrent(scope) &&
                 self.preferences.effective.driveConsent && self.authority === gate && !gate.takeoverVetoed &&
                 gate.awaitingFirstWrite(of: command) && !gate.hasUnresolvedWrite &&
@@ -36,12 +43,20 @@ extension LiveSessionController {
                 gate.activeRevision == revision && self.correctionPhase == .idle && !Task.isCancelled
         }
         guard pending.current() else { return false }
-        pendingMotion = pending
-        Task { @MainActor [weak self, weak refusal] in
-            try? await Task.sleep(for: .seconds(BoundedMotionPolicy.maxAllowedFrameAgeSeconds))
-            if let refusal, self?.pendingMotion?.refusal === refusal { self?.pendingMotion = nil }
-        }
+        retainMotion(pending, until: refusal.frameDeadline)
         return true
+    }
+
+    func retainMotion(_ pending: PendingMotion, until deadline: ContinuousClock.Instant) {
+        pendingMotion = pending
+        let refusal = pending.refusal
+        Task { @MainActor [weak self, weak refusal] in
+            try? await Task.sleep(until: deadline)
+            guard let refusal, self?.pendingMotion?.refusal === refusal else { return }
+            // Settlement replaces the short receipt timeout with one fixed editor deadline.
+            if let editor = refusal.editorDeadline, editor > deadline { return }
+            self?.pendingMotion = nil
+        }
     }
 
     func acknowledgeMotionRefusal(_ event: BrainServerEvent) {
@@ -49,8 +64,9 @@ extension LiveSessionController {
         pendingMotion = nil
         guard taskStarted, isRunning, !nativeActionPending, draft.text.isEmpty, currentTurn?.entryID == activeEntryID,
               currentTurn?.uncertain == false, grant?.id == pending.grantID, pending.current(),
-              pending.refusal.acknowledge(event, draft: draft.revision) else { return }
-        pendingMotion = pending
+              pending.refusal.acknowledge(event, draft: draft.revision),
+              let deadline = pending.refusal.editorDeadline else { return }
+        retainMotion(pending, until: deadline)
     }
 
     func motionComposerFocusChanged(_ focused: Bool) {
@@ -76,13 +92,19 @@ extension LiveSessionController {
         guard MotionRefusal.matches(text) else { return false }
         guard edited, motionComposerFocused, !taskStarted, !isRunning, currentTurn == nil, grant == nil, !nativeActionPending,
               pendingApproval == nil, let pending, pending.current(),
-              pending.refusal.request(text, typed: typed && draft.isTypedSubmission(text),
-                                      draft: draft.revision) != nil else {
+              typed, draft.isTypedSubmission(text), pending.refusal.editorDeadline != nil else {
             draft.notice = "No current target for this request. Nothing moved."
             statusLine = draft.notice
             return true
         }
-        draft.notice = "New move requested. Pip can’t verify that same target for a new approval yet. Nothing moved."
+        let expired = pending.refusal.expiredHistory(for: draft.revision)
+        if pending.refusal.request(text, typed: typed, draft: draft.revision) != nil {
+            draft.notice = "New move requested. Pip can’t verify that same target for a new approval yet. Nothing moved."
+        } else if expired {
+            draft.notice = "No current target. That move needs a fresh check. Nothing moved."
+        } else {
+            draft.notice = "No current target for this request. Nothing moved."
+        }
         statusLine = draft.notice
         return true
     }
