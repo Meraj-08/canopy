@@ -191,9 +191,74 @@ test("scroll verifies heading and refuses expired or missing script acknowledgem
   await assert.rejects(f.run(scroll, "dispatch", bound));
 });
 
-for (const mode of ["read", "navigate", "stop", "changed", "disconnect", "switch", "focus", "detach", "replace", "remove"]) {
+const chart = {action: "chart", label: "Sales"};
+
+function chartFixture(t) {
+  const f = fixture(t);
+  const events = {};
+  Object.assign(window, {scrollX: 0, scrollY: 0, screenX: 20, screenY: 20, outerWidth: 400,
+    outerHeight: 500, devicePixelRatio: 2, visualViewport: {scale: 1, offsetLeft: 0, offsetTop: 0},
+    addEventListener: (event, fn) => { events[event] = fn; },
+    removeEventListener: event => { delete events[event]; }});
+  globalThis.HTMLImageElement = f.Anchor;
+  t.after(() => { delete globalThis.HTMLImageElement; });
+  f.doc.getAnimations = () => [];
+  const src = new URL("/sales.jpg", source).href;
+  Object.assign(f.node, {localName: "img", alt: "Sales", src, currentSrc: src,
+    complete: true, naturalWidth: 100, naturalHeight: 100});
+  return {...f, events};
+}
+
+test("chart selection requires a unique visible plain image", async t => {
+  const f = chartFixture(t);
+  for (const path of ["/chart.svg", "/chart.gif", "/chart.jpg?token=x", "https://other.example/chart.jpg"]) {
+    f.node.src = f.node.currentSrc = new URL(path, source).href;
+    await assert.rejects(f.run(chart, "prepare"));
+  }
+  f.node.src = f.node.currentSrc = new URL("/chart.jpg", source).href;
+  await assert.rejects(f.run({...chart, label: "sales"}, "prepare"));
+  await assert.rejects(f.run({...chart, action: "editable"}, "prepare"));
+  f.node.checkVisibility = () => false;
+  await assert.rejects(f.run(chart, "prepare"));
+  f.node.checkVisibility = () => true;
+  f.node.getBoundingClientRect = () => ({left: -1, top: 1, width: 20, height: 20});
+  await assert.rejects(f.run(chart, "prepare"));
+});
+
+test("chart review binds one image, geometry, frame and active tab", async t => {
+  for (const [name, change] of Object.entries({
+    duplicate: f => f.nodes.push({alt: "Sales"}),
+    ambiguous: f => f.nodes.push({alt: " Sales "}),
+    replacement: f => { f.nodes[0] = Object.assign(new f.Anchor(), f.node); },
+    resource: f => { f.node.src = f.node.currentSrc = new URL("/other.jpg", source).href; },
+    missing: f => { f.node.complete = false; },
+    moved: f => { window.screenX++; },
+    resized: f => { globalThis.innerWidth++; },
+    bounds: f => { f.node.getBoundingClientRect = () => ({left: 3, top: 0, width: 20, height: 20}); },
+    scroll: f => f.events.scroll(),
+    hidden: f => f.events.visibilitychange(),
+    document: f => f.replace(),
+    window: f => { f.win.id++; },
+    tab: f => { f.tab.id++; },
+    stop: f => f.stop(),
+    expired: f => f.expire()
+  })) {
+    await t.test(name, async sub => {
+      const f = chartFixture(sub);
+      const bound = await f.run(chart, "prepare");
+      assert.deepEqual(await f.run(chart, "approve", bound), bound);
+      assert.ok(!JSON.stringify(bound).includes("sales.jpg"));
+      f.expire = () => sub.mock.timers.tick(90001);
+      change(f);
+      await assert.rejects(f.run(chart, "dispatch", bound));
+      assert.deepEqual(f.sent, []);
+    });
+  }
+});
+
+for (const mode of ["chart", "read", "navigate", "stop", "changed", "disconnect", "switch", "focus", "detach", "replace", "remove"]) {
   test("popup handshake · " + mode, async t => {
-    const f = fixture(t);
+    const f = mode === "chart" ? chartFixture(t) : fixture(t);
     const fields = {code: {value: "ABCDEFGH2345"}, approve: {hidden: true}};
     f.doc.getElementById = id => fields[id] ??= {};
     const messages = [];
@@ -231,7 +296,7 @@ for (const mode of ["read", "navigate", "stop", "changed", "disconnect", "switch
     fields.pair.onsubmit({preventDefault() {}});
     await flush();
     assert.deepEqual(messages[0], {phase: "pair", code: "ABCDEFGH2345", binding: {window: 3, tab: 7, url: source}});
-    deliver({phase: "inspect", request: mode === "read" ? read : follow});
+    deliver({phase: "inspect", request: mode === "chart" ? chart : mode === "read" ? read : follow});
     await flush(() => messages.length === 2);
     assert.equal(messages[1].phase, "prepare");
     assert.equal(fields.approve.hidden, true);
@@ -240,7 +305,8 @@ for (const mode of ["read", "navigate", "stop", "changed", "disconnect", "switch
     assert.equal(fields.approve.hidden, false);
     assert.match(fields.review.textContent, /Window 3 · Tab 7/);
     assert.ok(fields.review.textContent.includes(source));
-    if (mode !== "read") assert.ok(fields.review.textContent.includes(destination));
+    if (mode === "chart") assert.match(fields.review.textContent, /Sales\n50 × 50 CSS px/);
+    else if (mode !== "read") assert.ok(fields.review.textContent.includes(destination));
     assert.deepEqual(f.sent, []);
     fields.approve.onclick();
     await flush(() => messages.length === 3);
@@ -262,9 +328,13 @@ for (const mode of ["read", "navigate", "stop", "changed", "disconnect", "switch
     if (mode === "changed") f.node.href += "x";
     deliver({phase: "dispatch"});
     await flush(() => disconnected || messages.length === 4);
-    if (mode === "navigate" || mode === "read") {
+    if (mode === "navigate" || mode === "read" || mode === "chart") {
       assert.equal(messages[3].phase, "result");
-      if (mode === "navigate") {
+      if (mode === "chart") {
+        assert.deepEqual(messages[3].binding, messages[1].binding);
+        assert.equal(messages[3].excerpt, null);
+        assert.deepEqual(f.sent, []);
+      } else if (mode === "navigate") {
         assert.deepEqual(f.sent, [destination]);
         assert.equal(messages[3].binding.url, destination);
       } else assert.equal(messages[3].excerpt, "Maps");

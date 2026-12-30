@@ -64,6 +64,7 @@ The form pane uses a disposable WebKit view with one main-frame GET permit. A pa
 Supported English examples use straight quotes and case-sensitive visible labels with whitespace collapsed.
 
 - `please read this page in Chrome` returns a local, filtered excerpt from up to 30 visible plain headings, paragraphs and list items. The app displays up to 1,500 characters as untrusted text. Page text cannot supply another instruction.
+- `identify static chart "Sales"` selects one loaded, visible image by exact, case-sensitive alt text. Review the label and viewport bounds in Chrome. The extension accepts simple same-origin image paths ending in `.jpg` or `.jpeg`. It checks the same element, resource, dimensions and window geometry through approval and reports a one-time local identification. It cannot verify the file format, chart semantics, pixels or complete absence of overlays. No screenshot, image URL or image bytes go to Canopy. This check grants no permission to capture, edit or transfer the image.
 - `scroll to "Schedule"` scrolls one uniquely named plain heading into view and checks visibility.
 - `follow link "Getting started"` or `open the link "Getting started"` resolves one visible, unique plain anchor and navigates the current document directly to its reviewed same-origin HTTPS URL. Only root-relative or absolute paths under `/docs/`, `/help/`, `/guide/`, `/guides/`, `/learn/` and `/wiki/` are accepted. No page click or synthetic key is sent. Readback requires a new top-level document at that exact address in the same tab and window.
 

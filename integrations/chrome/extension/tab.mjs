@@ -40,6 +40,12 @@ export async function probe(api, request, bound, phase, key, live, deadline = Da
     (!bound.document || frame.documentId === bound.document) && frame.result !== undefined);
   if (phase !== "dispatch" || request.action !== "follow") await active(api, current);
   requireSafe(live());
+  if (request.action === "chart") {
+    const chart = frame.result?.chart;
+    requireSafe(chart?.id && Date.now() <= deadline && (phase === "prepare" ||
+      JSON.stringify(chart) === JSON.stringify(bound.chart)));
+    return {...current, document: frame.documentId, destination: null, chart};
+  }
   if (phase === "landed") {
     requireSafe(frame.result === true);
     return {...current, document: frame.documentId};

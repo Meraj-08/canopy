@@ -46,6 +46,45 @@ struct ChromeTabTests {
         return try #require(exchange.receive(.init(phase: "prepare", binding: binding))?.ticket)
     }
 
+    @Test func chartReviewIsSourceOnly() throws {
+        let request = try #require(ChromeRequest(.text(#"identify static chart "Sales""#)))
+        #expect(request.action == .chart)
+        for text in [#"identify editable chart "Sales""#, #"identify static chart "Sales" then send"#] {
+            #expect(ChromeRequest(.text(text)) == nil)
+        }
+        var original = tab()
+        #expect(!original.permits(request))
+        let id = UUID()
+        func region(_ token: UUID, x: Double = 10) -> ChromeChartRegion {
+            .init(id: token, x: x, y: 20, width: 100, height: 50, viewportWidth: 200, viewportHeight: 150)
+        }
+        original.chart = region(id, x: 110)
+        #expect(!original.permits(request))
+        original.chart = region(id)
+        #expect(original.permits(request))
+        var unknown = tab(doc: String(repeating: "0", count: 32))
+        unknown.chart = original.chart
+        #expect(!unknown.permits(request))
+        for reason in ["valid", "id", "geometry", "stop", "sharing", "text", "stale"] {
+            var allowed = true
+            let exchange = ChromeExchange(request: request) { allowed }
+            let ticket = try review(exchange, original)
+            let approval = ChromeExchange.Message(phase: "approve", binding: original, ticket: ticket)
+            #expect(exchange.receive(approval)?.phase == "dispatch")
+            var result = original
+            if reason == "stop" { exchange.stop() }
+            if reason == "sharing" { allowed = false }
+            if reason == "id" { result.chart = region(UUID()) }
+            if reason == "geometry" { result.chart = region(id, x: 11) }
+            let message = ChromeExchange.Message(phase: "result", binding: result,
+                                                 excerpt: reason == "text" ? "Unexpected" : nil)
+            let reply = exchange.receive(message, now: reason == "stale" ? exchange.expires : .now)
+            #expect((reply?.phase == "done") == (reason == "valid"))
+            #expect((exchange.outcome?.contains("Sales") == true) == (reason == "valid"))
+            #expect(exchange.receive(message) == nil)
+        }
+    }
+
     @Test func pairBeforeInspection() throws {
         let request = try #require(ChromeRequest(.text("read page")))
         for source in [url, url + "?token=1234", url + "/sign-in", url + "/reset_key"] {

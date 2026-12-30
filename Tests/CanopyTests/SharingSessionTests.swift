@@ -201,6 +201,26 @@ struct SharingSessionTests {
         #expect(!session.isRunning && !session.unreportedReservation && session.committedUSD == 0)
     }
 
+    @Test func idleChartPairingExpiresEvenWhenSharingIsRestored() {
+        var gate = SharingGate()
+        var saved = SharingChoices()
+        saved.set(.pictures, .openai, true)
+        let paired = gate.choiceRevision
+        let task = gate.revision
+        gate.turn(.pictures, .openai, on: false)
+        gate.turn(.pictures, .openai, on: true)
+        #expect(gate.choices(saved: saved) == saved)
+        #expect(gate.revision == task)
+        #expect(gate.choiceRevision > paired)
+
+        let fresh = gate.choiceRevision
+        gate.savedChoicesWillChange(from: saved, to: saved)
+        #expect(gate.choiceRevision == fresh)
+        gate.savedChoicesWillChange(from: saved, to: nil)
+        gate.savedChoicesWillChange(from: nil, to: saved)
+        #expect(gate.choiceRevision > fresh)
+    }
+
     @Test func restoringPermissionDoesNotReviveTheCurrentTask() {
         var saved = SharingChoices()
         saved.set(.text, .openai, true)

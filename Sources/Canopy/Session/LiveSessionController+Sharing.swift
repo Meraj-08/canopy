@@ -9,6 +9,9 @@ struct SharingGate {
     private var reported = SharingChoices()
     private var given = SharingChoices()
     private(set) var revision: UInt64 = 0
+    // A pending local review can outlive a withdrawal and restoration between
+    // messages, even while idle with no task or connection to invalidate.
+    private(set) var choiceRevision: UInt64 = 0
     private(set) var staged: SharingScope?
     // Display only. Staging a grant does not mean the send completed.
     var confirmedObservation: Int? {
@@ -48,8 +51,14 @@ struct SharingGate {
     func withdrawnSinceGiven(saved: SharingChoices) -> SharingChoices { given.subtracting(duringTask(saved: saved)) }
 
     mutating func turn(_ kind: SharingKind, _ company: SharingCompany, on: Bool) {
-        withdrawn.set(kind, company, !on)
+        let withdrawing = !on
+        if withdrawn.allows(kind, company) != withdrawing { choiceRevision &+= 1 }
+        withdrawn.set(kind, company, withdrawing)
         if !on { atTaskStart.set(kind, company, false) }
+    }
+
+    mutating func savedChoicesWillChange(from old: SharingChoices?, to next: SharingChoices?) {
+        if old != next { choiceRevision &+= 1 }
     }
 
     func choices(saved: SharingChoices) -> SharingChoices { saved.subtracting(withdrawn) }
@@ -173,6 +182,7 @@ extension LiveSessionController {
 
     /// Covers changes that did not come from setSharing, such as starting with fresh settings.
     func savedSharingWillChange(from old: SharingChoices?, to next: SharingChoices?) {
+        sharingGate.savedChoicesWillChange(from: old, to: next)
         let removed = (old ?? SharingChoices()).subtracting(next ?? SharingChoices())
         sharingTurnedOff(removed.companies)
     }
