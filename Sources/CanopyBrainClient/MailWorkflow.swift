@@ -194,7 +194,7 @@ struct MailWorkflow<Handle: Hashable> {
 
         private var pending: (mail: ReviewedMail, deadline: ContinuousClock.Instant)?
         private var expiry: Task<Void, Never>?
-        fileprivate private(set) var generation: UInt64 = 0
+        private(set) var generation: UInt64 = 0
 
         func clear() {
             generation &+= 1
@@ -267,6 +267,9 @@ struct MailWorkflow<Handle: Hashable> {
         return .success((rows, summary))
     }
 
+    #if DEBUG
+    var offlineDraft: OfflineMailDraft?
+    #endif
     let snapshot: (MailRequest, Scope?) -> Snapshot?
     let write: (Write) -> GeneralAction.Delivery
     let selectionReady: () -> Bool
