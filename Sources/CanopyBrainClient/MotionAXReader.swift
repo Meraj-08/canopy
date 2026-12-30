@@ -152,19 +152,23 @@ final class MotionAXReader {
         return (sheets as? [AXUIElement])?.isEmpty == true && available
     }
 
-    func focusedArea(_ root: AXUIElement) -> AXUIElement? {
-        var next = element(root, kAXFocusedUIElementAttribute)
+    func focusedArea(_ root: AXUIElement, window: AXUIElement) -> AXUIElement? {
+        // Focus itself may be absent. A present control must prove its path
+        // to this window, even when neither surface contains a web area.
+        guard var node = element(root, kAXFocusedUIElementAttribute) else { return nil }
         var seen = Set<AXUIElement>()
         var area: AXUIElement?
-        while let node = next {
+        while true {
             guard seen.count < AXAncestry.limit, seen.insert(node).inserted else { failed = true; return nil }
             // A focused menu or dialog need not belong to the window's child tree.
             guard let (role, _) = visibleRole(node), value(node, "AXShownMenuUIElement") == nil,
                   available else { failed = true; return nil }
+            if node == window { return area }
+            guard node != root, role != kAXWindowRole, role != kAXApplicationRole,
+                  let parent = element(node, kAXParentAttribute) else { failed = true; return nil }
             if area == nil && role == "AXWebArea" { area = node }
-            next = element(node, kAXParentAttribute)
+            node = parent
         }
-        return area
     }
 
     func tabsMatch(_ tabs: [AXUIElement: Bool]) -> Bool {

@@ -63,7 +63,7 @@ struct MotionAXReaderTests {
         if scenario == "tabs" {
             #expect(!reader.tabsMatch(Dictionary(uniqueKeysWithValues: nodes.map { ($0, true) })))
         } else {
-            #expect(reader.focusedArea(nodes[0]) == nil)
+            #expect(reader.focusedArea(nodes[0], window: nodes[31]) == nil)
         }
         #expect(!reader.available)
         #expect(timeouts.last == 0.01)
@@ -200,7 +200,7 @@ extension MotionAXReaderTests {
         }
         @MainActor func sameWindow() -> Bool {
             guard reader.element(root, kAXFocusedWindowAttribute) == window,
-                  reader.focusedArea(root) == nil else { return false }
+                  reader.focusedArea(root, window: window) == nil else { return false }
             return reader.clearAttachments(root: root, window: window)
         }
         try #require(sameWindow())
@@ -240,5 +240,73 @@ extension MotionAXReaderTests {
                 }, copy: { _, _, _ in Issue.record("Unexpected child copy"); return .cannotComplete })
             })
         #expect(matched == (scenario == "zero" || role == "AXStaticText"))
+    }
+}
+
+extension MotionAXReaderTests {
+    @Test(arguments: ["native", "web", "absent", "otherWindow", "nestedWindow", "missingParent", "unsupportedParent",
+                      "failedParent", "webOrphan", "cycle", "application"], [false, true])
+    func focusedWindowAncestry(_ scenario: String, finalCheck: Bool) throws {
+        let root = AXUIElementCreateApplication(.max)
+        let window = AXUIElementCreateApplication(.max - 1)
+        let other = AXUIElementCreateApplication(.max - 2)
+        let focus = AXUIElementCreateApplication(.max - 3)
+        let group = AXUIElementCreateApplication(.max - 4)
+        var changed = !finalCheck
+        var windowParentReads = 0
+        var reads = 0
+        let reader = MotionAXReader(budget: .init(deadline: .now + .milliseconds(700)), configure: { _, _ in true }) {
+            node, key in
+            reads += 1
+            if key == kAXFocusedWindowAttribute { return (.success, window) }
+            if key == kAXFocusedUIElementAttribute {
+                return changed && scenario == "absent" ? (.noValue, nil) : (.success, focus)
+            }
+            if key == kAXRoleAttribute {
+                if node == window || node == other { return (.success, "AXWindow" as CFString) }
+                if node == root { return (.success, "AXApplication" as CFString) }
+                if node == group && ["web", "webOrphan"].contains(scenario) { return (.success, "AXWebArea" as CFString) }
+                return (.success, "AXGroup" as CFString)
+            }
+            if key == kAXParentAttribute {
+                if node == window || node == other { windowParentReads += 1 }
+                if node == focus { return (.success, group) }
+                if node == other && scenario == "nestedWindow" { return (.success, window) }
+                if node == group {
+                    if changed {
+                        switch scenario {
+                        case "otherWindow", "nestedWindow": return (.success, other)
+                        case "missingParent", "webOrphan": return (.noValue, nil)
+                        case "unsupportedParent": return (.attributeUnsupported, nil)
+                        case "failedParent": return (.cannotComplete, nil)
+                        case "cycle": return (.success, focus)
+                        case "application": return (.success, root)
+                        default: break
+                        }
+                    }
+                    return (.success, window)
+                }
+            }
+            return (.attributeUnsupported, nil)
+        }
+        @MainActor func sameWindow() -> Bool {
+            guard reader.element(root, kAXFocusedWindowAttribute) == window else { return false }
+            let area = reader.focusedArea(root, window: window)
+            let expected = ["web", "webOrphan"].contains(scenario) ? group : nil
+            return area == expected && reader.tabsMatch([:]) && reader.clearAttachments(root: root, window: window)
+        }
+        if finalCheck {
+            try #require(sameWindow())
+            changed = true
+        }
+        let valid = ["native", "web", "absent"].contains(scenario)
+        #expect(sameWindow() == valid)
+        #expect(windowParentReads == 0)
+        if !valid {
+            let stopped = reads
+            #expect(!reader.available)
+            #expect(!sameWindow())
+            #expect(reads == stopped)
+        }
     }
 }

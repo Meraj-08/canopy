@@ -2143,7 +2143,7 @@ public final class DesktopActionExecutor {
         }
         let frame: AXUIElement?
         if let motion {
-            frame = motion.focusedArea(root)
+            frame = motion.focusedArea(root, window: window)
         } else {
             let focused = root.element(kAXFocusedUIElementAttribute)
             frame = path(focused)?.first { $0.string(kAXRoleAttribute) == "AXWebArea" }
