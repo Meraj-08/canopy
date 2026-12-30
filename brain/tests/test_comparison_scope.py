@@ -1,6 +1,8 @@
 """Offline comparisons only. The checked-in browser reports predate approval ledgers."""
+import asyncio
 import json
 import unittest
+from unittest import mock
 
 if __package__:
     from .test_paired_bench import bench, live_bench, row
@@ -21,6 +23,49 @@ def campaign(rows):
 
 
 class ComparisonScopeTests(unittest.TestCase):
+    def test_local_click_preserves_results_without_fixed_policy_audit(self):
+        trial = row("Canopy", 1, lines=["click #1"],
+                    attempts=[dict(kind="click", approved=True, ran=True, refused=None)])
+        report = bench.build_report([trial], products=["Canopy"], rounds=1, seed=1,
+                                    planner=dict(kind="local_model", model="fixture"),
+                                    environment=dict(canopy="fixture"), unavailable=[])
+        result, = live_bench.normalize_paired_report(json.loads(json.dumps(report)))
+        info = result["comparison"]["products"]["Canopy"]
+        self.assertEqual((result["passed"], info["questions"]), (1, 1))
+        self.assertIsNone(info["approval_questions"])
+        self.assertIsNone(info["clarification_questions"])
+        with self.assertRaisesRegex(ValueError, "inconsistent attempt"):
+            campaign([trial])
+
+    def test_tool_schedule_only_counts_eligible_tasks_before_browser_availability(self):
+        async def synthetic(task, product, setup):
+            return row(product, 1, task=task.id, category=task.category)
+
+        for flag in ("--browser-use-python", "--playwright-mcp"):
+            args = bench.parse_args([flag, "/fixture", "--rounds", "2"])
+            with (self.subTest(flag=flag), mock.patch.object(bench.tools, "version", return_value="test"),
+                  mock.patch.object(bench, "Browser") as browser, mock.patch.object(bench, "run_one", synthetic),
+                  mock.patch.object(bench, "git", return_value=""), mock.patch("builtins.print"),
+                  mock.patch.object(bench.platform, "mac_ver", return_value=("test", "", "")),
+                  mock.patch.object(bench.os, "getloadavg", return_value=(0, 0, 0))):
+                browser.return_value.__enter__.return_value.version = "fixture/1"
+                report, code = asyncio.run(bench.campaign(args))
+                scope = report["comparison"]
+                self.assertEqual((code, scope["matched"], scope["scheduled_per_product"]), (0, 12, 12))
+                self.assertTrue(scope["complete_pair"])
+                filtered = bench.parse_args([flag, "/fixture", "--rounds", "2",
+                                             "--only", "correct-midway", "--only", "draw-triangle"])
+                subset, code = asyncio.run(bench.campaign(filtered))
+                self.assertEqual((code, subset["comparison"]["matched"],
+                                  subset["comparison"]["scheduled_per_product"]), (0, 2, 2))
+                self.assertEqual([task["task"] for task in subset["measured"]["tasks"]], ["correct-midway"])
+                browser.side_effect = bench.Unavailable("missing")
+                unavailable, code = asyncio.run(bench.campaign(args))
+                self.assertEqual((code, unavailable["comparison"]["scheduled_per_product"]), (2, 12))
+                self.assertEqual(unavailable["comparison"]["matched"], 0)
+                self.assertFalse(unavailable["comparison"]["complete_pair"])
+
+
     def test_archives_keep_engine_scores_and_separate_paired_denominators(self):
         for revision, common, questions in (("62b7a4a2", 44, 80), ("9169f46b", 43, 79)):
             report = archive(revision)

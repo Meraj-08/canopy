@@ -1136,7 +1136,7 @@ def comparison(report):
         corrections = [r for r in group if planned[r["task"]].correction]
         known = [r for r in corrections if "resubmitted" in r]
         ledger = None
-        if name == "Canopy" and any("attempts" in r for r in group):
+        if policy and name == "Canopy" and any("attempts" in r for r in group):
             from compare_approvals import audit
             ledger = audit(group)
         tool = name not in PRODUCTS
@@ -1295,7 +1295,6 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 async def campaign(args) -> tuple[dict, int]:
     tasks = [t for t in TASKS if not args.only or t.id in args.only]
-    scheduled_tasks = list(tasks)
     unavailable = [
         dict(baseline="Canopy and Freefall Mac apps", reason="They need the Mac's foreground and its permissions."),
         dict(baseline="Handwriting on a canvas",
@@ -1315,6 +1314,8 @@ async def campaign(args) -> tuple[dict, int]:
             if task.id not in tools.SUPPORTED:
                 unavailable.append(dict(baseline=task.id, reason="Outside the matched button tasks."))
         tasks = [task for task in tasks if task.id in tools.SUPPORTED]
+    scheduled_tasks = list(tasks)
+    if tool_path:
         try:
             version = tools.version(product, tool_path)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
