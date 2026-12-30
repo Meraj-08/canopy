@@ -21,17 +21,17 @@ from .decider import direct_only
 from .redirect import ArchiveRevision
 from .instant import DirectRequest
 from .instant_shortcuts import browser_request
-from .dispatch import (DispatchCertainty, PREVIEW, THUMBNAILS_ALREADY_CHECKED, THUMBNAILS_CHECKED,
+from .dispatch import (CapabilityRejection, validate_registered_command, DispatchCertainty, PREVIEW, THUMBNAILS_ALREADY_CHECKED, THUMBNAILS_CHECKED,
                        preview_thumbnails, SAVE_KEYS, valid_stamp)
 from .egress.policy import EgressViolation
 from .task_replanning import Rejection
-from .goal_check import (_FIXED_EVIDENCE, _QUOTED, _clauses, _masked_goal, APP_NAMES, CheckNeedsText, ReviewGap, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
+from .goal_check import (_POSITION, _FIXED_EVIDENCE, _QUOTED, _clauses, _masked_goal, APP_NAMES, CheckNeedsText, ReviewGap, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, explicit_presses, field_assignments, goal_activation_requirement, has_independent_readback_evidence, label_literal_ids,
                          normalize_app, NOTE_CREATION, receipt, requested_app, requested_input, requests_document, verify_goal,
                          without_screen_text)
 from .workflows import BrowserHandoff
 from .task_plan import (Obstacle, PLAN_INSTRUCTIONS, RegistryStep, TaskPlan,
-                        proposal, split_prefix)
+                        _matches_placement, _objective_matches_app, proposal, split_prefix)
 from .task_preparation import VerifiedPreparation
 from .task_progress import (account, fingerprint, input_identity, matching_inputs, navigation_step,
                             repeats, target_changed, target_context, unconditional_sequence)
@@ -1464,6 +1464,21 @@ def _masked_step_clauses(goal: str, steps: list[dict]) -> list[str] | None:
     return parts
 
 
+def _places_opened_window(clause: str, app: str) -> bool:
+    """A position must apply to the opened window, not describe a control."""
+    clause = " ".join(clause.lower().split())
+    if _POSITION.fullmatch(clause):
+        return True
+    name = re.escape(app.lower())
+    prefix = re.match(
+        r"(?:move|place|put|snap|tile|position|resize|arrange) "
+        rf"(?:(?:it|(?:the |its |this |that )?(?:{name}(?:['’]s)? )?window|{name}) )?"
+        r"(?:(?:to|on|in|into) )?(?:the )?",
+        clause,
+    )
+    return bool(prefix and _POSITION.fullmatch(clause, prefix.end()))
+
+
 def _step_scope_bundle(steps: list[dict], index: int) -> str | None:
     scope = None
     for step in steps[:index + 1]:
@@ -2060,6 +2075,57 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     unproven = set()
     ambiguous_changes = set()
     prior_inputs = tuple(task.verified_inputs) if resuming else ()
+    # Only opt in for structured two-clause app placement requests. Keep the
+    # post-open target local to this worker, never a checkpoint or a permit.
+    placement_app = None
+    if not resuming and step_masks and len(step_masks) == 2:
+        opened_app = requested_app(task.steps[0]["request"])
+        if opened_app and _places_opened_window(step_masks[1], opened_app):
+            placement_app = opened_app
+    placement_target = None
+
+    def placement_refusal(turn: _LiveTurn, cmd: Command, destination: str | None) -> tuple[str, str] | None:
+        """Check one head against this run's prefix. Never execute a projection."""
+        proposed = turn.plan
+        if (not proposed or proposed.goal != goal or proposed.sent or proposed.obstacle
+                or tuple(n.output for n in proposed.steps) != ("app", "window")
+                or turn.node not in proposed.ready or turn.node != cursor + 1
+                or len(proposed.results) != cursor or len(receipts) != cursor
+                or sent or unproven):
+            return ("blocked", "The proposed step doesn't match verified progress.")
+        if cursor == 0:
+            if (cmd.kind != K.OPEN or not destination
+                    or APP_NAMES[destination].casefold() != placement_app.casefold()
+                    or not _objective_matches_app(proposed.steps[0].objective, destination)):
+                return ("blocked", "Check which app to open.")
+        else:
+            # Open proves ACTIVE only. WINDOW must come from the
+            # tagged readback, never from projecting the two steps.
+            if (placement_target != session._plan_target() or not session.scope_id
+                    or not session.observed_window_id
+                    or session.scan_status != "complete" or len(task.verified_prefix) != 1
+                    or not session._verified_plan_prefix(task, proposed)):
+                return ("stale", "Check the opened window before moving it.")
+            if (cmd.kind != K.MOVE_WINDOW or destination != session.active_app
+                    or APP_NAMES.get(session.active_app, "").casefold() != placement_app.casefold()
+                    or proposed.steps[1].needs != (1,) or proposed.results[0].node != 1
+                    or proposed.results[0].action != "open" or len(projection) != 1
+                    or not proposed.project([], prefix=projection)
+                    or not _objective_matches_app(proposed.steps[1].objective, session.active_app)
+                    or not _objective_matches_app(task.steps[1]["request"], session.active_app)
+                    or not _matches_placement(proposed.steps[1].objective, cmd.args)
+                    or not _matches_placement(task.steps[1]["request"], cmd.args)):
+                return ("blocked", "Check the requested window placement.")
+        try:
+            # Local validation only. process_command still allocates
+            # the wire ID and owns signing, approval and dispatch.
+            validate_registered_command(cmd.to_wire("candidate"),
+                                        context=session.capability_execution_context())
+        except CapabilityRejection as exc:
+            return ("stale" if exc.status == "stale" else "blocked",
+                    "The current window step isn't available.")
+        return None
+
     preliminary_open_id = None
     preliminary_fingerprints: set[tuple[str, str]] = set()
     activation_revision = 0
@@ -2076,6 +2142,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             # verified checklist step for a later correction.
             if not preliminary_open_id or (cursor == 1 and task.steps[0]["state"] == "verified"):
                 task.verified_prefix.append(row)
+                if placement_app and preliminary_open_id:
+                    # Pin the reobserved window before any planner reply or retry.
+                    placement_target = session._plan_target()
                 if eff:
                     extra_prior.append(eff)
                     task.verified_inputs.append(eff)
@@ -2549,6 +2618,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         if observed.results:
                             prefix = observed.project([(1, preliminary_open_id, cmd)])
                             if prefix:
+                                if placement_app and placement_target != session._plan_target():
+                                    return finish("stale", "Check the opened window before moving it.")
                                 plan, projection = observed, prefix
                     rejected += 1
                     record_plan_attempt("blocked")
@@ -2966,6 +3037,11 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     repeated = repeated or thumbnail_retry
                     thumbnail_attempts += 1
                 thumbnail_retry = False
+                if (placement_app and session.general_act and mode == ExecutionMode.DRIVE
+                        and (turn.structured_head or plan is not None)):
+                    refusal = placement_refusal(turn, cmd, destination)
+                    if refusal:
+                        return finish(*refusal)
                 pending_dispatch = not cmd.is_read_only
                 previously_safe = task.resumable
                 if general and (repeated or changed_again):
@@ -3551,6 +3627,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             projection = plan.project(
                                 [(turn.node, cmd_id, cmd)], prefix=projection, preparation=preparation
                             ) or ()
+                            if placement_app and cmd.kind == K.OPEN and len(projection) == 1:
+                                placement_target = session._plan_target()
                         else:
                             projection = ()
                     else:

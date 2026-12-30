@@ -746,8 +746,11 @@ class PairedOpenFixture(VoiceSessionFixture):
     options = {"mode": "drive", "drive_consent": True, "capabilities": [
         "task.started", "voice.observe", "capture.invalidation", "act.general.v1",
     ]}
+    script = ('plan 1 [[],[["app","{objective}",[]],["text","amber",[1]]]] :: open TextEdit',
+              'node 2 :: type amber', 'say "Check the field"')
     pause_before_edit = False
     literal = "amber"
+    preliminary_app = "TextEdit"
     app_objective = "TextEdit"
     goal = "open TextEdit, type amber"
     initial = dict(active_app="com.apple.Safari", window_id=11, display_id=1, capture_generation=1,
@@ -763,8 +766,6 @@ class PairedOpenFixture(VoiceSessionFixture):
         self.assertTrue(self.session.general_act)
         self.prompts = []
         self.waiting = asyncio.Event()
-        lines = iter(['plan 1 [[],[["app","{objective}",[]],["text","amber",[1]]]] :: open TextEdit',
-                      'node 2 :: type amber', 'say "Check the field"'])
 
         async def respond(request):
             if len(self.prompts) == 1 and self.pause_before_edit:
@@ -772,7 +773,7 @@ class PairedOpenFixture(VoiceSessionFixture):
                 await asyncio.Future()
             content = json.loads(request.content)["messages"][-1]["content"]
             self.prompts.append(content[0]["text"] if isinstance(content, list) else content)
-            line = next(lines).format(objective=self.app_objective).replace("amber", self.literal)
+            line = self.script[len(self.prompts) - 1].format(objective=self.app_objective).replace("amber", self.literal)
             return httpx.Response(200, stream=Body(delta(line), DONE))
 
         self.session.router = AppNotesRouter([parse_provider_spec("ollama:fixture")], budget=self.session.budget,
@@ -802,7 +803,7 @@ class PairedOpenFixture(VoiceSessionFixture):
     async def begin(self, spoken, *, final=None, stop=False, fail=False, refused=False, wrong_app=False,
                     invalid_identity=False, missing_picture=False):
         if spoken:
-            stt = LocalScript("Canopy, open TextEdit", "Canopy, " + self.goal)
+            stt = LocalScript(f"Canopy, open {self.preliminary_app}", "Canopy, " + self.goal)
             self.enterContext(patch("canopy_brain.server.route.prepare", return_value=stt))
             await self.listen()
             self.feed(1, SPEECH + PAUSE)
@@ -830,7 +831,7 @@ class PairedOpenFixture(VoiceSessionFixture):
             self.submit("ax.elements", cmd_id=action["cmd_id"], **self.opened)
         else:
             self.observation("ax.elements", self.opened, cmd_id=action["cmd_id"])
-        bundle = "com.apple.Safari" if wrong_app else "com.apple.TextEdit"
+        bundle = "com.apple.Safari" if wrong_app else self.opened["active_app"]
         self.submit("action.result", cmd_id=action["cmd_id"], ok=True, verified=True,
                     evidence=f"Frontmost application verified: {bundle} (current Space=visible, minimized=no)")
         if spoken:
