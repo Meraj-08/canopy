@@ -11,7 +11,7 @@ from canopy_brain.capability_registry import validate_plan
 from canopy_brain.task_preparation import VerifiedPreparation
 from canopy_brain.commands import CommandParseError, parse_command
 from canopy_brain.providers import (InterruptedPlannerReply, ModelRouter, ProviderSpec,
-                                    _MAX_OUTPUT_CHARS, _MAX_OUTPUT_TOKENS)
+                                    _MAX_OUTPUT_CHARS, _MAX_OUTPUT_TOKENS, parse_provider_spec)
 from canopy_brain.recovery import _LiveTurn, describe
 from canopy_brain.task_plan import (MAX_CONSTRAINTS, MAX_PLAN_BYTES, MAX_STEPS, Obstacle, Result,
                                    ResultKind, TaskPlan, proposal)
@@ -178,6 +178,69 @@ class PlanLoopTests(GeneralActFixture):
         self.assertEqual(requests[0]["max_tokens"], _MAX_OUTPUT_TOKENS)
         return task, requests
 
+    def route_replies(self):
+        payload = encode([["app", "Notes", []], ["app", "TextEdit", [1]]], [])
+        yield f"plan 1 {payload} :: open Notes\nnode 2 :: open Safari"
+        yield "node 2 :: open TextEdit\n"
+        yield 'say "Check"'
+
+    async def check_route(self, *, interrupted=False):
+        observed = []
+        self.s.observe_task_plan = lambda task, plan, count: observed.append((task, plan))
+        self.outcomes = [(verified("Foreground app verified"), [], app)
+                         for app in ("com.apple.Notes", "com.apple.TextEdit")]
+        task = (await self.s.run_task("Open Notes then open TextEdit then compare their contents"))["task"]
+        self.assertEqual(task["status"], "failed" if interrupted else "handoff", task)
+        targets = ["Notes"] if interrupted else ["Notes", "TextEdit"]
+        self.assertEqual([c["args"]["target"] for c in self.commands], targets)
+        record, plan = observed[-1]
+        ids = [c["cmd_id"] for c in self.commands]
+        self.assertEqual(len(set(ids)), len(targets))
+        self.assertEqual([r.cmd_id for r in plan.results], ids)
+        self.assertEqual([r["action"] for r in record.verified_prefix], ["open"] * len(targets))
+
+    def local_stream(self, *, interrupt_node=False):
+        calls = []
+        replies = self.route_replies()
+
+        def respond(request):
+            calls.append(request.url.port)
+            if len(calls) == 1:
+                return httpx.Response(503)
+            line = next(replies)
+            if interrupt_node and line.startswith("node "):
+                body = Body(delta(line), delta("open Safari\n"), httpx.ReadError("lost stream"))
+            else:
+                body = Body(delta(line[:3]), delta(line[3:]), DONE)
+            return httpx.Response(200, stream=body)
+
+        specs = [parse_provider_spec(route) for route in ("ollama:fixture", "lmstudio:backup")]
+        self.s.router = ModelRouter(specs, budget=self.s.budget, transport=httpx.MockTransport(respond))
+        return calls
+
+    async def test_local_stream_after_pre_output_fallback(self):
+        calls = self.local_stream()
+        await self.check_route()
+        self.assertEqual(calls, [11434, 1234, 11434, 11434])
+
+    async def test_interrupted_node_keeps_first_receipt_without_fallback(self):
+        calls = self.local_stream(interrupt_node=True)
+        await self.check_route(interrupted=True)
+        self.assertEqual(calls, [11434, 1234, 11434])
+
+    async def test_subscription_batch_keeps_verified_prefix(self):
+        if __package__:
+            from .test_subscription_runtime import PRIMARY, SPECS, adapter
+        else:
+            from test_subscription_runtime import PRIMARY, SPECS, adapter
+
+        host = adapter(PRIMARY)
+        host.complete.side_effect = self.route_replies()
+        self.s.router = ModelRouter(SPECS, budget=self.s.budget, subscription_allow_cloud=True)
+        with patch("canopy_brain.subscription.make_adapter", return_value=host) as create:
+            await self.check_route()
+        self.assertEqual([c.args[0] for c in create.call_args_list], [PRIMARY] * 3)
+
     async def test_maximum_plan_through_streaming_router(self):
         self.outcomes = [(verified("Foreground app verified"), [], "com.apple.TextEdit")]
         task, requests = await self.stream_plan(delta('open "Text'), delta('Edit"'), DONE)
@@ -192,6 +255,15 @@ class PlanLoopTests(GeneralActFixture):
         self.assertEqual(task["status"], "failed", task)
         self.assertEqual(len(requests), 1)
         self.assertFalse(self.commands or self.permits)
+
+    async def test_structured_lookahead_cannot_hide_token_cutoff(self):
+        self.outcomes = [(verified("Foreground app verified"), [], "com.apple.TextEdit")]
+        task, requests = await self.stream_plan(
+            delta("open TextEdit\nnode 2 :: ax_press #9\n"),
+            event({"choices": [{"finish_reason": "length"}]}))
+        self.assertFalse(self.commands or self.permits)
+        self.assertEqual(task["status"], "failed", task)
+        self.assertEqual(len(requests), 1)
 
     async def test_character_overflow_does_not_dispatch_partial_line(self):
         task, requests = await self.stream_plan(delta("open TextEdit"), delta(" " * _MAX_OUTPUT_CHARS))
