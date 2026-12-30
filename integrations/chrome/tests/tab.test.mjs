@@ -200,6 +200,17 @@ function chartFixture(t) {
     outerHeight: 500, devicePixelRatio: 2, visualViewport: {scale: 1, offsetLeft: 0, offsetTop: 0},
     addEventListener: (event, fn) => { events[event] = fn; },
     removeEventListener: event => { delete events[event]; }});
+  const plain = {
+    transform: "none", rotate: "none", translate: "none", scale: "none", clipPath: "none",
+    objectFit: "fill", content: "normal",
+    paddingTop: "0px", paddingRight: "0px", paddingBottom: "0px", paddingLeft: "0px",
+    borderTopWidth: "0px", borderRightWidth: "0px", borderBottomWidth: "0px", borderLeftWidth: "0px",
+    borderTopLeftRadius: "0px", borderTopRightRadius: "0px",
+    borderBottomLeftRadius: "0px", borderBottomRightRadius: "0px"
+  };
+  f.node.parentElement = {style: {...plain}};
+  f.node.style = {...plain};
+  window.getComputedStyle = el => el.style;
   globalThis.HTMLImageElement = f.Anchor;
   t.after(() => { delete globalThis.HTMLImageElement; });
   f.doc.getAnimations = () => [];
@@ -225,8 +236,39 @@ test("chart selection requires a unique visible plain image", async t => {
   await assert.rejects(f.run(chart, "prepare"));
 });
 
+test("plain chart retains the exact viewport box through dispatch", async t => {
+  const f = chartFixture(t);
+  const bound = await f.run(chart, "prepare");
+  const approved = await f.run(chart, "approve", bound);
+  const result = await f.run(chart, "dispatch", approved);
+  assert.deepEqual(result.chart, {id: bound.chart.id, x: 0, y: 0, width: 50, height: 50,
+    viewportWidth: 200, viewportHeight: 300});
+  assert.deepEqual(f.sent, []);
+});
+
+test("chart review requires a plain image box at preparation and approval", async t => {
+  const f = chartFixture(t);
+  const style = f.node.style;
+  for (const [key, value] of Object.entries({
+    objectFit: "contain", content: 'url("other.jpg")', paddingBottom: "1px",
+    borderLeftWidth: "1px", borderTopRightRadius: "4px", transform: "matrix(-1, 0, 0, 1, 0, 0)",
+    clipPath: "inset(5px)", rotate: undefined
+  })) {
+    const previous = style[key];
+    style[key] = value;
+    await assert.rejects(f.run(chart, "prepare"), /Unavailable document or target/, key);
+    style[key] = previous;
+  }
+  const bound = await f.run(chart, "prepare");
+  style.objectFit = "cover";
+  await assert.rejects(f.run(chart, "approve", bound), /Unavailable document or target/);
+});
+
 test("chart review binds one image, geometry, frame and active tab", async t => {
   for (const [name, change] of Object.entries({
+    padded: f => { f.node.style.paddingRight = "5px"; },
+    clipped: f => { f.node.parentElement.style.clipPath = "inset(3px)"; },
+    mirrored: f => { f.node.parentElement.style.scale = "-1 1"; },
     duplicate: f => f.nodes.push({alt: "Sales"}),
     ambiguous: f => f.nodes.push({alt: " Sales "}),
     replacement: f => { f.nodes[0] = Object.assign(new f.Anchor(), f.node); },
