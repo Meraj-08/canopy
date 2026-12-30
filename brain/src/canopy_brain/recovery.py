@@ -2224,7 +2224,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     # A verified open is progress, never evidence of an empty or new editor.
     live_draft = (session.general_act and session.tracked_observations and session.mode == ExecutionMode.DRIVE
                   and insertion and insertion[0] == len(task.steps) - 1 and len(task.steps) in (2, 3)
-                  and (len(task.steps) == 2 or requested_app(task.steps[0]["request"]) == "TextEdit"))
+                  and (len(task.steps) == 2 or (requested_app(task.steps[0]["request"]) or "").casefold() == "textedit"))
     draft_baseline = session._plan_target() if live_draft and session.active_app == "com.apple.TextEdit" else None
     new_editor = None
     document_id = None

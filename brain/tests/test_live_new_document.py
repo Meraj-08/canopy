@@ -58,7 +58,7 @@ class DocumentFixture:
         self.result(creation, self.draft)
         edit = (await self.read("action.execute")).data
         self.assertEqual([a["kind"] for a in self.actions], ["open", "new_document", "type"])
-        self.assertEqual(edit["args"], dict(text="amber", expect="new_document", review="required"))
+        self.assertEqual(edit["args"], dict(text=self.literal, expect="new_document", review="required"))
         self.assertEqual(edit["permit"]["window_id"], 33)
         self.assertEqual(edit["permit"]["capture_generation"], self.draft["capture_generation"])
         self.assertIsNone(self.session._document_origin)
@@ -73,10 +73,19 @@ class DocumentFixture:
     async def test_verified(self):
         edit = await self.reviewed_edit()
         self.result(edit, dict(self.draft, capture_generation=self.session.capture_generation + 1,
-                               elements=[dict(FIELD, value="amber")]), "AX selection replacement matched", approved=True)
+                               elements=[dict(FIELD, value=self.literal)]), "AX selection replacement matched", approved=True)
         task = (await self.read("task.updated")).data["task"]
         self.assertEqual(task["status"], "completed", task)
         self.assertEqual(len(self.actions), 3)
+
+    async def test_lowercase_app(self):
+        self.goal = "open textedit, create a new document, type amber"
+        await self.test_verified()
+
+    async def test_mixed_case_app(self):
+        self.literal = "AmBeR"
+        self.goal = f"open TeXtEdIt, create a new document, type {self.literal}"
+        await self.test_verified()
 
     async def test_existing_document(self):
         self.goal = PairedOpenFixture.goal
@@ -270,6 +279,13 @@ for name, changes in {
 
 class TestTyped(DocumentFixture, PairedOpenFixture):
     spoken = False
+
+    async def test_lowercase_app_requires_verified_open_even_when_active(self):
+        self.script = ("new_document", "type amber")
+        self.observation("ax.elements", self.opened)
+        self.submit("input.text.append", text="open textedit, create a new document, type amber")
+        await self.read("task.started")
+        self.assertEqual((await self.closed(0))["status"], "stale")
 
     async def test_combined_open_and_create(self):
         self.goal = 'open a new TextEdit document, then type "amber"'
