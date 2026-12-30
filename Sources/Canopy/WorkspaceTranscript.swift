@@ -29,10 +29,9 @@ struct WorkspaceTranscript: View {
     private var earlierTurns: String { "canopy-workspace-earlier-turns" }
 
     private var stopAction: (() -> Void)? {
-        guard session.isRunning || session.liveEnabled else { return nil }
+        guard session.pipNeedsTaskStop else { return nil }
         return {
-            session.emergencyStop(
-                reason: "Stopped",
+            session.stopTask(
                 stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .workspace)
             )
         }
@@ -412,6 +411,7 @@ struct WorkspaceTaskHistory: View {
     @ObservedObject var store: ConversationStore
     let navigationLocked: Bool
     let stop: (() -> Void)?
+    let stopLabel: String
     let openChat: (UUID, UUID) -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -420,16 +420,19 @@ struct WorkspaceTaskHistory: View {
             HStack {
                 Text("Task history").font(.title2.bold())
                 Spacer()
-                if let stop { Button("Stop", role: .destructive, action: stop) }
+                if let stop { Button(stopLabel, role: .destructive, action: stop) }
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            if store.conversations.allSatisfy({ $0.entries.isEmpty }) {
+            if store.isPrivate {
+                ContentUnavailableView("Private task", systemImage: "lock",
+                                       description: Text("Leave private mode to see saved tasks."))
+            } else if store.historyTasks.allSatisfy({ $0.entries.isEmpty }) {
                 ContentUnavailableView("No tasks yet", systemImage: "clock",
                                        description: Text("Completed and interrupted tasks will appear here."))
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 15) {
-                        ForEach(store.conversations.sorted { $0.updatedAt > $1.updatedAt }) { chat in
+                        ForEach(store.historyTasks.sorted { $0.updatedAt > $1.updatedAt }) { chat in
                             ForEach(chat.entries.sorted { $0.createdAt > $1.createdAt }) { entry in
                                 VStack(alignment: .leading, spacing: 7) {
                                     HStack {

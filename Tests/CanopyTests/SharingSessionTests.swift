@@ -1,4 +1,5 @@
 @testable import CanopyBrainClient
+import ApplicationServices
 import Foundation
 import Testing
 @testable import Canopy
@@ -79,6 +80,133 @@ struct SharingSessionTests {
         session.beginSharingForTask()
         #expect(session.connectedProviders == routes)
         #expect(session.screenCaptureEnabled && session.picturesAllowed)
+    }
+
+    @Test func stagedChoicesOnlyIncludeConfiguredRecipientsAndPrimaryImages() {
+        defer { clean() }
+        let session = session()
+        session.recordConnectedProviders(["openai:gpt-6.2-sol", "claude-code:second"])
+        for kind in SharingKind.allCases {
+            for company in ["Google", "OpenAI", "Anthropic"] {
+                session.setSharing(kind, company: company, enabled: true)
+            }
+        }
+        session.beginSharingForTask()
+        let staged = session.sharingForBrain()
+        #expect(staged.companies == [.openai, .anthropic])
+        #expect(staged.allows(.pictures, .openai))
+        #expect(!staged.allows(.pictures, .anthropic))
+        #expect(staged.allows(.text, .anthropic))
+        let scope = session.sharingScope
+        session.recordActiveProvider("claude-code:second")
+        #expect(scope != session.sharingScope)
+        #expect(scope.matches(session.sharingScope, includingPictures: false))
+        #expect(!session.sharingForBrain().allows(.pictures, .openai))
+        #expect(!session.picturesAllowed)
+        session.checkerCompany = .google
+        #expect(scope != session.sharingScope)
+        let checked = session.sharingForBrain()
+        #expect(checked.allows(.text, .google))
+        #expect(!checked.allows(.notes, .google) && !checked.allows(.pictures, .google))
+    }
+
+    @Test(arguments: ["openai:fallback", "claude-code:second"])
+    func activeFallbackCannotInheritOrReleaseAnImage(_ backup: String) async {
+        defer { clean() }
+        let session = session()
+        session.recordConnectedProviders(["openai:primary", backup])
+        session.setSharing(.pictures, company: "OpenAI", enabled: true)
+        session.beginSharingForTask()
+        session.taskStarted = true
+        session.isRunning = true
+        #expect(session.sharingForBrain().allows(.pictures, .openai))
+        session.recordActiveProvider(backup)
+        #expect(!session.picturesAllowed)
+        await session.handleServerEvent(.budgetReservation(UUID(), committedUSD: 0.01))
+        #expect(!session.isRunning && !session.unreportedReservation && session.committedUSD == 0)
+
+        session.recordConnectedProviders(["openai:primary", backup])
+        session.beginSharingForTask()
+        session.recordActiveProvider(backup)
+        #expect(!session.sharingForBrain().allows(.pictures, .openai))
+    }
+
+    @Test func newObservationIdentityInvalidatesEvenAnAXOnlyScope() {
+        defer { clean() }
+        let initial = session().sharingScope
+        let replacement = SharingScope(session: initial.session, task: initial.task, screen: initial.screen,
+            stream: initial.stream, consent: initial.consent, providers: initial.providers, target: initial.target,
+            observation: UUID(), capture: initial.capture, active: initial.active, primary: initial.primary,
+            checker: initial.checker)
+        #expect(!initial.matches(replacement, includingPictures: false))
+        #expect(initial.matches(initial, includingPictures: false))
+    }
+
+    @Test func textOnlyTurnKeepsExplicitBackupAccessWithoutImagePermission() {
+        defer { clean() }
+        let session = session()
+        session.recordConnectedProviders(["openai:primary", "claude-code:second"])
+        session.setSharing(.text, company: "Anthropic", enabled: true)
+        session.setSharing(.pictures, company: "OpenAI", enabled: true)
+        session.beginSharingForTask()
+        let staged = session.sharingForBrain(includePictures: false)
+        #expect(staged.allows(.text, .anthropic) && !staged.allows(.pictures, .openai))
+        session.recordActiveProvider("claude-code:second")
+        #expect(!session.stopIfBrainHasWithdrawnSharing())
+    }
+
+    @Test(arguments: ["before", "window", "recipient", "unchanged"])
+    func voiceAXReplyChecksWindowAndRecipientAcrossSuspension(_ change: String) async throws {
+        defer { clean() }
+        let session = session()
+        session.beginSharingForTask()
+        let first = try #require(DesktopTarget(pid: 100001, bundle: "example.editor",
+                                              window: AXUIElementCreateApplication(100001)))
+        let other = try #require(DesktopTarget(pid: 100001, bundle: "example.editor",
+                                              window: AXUIElementCreateApplication(100002)))
+        session.boundTarget = first
+        let scope = session.sharingScope
+        if change == "before" { session.boundTarget = other }
+        var sent = 0
+        let valid = try await session.sendVoiceAXReply(scope: scope, stillCurrent: { true }) { _ in
+            sent += 1
+            await Task.yield()
+            if change == "window" { session.boundTarget = other }
+            if change == "recipient" { session.recordConnectedProviders(["gemini:replacement"]) }
+        }
+        #expect(sent == (change == "before" ? 0 : 1))
+        #expect(valid == (change == "unchanged"))
+    }
+
+    @Test(arguments: ["recipient", "window", "checker", "axTarget"])
+    func changedScopeStopsBeforeCostConfirmation(_ change: String) async {
+        defer { clean() }
+        let session = session()
+        for company in ["OpenAI", "Google"] { session.setSharing(.text, company: company, enabled: true) }
+        session.beginSharingForTask()
+        session.taskStarted = true
+        session.isRunning = true
+        #expect(session.sharingForBrain().allows(.text, .openai))
+        switch change {
+        case "recipient": session.recordConnectedProviders(["gemini:gemini-3.5-flash-lite"])
+        case "checker": session.checkerCompany = .google
+        case "axTarget": session.boundTarget = DesktopTarget(pid: 100001, bundle: "example.editor", window: nil)
+        default: session.endSharing()
+        }
+        await session.handleServerEvent(.budgetReservation(UUID(), committedUSD: 0.01))
+        #expect(!session.isRunning && !session.unreportedReservation && session.committedUSD == 0)
+    }
+
+    @Test func restoringPermissionDoesNotReviveTheCurrentTask() {
+        var saved = SharingChoices()
+        saved.set(.text, .openai, true)
+        var gate = SharingGate()
+        gate.beginTask(saved: saved)
+        gate.turn(.text, .openai, on: false)
+        gate.turn(.text, .openai, on: true)
+        #expect(!gate.duringTask(saved: saved).allows(.text, .openai))
+        gate.beginTask(saved: saved)
+        #expect(gate.duringTask(saved: saved).allows(.text, .openai))
     }
 
     @Test func turningOnWaitsForTheNextTask() {
@@ -195,7 +323,7 @@ struct SharingSessionTests {
 
     nonisolated private static let python = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"]
 
-    @Test(.enabled(if: python != nil), arguments: ["external", "primaryOnly", "unchanged"])
+    @Test(.enabled(if: python != nil), arguments: ["external", "primaryOnly", "recipient", "window", "unchanged"])
     func voiceConfirmationChecksEachStagedCompany(_ change: String) async throws {
         defer { clean() }
         try await withRecordedBrain(voice: true) { url, token, requests in
@@ -241,6 +369,10 @@ struct SharingSessionTests {
                         let writer = Preferences(defaults: settings)
                         try #require(writer.update { $0.sharing?.set(.text, .openai, false) })
                         #expect(writer.effective.sharing?.allows(.text, .google) == true)
+                    } else if change == "window" {
+                        session.boundTarget = DesktopTarget(pid: 100001, bundle: "example.editor", window: nil)
+                    } else if change == "recipient" {
+                        session.recordConnectedProviders(Array(providers.reversed()))
                     } else if change == "primaryOnly" {
                         // An external write currently invalidates the whole cached record.
                         // Also exercise partial loss without the settings observer stopping us first.
@@ -371,8 +503,155 @@ struct SharingSessionTests {
         }
     }
 
+    @Test(.enabled(if: python != nil))
+    func firstTypedQuestionWithMicrophoneDeniedReturnsACloudReply() async throws {
+        defer { clean() }
+        try await withRecordedBrain(answer: true) { url, token, requests in
+            let selected = PlannerModelSelection(routeID: "gemini", modelID: "gemini-3.5-flash-lite")
+            let gate = LiveExecutionAuthority(mode: .dryRun)
+            try #require(gate.admit(detector: nil))
+            let connection = BrainConnection(url: url, ownerToken: token, authority: gate)
+            try await connection.connect(reportTaskStarts: true, localOnly: false,
+                                         expectedProviders: [selected.providerSpec])
+            let chat = session(provider: selected.providerSpec)
+            chat.setHUDVisible(true)
+            chat.microphoneAllowed = { false }
+            chat.accessibilityAllowed = { false }
+            try #require(chat.preparePreviewTyping())
+            chat.connectedMode = .dryRun
+            chat.connectionState = .connected
+            chat.connection = connection
+            chat.authority = gate
+            chat.executor = DesktopActionExecutor(ownerToken: token)
+            defer { chat.emergencyStop() }
+
+            let events = await connection.eventStream()
+            let pump = Task { @MainActor in
+                for await event in events { await chat.handleServerEvent(event) }
+            }
+            defer { pump.cancel() }
+            let goal = "Explain sorting in one short sentence."
+            let panel = PanelConnection(session: chat, stopPending: false, mode: .guide, openPip: {},
+                                        openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+            panel.draftText.wrappedValue = goal
+            _ = panel.perform(.submit(goal))
+            try #require(chat.activeRequest == goal)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while chat.isRunning && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(!chat.isRunning && !chat.liveEnabled && chat.confirmedVoice == nil)
+            #expect(chat.compactConversationBubble(dismissed: nil)?.text == "ok")
+            #expect(chat.conversations.selectedConversation?.entries.last?.reply == "ok")
+            #expect(try String(contentsOf: requests, encoding: .utf8).contains(goal))
+        }
+    }
+
+    #if DEBUG
+    @Test(.enabled(if: python != nil))
+    func freshSetupAnswersFromSharedSyntheticNotesWithMicrophoneDenied() async throws {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let pid = pid_t.max
+        let target = try #require(DesktopTarget(pid: pid, bundle: "com.apple.Notes",
+                                                window: AXUIElementCreateApplication(pid)))
+        let run = mac.launch(foreground: { target })
+        let host = try #require(run.introduction)
+        let chat = run.session
+        let delegate = CanopyAppDelegate()
+        chat.microphoneAllowed = { false }
+        CanopyAppDelegate.configureActivation(host, choices: run.choices, shortcut: delegate.shortcut) {
+            chat.setHUDVisible(true)
+            chat.listenOnDeliberateOpen(optedIn: run.choices.listenOnOpen)
+        }
+        host.send(.next)
+        host.send(.next)
+        try #require(host.screen.step == .model)
+        await run.connections.look().value
+        let key = try #require(APIKeyCandidate(company: "Google", model: "gemini-3.5-flash-lite"))
+        host.send(.addKey(nil))
+        let keyError = await host.testAndUseKey(key, "fixture-key")
+        try #require(keyError == nil)
+        host.keyRequest = nil
+        await run.connections.look().value
+        host.refresh()
+        try #require(host.screen.models.canContinue)
+        host.send(.next)
+        host.send(.next)
+        host.send(.listenOnOpen(true))
+        host.send(.activate)
+        #expect(chat.hudVisible == true && !run.choices.listenOnOpen && mac.asked.isEmpty)
+
+        try await withRecordedBrain(answer: true, notes: true) { url, token, requests in
+            // Inject the already authenticated socket, window facts and the selected AX row.
+            // The panel, task admission, text sharing, planner dispatch and reply are real.
+            let gate = LiveExecutionAuthority(mode: .dryRun)
+            try #require(gate.admit(detector: nil))
+            let connection = BrainConnection(url: url, ownerToken: token, authority: gate)
+            try await connection.connect(reportTaskStarts: true, screenAuthorized: true, localOnly: false,
+                                         expectedProviders: [key.model.providerSpec], trackReservations: false)
+            try #require(chat.preparePreviewTyping())
+            chat.connectedMode = .dryRun
+            chat.connectionState = .connected
+            chat.connection = connection
+            chat.authority = gate
+            chat.recordConnectedProviders([key.model.providerSpec])
+            let executor = DesktopActionExecutor(ownerToken: token, authority: gate)
+            chat.executor = executor
+            executor.connect(to: chat.readGate)
+            let display = DisplayGeometry(id: 3, widthPt: 1440, heightPt: 900, scale: 2)
+            let bounds = CGRect(x: 0, y: 0, width: 400, height: 300)
+            let scope = WindowCaptureScope(pid: pid, bundle: target.bundle, windowID: 15, bounds: bounds, display: display)
+            var row = AXElementSnapshot(ref: 1, role: "AXRow", label: "Rehearsal is Friday at 4 PM.",
+                                        frame: [10, 15, 320, 30])
+            row.selected = true
+            executor.syntheticWindow = .init(target: target, scope: scope, observation: DesktopObservation(
+                bundleID: target.bundle, elements: [row]))
+            try #require(chat.setSharing(.text, company: "Google", enabled: true))
+            let stream = chat.makeWindowStream(for: target, windows: WindowFacts(
+                permitted: { true }, focused: { _, _ in scope },
+                listed: { [[kCGWindowIsOnscreen as String: true, kCGWindowOwnerPID as String: pid,
+                            kCGWindowNumber as String: $0, kCGWindowName as String: "Notes"]] },
+                find: { _ in (id: 15, display: display) }
+            ))
+            chat.windowStream = stream
+            chat.screenCaptureEnabled = true
+
+            let events = await connection.eventStream()
+            let pump = Task { @MainActor in
+                for await event in events { await chat.handleServerEvent(event) }
+            }
+            defer {
+                pump.cancel()
+                chat.emergencyStop()
+            }
+            let goal = "When is the rehearsal in the selected note?"
+            let panel = PanelConnection(session: chat, stopPending: false, mode: .guide, openPip: {},
+                                        openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+            panel.draftText.wrappedValue = goal
+            _ = panel.perform(.submit(goal))
+            try #require(chat.activeRequest == goal)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            while chat.isRunning && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try #require(!chat.isRunning, "\(chat.statusLine)")
+            #expect(chat.compactConversationBubble(dismissed: nil)?.text == "Friday at 4 PM.")
+            #expect(chat.conversations.selectedConversation?.entries.last?.reply == "Friday at 4 PM.")
+            #expect(!chat.micEnabled && chat.confirmedVoice == nil && chat.verifiedActions.isEmpty)
+            let sent = try String(contentsOf: requests, encoding: .utf8)
+            #expect(sent.contains(goal) && sent.contains("Rehearsal is Friday at 4 PM."))
+        }
+        let relaunched = mac.launch()
+        #expect(relaunched.introduction == nil)
+        #expect(relaunched.session.preferredPlannerModel == key.model)
+        #expect(!relaunched.choices.listenOnOpen)
+    }
+    #endif
+
     /// The real brain on this Mac. Requests to companies are only written to a file.
     func withRecordedBrain(voice: Bool = false, answer: Bool = false, localOnly: Bool = false, canvas: Bool = false,
+                                   notes: Bool = false,
                                    _ body: (URL, String, URL) async throws -> Void) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -397,6 +676,7 @@ struct SharingSessionTests {
         }
         if localOnly { server.environment?["TEST_LOCAL"] = "1" }
         if answer { server.environment?["TEST_ANSWER"] = "1" }
+        if notes { server.environment?["TEST_NOTES"] = "1" }
         server.arguments = ["-B", "-s", "-c", """
         import asyncio, json, os, signal, httpx, websockets
         from pathlib import Path
@@ -409,7 +689,10 @@ struct SharingSessionTests {
             with open("requests", "ab") as output:
                 output.write(request.content)
             if os.getenv("TEST_ANSWER") and request.url.host == "generativelanguage.googleapis.com":
-                candidate = {"content": {"parts": [{"text": 'answer "ok"'}]}, "finishReason": "STOP"}
+                answer = "ok"
+                if os.getenv("TEST_NOTES"):
+                    answer = "Friday at 4 PM." if b"Rehearsal is Friday at 4 PM." in request.content else "The note was unavailable."
+                candidate = {"content": {"parts": [{"text": "answer " + json.dumps(answer)}]}, "finishReason": "STOP"}
                 content = "data: " + json.dumps({"candidates": [candidate]}) + "\\n\\n"
                 return httpx.Response(200, content=content)
             return httpx.Response(503)

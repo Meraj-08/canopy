@@ -180,7 +180,8 @@ extension LiveSessionController {
             saved.localOnly == effective.localOnly && saved.driveConsent == effective.driveConsent &&
             saved.confirmations == effective.confirmations && saved.subscriptionAllowCloud == effective.subscriptionAllowCloud &&
             saved.providerManagedPlannerModel == effective.providerManagedPlannerModel &&
-            saved.providerChain == effective.providerChain && saved.preferredPlannerModel == effective.preferredPlannerModel
+            saved.providerChain == effective.providerChain && saved.plannerFallback == effective.plannerFallback &&
+            saved.preferredPlannerModel == effective.preferredPlannerModel
     }
 
     /// Media is enabled synchronously, before its startup task is scheduled.
@@ -198,9 +199,9 @@ extension LiveSessionController {
     }
 
     func ensureConnected(mode: BrainExecutionMode) async throws {
-        if claudeSDKSelected && (preferredPlannerModel?.providerSpec != "anthropic:claude-sonnet-5-6"
+        if claudeSDKSelected && (preferredPlannerModel?.providerSpec != Self.claudeSDKModel
             || plannerFallback != nil || external || plannerLocalOnly) {
-            throw BrainProtocolError.invalidEnvelope("Disconnect Claude Code in Models before switching routes.")
+            throw BrainProtocolError.invalidEnvelope(Self.claudeSDKDisconnectMessage)
         }
         if connection?.isHistoryOnly == true { closeSessionSocket() }
         if let refusal = localPlannerRefusal(for: mode) {
@@ -265,6 +266,31 @@ extension LiveSessionController {
         authority === gate && gate.isActive && !Task.isCancelled && grantsStillCurrent
     }
 
+    func configureHandoffInput(_ detector: HumanTakeoverDetector?, mode: BrainExecutionMode) {
+        // Keep Esc×2 and monitor health live without taking ordinary clicks or
+        // scrolls away from the user. A new task must explicitly reclaim input.
+        if mode == .drive && voiceHandoff != nil { detector?.watch(.nothing) }
+    }
+
+    func configureSessionEscape(mode: BrainExecutionMode) {
+        // Keep Guide's existing two-key sequence intact across a socket handoff.
+        guard mode != .drive, voiceHandoff == nil else { return }
+        registerEscapeMonitor { [weak self] inputMs in self?.doubleEscape(inputMs: inputMs) }
+    }
+
+    func handleTakeover(_ event: TakeoverEvent, gate: LiveExecutionAuthority) {
+        guard authority === gate else { return }
+        if event.kind == .doubleEscape { return doubleEscape(inputMs: Double(event.timestampMs)) }
+        if listeningWhileTakenOver { return setMicrophoneEnabled(false) }
+        let takeover = event.kind != .monitorUnavailable
+        emergencyStop(reason: event.kind == .monitorUnavailable
+            ? "Canopy stopped because it could no longer notice your own clicks and keys."
+            : event.inTargetApp ? "Canopy stopped because you used the app it was working in."
+            : "Canopy stopped because you took over.",
+            takeover: takeover,
+            stopTiming: takeover ? .init(inputMs: Double(event.timestampMs)) : nil, keepListening: takeover)
+    }
+
     private func connect(mode: BrainExecutionMode, initial: GeneralActionNegotiation, healthAttempt: UUID) async throws {
         try Task.checkCancellation()
         let autoStart = defaults.object(forKey: "canopy.autoStartBrain") as? Bool ?? true
@@ -303,9 +329,10 @@ extension LiveSessionController {
         let fallback = preferred.flatMap(effectiveFallback(for:))
         let requested = routes.route(pairedRequest: external, useFallback: fallback != nil).joined(separator: ",")
         let providerChain = permittedChain(requested)
+        let hosted = external || localOnly ? nil : preferences.effective.approvedHostedModel
         let sdk = claudeSDKSelected
-        if sdk && (external || providerChain != "anthropic:claude-sonnet-5-6" || localOnly) {
-            throw BrainProtocolError.invalidEnvelope("Disconnect Claude Code in Models before switching routes.")
+        if sdk && (external || providerChain != Self.claudeSDKModel || localOnly) {
+            throw BrainProtocolError.invalidEnvelope(Self.claudeSDKDisconnectMessage)
         }
         // The running helper holds a paused task's checkpoint. Turning live view on must not replace it.
         var resumingWithout = false
@@ -321,23 +348,19 @@ extension LiveSessionController {
         if mode == .drive && !driveConsent {
             throw BrainProtocolError.invalidEnvelope("Pip needs your OK to use your pointer and keyboard.")
         }
-        let gate = LiveExecutionAuthority(mode: mode)
+        let controlsOnly = listeningWhileTakenOver
+        let gate = LiveExecutionAuthority(mode: mode, controlsOnly: controlsOnly)
         let takeoverConfig = HumanTakeoverConfig(pointerTolerance: PointerTolerance(
             storedValue: defaults.object(forKey: PointerTolerance.defaultsKey)
         ))
         var detector = mode == .drive || mode == .background ? HumanTakeoverDetector(revoking: gate, config: takeoverConfig) { [weak self, weak gate] event in
             guard let gate else { return }
             Task { @MainActor in
-                guard let self, self.authority === gate else { return }
-                self.emergencyStop(reason: event.kind == .monitorUnavailable
-                    ? "Pip stopped because it could no longer notice your own clicks and keys."
-                    : event.inTargetApp ? "Pip stopped because you used the app it was working in."
-                    : event.kind == .doubleEscape ? "Stopped (Esc×2)" : "Pip stopped because you took over.",
-                    takeover: event.kind != .monitorUnavailable,
-                    stopTiming: event.kind != .monitorUnavailable ? .init(inputMs: Double(event.timestampMs)) : nil)
+                self?.handleTakeover(event, gate: gate)
             }
         } : nil
         detector?.arm(initialCursor: CGEvent(source: nil)?.location)
+        configureHandoffInput(detector, mode: mode)
         if mode == .background { detector?.watch(backgroundSchedule.scope ?? .nothing) }
         guard gate.admit(detector: detector), !backgroundSchedule.running || detector?.isMonitoring == true else {
             gate.revoke()
@@ -382,7 +405,8 @@ extension LiveSessionController {
             let runningPlan = await processManager.requestedPlan
             if needsManagedLaunch(running: brainAlreadyRunning, active: runningPlan, requested: plan) {
                 try Task.checkCancellation()
-                try await processManager.start(plan: plan, secrets: keychain, claudeSDK: sdk)
+                try await processManager.start(plan: plan, secrets: keychain, claudeSDK: sdk,
+                    approvedHostedModel: hosted?.selection.providerSpec == providerChain ? hosted : nil)
                 guard sdk == claudeSDKSelected else { throw CancellationError() }
                 try Task.checkCancellation()
                 requiresFreshSetupPlan = false
@@ -503,13 +527,13 @@ extension LiveSessionController {
             connectionOffsetUSD = offset
             self.maxUSD = min(savedCap, previousSpendUSD + offset + (handshake?.maxSpendUSD ?? maxSpendUSD))
             if mode == .drive && !native.generalActions { explainLimitedDrive(mediaFirst: negotiation.mediaFirst) }
-            executor = native
-            continuousVision = vision && !external
+            executor = controlsOnly ? nil : native
+            continuousVision = !controlsOnly && vision && !external
             localPlannerConnected = localPlanner
             liveViewUse.launched = live
             liveViewUse.connected = liveGranted && continuousVision
             refreshNeedsPicture = false
-            native.connect(to: readGate)
+            if !controlsOnly { native.connect(to: readGate) }
             connectedMode = mode
             conn = candidate
             self.connection = conn
@@ -517,11 +541,7 @@ extension LiveSessionController {
             break
         }
 
-        if mode != .drive && defaults === UserDefaults.standard {
-            inputDriver.installDoubleEscapeMonitor { [weak self] inputMs in
-                self?.emergencyStop(reason: "Emergency Stop (Esc×2)", stopTiming: .init(inputMs: inputMs))
-            }
-        }
+        configureSessionEscape(mode: mode)
 
         let ping = await conn.transportHealthPing { [weak connectionHealth] in
             connectionHealth?.end(healthAttempt)

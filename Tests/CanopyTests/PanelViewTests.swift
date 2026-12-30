@@ -680,7 +680,7 @@ struct PanelAccessibilityTests {
 
     @Test func everyControlHasAName() throws {
         let names = try controls(Sample.idle(), text: "x")
-        for name in ["Your request", "Dictate a draft to review before sending", "Start", "Model", "More", "Close Pip's panel"] {
+        for name in ["Your request", "Dictate a draft to review before sending", "Start", "Model", "More", "Close Canopy’s panel"] {
             #expect(names.contains(name), "\(name) is missing from \(names)")
         }
     }

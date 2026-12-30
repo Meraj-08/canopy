@@ -30,7 +30,7 @@ ALL = tuple(JOBS)
 BRIDGE = "bridge"
 BRIDGE_TESTS = ("AssistantDispatchTests", "SharingSessionTests", "LiveSessionRuntimeTests",
                 "ContinuousVisionTests", "ContinuousVisionSessionTests",
-                "DocumentBlanknessLoopbackTests", "WindowUndoRequestTests")
+                "DocumentBlanknessLoopbackTests", "WindowUndoRequestTests", "InterruptRedirectTests")
 # Pull requests may omit these expensive stages only when every changed path is
 # classified. Main, daily, manual, unknown and error cases always run both.
 MACOS_PROTOCOL = "macos_protocol"
@@ -43,10 +43,14 @@ PR_PYTHON_ONLY = "pr_python_only"
 # RepositoryGuardTests follows their local imports so this list cannot silently
 # become incomplete when a helper adds another dependency.
 BRIDGE_TEST_SUPPORT = (
+    "brain/tests/composer_resume_loopback.py",
     "brain/tests/document_blankness_loopback.py",
     "brain/tests/record_voice_sharing.py",
     "brain/tests/test_continuous_vision.py",
+    "brain/tests/test_edit_review.py",
+    "brain/tests/test_general_act.py",
     "brain/tests/test_live_view.py",
+    "brain/tests/test_long_tasks.py",
     "brain/tests/test_lost_receipts.py",
     "brain/tests/test_partial_undo.py",
     "brain/tests/test_subscription_runtime.py",

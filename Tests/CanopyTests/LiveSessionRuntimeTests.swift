@@ -629,9 +629,13 @@ struct LiveSessionRuntimeTests {
         session.setHUDVisible(false)
         session.emergencyStop(takeover: true)
         #expect(session.taskState == .ended(.mayHaveChanged))
+        #expect(session.preferences.update { $0.driveConsent = true })
+        session.activeMode = .drive
         for token in [nil, UUID()] {
             session.isRunning = true
             session.taskStarted = true
+            session.progressConversation = session.conversations.selectedID
+            session.progressPrivate = session.conversations.isPrivate
             session.progressID = token
             session.emergencyStop(takeover: true)
             #expect(session.pausedTask == token)

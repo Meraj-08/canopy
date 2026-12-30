@@ -3,10 +3,11 @@ import SwiftUI
 
 extension SettingsScreen {
     @ViewBuilder var models: some View {
+        LocalModelManagerView()
         #if DEBUG
         CardSection("Local agent session") {
             if content.claudeSDKSelected {
-                SettingRow("Selected · Anthropic API billing", detail: "Checked on each task. Disconnect stops work and deselects Sonnet. Your key stays saved.") {
+                SettingRow("Selected · Anthropic API billing", detail: "Disconnect before switching models. This stops work and deselects Sonnet. Your key stays saved.") {
                     Button("Disconnect") { send(.claudeSDK(false)) }
                 }
             } else {
@@ -25,16 +26,16 @@ extension SettingsScreen {
         }
         #endif
         if let name = content.retired {
-            MessageCard("\(name) is no longer available", message: "Its company has retired it, so Pip can’t use it. Choose a new model.",
+            MessageCard("\(name) is no longer available", message: "Its company has retired it, so Canopy can’t use it. Choose a new model.",
                         tone: .caution)
         } else if content.chooseAgain {
-            MessageCard("Choose a model again", message: "Your saved models were changed outside Canopy, so Pip isn’t using them.", tone: .caution)
+            MessageCard("Choose a model again", message: "Your saved models were changed outside Canopy, so Canopy isn’t using them.", tone: .caution)
         } else if content.onlinePaused, let active = content.active {
-            MessageCard("Keep everything on this Mac is on", message: "\(active.name) is online, so Pip can’t use it now. "
+            MessageCard("Keep everything on this Mac is on", message: "\(active.name) is online, so Canopy can’t use it now. "
                         + "Choose a model on this Mac, or press Use to go online with \(active.name).", tone: .caution)
         }
         if let active = content.active, content.plans.contains(active.id) || !content.rows.contains(where: { $0.id == active.id }) {
-            CardSection("Model Pip uses") {
+            CardSection("Model Canopy uses") {
                 if content.plans.contains(active.id) {
                     SettingRow(active.name, detail: "Your plan, extra charges possible") {
                         Button("Stop using this plan") { send(.stopPlan) }
@@ -57,13 +58,6 @@ extension SettingsScreen {
         case .results:
             if content.rows.isEmpty {
                 MessageCard("No model found yet.", message: "Add an API key, or install Ollama for a free model that stays on this Mac.") {
-                    if !content.keyCompanies.isEmpty {
-                        Menu("Add a key") {
-                            ForEach(content.keyCompanies, id: \.self) { name in
-                                Button(name) { keyCompany = name }
-                            }
-                        }.fixedSize()
-                    }
                     Button("Get Ollama") { send(.getOllama) }
                 }
             } else {
@@ -107,16 +101,18 @@ extension SettingsScreen {
         }
         if !content.keyCompanies.isEmpty {
             CardSection("API keys", note: "You pay per use") {
-                ForEach(content.keyCompanies, id: \.self) { company in
-                    if company != content.keyCompanies.first { RowDivider() }
-                    let saved = content.savedKeys.contains(company)
-                    SettingRow(company == "Anthropic" ? "Claude (Anthropic)" : company, detail: saved ? "Saved" : "Not added") {
-                        Button(saved ? "Replace" : "Add") { keyCompany = company }
-                            .accessibilityLabel(saved ? "Replace \(company) key" : "Add \(company) key")
-                        if saved {
-                            Button("Remove", role: .destructive) { deletion = .key(company) }.buttonStyle(.canopyDanger)
-                                .accessibilityLabel("Remove \(company) key")
+                SettingRow("Use an API key", detail: "Claude requires an Anthropic API key. Claude Code plan sign-in is unavailable.") {
+                    Button("Connect an API key…") { keyCompany = "" }
+                }
+                ForEach(content.keyCompanies.filter { content.savedKeys.contains($0) }, id: \.self) { company in
+                    RowDivider()
+                    SettingRow(company, detail: company == APIKeyCandidate.custom
+                        ? "Remove deletes all custom server keys from Keychain." : "Saved in Keychain") {
+                        if company != "OpenRouter" && company != APIKeyCandidate.custom {
+                            Button("Replace") { keyCompany = company }.accessibilityLabel("Replace \(company) key")
                         }
+                        Button("Remove", role: .destructive) { deletion = .key(company) }.buttonStyle(.canopyDanger)
+                            .accessibilityLabel("Remove \(company) key")
                     }
                 }
             }
@@ -141,7 +137,7 @@ extension SettingsScreen {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if !plan && active.company != nil {
                     RowDivider()
-                    SettingRow("Spending limit per session", detail: "Pip stops at this amount. It is an estimate. It doesn’t cover plans.") {
+                    SettingRow("Spending limit per session", detail: "Canopy stops at this amount. It is an estimate. It doesn’t cover plans.") {
                         Text(content.limit.formatted(.currency(code: "USD"))).monospacedDigit()
                         Stepper("Spending limit per session", value: $content.limit, in: 0.25...50, step: 0.25)
                             .labelsHidden().accessibilityValue(content.limit.formatted(.currency(code: "USD")))
@@ -163,10 +159,11 @@ extension SettingsScreen {
 
     private func modelRow(_ row: ModelRow) -> some View {
         let company = row.company ?? row.name
+        let custom = row.id.hasPrefix("compatible:")
         let plan = content.plans.contains(row.id)
         let recommendation = row.company == "Anthropic" ? nil : row.recommended
         let unverified = content.toolsUnverified.contains(row.id)
-        return SettingRow(row.name, detail: [recommendation.map { "Recommended · \($0)" }, content.status(row)]
+        return SettingRow(row.name, detail: [custom ? company : nil, recommendation.map { "Recommended · \($0)" }, content.status(row)]
             .compactMap { $0 }.joined(separator: "\n")) {
             Group {
                 if unverified {
@@ -178,7 +175,7 @@ extension SettingsScreen {
                 case .signedOut, .blocked(.signedOut): Button("Sign in") { send(.signIn(row)) }.accessibilityLabel("Sign in to \(row.name)")
                 case .notInstalled: Button("How to get it") { send(.help(row)) }.accessibilityLabel("How to get \(row.name)")
                 case .notRunning, .blocked(.localServerOff): Button("How to start it") { send(.help(row)) }.accessibilityLabel("How to start \(row.name)")
-                case .blocked(.badKey): Button("Replace key") { keyCompany = company }.accessibilityLabel("Replace \(company) key")
+                case .blocked(.badKey): Button("Replace key") { keyCompany = custom ? APIKeyCandidate.custom : company }.accessibilityLabel("Replace \(company) key")
                 case .found where row.company != nil && content.keyCompanies.contains(company):
                     Button("Add a key") { keyCompany = company }.accessibilityLabel("Add \(company) key")
                 case .blocked(.chargesUnclear(canAccept: false)), .blocked(.modelRetired), .blocked(.priceUnknown), .blocked(.noModel):
@@ -322,32 +319,11 @@ struct OnlineAgreement: View {
     }
 }
 
-struct SettingsKeyEntry: View {
-    let company: String
-    let save: (String, String) -> Void
-    @KitState private var secret = ""
-    @Environment(\.dismiss) private var dismiss
-
+enum SettingsKeyEntry {
     static func submit(_ value: inout String, company: String, save: (String, String) -> Void) {
         let key = value.trimmingCharacters(in: .whitespacesAndNewlines)
         value = ""
         if !key.isEmpty { save(company, key) }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("\(company) API key").font(.canopyTitle)
-            SecureField("Enter your \(company) key", text: $secret)
-            HStack {
-                Spacer()
-                Button("Cancel") { secret = ""; dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save key") {
-                    Self.submit(&secret, company: company, save: save)
-                    dismiss()
-                }.disabled(secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .buttonStyle(.canopyPrimary)
-            }
-        }.padding(24).frame(width: 400).onDisappear { secret = "" }
     }
 }
 

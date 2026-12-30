@@ -14,28 +14,38 @@ struct WhisperSetupLabel {
 
 extension SettingsScreen {
     @ViewBuilder var general: some View {
-        CardSection("Pip") {
-            ToggleRow("Open Canopy when I log in", detail: content.loginNote, isOn: $content.login)
+        CardSection("Setup status") {
+            SettingRow("Intelligence", detail: content.active.map { $0.name + " · " + content.status($0) } ?? "No model selected") {
+                Button("Manage") { page = .model }.accessibilityLabel("Manage intelligence")
+            }
             RowDivider()
-            SettingRow("Shortcut to open Pip", detail: content.shortcutNote) {
-                Picker("Shortcut to open Pip", selection: $content.shortcut) {
+            SettingRow("Screen and controls", detail: accessSummary) {
+                Button("Manage") { page = .privacy }.accessibilityLabel("Manage permissions")
+            }
+            RowDivider()
+            SettingRow("Microphone", detail: content.permissions[.microphone] == .allowed
+                       ? (content.listenOnOpen ? "Listening requested on open" : "Listening on open is off")
+                       : "Access off. Typing is available.") {
+                Button("Voice settings") { page = .voice }
+            }
+        }
+        CardSection("Open Canopy") {
+            ToggleRow("Open Canopy when I log in", detail: content.loginNote, isOn: $content.login)
+            if content.loginRequiresApproval {
+                RowDivider()
+                SettingRow("Approve Canopy in System Settings") {
+                    Button("Open Login Items") { send(.openLoginItems) }
+                }
+            }
+            RowDivider()
+            SettingRow("Shortcut to open Canopy", detail: content.shortcutNote) {
+                Picker("Shortcut to open Canopy", selection: $content.shortcut) {
                     if content.shortcut == nil { Text("Not set").tag(String?.none) }
                     ForEach(content.shortcuts, id: \.self) { Text($0).tag(Optional($0)) }
                 }.labelsHidden().fixedSize()
             }
             RowDivider()
-            ToggleRow("Show Pip on screen", isOn: $content.showPip)
-            RowDivider()
-            ToggleRow("Save my tasks in history", detail: historyNote, isOn: $content.saveHistory)
-        }
-        CardSection("Permissions") {
-            permission(.accessibility, "So Pip can find buttons, click and type")
-            RowDivider()
-            permission(.screenRecording, "So Pip can look at a window when names are not enough")
-            if content.needsInputMonitoring {
-                RowDivider()
-                permission(.inputMonitoring, "So Pip notices when you take over")
-            }
+            ToggleRow("Show Canopy on screen", isOn: $content.showPip)
         }
         CardSection {
             SettingRow("Show the introduction again") { Button("Show introduction") { send(.introduction) } }
@@ -59,11 +69,42 @@ extension SettingsScreen {
                 else { Button("Check for updates") { send(.checkUpdates) }.disabled(content.checkingUpdate) }
             }.disabled(content.localOnly)
             RowDivider()
-            SettingRow("Help", detail: "How Pip works, and how to stop it") { Button("Open help") { send(.openHelp) } }
+            SettingRow("Help", detail: "How Canopy works, and how to stop it") { Button("Open help") { send(.openHelp) } }
             RowDivider()
             SettingRow("About Canopy", detail: content.version) {
                 Button("View licences") { send(.licences) }
                 Button("View source") { send(.source) }
+            }
+        }
+    }
+
+    private var accessSummary: String {
+        guard content.permissions[.accessibility] == .allowed else {
+            return content.permissions[.accessibility] == .limited ? "Only selected apps are allowed." : "Review Accessibility."
+        }
+        if content.needsInputMonitoring { return "Review Input Monitoring for pointer tasks." }
+        return content.permissions[.screenRecording] == .allowed
+            ? "Screen Recording and Accessibility allowed." : "Accessibility allowed. Screen Recording off."
+    }
+
+    @ViewBuilder var accessControls: some View {
+        CardSection("macOS permissions") {
+            permission(.screenRecording, "See the window you choose for a task.")
+            RowDivider()
+            permission(.accessibility, "Find controls, click and type at your request.")
+            RowDivider()
+            permission(.microphone, "Optional. Typing is available without access.")
+            RowDivider()
+            permission(.inputMonitoring, "Detect when you take over during pointer tasks. Also supports Esc twice in Guide and voice sessions.")
+            if let detail = content.speechAccess {
+                RowDivider()
+                SettingRow("Speech Recognition", detail: detail) {
+                    Button("Manage…") { send(.openSpeechPermission) }.accessibilityLabel("Manage Speech Recognition")
+                }
+            }
+            RowDivider()
+            SettingRow("Check current access", detail: "macOS access and sharing with model companies are separate.") {
+                Button("Recheck") { send(.recheckAccess) }
             }
         }
     }
@@ -82,10 +123,16 @@ extension SettingsScreen {
                     Button("Revoke…", role: .destructive) { send(.revokeScreenPermission) }
                         .buttonStyle(.canopyDanger)
                         .accessibilityLabel("Manage or revoke \(item.rawValue) in System Settings")
+                } else {
+                    manage(item)
                 }
             }
+        case .denied, .revoked:
+            SettingRow(item.rawValue, detail: (content.permissions[item] == .revoked ? "Access lost. " : "Access denied. ") + item.allowStep) {
+                manage(item)
+            }
         case .waiting(let step):
-            SettingRow(item.rawValue, detail: "Waiting for you in System Settings. \(step)") {
+            SettingRow(item.rawValue, detail: "Check access in System Settings. \(step)") {
                 Button("Open System Settings") { send(.openPermission(item)) }.accessibilityLabel("Open System Settings for \(item.rawValue)")
             }
         case .reopen:
@@ -93,23 +140,29 @@ extension SettingsScreen {
                 Button("Reopen Canopy") { send(.reopen) }
             }
         case .limited:
-            SettingRow(item.rawValue, detail: "Pip can only use the apps you picked.") {
-                Button("Allow more apps") { send(.allow(item)) }
+            SettingRow(item.rawValue, detail: "Canopy can only use the apps you picked.") {
+                manage(item)
             }
         case .lost, .missing:
             let lost = "macOS needs you to allow Canopy again. Remove the old Canopy entry, then press Allow."
             SettingRow(item.rawValue, detail: content.permissions[item] == .lost ? lost : reason) {
+                if content.permissions[item] == .lost { manage(item) }
                 Button("Allow") { send(.allow(item)) }.accessibilityLabel("Allow \(item.rawValue)")
             }
         }
     }
 
+    private func manage(_ item: CanopyPermission) -> some View {
+        Button("Manage…") { send(.openPermission(item)) }
+            .accessibilityLabel("Manage " + item.rawValue + " in System Settings")
+    }
+
     @ViewBuilder var safety: some View {
-        MessageCard("Pip always asks before", message: "Sending, deleting, paying or doing anything it’s unsure about. You type passwords yourself.",
+        MessageCard("Sensitive actions", message: "Review sends, purchases and deletions before confirming. Type passwords yourself.",
                     symbol: "lock.shield")
         CardSection("Pointer and keyboard") {
-            ToggleRow("Let Pip use my pointer and keyboard",
-                      detail: "When off, Pip works only inside the app you chose, and some tasks won’t be possible.",
+            ToggleRow("Let Canopy use my pointer and keyboard",
+                      detail: "When off, Canopy works only inside the app you chose, and some tasks won’t be possible.",
                       isOn: $content.pointer)
             RowDivider()
             SettingRow("Action pace", detail: content.speed.summary) {
@@ -118,21 +171,19 @@ extension SettingsScreen {
                     .frame(width: 240)
             }
             RowDivider()
-            ToggleRow("Show Pip’s cursor",
-                      detail: "Shows a click-through cursor and action badge while Pip acts. Hidden while guiding and when you stop or take over.",
+            ToggleRow("Show Canopy’s cursor",
+                      detail: "Shows a click-through cursor and action badge while Canopy acts. Hidden while guiding and when you stop or take over.",
                       isOn: $content.showAgentCursor)
             RowDivider()
-            SettingRow("Taking over", detail: SettingsContent.takeoverText) {
+            SettingRow("Taking over", detail: SettingsContent.takeoverText + " Sensitivity changes apply to the next connection.") {
                 Picker("Taking over", selection: $content.steady) {
                     Text("Normal: a big pointer move takes over").tag(false)
                     Text("Steady hand: ignore small pointer shakes").tag(true)
                 }.labelsHidden().frame(maxWidth: 330)
             }
-            RowDivider()
-            permission(.screenRecording, "Status and quick access to revoke Screen Recording in System Settings")
         }
         CardSection {
-            SettingRow("Stop", detail: "Press Esc twice. Always on.", symbol: "stop.circle") {
+            SettingRow("Emergency stop", detail: content.escapeReadiness.detail, symbol: "stop.circle") {
                 Keycap("Esc")
                 Keycap("Esc")
             }
@@ -140,8 +191,15 @@ extension SettingsScreen {
     }
 
     @ViewBuilder var voice: some View {
-        MessageCard("Live microphone", message: LiveVoiceCopy.instructions, symbol: "mic")
+        MessageCard("Live microphone", message: "Choose a live model and allow microphone access to speak. Stop ends a task. Switch off the mic to end listening.", symbol: "mic")
+        CardSection {
+            ToggleRow("Listen when I open Canopy", detail: "Requires microphone access, verified Whisper and a supported window. Apple Speech creates drafts for review.", isOn: $content.listenOnOpen)
+                .disabled(!content.canChangeLaunchListening)
+        }
         if content.canDownloadWhisper { whisperSetup }
+        if !content.canDownloadWhisper, let choice = modelManagement?.session.voiceChoice {
+            SpeechModelManagerView(choice: choice)
+        }
         if let note = content.voiceNote { MessageCard(message: note, symbol: "info.circle") }
         CardSection("Microphone") {
             if !content.microphones.isEmpty {
@@ -160,15 +218,18 @@ extension SettingsScreen {
                 RowDivider()
             }
             permission(.microphone, "For live listening and reviewed voice typing")
+            if let session = modelManagement?.session {
+                MicrophoneTestView(session: session, allowed: content.permissions[.microphone] == .allowed)
+            }
         }
         if content.needsVoicePlanner {
-            MessageCard("Choose a model for answers", message: "Whisper turns speech into text. Pip needs a separate model for answers and planned tasks.", symbol: "cpu") {
-                Button("Model settings") { page = .model }
+            MessageCard("Choose a model for answers", message: "Whisper turns speech into text. Canopy needs a separate model for answers and planned tasks.", symbol: "cpu") {
+                Button("Intelligence settings") { page = .model }
             }
         }
         if content.permissions[.accessibility] != .allowed || content.needsInputMonitoring {
             MessageCard("Using other apps", message: "Check Accessibility for the app you want to use. Act with pointer control also needs Input Monitoring.", symbol: "macwindow") {
-                Button("General settings") { page = .general }
+                Button("Permissions") { page = .privacy }
             }
         }
         CardSection("Review before sending", footer: "Use the panel mic or enable hold to talk to dictate a draft. Check the text and send it yourself. Apple Speech works only for drafts. Choosing Off or Apple also turns off live voice.") {
@@ -193,7 +254,15 @@ extension SettingsScreen {
         }
     }
 
-    private var whisperSetup: some View {
+    @ViewBuilder private var whisperSetup: some View {
+        if let choice = modelManagement?.session.voiceChoice {
+            DisclosureGroup("Manage speech models") {
+                SpeechModelManagerView(choice: choice, importBase: { send(.importWhisperBase) })
+            }
+        } else { whisperPreview }
+    }
+
+    private var whisperPreview: some View {
         CardSection("Speech recognition", footer: "Whisper runs on this Mac. Setup never starts listening.") {
             if content.whisperBusy {
                 SettingRow("Preparing Whisper") {
@@ -229,6 +298,7 @@ extension SettingsScreen {
     }
 
     @ViewBuilder var privacy: some View {
+        taskPermissions
         CardSection {
             ToggleRow("Keep everything on this Mac", detail: "Only models on this Mac can be used.",
                       isOn: Binding(get: { content.localOnly }, set: { on in
@@ -239,7 +309,7 @@ extension SettingsScreen {
         }
         CardSection {
             ToggleRow("Local planning in Act",
-                      detail: "For front-window tasks, Pip keeps a connection to your model on this Mac. It uses task details, controls and permitted text or pictures. Any backup must be local. Approvals and Stop still apply.",
+                      detail: "For front-window tasks, Canopy keeps a connection to your model on this Mac. It uses task details, controls and permitted text or pictures. Any backup must be local. Approvals and Stop still apply.",
                       isOn: $content.localPlanner)
                 .disabled(!content.localPlanner && !content.localPlannerOffered)
         }
@@ -288,33 +358,10 @@ extension SettingsScreen {
                 }
             }
         }
-        CardSection("App learning") {
-            ToggleRow("Learn scrolling and window placement",
-                      detail: "Only for local Act tasks in this conversation. Verified action names expire after 30 minutes. Turning this off clears them.",
-                      isOn: $content.learnAppHints)
-            RowDivider()
-            SettingRow("Keep hints in memory on this Mac") {
-                Button("Forget hints") { send(.forgetAppHints) }.disabled(!content.hasAppHints)
+        CardSection("API keys") {
+            SettingRow("Saved model keys") {
+                Button("Delete API keys…", role: .destructive) { deletion = .keys }.buttonStyle(.canopyDanger)
             }
-        }.disabled(!content.canChangeAppHints)
-        CardSection("Notes about apps") {
-            ForEach(content.notes, id: \.self) { name in
-                SettingRow(name) { Button("Edit note") { send(.editNote(name)) }.accessibilityLabel("Edit note for \(name)") }
-                RowDivider()
-            }
-            SettingRow("Review notes and optional window preferences before using them.") { Button("Add note") { send(.addNote) } }
-        }
-        CardSection("Delete my history, notes and keys") {
-            ViewThatFits(in: .horizontal) {
-                HStack { removalButtons }
-                VStack(alignment: .leading) { removalButtons }
-            }.padding(12)
-        }
-    }
-
-    @ViewBuilder private var removalButtons: some View {
-        ForEach([Removal.history, .notes, .keys], id: \.title) { item in
-            Button("Delete \(item.title)…", role: .destructive) { deletion = item }.buttonStyle(.canopyDanger)
         }
     }
 
@@ -323,21 +370,6 @@ extension SettingsScreen {
             guard content.recipients.contains(company) || (!enabled && content.savedOnly.contains(company)) else { return }
             if enabled { content[keyPath: key].insert(company) } else { content[keyPath: key].remove(company) }
         })
-    }
-
-    @ViewBuilder var history: some View {
-        CardSection("Tasks on this Mac") {
-            ToggleRow("Save my tasks in history", detail: historyNote, isOn: $content.saveHistory)
-            RowDivider()
-            SettingRow("Task history", detail: "Review what Pip did and which steps it checked.", symbol: "clock.arrow.circlepath") {
-                Button("Open history") { send(.history) }.buttonStyle(.canopyPrimary)
-            }
-        }
-        CardSection {
-            SettingRow("Delete saved tasks", detail: "Keeps your notes and API keys.") {
-                Button("Clear history…", role: .destructive) { deletion = .history }.buttonStyle(.canopyDanger)
-            }
-        }
     }
 
     @ViewBuilder var advanced: some View {
@@ -377,7 +409,9 @@ extension SettingsScreen {
                 Button("View activity") { send(.activity) }
             }
             RowDivider()
-            SettingRow("Restart Canopy’s helper") { Button("Restart helper") { send(.restart) }.disabled(content.taskRunning) }
+            SettingRow("Restart Canopy’s helper", detail: "Available when Canopy is idle.") {
+                Button("Restart helper") { send(.restart) }.disabled(!content.canRestartHelper)
+            }
         }
     }
 
@@ -420,7 +454,7 @@ struct OnlineSharing: View {
 
     static func defaultDisclosure(_ company: String) -> String {
         "When you run a task, your request and the names of the buttons and fields in the app go to \(company). "
-            + "By default, Pip leaves out file and note names, page text and screenshots."
+            + "By default, Canopy leaves out file and note names, page text and screenshots."
     }
 
     static func disclosure(company: String, text: Bool, pictures: Bool) -> String {
@@ -431,9 +465,9 @@ struct OnlineSharing: View {
         case (true, false):
             return "\(basic), plus names, file names and text on screen. Screenshots stay on this Mac."
         case (false, true):
-            return "\(basic), plus screenshots of the window Pip is using. These may show file names, note names and page text."
+            return "\(basic), plus screenshots of the window Canopy is using. These may show file names, note names and page text."
         case (true, true):
-            return "\(basic), plus names, file names, text on screen and screenshots of the window Pip is using."
+            return "\(basic), plus names, file names, text on screen and screenshots of the window Canopy is using."
         }
     }
 
@@ -445,7 +479,7 @@ struct OnlineSharing: View {
             CardSection {
                 ToggleRow("Send names and text on screen to \(company)", detail: "Includes file and note names.", isOn: $text)
                 RowDivider()
-                ToggleRow("Send pictures of the window to \(company)", detail: "Only the window Pip is using.", isOn: $pictures)
+                ToggleRow("Send pictures of the window to \(company)", detail: "Only the window Canopy is using.", isOn: $pictures)
             }
         }
         if nextTask { NextTaskNote() }

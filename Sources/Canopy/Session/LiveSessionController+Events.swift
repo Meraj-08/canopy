@@ -28,6 +28,18 @@ extension LiveSessionController {
     }
 
     func handleServerEvent(_ incoming: BrainServerEvent) async {
+        if listeningWhileTakenOver {
+            switch incoming {
+            case .spokenTaskStop, .spokenMicOff, .voiceReady, .sessionCreated,
+                 .plannerModelActive, .budgetUpdate, .privacyRedacted: break
+            case .liveTranscript: return
+            case .voiceFeedback:
+                return presentVoiceFeedback("Still paused. Type Resume to continue, or say Stop or Mic off.")
+            default:
+                // Never grant a review, observation or action on this controls-only socket.
+                return setMicrophoneEnabled(false)
+            }
+        }
         // At the cap, settle first and allow only the matching terminal result
         // through normal interruption and verification checks before teardown.
         let event: BrainServerEvent
@@ -78,6 +90,8 @@ extension LiveSessionController {
             return
         }
         switch event {
+        case .spokenMicOff: return setMicrophoneEnabled(false)
+        case .spokenTaskStop: return stopTask(stopTiming: .init(inputMs: nil))
         case .assistantPartial(let partial): return receiveStreamingReply(partial)
         case .liveReply(let reply): return receiveLiveReply(reply)
         case .liveView(let report): return noteLiveView(report)
@@ -496,7 +510,7 @@ extension LiveSessionController {
                 finishBackgroundStep(queuedStep.id, completed: verifiedQueueTurn && !unresolved && authority?.isActive == true)
             }
 
-        case .taskPausing, .taskPaused, .liveCorrection, .liveReply, .liveView: return
+        case .controlsReady, .spokenTaskStop, .spokenMicOff, .taskPausing, .taskPaused, .liveCorrection, .liveReply, .liveView: return
         case .budgetReservation: return // Handled before task-specific filtering.
         case .budgetUpdate(let report):
             if recordBudget(report), report.remainingUSD == 0 { stopAtSpendingLimit() }

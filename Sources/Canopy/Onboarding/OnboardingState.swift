@@ -6,10 +6,10 @@ enum OnboardingStep: Int, CaseIterable, Codable, Sendable {
 
     var title: String {
         switch self {
-        case .welcome: "Hi, I’m Pip."
-        case .model: "Choose who does the thinking"
-        case .permissions: "Let Pip see and use your apps"
-        case .firstTask: "Try something real"
+        case .welcome: "Hi, I’m Canopy."
+        case .model: "Which AI would you like to use?"
+        case .permissions: "Choose what Canopy can access"
+        case .firstTask: "Make it yours"
         }
     }
 }
@@ -99,7 +99,9 @@ extension OnboardingStore {
                 return state.step
             }
         }
-        return preferences.value.step == .finished ? nil : OnboardingStep(preferences.value.step)
+        let saved = preferences.value
+        if saved.step == .firstTask && saved.reviewedSetupAccess != true { return .permissions }
+        return saved.step == .finished ? nil : OnboardingStep(saved.step)
     }
 }
 
@@ -122,5 +124,26 @@ extension OnboardingStep {
         case .permissions: .permissions
         case .firstTask: .firstTask
         }
+    }
+}
+
+/// Avoid binding privacy grants and login items to a temporary application copy.
+enum CanopyInstallLocation {
+    static func requiresMove(_ bundleURL: URL, readOnly: (URL) -> Bool? = {
+        try? $0.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly
+    }) -> Bool {
+        guard bundleURL.pathExtension.lowercased() == "app" else { return false }
+        func temporary(_ location: URL) -> Bool {
+            let path = location.path
+            return location.pathComponents.contains("AppTranslocation")
+                || location.deletingLastPathComponent().lastPathComponent == "Downloads"
+                || path.hasPrefix("/tmp/") || path.hasPrefix("/private/tmp/")
+                || path.hasPrefix(FileManager.default.temporaryDirectory.path + "/")
+        }
+        if temporary(bundleURL) { return true }
+        let resolved = bundleURL.resolvingSymlinksInPath().standardizedFileURL
+        if temporary(resolved) { return true }
+        // Missing metadata is not evidence that a writable external installation is a DMG.
+        return resolved.path.hasPrefix("/Volumes/") && readOnly(resolved) == true
     }
 }

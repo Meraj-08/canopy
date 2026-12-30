@@ -118,6 +118,7 @@ class VoiceInput:
         on_command: Callable[[str], Awaitable[None]],
         on_interrupt: Callable[[], Awaitable[None]],
         on_error: Callable[[str], Coroutine[Any, Any, None]],
+        on_voice_control: Callable[[str, str], Awaitable[None]] | None = None,
         on_stop: Callable[[str], Awaitable[None]] | None = None,
         on_dictation: Callable[[str, VoiceContext], Awaitable[None]] | None = None,
         on_partial: Callable[[str], Awaitable[None]] | None = None,
@@ -143,6 +144,7 @@ class VoiceInput:
         self.on_command = on_command
         self.on_interrupt = on_interrupt
         self.on_error = on_error
+        self.on_voice_control = on_voice_control
         self.on_stop = on_stop
         self.on_dictation = on_dictation
         self.on_partial = on_partial
@@ -250,7 +252,9 @@ class VoiceInput:
     async def _halt(self, message: str, *, reason: str) -> None:
         self._enabled = False
         await self._clear_partial()
-        if self.on_stop:
+        if reason in {"voice_stop", "mic_off"} and self.on_voice_control:
+            await self.on_voice_control(message, reason)
+        elif self.on_stop:
             await self.on_stop(message)
         else:
             self.live.stop(reason)
@@ -716,6 +720,11 @@ class VoiceInput:
             return
         goal = self.live.goal
         context = self._context(result, speech_rms, noise_floor)
+        if not result.partial and result.text.casefold().strip().rstrip(".!?") in {
+            "mic off", "microphone off", "canopy mic off", "canopy, mic off",
+        }:
+            await self._halt("Microphone off.", reason="mic_off")
+            return
         intent = classify_utterance(result.text, context, is_final=not result.partial)
         if intent.kind == VoiceIntentKind.URGENT_STOP:
             await self._clear_partial()

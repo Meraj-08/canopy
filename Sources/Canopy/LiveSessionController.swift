@@ -91,6 +91,21 @@ final class LiveSessionController: ObservableObject {
     var interruptedEdit: InterruptedEdit?
     var voiceWatch: Task<Void, Never>?
     var localVoicePause = LocalVoicePause()
+    // While replacing a stopped task's socket, keep the device open but discard every sample.
+    var captureID: UUID?
+    @Published var voiceHandoff: Task<Void, Never>?
+    var handoffConnect: @MainActor (LiveSessionController) async throws -> Void = {
+        try await $0.ensureConnected(mode: $0.activeMode)
+    }
+    var handoffStart: @MainActor (BrainConnection, VoiceRoute, Bool, Bool) async throws -> Void = { conn, route, drive, controls in
+        try await conn.setLive(true, route: route, liveCorrections: !controls,
+                               strokeRevisions: drive && !controls, controlsOnly: controls)
+    }
+    lazy var captureDeviceCurrent: @MainActor () -> Bool = { [weak self] in self?.inputMonitor.isCurrent == true }
+    var sendVoicePCM: @MainActor (BrainConnection, Data, UInt32) async throws -> Void = { conn, pcm, seq in
+        try await conn.sendAudioPCM16(pcm, seq: seq)
+    }
+    var acceptAudioAfter: ContinuousClock.Instant?
     var lastAudio = ContinuousClock.now
     var confirmedVoice: VoiceRoute? { isLiveStreaming ? requestedVoice : nil }
     var workspaceRecording = false
@@ -500,11 +515,14 @@ final class LiveSessionController: ObservableObject {
     var inputMonitoringAllowed: () -> Bool = { true }
     var microphoneAllowed: () -> Bool = { false }
     @Published var voiceStartFailure: VoiceStartIssue?
+    @Published var launchVoiceAttempted = false
+    var launchVoiceSuppressed = false
     @Published var requestedSettingsPage: SettingsScreen.Page?
     var liveVoiceQueries = Set<String>()
     @Published var micEnabled = false {
         didSet {
             if !micEnabled {
+                captureID = nil
                 liveVoiceQueries.removeAll()
                 voiceStartupTarget = nil
             }
@@ -513,6 +531,14 @@ final class LiveSessionController: ObservableObject {
     @Published var screenCaptureEnabled = false
     var liveEnabled: Bool { micEnabled || screenCaptureEnabled }
     @Published var taskSteps: [TaskStep] = []
+#if DEBUG
+    struct SubmissionFixture {
+        let connect: @MainActor (LiveSessionController, BrainExecutionMode) throws -> Void
+        let observe: @MainActor (LiveSessionController, BrainConnection, DesktopTarget?) throws -> Void
+        var task: Task<Void, Never>?
+    }
+    var submissionFixture: SubmissionFixture?
+#endif
     @Published var drivePause = DrivePause()
     var pausedTask: UUID? { drivePause.id }
     private var lockObserver: AnyCancellable?
@@ -525,6 +551,7 @@ final class LiveSessionController: ObservableObject {
     var resumeLiveMicrophone = false
 
     func discardPausedTask() {
+        if listeningWhileTakenOver { setMicrophoneEnabled(false) }
         pauseExpiry?.cancel()
         if pausedTask != nil { taskView.state = .ended(.stopped) }
         drivePause.stop()
@@ -534,7 +561,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     func confirmPausedTask() {
-        guard drivePause.reviewing, activeMode == .drive else { return }
+        guard showsPausedTaskReview, activeMode == .drive else { return }
         _ = submitCommand("Resume", mode: .drive, notes: nil, confirmedResume: true)
     }
 
@@ -561,9 +588,14 @@ final class LiveSessionController: ObservableObject {
     var progressID: UUID?
     var progressConversation: UUID?
     var progressPrivate = false
+    var progressInCurrentConversation: Bool {
+        progressConversation == conversations.selectedID && progressPrivate == conversations.isPrivate
+    }
+    var showsPausedTaskReview: Bool {
+        drivePause.reviewing && pausedTask != nil && progressInCurrentConversation
+    }
     var showsTaskSteps: Bool {
-        !taskSteps.isEmpty && progressConversation == conversations.selectedID &&
-            progressPrivate == conversations.isPrivate && (isRunning || pausedTask != nil)
+        !taskSteps.isEmpty && progressInCurrentConversation && (isRunning || pausedTask != nil)
     }
 
     @Published var historyCheck: HistoryCheck?
@@ -700,6 +732,12 @@ final class LiveSessionController: ObservableObject {
         }
     )
     let inputDriver = LiveCGEventDriver()
+    typealias EscapeHandler = @MainActor (Double?) -> Void
+    lazy var registerEscapeMonitor: @MainActor (@escaping EscapeHandler) -> Void = { [weak self] handler in
+        guard let self, self.defaults === UserDefaults.standard ||
+            Bundle.main.executableURL?.lastPathComponent == "Canopy" else { return }
+        self.inputDriver.installDoubleEscapeMonitor(onTriggerWithInputMs: handler)
+    }
     private let reviewStop = LiveCGEventDriver()
     let keychain: any SecretStoring
 
@@ -941,7 +979,7 @@ final class LiveSessionController: ObservableObject {
          brainRoot: URL? = nil, pythonExecutable: String? = nil, port: Int = 8765,
          conversations: ConversationStore? = nil, preferences: Preferences? = nil,
          voiceChoice: VoiceChoice? = nil, isolatedWriter: ExecutionBroker? = nil,
-         appNotes: AppNotes? = nil,
+         appNotes: AppNotes? = nil, isolatedKeys: InMemorySecretStore? = nil,
          modelExists: @escaping (String) -> Bool = { _ in true }) {
         // SwiftPM tests and synthetic sessions never open or recover the real archive.
         let production = defaults === UserDefaults.standard && Bundle.main.executableURL?.lastPathComponent == "Canopy"
@@ -970,7 +1008,7 @@ final class LiveSessionController: ObservableObject {
         self.brainRoot = brainRoot
         self.pythonExecutable = pythonExecutable
         self.port = port
-        self.keychain = production ? KeychainStore() : InMemorySecretStore()
+        self.keychain = production ? KeychainStore() : (isolatedKeys ?? InMemorySecretStore())
         if production {
             microphoneAllowed = { PermissionManager.currentSnapshot().microphone }
             accessibilityAllowed = { PermissionManager.currentSnapshot().accessibility }

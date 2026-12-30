@@ -4,6 +4,7 @@ import SwiftUI
 
 /// Step 2. Rows, order and recommendation come from the connection service.
 struct OnboardingModelPage: View {
+    @KitState private var choosingAnother = false
     let models: OnboardingModels
     let send: (OnboardingAction) -> Void
 
@@ -18,6 +19,7 @@ struct OnboardingModelPage: View {
                     }
                 }
             }
+            LocalModelManagerView()
             search
         }
         .announces(status)
@@ -26,10 +28,10 @@ struct OnboardingModelPage: View {
     private var text: String {
         if let checking = models.checking { return "Checking \(checking.modelName)…" }
         return switch models.visibleSearch {
-        case .found where models.working != nil: "Your model is ready. Finish here or continue to set up app access."
-        case .found: "Choose a model to check that it answers. Pip saves your choice only after a reply."
+        case .found where models.working != nil: "Your model is ready. Continue to set up app access."
+        case .found: "Choose a model to check that it answers. Canopy saves your choice only after a reply."
         case .nothingFound: "No model found yet. Add an API key, or install Ollama for a free model that stays on this Mac."
-        case .looking, .couldNotLook: "Pip needs an AI model."
+        case .looking, .couldNotLook: "Canopy needs an AI model."
         }
     }
 
@@ -50,30 +52,46 @@ struct OnboardingModelPage: View {
                     Button("Get Ollama") { send(.getOllama) }.buttonStyle(.canopySecondary)
                 }
                 RowDivider(inset: 60)
-                SettingRow("Use an API key", detail: "OpenAI, Anthropic or Google. You pay them per use.",
+                SettingRow("Use an API key", detail: "You pay the provider per use.",
                            symbol: "key") {
                     Button("Add a key") { send(.addKey(nil)) }.buttonStyle(.canopySecondary)
                 }
             }
         case .couldNotLook:
-            MessageCard("Pip couldn’t look for models", message: "Nothing was changed or sent.", tone: .caution) {
+            MessageCard("Canopy couldn’t look for models", message: "Nothing was changed or sent.", tone: .caution) {
                 Button("Try again") { send(.lookAgain) }.buttonStyle(.canopySecondary)
                 Button("Add a key") { send(.addKey(nil)) }.buttonStyle(.canopyQuiet)
             }
-        case .found(let choices):
+        case .found(let options):
+            let choices = options.filter { $0.kind != .key || $0.row.state != .found }
             if models.problem == nil && models.checking == nil { above }
-            CardSection {
-                ForEach(choices) { choice in
-                    if choice.id != choices.first?.id { RowDivider(inset: 60) }
-                    OnboardingModelRow(choice: choice, reasonShown: choice.id == models.failed, send: send)
-                        .background {
-                            GeometryReader { row in
-                                Color.clear.preference(key: ModelRowEdges.self,
-                                    value: [row.frame(in: .named(ModelRowEdges.space)).maxY])
+            if models.working != nil && !choosingAnother && models.problem == nil && models.checking == nil {
+                SettingRow("Connect a different provider", detail: "Choose another plan, an API key or a local model.") {
+                    Button("Choose provider…") { choosingAnother = true }.buttonStyle(.canopySecondary)
+                }.canopyCard()
+            } else {
+                CardSection {
+                    ForEach(choices) { choice in
+                        if choice.id != choices.first?.id { RowDivider(inset: 60) }
+                        OnboardingModelRow(choice: choice, reasonShown: choice.id == models.failed, send: send)
+                            .background {
+                                GeometryReader { row in
+                                    Color.clear.preference(key: ModelRowEdges.self,
+                                        value: [row.frame(in: .named(ModelRowEdges.space)).maxY])
+                                }
                             }
-                        }
-                        .id(choice.id)
-                        .disabled(models.checking != nil && models.checking?.id != choice.id)
+                            .id(choice.id)
+                            .disabled(models.checking != nil && models.checking?.id != choice.id)
+                    }
+                    RowDivider(inset: 60)
+                    SettingRow("Claude Code", detail: "Plan sign-in is unavailable. Claude requires an Anthropic API key.", symbol: "cloud") {
+                        Tag("Unavailable", tone: .caution)
+                    }
+                    RowDivider(inset: 60)
+                    SettingRow("Use an API key", detail: "You pay the provider per use.", symbol: "key") {
+                        Button("Choose provider…") { send(.addKey(nil)) }.buttonStyle(.canopySecondary)
+                            .disabled(models.checking != nil)
+                    }
                 }
             }
         }
@@ -82,7 +100,7 @@ struct OnboardingModelPage: View {
     /// The result of the check, or what a sign-in check asks.
     @ViewBuilder private var above: some View {
         if let working = models.working {
-            MessageCard(message: "Working. \(working.modelName) answered.", tone: .success)
+            MessageCard(message: "Ready. \(working.displayName) answered.", tone: .success)
         } else if !models.companiesToAsk.isEmpty {
             Text("Check sign-in asks \(models.companiesToAsk.formatted(.list(type: .or))) about your account only. No task or screen content is sent.")
                 .font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
@@ -94,11 +112,11 @@ struct OnboardingModelPage: View {
     private var status: String? {
         if let problem = models.problem { return "\(problem.title). \(problem.text)" }
         if let checking = models.checking { return "Checking \(checking.modelName)" }
-        if let working = models.working { return "Working. \(working.modelName) answered." }
+        if let working = models.working { return "Ready. \(working.displayName) answered." }
         switch models.visibleSearch {
         case .looking: return "Looking for models on this Mac"
         case .nothingFound: return "No model found yet"
-        case .couldNotLook: return "Pip couldn’t look for models"
+        case .couldNotLook: return "Canopy couldn’t look for models"
         case .found(let all): return all.count == 1 ? "1 choice" : "\(all.count) choices"
         }
     }
@@ -157,6 +175,7 @@ struct OnboardingModelRow: View {
     }
 
     private var tag: Tag? {
+        if choice.id == ModelAccountCheck.grok.rawValue { return Tag("Unavailable", tone: .caution) }
         if needsKey { return nil }
         return switch choice.row.state {
         case .found: Tag(choice.kind == .local ? "Found" : "Found on this Mac")
@@ -166,7 +185,7 @@ struct OnboardingModelRow: View {
         case .notRunning: Tag("Not running", tone: .caution)
         case .keySaved: Tag("Key saved")
         case .checking: Tag("Checking")
-        case .working: Tag("Working", tone: .success)
+        case .working: Tag("Ready", tone: .success)
         case .blocked: Tag("Can’t be used now", tone: .caution)
         case .unsupported: Tag("Not available")
         }
@@ -174,6 +193,7 @@ struct OnboardingModelRow: View {
 
     private var button: (title: String, action: OnboardingAction)? {
         let id = choice.id
+        if id == ModelAccountCheck.grok.rawValue { return nil }
         if needsKey { return ("Add a key", .addKey(choice.row.company == nil ? nil : id)) }
         return switch choice.row.state {
         case .found: choice.kind == .plan ? ("Check sign-in", .checkSignIn(id)) : ("Use", .choose(id))
@@ -200,7 +220,7 @@ struct OnboardingAgreement: View {
                 .accessibilityAddTraits(.isHeader)
             Text("When you run a task, your request and the names of the buttons and fields in the app go to \(Text(choice.company).bold()).")
                 .font(.canopyBody).foregroundStyle(.canopyText)
-            Text("By default, Pip leaves out file and note names, page text and screenshots.")
+            Text("By default, Canopy leaves out file and note names, page text and screenshots.")
                 .font(.canopyBody).foregroundStyle(.canopyTextSecondary)
             if let charge = choice.charge { MessageCard(message: charge, tone: .caution) }
             HStack(spacing: Theme.Space.s) {

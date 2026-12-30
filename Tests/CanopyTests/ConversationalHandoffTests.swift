@@ -180,7 +180,7 @@ struct ConversationalHandoffTests {
         #expect(session.draft.followUpReview?.mode == .drive)
         #expect(session.draft.followUpReview?.target == window)
         #expect(session.draft.notice.contains("Switch to Act"))
-        #expect(session.draft.notice.contains("Settings > Safety"))
+        #expect(session.draft.notice.contains("Settings > Advanced"))
         #expect(session.activeMode == .guide)
         #expect(!session.isRunning && session.grant == nil && session.authority == nil)
 

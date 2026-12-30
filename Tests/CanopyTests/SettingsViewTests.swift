@@ -335,7 +335,7 @@ struct SettingsViewTests {
         #expect(message("Google").contains("plus names, file names and text on screen"))
         #expect(message("OpenAI").contains("plus screenshots"))
         #expect(!message("OpenAI").contains("plus names"))
-        #expect(message("Anthropic").contains("By default, Pip leaves out file and note names, page text and screenshots."))
+        #expect(message("Anthropic").contains("By default, Canopy leaves out file and note names, page text and screenshots."))
         data.sharePictures.insert("Google")
         #expect(message("Google").contains("text on screen and screenshots"))
         #expect(!message("Google").contains("stay on this Mac"))
@@ -398,7 +398,7 @@ struct SettingsViewTests {
         data.agreements = (1...6).map { "Plan \($0)" }
         let screen = SettingsScreen(content: .constant(data), page: .model,
                                     send: { _ in Issue.record("Unexpected action") },
-                                    saveKey: { _, _ in Issue.record("Unexpected save") })
+                                    saveKey: { _, _ in Issue.record("Unexpected save"); return nil })
         let jump = ScrollViewReader { proxy in
             screen.onAppear { SettingsScreen.showAPIKeys(proxy) }
         }
@@ -419,7 +419,7 @@ struct SettingsViewTests {
         for look in RenderSupport.Look.both {
             let screen = SettingsScreen(content: .constant(data), page: .model,
                                         send: { _ in Issue.record("Unexpected action") },
-                                        saveKey: { _, _ in Issue.record("Unexpected save") })
+                                        saveKey: { _, _ in Issue.record("Unexpected save"); return nil })
                 .defaultScrollAnchor(.bottom)
             let image = try RenderSupport.image(of: screen, size: Theme.Size.settings, look: look)
             #expect(RenderSupport.colourCount(image, step: 15) > 10)
@@ -467,7 +467,7 @@ struct SettingsViewTests {
     private func render(_ data: SettingsContent, _ page: SettingsScreen.Page, _ name: String,
                         _ look: RenderSupport.Look, tall: Bool = false) throws {
         let screen = SettingsScreen(content: .constant(data), page: page, send: { _ in Issue.record("Unexpected action") },
-                                    saveKey: { _, _ in Issue.record("Unexpected save") })
+                                    saveKey: { _, _ in Issue.record("Unexpected save"); return nil })
         let image = try RenderSupport.image(of: screen, size: tall ? CGSize(width: Theme.Size.settings.width, height: 1700) : Theme.Size.settings, look: look)
         #expect(RenderSupport.colourCount(image, step: 15) > 10)
         try RenderSupport.save(image, "settings-\(name)-\(look.name)")

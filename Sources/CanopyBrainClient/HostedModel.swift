@@ -35,7 +35,9 @@ public struct CompatibleServer: Codable, Equatable, Sendable {
               model.wholeMatch(of: #/[A-Za-z0-9_][A-Za-z0-9_./:+-]{0,159}/#) != nil,
               !["fake:", "sk-", "ghp-", "eyj", "aiza", "xai-"].contains(where: model.lowercased().hasPrefix)
         else { return nil }
-        if !["127.0.0.1", "[::1]", "::1", "localhost"].contains(host) {
+        let loopback = ["127.0.0.1", "[::1]", "::1"].contains(host)
+        guard url.scheme == "https" || loopback else { return nil }
+        if !loopback && host != "localhost" {
             guard url.scheme == "https", host.contains("."),
                   host.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({
                       $0.wholeMatch(of: /[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/) != nil
@@ -64,7 +66,7 @@ public struct CompatibleServer: Codable, Equatable, Sendable {
 }
 
 /// Only supplied after approval for this session. Does not authorize a fallback.
-public enum HostedModel: Equatable, Sendable {
+public enum HostedModel: Codable, Equatable, Sendable {
     case deepSeekFlash, deepSeekPro
     case compatible(CompatibleServer)
 

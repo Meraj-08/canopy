@@ -15,6 +15,8 @@ enum HUDCaptureStatus: Equatable, Sendable {
 /// Shared projected status for collapsed Pip, expanded Pip, Workspace, and VoiceOver.
 /// Derived strictly from structured runtime events — never from display prose or privacy facts.
 struct HUDPresentation: Equatable, Sendable {
+    static let controlsOnlyInstructions = "Say Stop or Mic off. Type Resume to continue."
+
     struct Label: Equatable, Sendable {
         let title: String
         let icon: String
@@ -37,6 +39,13 @@ struct HUDPresentation: Equatable, Sendable {
     let compactLabel: Label?
     /// Unified VoiceOver value across collapsed Pip, expanded Pip, and Workspace.
     let accessibilityValue: String
+
+    var startupAwareTitle: String? {
+        guard activity == .requesting else { return compactLabel?.title }
+        let startup = "Connecting… · Mic off"
+        return captureDisclosure.map { startup + " · " + $0 } ?? startup
+    }
+
     /// True whenever an explicit Stop control must stay reachable.
     let canStop: Bool
     /// True when local reviewed voice capture/review hides previous session details.
@@ -51,6 +60,8 @@ struct HUDPresentation: Equatable, Sendable {
         hasSound: Bool = false,
         reviewing: Bool = false,
         liveMic: Bool = false,
+        reconnectingMic: Bool = false,
+        controlsOnly: Bool = false,
         sharing: Bool = false,
         requesting: Bool = false,
         sharingRequested: Bool = false,
@@ -64,17 +75,20 @@ struct HUDPresentation: Equatable, Sendable {
         watch: WatchPhase? = nil,
         retired: Bool = false
     ) -> Self {
+        // Handoff retains physical capture but discards samples until the new route is ready.
+        let handoff = liveMic && reconnectingMic
         let micStatus: HUDCaptureStatus = liveMic ? .live : (requesting ? .requested : .off)
         let screenStatus: HUDCaptureStatus = sharing ? .live : (sharingRequested ? .requested : .off)
-        let activity = HUDActivity.resolve(
+        let restricted = controlsOnly && liveMic && !handoff
+        let resolved = HUDActivity.resolve(
             companion: companion,
             running: running,
-            voice: voice,
+            voice: handoff ? .idle : voice,
             hasSound: hasSound,
-            reviewing: reviewing,
-            liveMic: liveMic,
+            reviewing: reviewing && !handoff,
+            liveMic: liveMic && !handoff,
             sharing: sharing,
-            requesting: requesting,
+            requesting: micStatus == .requested,
             sharingRequested: sharingRequested,
             reduceMotion: reduceMotion,
             task: task,
@@ -86,9 +100,15 @@ struct HUDPresentation: Equatable, Sendable {
             retired: retired
         )
 
+        // Takeover feedback is pinned as a reply. It is not a new answer or an open command channel.
+        let parked = restricted && task?.state == .ended(.takenOver) &&
+            !pendingReview && !running && [.reply, .listening, .microphone, .stopped].contains(resolved)
+        let activity: HUDActivity = parked ? .waiting : resolved
         let baseLabel = activity.label
         let title: String
-        if activity == .thinking && (stopPending || pausing) {
+        if parked {
+            title = "Paused"
+        } else if activity == .thinking && (stopPending || pausing) {
             title = pausing && !stopPending ? "Pausing" : "Stopping"
         } else if activity == .waiting, !retired, case .ended(.paused) = task?.state, !pendingReview, task?.state != .asking {
             title = "Paused"
@@ -98,6 +118,10 @@ struct HUDPresentation: Equatable, Sendable {
 
         var parts: [String] = []
         switch micStatus {
+        case .live where handoff:
+            parts.append("Mic on · Reconnecting")
+        case .live where restricted:
+            parts.append("Mic on · " + controlsOnlyInstructions)
         case .live where activity != .listening && activity != .microphone:
             parts.append("Mic on")
         case .requested where activity != .requesting:
@@ -440,10 +464,14 @@ extension VoiceControlActivity {
 }
 
 extension LiveSessionController {
-    /// Confirmed live microphone capture (matches `canopy-203` `confirmedVoice != nil` signal).
+    /// Physical capture stays live across a task socket handoff.
     var hudLiveMic: Bool { micEnabled && confirmedVoice != nil }
+    var hudControlsOnly: Bool {
+        listeningWhileTakenOver && hudLiveMic && voiceHandoff == nil
+    }
+
     /// Live microphone was requested and is awaiting route/capture confirmation.
-    var hudMicRequested: Bool { micEnabled && confirmedVoice == nil }
+    var hudMicRequested: Bool { micEnabled && !hudLiveMic }
     /// The authorized stream published a local frame. This does not grant input or prove remote delivery.
     var hudSharingConfirmed: Bool { pipHasWindowFrame }
     /// Capture has been requested, but the stream is not publishing frames.
@@ -474,6 +502,8 @@ extension LiveSessionController {
             hasSound: reviewedVoice.hasSound,
             reviewing: draft.pendingTranscript != nil || draft.reviewingVoice,
             liveMic: hudLiveMic,
+            reconnectingMic: voiceHandoff != nil,
+            controlsOnly: hudControlsOnly,
             sharing: hudSharingConfirmed,
             requesting: hudMicRequested,
             sharingRequested: hudSharingRequested,

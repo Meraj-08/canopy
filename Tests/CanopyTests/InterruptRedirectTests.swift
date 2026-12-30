@@ -46,6 +46,7 @@ struct InterruptRedirectTests {
     }
 
     private func running(foreground: @escaping @MainActor () -> DesktopTarget? = { nil },
+                         checkpoint: UUID = UUID(),
                          _ body: (LiveSessionController, LiveExecutionAuthority, UUID) async throws -> Void) async throws {
         let domain = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))
@@ -70,7 +71,7 @@ struct InterruptRedirectTests {
         session.taskStarted = true
         session.progressConversation = session.conversations.selectedID
         session.progressPrivate = session.conversations.isPrivate
-        let id = UUID()
+        let id = checkpoint
         let raw = #"{"type":"task.progress","data":{"id":"\#(id)","steps":[{"request":"Archive matches","condition":"","state":"pending","done":false}]}}"#
         await session.handleServerEvent(try #require(BrainServerEvent.parse(jsonString: raw)))
         try #require(session.showsTaskSteps)
@@ -185,6 +186,402 @@ struct InterruptRedirectTests {
             #expect(session.pausedTask == id && session.pendingCorrection == nil && !gate.commitWrite())
             await session.handleServerEvent(.liveCorrection("Canopy, actually use Friday", packets: 4...6))
             #expect(session.pendingCorrection == "actually use Friday")
+        }
+    }
+
+    @Test func driveEscapeHandlerCoversGapBeforeNewDetector() async throws {
+        try await running { session, _, _ in
+            listen(session, at: .now)
+            var trigger: LiveSessionController.EscapeHandler?
+            session.registerEscapeMonitor = { trigger = $0 }
+            session.handoffConnect = { _ in Issue.record("Escape must cancel the pending reconnect") }
+            session.stopTask()
+            let handoff = try #require(session.voiceHandoff)
+            let escape = try #require(trigger)
+            escape(nil)
+            await handoff.value
+            #expect(!session.micEnabled && !session.isLiveStreaming && session.voiceHandoff == nil)
+            #expect(session.connection == nil && session.pausedTask == nil && !session.isRunning)
+        }
+    }
+
+#if DEBUG
+    nonisolated private static let brainPython = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"]
+
+    @Test(.enabled(if: brainPython != nil, "Requires the brain test environment"))
+    func helperConsumesComposerCheckpointOnce() async throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let scratch = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let helper = Process()
+        let input = Pipe(), output = Pipe()
+        helper.executableURL = URL(fileURLWithPath: try #require(Self.brainPython))
+        helper.arguments = ["-B", "-s", root.appending(path: "brain/tests/composer_resume_loopback.py").path]
+        helper.environment = ["HOME": scratch.path, "PYTHONPATH": root.appending(path: "brain/src").path]
+        helper.currentDirectoryURL = scratch
+        helper.standardInput = input
+        helper.standardOutput = output
+        let (exits, signal) = AsyncStream<Int32>.makeStream()
+        helper.terminationHandler = { process in
+            signal.yield(process.terminationStatus)
+            signal.finish()
+        }
+        try helper.run()
+        defer { if helper.isRunning { helper.terminate() } }
+        // The helper bounds both sides of the pipe exchange with a 15s alarm.
+        let reader = output.fileHandleForReading
+        let hello = await Task.detached { reader.availableData }.value
+        let decoded = try JSONDecoder().decode([String: String].self, from: hello)
+        let checkpoint = try #require(decoded["checkpoint"].flatMap(UUID.init(uuidString:)))
+        let session = try #require(decoded["session"])
+        try await exerciseComposerResume("fresh", checkpoint: checkpoint, sessionID: session) { frame in
+            try input.fileHandleForWriting.write(contentsOf: frame + Data([10]))
+            try input.fileHandleForWriting.close()
+        }
+        var iterator = exits.makeAsyncIterator()
+        let status = await iterator.next()
+        #expect(status == 0)
+    }
+
+    private func withDelayedResume(on connection: BrainConnection, checkpoint: UUID,
+                                   beforeDispatch: () async throws -> Void) async throws {
+        let (ready, scheduled) = AsyncStream<Void>.makeStream()
+        let (release, dispatch) = AsyncStream<Void>.makeStream()
+        defer { scheduled.finish(); dispatch.finish() }
+        let pending = Task { @MainActor in
+            scheduled.yield(())
+            var permission = release.makeAsyncIterator()
+            guard await permission.next() != nil else { throw CancellationError() }
+            try await connection.resumeTask(checkpoint, correction: nil, confirmed: true)
+        }
+        var started = ready.makeAsyncIterator()
+        _ = await started.next()
+        do { try await beforeDispatch() }
+        catch {
+            dispatch.finish()
+            _ = await pending.result
+            throw error
+        }
+        dispatch.yield(())
+        defer { #expect(!pending.isCancelled) }
+        try await pending.value
+    }
+
+    @Test(arguments: [false, true])
+    func delayedResumeHonorsSameConnectionStop(stop: Bool) async throws {
+        let authority = LiveExecutionAuthority(mode: .drive)
+        try #require(authority.admit { { true } })
+        let connection = BrainConnection(authority: authority)
+        await connection.beginEnvelopeLoopback(session: "current")
+        let checkpoint = UUID()
+        do {
+            try await withDelayedResume(on: connection, checkpoint: checkpoint) {
+                let before = await connection.loopbackEnvelopes
+                try #require(before?.isEmpty == true && authority.isActive)
+                if stop { authority.revoke() }
+            }
+            #expect(!stop)
+        } catch is CancellationError {
+            try #require(stop)
+        }
+        if stop {
+            await #expect(throws: CancellationError.self) { try await connection.sendTextRequest("Resume") }
+        }
+        let sent = await connection.loopbackEnvelopes
+        let frames = try #require(sent)
+        if stop { #expect(frames.isEmpty) }
+        else { try checkResume(frames, checkpoint: checkpoint, confirmed: true) }
+    }
+
+    @Test(.enabled(if: brainPython != nil, "Requires the brain test environment"), .timeLimit(.minutes(1)))
+    func orderedSpokenStopFencesScheduledResume() async throws {
+        try await SharingSessionTests().withRecordedBrain(voice: true) { url, token, requests in
+            let folder = requests.deletingLastPathComponent()
+            try Data().write(to: folder.appending(path: "ordered-stop"))
+            let authority = LiveExecutionAuthority(mode: .drive)
+            try #require(authority.admit { { true } })
+            let connection = BrainConnection(url: url, ownerToken: token, authority: authority)
+            try await connection.connect(mode: .drive, driveConsent: true, reportTaskStarts: true,
+                                         refreshVoice: true, localOnly: false,
+                                         expectedProviders: ["codex-acp:model", "antigravity-acp:model"])
+            let events = await connection.eventStream()
+            let route = VoiceRoute(selection: UUID(), language: "en")
+            try await connection.setLive(true, route: route)
+            var listening = false
+            for await event in events {
+                if event == .voiceReady(route) { listening = true; break }
+                if case .voiceUnavailable = event { break }
+                if case .disconnected = event { break }
+            }
+            try #require(listening && authority.isActive)
+            var delivered = false
+            do {
+                try await withDelayedResume(on: connection, checkpoint: UUID()) {
+                    try #require(authority.isActive)
+                    // The helper responds to this marker with task.updated on the
+                    // same socket. Only the production event reader closes the gate.
+                    try await connection.pauseTask()
+                    for await event in events {
+                        if event == .spokenTaskStop { delivered = true; break }
+                        if case .disconnected = event { break }
+                    }
+                    try #require(delivered && !authority.isActive)
+                }
+                Issue.record("Resume escaped ordered Stop")
+            } catch is CancellationError {
+                #expect(delivered)
+            }
+            await #expect(throws: CancellationError.self) { try await connection.sendTextRequest("Resume") }
+            // Wait for the server to process an allowed message after both sends.
+            try await connection.setLive(false)
+            var acknowledged = false
+            for await event in events {
+                switch event {
+                case .voiceStopped, .liveState("stopped"): acknowledged = true
+                case .disconnected: break
+                default: continue
+                }
+                break
+            }
+            try #require(acknowledged)
+            func received(_ type: String) -> Bool {
+                FileManager.default.fileExists(atPath: folder.appending(path: type).path)
+            }
+            #expect(received("live.stop") && !received("task.resume") && !received("input.text.append"))
+            await connection.stopAndDisconnect()
+        }
+    }
+
+    private func checkResume(_ frames: [Data], checkpoint: UUID, confirmed: Bool) throws {
+        try #require(frames.count == 1)
+        let decoded = try JSONSerialization.jsonObject(with: frames[0])
+        let envelope = try #require(decoded as? [String: Any])
+        #expect(envelope["type"] as? String == "task.resume")
+        let data = try #require(envelope["data"] as? [String: Any])
+        #expect(data["resume_id"] as? String == checkpoint.uuidString.lowercased())
+        #expect(data["confirmed"] as? Bool == confirmed)
+        #expect(data["correction"] as? String == "")
+    }
+
+    @Test(arguments: ["fresh", "review", "workspaceReview", "workspaceCancel", "changed", "stopDuringObservation"])
+    func composerResumeSendsOriginalCheckpointOnly(_ scenario: String) async throws {
+        try await exerciseComposerResume(scenario)
+    }
+
+    private func exerciseComposerResume(_ scenario: String, checkpoint: UUID = UUID(),
+                                        sessionID: String = "offline",
+                                        send: @escaping @MainActor (Data) throws -> Void = { _ in }) async throws {
+        let target = try #require(DesktopTarget(pid: 100001, bundle: "test.editor", window: nil))
+        var focused: DesktopTarget? = target
+        try await running(foreground: { focused }, checkpoint: checkpoint) { session, oldGate, id in
+            session.setHUDVisible(true)
+            session.boundTarget = target
+            let hiddenSteps = session.taskSteps
+            session.taskSteps = []
+            let old = try #require(session.connection)
+            session.handleTakeover(.init(kind: .mouseClick, timestampMs: 1000), gate: oldGate)
+            try #require(session.pausedTask == id && session.connection == nil)
+            let workspaceReview = scenario == "workspaceReview" || scenario == "workspaceCancel"
+            let needsReview = scenario == "review" || workspaceReview
+            if needsReview {
+                var aged = DrivePause()
+                aged.hold(id, now: .now - .seconds(301))
+                session.drivePause = aged
+            }
+
+            let gate = LiveExecutionAuthority(mode: .drive)
+            let connection = BrainConnection(authority: gate)
+            await connection.beginEnvelopeLoopback(session: sessionID)
+            var observations = 0
+            session.submissionFixture = .init(connect: { owner, mode in
+                try #require(mode == .drive && owner.authority == nil && connection !== old)
+                try #require(gate.admit { { true } })
+                owner.connection = connection
+                owner.authority = gate
+                owner.connectedMode = mode
+            }, observe: { owner, conn, requested in
+                try #require(conn === connection && requested == target && !oldGate.isActive)
+                observations += 1
+                owner.boundTarget = target
+                if scenario == "changed" { focused = nil }
+                if scenario == "stopDuringObservation" {
+                    try #require(owner.connection === conn && owner.drivePause.isResuming)
+                    owner.stopTask()
+                }
+            })
+            defer { session.submissionFixture = nil }
+            session.draft.editorText.wrappedValue = "Resume"
+            try #require(session.submitDraft())
+            if needsReview {
+                try #require(session.showsPausedTaskReview && !session.showsTaskSteps && session.submissionFixture?.task == nil)
+                let before = await connection.loopbackEnvelopes
+                #expect(before?.isEmpty == true)
+                if workspaceReview {
+                    let workspace = WorkspaceView(liveSession: session)
+                    let originalConversation = session.progressConversation
+                    if scenario == "workspaceReview" {
+                        try RenderSupport.pictures("workspace-empty-checkpoint-review", of: workspace, looks: [.light])
+                    }
+                    session.progressConversation = UUID()
+                    session.taskSteps = hiddenSteps
+                    #expect(!session.showsPausedTaskReview && !session.showsTaskSteps)
+                    session.confirmPausedTask()
+                    #expect(session.submissionFixture?.task == nil && session.pausedTask == id)
+                    if scenario == "workspaceReview" {
+                        try RenderSupport.pictures("workspace-other-conversation-checkpoint", of: workspace, looks: [.light])
+                    }
+                    session.taskSteps = []
+                    session.progressConversation = originalConversation
+                    if scenario == "workspaceCancel" {
+                        session.stopTask()
+                        #expect(session.pausedTask == nil && session.drivePause.revoked.contains(id))
+                        #expect(session.submissionFixture?.task == nil && observations == 0)
+                        #expect(await connection.loopbackEnvelopes?.isEmpty == true)
+                        return
+                    }
+                    session.confirmPausedTask()
+                } else {
+                    let panel = PanelConnection(session: session, stopPending: false, mode: .act,
+                                                openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+                    _ = panel.perform(.continueTask)
+                }
+            }
+            let submitted = try #require(session.submissionFixture?.task)
+            await submitted.value
+            #expect(observations == 1 && !oldGate.commitWrite())
+            #expect(!session.micEnabled && !session.screenCaptureEnabled && session.pendingApproval == nil)
+            let sent = await connection.loopbackEnvelopes
+            let frames = try #require(sent)
+            if scenario == "stopDuringObservation" {
+                #expect(session.connection == nil && !session.isRunning && !gate.isActive)
+                #expect(session.drivePause.revoked.contains(id))
+                // Disconnect may already have emitted the cleanup acknowledgement.
+                for frame in frames {
+                    let decoded = try JSONSerialization.jsonObject(with: frame)
+                    let envelope = try #require(decoded as? [String: Any])
+                    #expect(envelope["type"] as? String == "task.dismiss")
+                }
+                return
+            }
+            if scenario == "changed" {
+                #expect(frames.isEmpty)
+                return
+            }
+            try checkResume(frames, checkpoint: id, confirmed: needsReview)
+            try send(frames[0])
+            gate.revoke()
+            do {
+                try await connection.resumeTask(id, correction: nil, confirmed: true)
+                Issue.record("Revoked authority dispatched another Resume")
+            } catch is CancellationError {}
+            let after = await connection.loopbackEnvelopes
+            #expect(after == frames)
+        }
+    }
+#endif
+
+    @Test(arguments: ["fresh", "steps", "review", "expired", "conversation", "privacy", "noWindow", "wrongScopeAtStop", "revoked"])
+    func typedResumeAfterTakeover(_ scenario: String) async throws {
+        let target = try #require(DesktopTarget(pid: 100001, bundle: "test.editor", window: nil))
+        try await running(foreground: { scenario == "noWindow" ? nil : target }) { session, gate, id in
+            session.boundTarget = target
+            if scenario != "steps" { session.taskSteps = [] }
+            if scenario == "wrongScopeAtStop" { session.progressConversation = UUID() }
+            if scenario == "revoked" {
+                session.drivePause.hold(id)
+                session.drivePause.stop()
+            }
+            session.pendingApproval = "Old approval"
+            session.handleTakeover(.init(kind: .keyPress, timestampMs: 1000), gate: gate)
+            if scenario == "wrongScopeAtStop" || scenario == "revoked" {
+                #expect(session.pausedTask == nil && !session.statusLine.contains("Type Resume"))
+                #expect(!session.isRunning && !gate.commitWrite())
+                return
+            }
+            try #require(session.pausedTask == id && session.showsTaskSteps == (scenario == "steps"))
+            try #require(session.statusLine.contains("Type Resume"))
+            if scenario == "conversation" { session.progressConversation = UUID() }
+            if scenario == "privacy" { session.progressPrivate.toggle() }
+            if scenario == "review" || scenario == "expired" {
+                var aged = DrivePause()
+                aged.hold(id, now: .now - .seconds(scenario == "review" ? 301 : 1801))
+                session.drivePause = aged
+            }
+            session.draft.editorText.wrappedValue = "Resume"
+            try #require(session.draft.isTypedSubmission("Resume"))
+            // Cancel synchronously before the queued MainActor connection can start.
+            defer { session.emergencyStop() }
+            let accepted = session.submitDraft()
+            switch scenario {
+            case "fresh", "steps":
+                #expect(accepted && session.drivePause.isResuming && session.isRunning)
+                #expect(!session.drivePause.revoked.contains(id))
+            case "review":
+                #expect(accepted && session.drivePause.reviewing && session.pausedTask == id)
+                #expect(!session.isRunning)
+                session.confirmPausedTask()
+                #expect(session.drivePause.isResuming && session.isRunning)
+            case "expired":
+                #expect(session.pausedTask == nil && session.drivePause.revoked.contains(id))
+                #expect(!session.isRunning && !session.drivePause.isResuming)
+            case "privacy":
+                #expect(accepted && session.statusLine.contains("Private mode"))
+                #expect(session.pausedTask == nil && session.drivePause.revoked.contains(id))
+                #expect(!session.isRunning && !session.drivePause.isResuming)
+            default:
+                #expect(!accepted && !session.isRunning && !session.drivePause.isResuming)
+                #expect(session.pausedTask == id)
+            }
+            #expect(session.connection == nil && session.pendingApproval == nil && !gate.commitWrite())
+            #expect(!session.screenCaptureEnabled && !session.micEnabled && !session.isLiveStreaming)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func takeoverKeepsCheckpointWhenCaptureIsUnavailable(inTarget: Bool) async throws {
+        let target = try #require(DesktopTarget(pid: 100001, bundle: "test.editor", window: nil))
+        try await running(foreground: { inTarget ? target : nil }) { session, gate, id in
+            session.boundTarget = target
+            listen(session, at: .now)
+            session.handoffConnect = { _ in Issue.record("Takeover must not start a voice socket") }
+            var event = TakeoverEvent(kind: .keyPress, timestampMs: 1000)
+            event.inTargetApp = inTarget
+            session.handleTakeover(event, gate: gate)
+            await session.voiceHandoff?.value
+            #expect(session.pausedTask == id && session.taskState == .ended(.takenOver))
+            #expect(!session.isRunning && !session.micEnabled && !session.isLiveStreaming)
+            #expect(session.voiceHandoff == nil && session.connection == nil && !gate.commitWrite())
+            #expect(session.statusLine.contains("Type Resume"))
+            session.stopTask()
+            #expect(session.pausedTask == nil)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func muteKeepsConfirmedPauseButNoMediaGrants(spoken: Bool) async throws {
+        try await running { session, gate, id in
+            listen(session, at: .now)
+            let retired = try #require(session.requestedVoice)
+            await session.handleServerEvent(.taskPausing)
+            await session.handleServerEvent(.taskPaused(resumeID: id, uncertain: false))
+            try #require(session.pausedTask == id && session.correctionPhase == .parked)
+            session.resumeLiveMicrophone = true
+            session.correctionScreenTarget = DesktopTarget(pid: 100001, bundle: "test.editor", window: nil)
+            if spoken {
+                let raw = #"{"type":"live.state","session":"s","data":{"state":"stopped","control":"mic_off"}}"#
+                let event = try #require(BrainServerEvent.parse(jsonString: raw, expectedSession: "s"))
+                await session.handleServerEvent(event)
+            } else {
+                session.setMicrophoneEnabled(false)
+            }
+            await session.handleServerEvent(.voiceReady(retired))
+            #expect(session.pausedTask == id && !session.isRunning && session.connection == nil)
+            #expect(!session.micEnabled && !session.resumeLiveMicrophone && session.correctionScreenTarget == nil)
+            #expect(session.correctionPhase == .idle && !gate.commitWrite())
+            session.doubleEscape(inputMs: nil)
+            #expect(session.pausedTask == nil)
         }
     }
 

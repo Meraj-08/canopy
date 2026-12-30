@@ -7,17 +7,22 @@ package struct ConversationBubble: View {
     package let text: String
     package let maximumSize: CGSize
     package let isStreaming: Bool
+    package let previewLines: Int?
+    package let readingFullAnswer: Bool
     package let open: () -> Void
     package let dismiss: () -> Void
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
 
-    package init(text: String, maximumSize: CGSize, isStreaming: Bool = false,
+    package init(text: String, maximumSize: CGSize, isStreaming: Bool = false, previewLines: Int? = nil,
+                 readingFullAnswer: Bool = false,
                  open: @escaping () -> Void, dismiss: @escaping () -> Void) {
         self.text = text
         self.maximumSize = maximumSize
         self.isStreaming = isStreaming
+        self.previewLines = previewLines
+        self.readingFullAnswer = readingFullAnswer
         self.open = open
         self.dismiss = dismiss
     }
@@ -35,12 +40,12 @@ package struct ConversationBubble: View {
                 }
                 HStack(spacing: 4) {
                     Button(action: open) {
-                        Image(systemName: "arrow.up.right")
+                        Image(systemName: readingFullAnswer ? "arrow.down.left" : "arrow.up.right")
                             .frame(width: 28, height: 26)
                             .contentShape(Rectangle())
                     }
-                    .accessibilityLabel("Open Canopy")
-                    .help("Open Canopy")
+                    .accessibilityLabel(readingFullAnswer ? "Collapse answer" : "Expand answer")
+                    .help(readingFullAnswer ? "Collapse answer" : "Expand answer")
                     Spacer(minLength: 0)
                     Button(action: dismiss) {
                         Image(systemName: "xmark")
@@ -73,6 +78,7 @@ package struct ConversationBubble: View {
     private var reply: some View {
         Text(verbatim: text)
             .font(.callout)
+            .lineLimit(previewLines)
             .foregroundStyle(.primary)
     }
 }

@@ -29,7 +29,12 @@ class PermissionRequestScopeTests(unittest.TestCase):
         watcher = (ROOT / WATCHER).read_text()
         self.assertEqual(len(CALL.findall(watcher)), 1)
         self.assertEqual(len(re.findall(r"\brequest\s*\(", watcher)), 1)
-        self.assertRegex(watcher, r"func ask\(_ permission: CanopyPermission\) async \{\s*await request\(permission\)")
+        ask_body = re.search(
+            r"^    func ask\(_ permission: CanopyPermission\) async \{\n(.*?)^    \}",
+            watcher, flags=re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(ask_body)
+        self.assertRegex(ask_body.group(1), r"(?m)^        await request\(permission\)$")
         self.assertCountEqual(ASKS.findall((ROOT / REQUESTS).read_text()), [
             "AXIsProcessTrustedWithOptions", "CGRequestListenEventAccess", "CGRequestScreenCaptureAccess"
         ])

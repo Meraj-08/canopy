@@ -32,7 +32,7 @@ final class OnboardingHost: ObservableObject {
     var openURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
 
     private let session: LiveSessionController
-    private let connections: ModelConnections
+    fileprivate let connections: ModelConnections
     let permissions: PermissionWatcher
     private let store: OnboardingStore
     private let runner: any FirstTaskRunning
@@ -41,6 +41,20 @@ final class OnboardingHost: ObservableObject {
     private let again: Bool
     private var step: OnboardingStep
     private var asking: String?
+    private var ended = false
+    private var choices: AppChoices?
+    private var shortcutController: AssistantShortcutController?
+    private var activate: () -> Void = {}
+
+    func configureActivation(choices: AppChoices, shortcut: AssistantShortcutController, start: @escaping () -> Void) {
+        self.choices = choices
+        shortcutController = shortcut
+        activate = start
+        for source in [choices.objectWillChange, shortcut.objectWillChange, session.voiceChoice.objectWillChange] {
+            source.sink { [weak self] _ in Task { @MainActor in self?.refresh() } }.store(in: &changes)
+        }
+        refresh()
+    }
     private var starting: Task<Void, Never>?
     private var pending: OnboardingRequest?
     private var phase = OnboardingTask.Phase.choosing
@@ -62,6 +76,9 @@ final class OnboardingHost: ObservableObject {
             // The new value is readable only after this turn.
             change.sink { [weak self] _ in Task { @MainActor in self?.refresh() } }.store(in: &changes)
         }
+        if !again && (step == .permissions || step == .firstTask) {
+            connections.look()
+        }
         refresh()
     }
 
@@ -73,12 +90,20 @@ final class OnboardingHost: ObservableObject {
     func refresh() {
         var next = OnboardingScreen(step: step)
         next.models = models
+        if step == .permissions || step == .firstTask { next.savedModelState = savedModelState }
         next.permissions = .init(accessibility: permissions.state(.accessibility), screenRecording: permissions.state(.screenRecording))
         if !next.permissions.accessibility.isAllowed, pending != nil {
             pending = nil
             phase = .choosing
         }
+        next.permissions.microphone = permissions.state(.microphone)
         next.registeredShortcut = shortcut()
+        next.preferredShortcut = shortcutController?.preferred ?? next.registeredShortcut ?? .controlSpace
+        next.shortcutStatus = shortcutController?.status ?? ""
+        next.listenOnOpen = choices?.listenOnOpen ?? false
+        next.whisperReady = session.voiceChoice.liveRoute() != nil
+        next.replay = again
+        if again { next.savedModelName = session.preferredPlannerModel.map { ModelIdentity($0).name } }
         if case .task(let shown) = phase, session.taskView.request == shown.request, session.taskView.started != nil { phase = .task(session.taskView) }
         if case .inputMonitoring = phase {
             let state = permissions.state(.inputMonitoring)
@@ -99,7 +124,15 @@ final class OnboardingHost: ObservableObject {
         case .failed: models.search = .couldNotLook
         case .found:
             let rows = connections.entries.map {
-                OnboardingChoice(row: $0.row, kind: $0.kind, model: $0.model, charge: $0.charge, note: $0.note)
+                var row = $0.row
+                if row.state == .working {
+                    let selected = session.preferredPlannerModel
+                    let matches = $0.selection.map { $0 == selected } ?? (selected?.providerSpec == row.id)
+                    if !matches || connections.isChecking || session.needsOnlineConfirmation || $0.toolsUnverified {
+                        row.state = .found
+                    }
+                }
+                return OnboardingChoice(row: row, kind: $0.kind, model: $0.model, charge: $0.charge, note: $0.note)
             }
             models.search = rows.isEmpty ? .nothingFound : .found(rows)
         }
@@ -109,26 +142,62 @@ final class OnboardingHost: ObservableObject {
     // MARK: Actions
 
     func send(_ action: OnboardingAction) {
+        guard !ended else { return }
         defer { refresh() }
+        if again {
+            switch action {
+            case .next, .back, .activate, .reopenCanopy, .recheckAccess, .openSystemSettings, .openSettings, .openVoice: break
+            default: return
+            }
+        }
         switch action {
-        case .next: go(OnboardingStep(rawValue: step.rawValue + 1) ?? step)
-        case .back: go(OnboardingStep(rawValue: step.rawValue - 1) ?? step)
-        case .skipSetup, .finish: end()
+        case .next:
+            guard step != .firstTask else { return }
+            if step == .model && !again && !models.canContinue { return }
+            if step == .permissions && !canAdvance() { return }
+            go(OnboardingStep(rawValue: step.rawValue + 1) ?? step)
+        case .activate:
+            guard screen.showsActivation else { return }
+            guard canAdvance() else { return }
+            end(start: !again)
+        case .selectShortcut(let choice):
+            guard screen.showsActivation else { return }
+            shortcutController?.select(choice)
+        case .listenOnOpen(let enabled):
+            guard screen.showsActivation else { return }
+            if enabled {
+                permissions.refresh()
+                guard permissions.state(.microphone).isAllowed, session.voiceChoice.liveRoute() != nil else { return }
+            }
+            choices?.setListenOnOpen(enabled)
+        case .back:
+            guard !screen.task.isRunning else { return }
+            phase = .choosing
+            pending = nil
+            go(OnboardingStep(rawValue: step.rawValue - 1) ?? step)
+        case .skipSetup: return
+        case .finish:
+            guard step == .firstTask, !screen.task.isRunning else { return }
+            phase = .choosing
+            pending = nil
         case .lookAgain: connections.look()
         case .getOllama: openURL(ModelHelp.ollama)
         case .checkSignIn(let id): connections.look(askAbout: id)
         case .signIn(let id): connections.signIn(id)
         case .howToGet(let id), .howToStart(let id): openURL(ModelHelp.page(for: id))
-        case .addKey(let id): keyRequest = KeyRequest(company: id.flatMap { connections.entry($0)?.company })
+        case .addKey(let id): keyRequest = KeyRequest(company: id.flatMap { connections.entry($0)?.keyCompany })
         case .choose(let id):
             connections.failed = nil
             guard let entry = connections.entry(id), entry.canUse else { return }
-            if entry.company == nil { connections.use(id, agreed: false) } else { asking = id }
+            if connections.requiresClaudeSDKDisconnect(id) { problem = LiveSessionController.claudeSDKDisconnectMessage }
+            else if entry.company == nil { connections.use(id, agreed: false) }
+            else { asking = id }
         case .use(let id, _):
             // Only the model on the open sheet counts.
             guard asking == id else { return }
             asking = nil
-            connections.use(id, agreed: true)
+            if connections.requiresClaudeSDKDisconnect(id) { problem = LiveSessionController.claudeSDKDisconnectMessage }
+            else { connections.use(id, agreed: true) }
         case .cancelUse: asking = nil
         case .showProblem(let id): connections.failed = id
         case .tryAgain(let id):
@@ -139,6 +208,7 @@ final class OnboardingHost: ObservableObject {
         case .keepWaiting: break
         case .stopCheck: connections.stopCheck()
         case .chooseAnother: connections.failed = nil
+        case .recheckAccess: permissions.refresh()
         case .allow(let permission): Task { await permissions.ask(permission) }
         case .openSystemSettings(let permission): openURL(permission.systemSettingsURL)
         case .reopenCanopy: comeBack()
@@ -182,24 +252,55 @@ final class OnboardingHost: ObservableObject {
         }
     }
 
+    private var savedModelState: OnboardingScreen.SavedModelState {
+        if again { return .ready }
+        if connections.discovering { return .checking }
+        guard let selected = session.preferredPlannerModel, !session.needsOnlineConfirmation,
+              session.preferences.value.setupCheckedModel == selected.providerSpec,
+              connections.hasSetupModel(selected) else { return .unavailable }
+        return .ready
+    }
+
+    // Recheck at dispatch because a key can disappear after the view was drawn.
+    private func canAdvance() -> Bool {
+        switch savedModelState {
+        case .checking: return false
+        case .ready: return true
+        case .unavailable:
+            go(.model)
+            if problem == nil {
+                problem = "Canopy couldn’t confirm your saved model. Check the connection or choose another model."
+            }
+            return false
+        }
+    }
+
     private func go(_ next: OnboardingStep) {
+        let stepBeforeMove = step
         step = next
         asking = nil
-        connections.failed = nil
-        if next == .model, connections.entries.isEmpty { connections.look() }
         guard !again else { return }
-        if !session.preferences.update({ $0.step = Preferences.Step(next) }) {
+        connections.failed = nil
+        if next == .model, !connections.discovering { connections.look() }
+        let checked = session.preferredPlannerModel?.providerSpec
+        if !session.preferences.update({
+            if stepBeforeMove == .model && next == .permissions { $0.setupCheckedModel = checked }
+            $0.step = Preferences.Step(next)
+            if next == .firstTask { $0.reviewedSetupAccess = true }
+        }) {
             problem = "Canopy couldn’t save your place. You can go on, but it may start again next time."
         }
     }
 
-    private func end() {
-        connections.stopCheck()
+    private func end(start: Bool = false) {
+        if !again { connections.stopCheck() }
         if !again, !session.preferences.update({ $0.step = .finished }) {
             problem = "Canopy couldn’t save that you finished. Nothing else was changed. Try again."
             return
         }
+        ended = true
         close()
+        if start { activate() }
     }
 
     /// macOS needs a restart. An unfinished introduction comes back by itself.
@@ -209,14 +310,17 @@ final class OnboardingHost: ObservableObject {
             state.finish()
             state.go(to: step)
             state.willReopen()
-            store.save(state)
+            guard store.save(state) else {
+                problem = "Canopy couldn’t save your place. Reopen the introduction from General after restarting."
+                return
+            }
         }
         reopen()
     }
 
-    /// False keeps the sheet's message on screen.
-    func saveKey(_ company: String, _ key: String) {
-        if !connections.saveKey(key, for: company) { problem = "macOS couldn’t save this key. Nothing was changed. Try again." }
+    func testAndUseKey(_ candidate: APIKeyCandidate, _ key: String) async -> String? {
+        guard !again, !ended, step == .model, keyRequest != nil else { return "Open Intelligence settings to change your model." }
+        return await connections.testAndUse(candidate, key: key)
     }
 
     // MARK: First task
@@ -256,7 +360,7 @@ final class OnboardingHost: ObservableObject {
             guard !Task.isCancelled else { return }
             self.starting = nil
             if !started, self.phase == .task(waiting) {
-                self.phase = .task(TaskView(request: request.text, state: .ended(.notPossible("Pip couldn’t start this task. Nothing was changed."))))
+                self.phase = .task(TaskView(request: request.text, state: .ended(.notPossible("Canopy couldn’t start this task. Nothing was changed."))))
             }
             self.refresh()
         }
@@ -308,8 +412,7 @@ struct PanelTaskRunner: FirstTaskRunning {
     }
 
     func stop() {
-        session.emergencyStop(
-            reason: "Stopped",
+        session.stopTask(
             stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .onboarding)
         )
     }
@@ -320,38 +423,12 @@ struct OnboardingHostView: View {
 
     var body: some View {
         OnboardingFlow(screen: host.screen, send: host.send)
-            .sheet(item: $host.keyRequest) { KeySheet(company: $0.company, save: host.saveKey) }
-            .alert("Something wasn’t saved", isPresented: Binding(get: { host.problem != nil }, set: { if !$0 { host.problem = nil } })) {
+            .environment(\.modelManagement, ModelManagement(connections: host.connections))
+            .sheet(item: $host.keyRequest) { KeySheet(company: $0.company, save: host.testAndUseKey) }
+            .alert("Setup needs attention", isPresented: Binding(get: { host.problem != nil }, set: { if !$0 { host.problem = nil } })) {
                 Button("OK") {}
             } message: { Text(host.problem ?? "") }
             .task { await host.permissions.watch() }
             .onAppear { if host.screen.step == .model { host.send(.lookAgain) } }
-    }
-}
-
-/// Picks the company first when the user only said "a key".
-struct KeySheet: View {
-    static let companies = ["OpenAI", "Anthropic", "Google"]
-    @KitState private var chosen: String
-    private let fixed: Bool
-    let save: (String, String) -> Void
-
-    init(company: String?, save: @escaping (String, String) -> Void) {
-        _chosen = .init(initialValue: company ?? Self.companies[0])
-        fixed = company != nil
-        self.save = save
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            if !fixed {
-                SegmentPicker("Company", selection: $chosen, options: Self.companies.map { .init($0, $0) })
-                    .padding([.horizontal, .top], 24)
-            }
-            // A new field for each company, so a half-typed key never goes to the wrong one.
-            SettingsKeyEntry(company: chosen, save: save).id(chosen)
-        }
-        .frame(width: 400)
-        .background(.canopyCanvas)
     }
 }

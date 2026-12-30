@@ -135,7 +135,7 @@ struct HistoryTests {
         #expect(kit.model.visibleTasks.count == 2)
     }
 
-    @Test func privateTasksAreNeverSavedAndAreMarked() throws {
+    @Test func privateTasksAreNeverSavedOrListed() throws {
         let kit = kit()
         defer { try? FileManager.default.removeItem(at: kit.folder) }
         addTask(kit.store, "Saved task")
@@ -143,7 +143,10 @@ struct HistoryTests {
         addTask(kit.store, "Secret errand")
         kit.model.refresh()
         #expect(kit.model.isPrivate)
-        #expect(kit.model.visibleTasks.map(\.title) == ["Secret errand"])
+        #expect(kit.store.historyTasks.isEmpty && kit.store.selectedConversation?.title == "Secret errand")
+        #expect(kit.model.visibleTasks.isEmpty && kit.model.selected == nil)
+        kit.model.query = "Secret errand"
+        #expect(kit.model.isEmpty && kit.model.sections.isEmpty && !kit.model.isSearching)
         let onDisk = try String(contentsOf: kit.file, encoding: .utf8)
         #expect(onDisk.contains("Saved task") && !onDisk.contains("Secret errand"))
         kit.store.close()
@@ -327,7 +330,7 @@ struct HistoryTests {
         #expect(kit.model.isEmpty && heard == 1 && kit.model.problem == nil)
     }
 
-    @Test func privateWindowOnlyTouchesWhatItShows() throws {
+    @Test func forgetPrivateTasksPreservesSavedHistoryAndUnresolvedEffects() throws {
         let kit = kit()
         defer { try? FileManager.default.removeItem(at: kit.folder) }
         addTask(kit.store, "Saved task")
@@ -339,11 +342,11 @@ struct HistoryTests {
         defer { token.cancel() }
         kit.model.refresh()
         #expect(kit.model.bannerRecords.isEmpty && kit.model.unresolvedWarning == nil)
-        #expect(kit.model.clearLabel == "Forget these private tasks…")
+        #expect(kit.model.clearLabel == "Forget private tasks…")
         #expect(kit.model.clearPrompt.contains("Saved history isn’t touched"))
         kit.model.beginClear()
         kit.model.clearAll()
-        #expect(kit.model.isEmpty && heard == 0)
+        #expect(kit.store.conversations.isEmpty && kit.model.isEmpty && heard == 0)
         #expect(try kit.archive.unresolvedEffects().count == 1)
         kit.store.setPrivate(false)
         kit.store.close()
@@ -394,21 +397,21 @@ struct HistoryTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: kit.archiveFolder.path).sorted() == files)
     }
 
-    @Test func reuseNeedsAHostAndPassesPrivacyAlong() {
+    @Test func privateHistoryCannotCopyOrReuseAnEntryEvenWithAHost() throws {
         let kit = kit()
         defer { try? FileManager.default.removeItem(at: kit.folder) }
         kit.store.setPrivate(true)
-        addTask(kit.store, "Secret errand")
+        addTask(kit.store, "Secret errand", reply: "Hidden reply")
         kit.model.refresh()
-        let task = kit.model.visibleTasks[0]
+        let task = try #require(kit.store.conversations.first)
+        kit.model.query = "reply"
+        #expect(kit.model.matchSnippet(for: task) == nil)
+        #expect(kit.model.copyText(for: task).isEmpty)
+        kit.model.copy(task) { _ in Issue.record("Copied private task"); return false }
+        kit.model.onReuse = { _, _ in Issue.record("Reused private task") }
         #expect(!kit.model.canReuse(task))
-        var heard = [(String, Bool)]()
-        kit.model.onReuse = { heard.append(($0, $1)) }
-        #expect(kit.model.canReuse(task))
         kit.model.doAgain(task)
-        #expect(heard.count == 1 && heard[0].0 == "Secret errand" && heard[0].1)
-        kit.store.canChangeSelection = { false }
-        #expect(!kit.model.canReuse(task))
+        #expect(kit.model.reuseCandidate == nil)
     }
 
     @Test func searchHitsShowTheMatchedPart() {
@@ -502,12 +505,10 @@ struct HistoryTests {
         let before = try Data(contentsOf: kit.file)
         kit.store.setPrivate(true)
         addTask(kit.store, "Hidden")
-        addTask(kit.store, "Shown")
-        kit.model.query = "Shown"
         kit.model.beginClear()
-        kit.model.query = ""
+        addTask(kit.store, "New private task")
         kit.model.clearAll()
-        #expect(kit.model.visibleTasks.map(\.title) == ["Hidden"])
+        #expect(kit.model.visibleTasks.isEmpty && kit.store.conversations.count == 2)
         kit.model.beginClear()
         kit.store.setPrivate(false)
         kit.model.clearAll()
@@ -551,6 +552,25 @@ struct HistoryTests {
         #expect(kit.store.failure == .delete && !kit.model.hasSaveProblem)
         kit.store.rename(try #require(kit.store.selectedID), to: "Rename")
         #expect(kit.store.failure == .save)
+    }
+
+    @Test func uncertainReuseCannotOutliveAChangedTaskOrRunTwice() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        addTask(kit.store, "Unsure", status: .uncertain)
+        let task = try #require(kit.model.selected)
+        var drafts = [String]()
+        kit.model.onReuse = { text, _ in drafts.append(text) }
+        kit.model.doAgain(task)
+        kit.store.rename(task.id, to: "Changed")
+        kit.model.confirmReuse()
+        #expect(drafts.isEmpty)
+        let changed = try #require(kit.model.selected)
+        kit.model.doAgain(changed)
+        kit.model.confirmReuse()
+        kit.model.confirmReuse()
+        #expect(drafts == ["Unsure"])
+        #expect(kit.store.conversations.first?.entries.count == 1)
     }
 
     @Test func reuseRechecksRunningAtConfirmation() {

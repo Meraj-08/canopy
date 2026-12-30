@@ -52,7 +52,8 @@ extension LiveSessionController {
     }
 
     func canSelectPlannerModel(_ model: PlannerModelSelection) -> Bool {
-        guard model.routeID.lowercased() != "fake" else { return false }
+        guard allowsClaudeSDKSelection(model),
+              !["fake", "compatible", "deepseek"].contains(model.routeID.lowercased()) else { return false }
         if let provider = PlannerModelCatalog.provider(for: model.routeID) {
             return canSelectPlannerModel && provider.canSignIn
         }
@@ -140,7 +141,8 @@ extension LiveSessionController {
     }
 
     func selectPlannerFallback(_ model: PlannerModelSelection?) {
-        guard !isRunning, !liveEnabled, model.map(isSupportedSubscriptionModel(_:)) ?? true else { return }
+        guard !isRunning, !liveEnabled,
+              model.map({ allowsClaudeSDKSelection($0, asBackup: true) && isSupportedSubscriptionModel($0) }) ?? true else { return }
         guard preferences.update({
             $0.plannerFallback = model?.providerSpec
             $0.savedRouteDigest = nil
@@ -149,7 +151,8 @@ extension LiveSessionController {
     }
 
     func selectPlannerModel(_ model: PlannerModelSelection?, allowProviderManagedBilling: Bool = false) {
-        guard canSelectPlannerModel, model.map(canSelectPlannerModel(_:)) ?? !isRunning else { return }
+        guard allowsClaudeSDKSelection(model), canSelectPlannerModel,
+              model.map(canSelectPlannerModel(_:)) ?? !isRunning else { return }
         plannerSelectionError = nil
         if allowProviderManagedBilling {
             guard let model, plannerCatalog.providers.flatMap(\.models).contains(where: {

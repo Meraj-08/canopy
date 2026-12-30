@@ -34,7 +34,7 @@ struct OnboardingProblem: Equatable {
             text = "\(company) doesn’t tell us whether extra charges are on. Canopy can’t check or limit them."
             choices = [Choice(title: "Use \(model)", action: .choose(id)), another]
         case .chargesUnclear(canAccept: false):
-            title = "Pip can’t use your \(choice.row.name) on this Mac"
+            title = "Canopy can’t use your \(choice.row.name) on this Mac"
             text = choice.note ?? "Canopy can’t confirm that only your plan would be used."
             choices = [another]
         case .modelRetired(let name):
@@ -84,21 +84,21 @@ struct OnboardingResult: Equatable {
         isDone = false
         switch end {
         case .checked(let line): (title, text, look) = ("Done", line, .done)
-        case .reply(let line): (title, text, look) = ("Pip’s reply", line, .idle)
+        case .reply(let line): (title, text, look) = ("Canopy’s reply", line, .idle)
         case .sentNotChecked:
-            (title, text, look) = ("Finished, please check", "Pip did \(steps) but could not confirm the result in \(app).", .waitingApproval)
+            (title, text, look) = ("Finished, please check", "Canopy did \(steps) but could not confirm the result in \(app).", .waitingApproval)
         case .partly:
             (title, text, look) = ("Stopped partway", "The marks below show what was done and what was not.", .blocked)
         case .mayHaveChanged:
-            (title, text, look) = ("This may have changed something", "Look at \(app) before trying again. Pip will not repeat it by itself.", .blocked)
+            (title, text, look) = ("This may have changed something", "Look at \(app) before trying again. Canopy will not repeat it by itself.", .blocked)
         case .notPossible(let reason): (title, text, look) = ("I couldn’t do this", reason, .blocked)
-        case .question(let question): (title, text, look) = (question, "Answer in Pip’s panel to go on.", .waitingApproval)
+        case .question(let question): (title, text, look) = (question, "Answer in Canopy’s panel to go on.", .waitingApproval)
         case .stopped:
             (title, text, look) = ("Stopped", count == 0 ? "Nothing was done before you stopped."
                                    : "\(steps) \(count == 1 ? "was" : "were") done before you stopped.", .stopped)
-        case .takenOver: (title, text, look) = ("You took over", "Pip stopped. You can go on from Pip’s panel.", .stopped)
+        case .takenOver: (title, text, look) = ("You took over", "Canopy stopped. You can go on from Canopy’s panel.", .stopped)
         case .paused(let until):
-            (title, text, look) = ("Paused", "Pip keeps your place until \(until.formatted(date: .omitted, time: .shortened)). Continue in Pip’s panel.", .stopped)
+            (title, text, look) = ("Paused", "Canopy keeps your place until \(until.formatted(date: .omitted, time: .shortened)). Continue in Canopy’s panel.", .stopped)
         case .needsWholeRequest(let pending):
             (title, text, look) = ("This task still has: \(pending).", "Tell me the whole request again.", .waitingApproval)
         }

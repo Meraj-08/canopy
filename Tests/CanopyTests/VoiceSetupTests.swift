@@ -1,5 +1,5 @@
 import ApplicationServices
-import CanopyBrainClient
+@testable import CanopyBrainClient
 import CryptoKit
 import Foundation
 import Testing
@@ -77,6 +77,298 @@ struct VoiceSetupTests {
         return (choice, inputs, url, bytes)
     }
 
+    @Test func voiceSettingsSaveLaunchOptInWithoutStartingCapture() async throws {
+        let mac = TestMac()
+        defer { mac.erase() }
+        mac.granted = [.microphone]
+        let (choice, _, _, _) = try whisperFixture(defaults: mac.defaults, home: mac.folder)
+        choice.prepare(.base, download: false)
+        for _ in 0..<200 where choice.busy { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(choice.liveRoute() != nil)
+        let run = mac.launch(voiceChoice: choice)
+        #expect(!run.choices.listenOnOpen && !run.settings.content.listenOnOpen)
+        var content = run.settings.content
+        content.listenOnOpen = true
+        run.settings.apply(content)
+        #expect(run.choices.listenOnOpen && !run.session.liveEnabled)
+        #expect(mac.launch().settings.content.listenOnOpen)
+    }
+
+    @Test(arguments: ["nextRequest", "escapeDuring", "escapeAcross", "escapeAfter", "guideEscape",
+                      "takeover", "takeoverResume", "takeoverLost", "takeoverFailure", "takeoverLegacy", "failedReconnect"])
+    func stopReconfirmsExistingCaptureOffline(_ ending: String) async throws {
+        let id = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: id))
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        defer {
+            try? FileManager.default.removeItem(at: home)
+            defaults.removePersistentDomain(forName: id)
+        }
+        let (choice, inputs, _, _) = try whisperFixture(defaults: defaults, home: home)
+        choice.prepare(.base, download: false)
+        for _ in 0..<200 where choice.busy { try await Task.sleep(for: .milliseconds(10)) }
+        let original = try #require(choice.liveRoute())
+        inputs.target = try #require(DesktopTarget(pid: 100001, bundle: "test.editor", window: nil))
+        let takeover = ending.hasPrefix("takeover")
+        let session = LiveSessionController(defaults: defaults, foreground: { inputs.target }, voiceChoice: choice,
+                                            isolatedWriter: try ExecutionBroker(directory: home))
+        if takeover {
+            try #require(session.preferences.update {
+                $0.driveConsent = true
+                $0.confirmations = true
+                $0.localOnly = true
+            })
+        }
+        defer { session.emergencyStop() }
+        session.setHUDVisible(true)
+        session.activeMode = takeover ? .drive : .guide
+        session.microphoneAllowed = { true }
+        session.accessibilityAllowed = { true }
+        session.captureDeviceCurrent = { true }
+        let device = UUID()
+        session.captureID = device
+        session.micEnabled = true
+        session.isLiveStreaming = true
+        session.requestedVoice = original
+        session.lastAudio = .now
+        session.boundTarget = inputs.target
+
+        // The only transport is an unopened connection. The controller still
+        // performs route selection, target checks, confirmation and turn admission.
+        @MainActor func install(_ owner: LiveSessionController) throws -> BrainConnection {
+            let gate = LiveExecutionAuthority(mode: owner.activeMode, controlsOnly: owner.listeningWhileTakenOver)
+            try #require(gate.admit { { true } })
+            let conn = BrainConnection(authority: gate)
+            owner.connection = conn
+            owner.authority = gate
+            owner.connectedMode = owner.activeMode
+            return conn
+        }
+        var registrations = 0
+        var guideKey: LiveSessionController.EscapeHandler?
+        session.registerEscapeMonitor = { trigger in
+            registrations += 1
+            var first: Double?
+            guideKey = { now in
+                if let first, let now, now - first <= 600 { trigger(now) }
+                else { first = now }
+            }
+        }
+        session.configureSessionEscape(mode: session.activeMode)
+        let checkpoint = UUID()
+        let retired = try install(session)
+        try #require(session.beginLiveVoiceTurn(requestID: "prior", on: retired))
+        session.taskStarted = true
+        session.pendingApproval = "Old edit"
+        session.screenCaptureEnabled = true
+        session.livePartialTranscript = "Discard me"
+        let sampleBeforeStop = ContinuousClock.now
+        let oldMedia = session.mediaGeneration
+        var connections = 0
+        var starts = 0
+        session.handoffConnect = { owner in
+            connections += 1
+            if ending == "takeoverFailure" { throw CancellationError() }
+            _ = try install(owner)
+            owner.configureSessionEscape(mode: owner.activeMode)
+        }
+        session.handoffStart = { [weak session] conn, route, drive, controlsOnly in
+            let owner = try #require(session)
+            starts += 1
+            #expect(controlsOnly == takeover)
+            #expect(drive == takeover)
+            #expect(conn !== retired)
+            #expect(owner.captureID == device)
+            #expect(route.recording != original.recording && route.selection == original.selection)
+            #expect(owner.audioDestination(captured: .now) == nil)
+            #expect(!owner.beginLiveVoiceTurn(requestID: "too-early", on: conn))
+            #expect(!owner.hudControlsOnly)
+            #expect(!owner.hudPresentation().accessibilityValue.contains("Say Stop"))
+            if !takeover { owner.stopTask() }
+            #expect(owner.connection === conn && owner.micEnabled)
+            await owner.handleServerEvent(.voiceReady(original))
+            #expect(owner.voiceHandoff != nil && owner.audioDestination(captured: .now) == nil)
+            let reconnecting = owner.hudPresentation()
+            #expect(reconnecting.microphone == .live)
+            #expect(reconnecting.accessibilityValue.contains("Mic on · Reconnecting"))
+            #expect(reconnecting.startupAwareTitle == reconnecting.accessibilityValue)
+            if ending == "failedReconnect" { throw URLError(.cannotConnectToHost) }
+            // Model the idle Drive detector without installing any event taps.
+            let authority = try #require(owner.authority)
+            if controlsOnly { #expect(!authority.commitWrite()) }
+            let detector = HumanTakeoverDetector(revoking: authority)
+            detector.arm()
+            owner.configureHandoffInput(detector, mode: .drive)
+            @MainActor func escape(_ time: UInt64) {
+                if let event = detector.observeKeyDown(keyCode: 53, nowMs: time) {
+                    #expect(event.kind == .doubleEscape)
+                    owner.handleTakeover(event, gate: authority)
+                }
+            }
+            if ending == "escapeDuring" || ending == "escapeAcross" { escape(1000) }
+            if ending == "escapeDuring" { escape(1100) }
+            let payload: [String: Any] = ["type": "live.state", "session": "new", "data": [
+                "state": "listening", "provider": "whisper.cpp", "voice_route": route.wire,
+                "controls_only": controlsOnly && ending != "takeoverLegacy",
+            ]]
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            let event = try #require(BrainServerEvent.parse(jsonString: String(decoding: data, as: UTF8.self),
+                                                           expectedSession: "new"))
+            var gate = controlsOnly ? VoiceGate.pendingControls(route) : VoiceGate.pending(route)
+            await owner.handleServerEvent(gate.receive(event))
+            if controlsOnly && ending != "takeoverLegacy" {
+                // Click and scroll share observePointerAction under the idle scope.
+                #expect(detector.observeMouseClick(at: .zero, nowMs: 1200) == nil)
+                #expect(detector.observeMouseClick(at: .zero, nowMs: 1300) == nil)
+                #expect(detector.isArmed && authority.allowsLiveAudio)
+            }
+            if ending == "escapeAfter" || ending == "escapeAcross" {
+                #expect(owner.voiceHandoff == nil && owner.isLiveStreaming && owner.captureID == device)
+                if ending == "escapeAfter" { escape(1000) }
+                escape(1100)
+            }
+        }
+
+        if ending == "guideEscape" { guideKey?(1000) }
+        if takeover {
+            session.progressID = checkpoint
+            let priorGate = try #require(session.authority)
+            session.handleTakeover(.init(kind: .keyPress, timestampMs: 1000), gate: priorGate)
+            if ending == "takeoverLost" { inputs.target = nil }
+        } else {
+            session.stopTask()
+        }
+        let pending = try #require(session.voiceHandoff)
+        if !takeover { session.stopTask() }
+        await pending.value
+        #expect(registrations == 1)
+        if ending == "guideEscape" { guideKey?(1100) }
+        #expect(session.voiceHandoff == nil)
+        if takeover {
+            #expect(session.pausedTask == checkpoint && session.taskState == .ended(.takenOver))
+            #expect(!session.isRunning && !session.taskStarted && !session.screenCaptureEnabled)
+            if ending == "takeover" || ending == "takeoverResume" {
+                let conn = try #require(session.connection)
+                let authority = try #require(session.authority)
+                #expect(session.captureID == device && session.isLiveStreaming && authority.allowsLiveAudio)
+                #expect(!authority.isActive && !authority.commitWrite())
+                #expect(session.statusLine.contains("Listening for Stop or Mic off"))
+                #expect(session.companion.expression == .reply)
+                #expect(session.hudControlsOnly)
+                let status = session.hudPresentation()
+                let pip = PipLiveVoiceControl(session: session, openSettings: {})
+                #expect(status.microphone == .live && status.canStop)
+                #expect(status.accessibilityValue == "Paused · Mic on · Say Stop or Mic off. Type Resume to continue.")
+                #expect(status.startupAwareTitle == status.accessibilityValue)
+                #expect(pip.detail == "Mic on · Say Stop or Mic off. Type Resume to continue.")
+                await session.handleServerEvent(.voiceFeedback("Ignored"))
+                #expect(session.hudPresentation().accessibilityValue == status.accessibilityValue)
+                #expect(!pip.detail.contains("Canopy"))
+                #expect(session.statusLine.contains("Type Resume"))
+                #expect(!session.beginLiveVoiceTurn(requestID: "resume", on: conn))
+                #expect(session.currentTurn == nil && session.pausedTask == checkpoint)
+                if ending == "takeoverResume" {
+                    session.draft.editorText.wrappedValue = "Resume"
+                    defer { session.emergencyStop() }
+                    #expect(session.submitDraft())
+                    #expect(session.isRunning && session.drivePause.isResuming)
+                    #expect(!session.micEnabled && !session.isLiveStreaming && session.connection == nil)
+                    #expect(!session.screenCaptureEnabled && !session.resumeLiveMicrophone)
+                    #expect(!session.hudControlsOnly && session.hudPresentation().microphone == .off)
+                    #expect(!authority.allowsLiveAudio && !authority.commitWrite())
+                    return
+                }
+                await session.handleServerEvent(.spokenMicOff)
+            }
+            #expect(!session.micEnabled && !session.isLiveStreaming && session.connection == nil)
+            #expect(session.pausedTask == checkpoint && session.statusLine.contains("Type Resume"))
+            #expect(!session.hudControlsOnly && session.hudPresentation().microphone == .off)
+            #expect(!session.hudPresentation().accessibilityValue.contains("Say Stop"))
+            session.stopTask()
+            #expect(session.pausedTask == nil)
+            return
+        }
+        #expect(starts == 1 && connections == 1)
+        #expect(!session.screenCaptureEnabled && session.windowStream == nil && session.pendingApproval == nil)
+        #expect(session.currentTurn == nil && !session.isRunning && !session.taskStarted)
+        #expect(session.livePartialTranscript.isEmpty && session.mediaGeneration != oldMedia)
+        await session.forwardCapturedAudio(Data([0, 0]), seq: 1, generation: oldMedia, on: retired)
+        if ending != "nextRequest" {
+            #expect(!session.micEnabled && !session.isLiveStreaming && session.captureID == nil)
+            #expect(session.hudPresentation().microphone == .off)
+            #expect(!session.hudPresentation().accessibilityValue.contains("Reconnecting"))
+            #expect(session.connection == nil && session.audioDestination(captured: .now) == nil)
+            return
+        }
+        let replacement = try #require(session.connection)
+        #expect(!session.hudControlsOnly)
+        #expect(PipLiveVoiceControl(session: session, openSettings: {}).detail.contains("Canopy"))
+        #expect(session.captureID == device && session.micEnabled && session.isLiveStreaming)
+        #expect(session.hudPresentation().microphone == .live)
+        #expect(!session.hudPresentation().accessibilityValue.contains("Reconnecting"))
+        #expect(session.audioDestination(captured: sampleBeforeStop) == nil)
+        let cutoff = try #require(session.acceptAudioAfter)
+        #expect(session.audioDestination(captured: cutoff) == nil)
+        var sent: [UInt32] = []
+        session.sendVoicePCM = { conn, _, seq in
+            #expect(conn === replacement)
+            sent.append(seq)
+        }
+        for (index, captured) in [sampleBeforeStop, cutoff, cutoff + .milliseconds(1)].enumerated() {
+            if let conn = session.audioDestination(captured: captured) {
+                await session.forwardCapturedAudio(Data([0, 0]), seq: UInt32(index),
+                                                   generation: session.mediaGeneration, on: conn)
+            }
+        }
+        #expect(sent == [2])
+        #expect(!session.beginLiveVoiceTurn(requestID: "late", on: retired))
+        #expect(!session.beginLiveVoiceTurn(requestID: "prior", on: replacement))
+        #expect(session.beginLiveVoiceTurn(requestID: "fresh", on: replacement))
+        #expect(!session.beginLiveVoiceTurn(requestID: "fresh", on: replacement))
+        #expect(!session.screenCaptureEnabled && session.pendingApproval == nil)
+    }
+
+    @Test func launchListeningRechecksAccessAndModelAndAlwaysAllowsOff() async throws {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let (choice, _, url, _) = try whisperFixture(defaults: mac.defaults, home: mac.folder)
+        choice.prepare(.base, download: false)
+        for _ in 0..<200 where choice.busy { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(choice.liveRoute() != nil)
+        mac.granted = [.microphone]
+        let run = mac.launch(voiceChoice: choice)
+        var requested = run.settings.content
+        #expect(requested.canChangeLaunchListening)
+        requested.listenOnOpen = true
+        mac.granted = []
+        run.settings.apply(requested)
+        #expect(!run.choices.listenOnOpen && !run.settings.content.canChangeLaunchListening)
+        mac.granted = [.microphone]
+        run.settings.refreshSystemAccess()
+        run.settings.apply(requested)
+        #expect(run.choices.listenOnOpen && !run.session.liveEnabled)
+        mac.granted = []
+        run.settings.refreshSystemAccess()
+        #expect(run.settings.content.permissions[.microphone] == .revoked)
+        #expect(run.settings.content.listenOnOpen && run.settings.content.canChangeLaunchListening)
+        run.session.microphoneAllowed = { false }
+        run.session.setHUDVisible(true)
+        run.session.listenOnDeliberateOpen(optedIn: run.choices.listenOnOpen)
+        #expect(run.session.voiceStartIssue == .microphone)
+        #expect(!run.session.liveEnabled && run.session.requestedVoice == nil && run.session.connection == nil)
+        #expect(run.choices.listenOnOpen && mac.defaults.bool(forKey: AppChoices.listenOnOpenKey))
+        #expect(mac.asked.isEmpty)
+        var off = run.settings.content
+        off.listenOnOpen = false
+        run.settings.apply(off)
+        #expect(!run.choices.listenOnOpen && !mac.defaults.bool(forKey: AppChoices.listenOnOpenKey))
+        mac.granted = [.microphone]
+        run.settings.refreshSystemAccess()
+        try FileManager.default.removeItem(at: url)
+        run.settings.apply(requested)
+        #expect(!run.choices.listenOnOpen && mac.asked.isEmpty)
+    }
+
     @Test func verifiedWhisperStillNeedsPermissionDeviceAndTarget() async throws {
         let id = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: id))
@@ -145,7 +437,7 @@ struct VoiceSetupTests {
         #expect(choice.liveRoute()?.modelID == WhisperModel.base.id)
         #expect(choice.managedModelPath == url.path)
         #expect(pip.issue == nil && pip.label == "Start live voice")
-        #expect(choice.status.contains("Start live voice in Pip"))
+        #expect(choice.status.contains("Start live voice"))
         #expect(choice.status.contains("Live microphone in the leaf menu"))
         #expect(choice.status.contains("draft"))
         #expect(try Data(contentsOf: recovered) == bytes)
@@ -153,9 +445,13 @@ struct VoiceSetupTests {
 
         // Start and revoke on the same actor turn, before a connection can run.
         inputs.target = try #require(DesktopTarget(pid: 12345, bundle: "com.apple.TextEdit", window: nil))
+        session.listenOnDeliberateOpen(optedIn: false)
+        #expect(!session.launchVoiceAttempted && !session.liveEnabled)
         session.draft.editorText.wrappedValue = "Preserve this typed draft"
         let revision = session.draft.revision
         session.setHUDVisible(true)
+        session.listenOnDeliberateOpen(optedIn: true)
+        #expect(!session.launchVoiceAttempted && !session.liveEnabled && session.draft.revision == revision)
         for hide in [false, true] {
             let start = pip.microphoneAction
             start()
@@ -185,6 +481,38 @@ struct VoiceSetupTests {
         }
         await Task.yield()
         #expect(session.connection == nil && !session.liveEnabled && !session.isRunning)
+    }
+
+    @Test func deliberateOpenUsesVerifiedVoicePathAndDoesNotRearmAfterStop() async throws {
+        let id = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: id))
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        defer {
+            try? FileManager.default.removeItem(at: home)
+            defaults.removePersistentDomain(forName: id)
+        }
+        let (choice, inputs, _, _) = try whisperFixture(defaults: defaults, home: home)
+        choice.prepare(.base, download: false)
+        for _ in 0..<200 where choice.busy { try await Task.sleep(for: .milliseconds(10)) }
+        let session = LiveSessionController(defaults: defaults, foreground: { inputs.target }, voiceChoice: choice)
+        session.activeMode = .guide
+        session.setHUDVisible(true)
+        session.accessibilityAllowed = { true }
+        inputs.devices = [VoiceInputDevice(id: "fixture", name: "Test input")]
+        inputs.target = try #require(DesktopTarget(pid: 12345, bundle: "com.apple.TextEdit", window: nil))
+
+        session.listenOnDeliberateOpen(optedIn: true)
+        #expect(session.voiceStartIssue == .microphone && !session.liveEnabled)
+        session.microphoneAllowed = { true }
+        #expect(!session.liveEnabled)
+        session.listenOnDeliberateOpen(optedIn: true)
+        #expect(session.hudPresentation().microphone == .requested && session.requestedVoice != nil)
+        #expect(session.confirmedVoice == nil && !session.screenCaptureEnabled)
+        // Cancel on the same actor turn, before the queued connection can run.
+        session.setMicrophoneEnabled(false)
+        session.listenOnDeliberateOpen(optedIn: true)
+        await Task.yield()
+        #expect(!session.liveEnabled && session.connection == nil && session.requestedVoice == nil)
     }
 
     @Test(arguments: [false, true])

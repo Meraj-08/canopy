@@ -25,11 +25,11 @@ struct ModelIdentity: Equatable {
     var isKnown = true
 
     static let localServers = ["ollama": "Ollama", "lmstudio": "LM Studio", "vllm": "vLLM"]
-    static let keyAccounts = ["OpenAI": "OPENAI_API_KEY", "Anthropic": "ANTHROPIC_API_KEY",
+    static let keyAccounts = ["DeepSeek": "DEEPSEEK_API_KEY", "OpenAI": "OPENAI_API_KEY", "Anthropic": "ANTHROPIC_API_KEY",
                               "Google": "GEMINI_API_KEY", "OpenRouter": "OPENROUTER_API_KEY"]
     static let plans = ["codex-app-server": "ChatGPT plan (Codex)", "codex-acp": "ChatGPT plan (Codex)",
                         "antigravity-acp": "Gemini plan (Antigravity)", "grok-acp": "Grok plan"]
-    private static let companies = ["openai": "OpenAI", "anthropic": "Anthropic", "gemini": "Google", "openrouter": "OpenRouter",
+    private static let companies = ["deepseek": "DeepSeek", "compatible": "Custom provider", "openai": "OpenAI", "anthropic": "Anthropic", "gemini": "Google", "openrouter": "OpenRouter",
                                     "codex-app-server": "OpenAI", "codex-acp": "OpenAI", "antigravity-acp": "Google", "grok-acp": "xAI"]
 
     init(_ model: PlannerModelSelection) {

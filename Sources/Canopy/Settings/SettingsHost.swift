@@ -4,6 +4,7 @@ import CanopyEngine
 import CanopySpeech
 import Combine
 import SwiftUI
+import Speech
 
 /// Connects the Settings screen to the real app. The screen never keeps a value of its
 /// own: every change is written first, and then the saved value is read back and shown.
@@ -73,11 +74,28 @@ final class SettingsHost: ObservableObject {
 
     /// The window opened, or came back.
     func open() {
+        permissions.refresh()
         login.refresh()
         session.voiceChoice.refreshMicrophones()
         content.hasActivity = hasActivity()
-        if !connections.isChecking { connections.look() }
+        // An account-free scan reports unchecked plans during activation and can erase the verified reply.
+        if !connections.isChecking && !hasVerifiedPlanAwaitingActivation { connections.look() }
         Task { await session.voiceChoice.inspect() }
+        refresh()
+    }
+
+    private var hasVerifiedPlanAwaitingActivation: Bool {
+        let saved = session.preferences.value
+        guard saved.step == .firstTask, let model = session.preferredPlannerModel,
+              saved.setupCheckedModel == model.providerSpec,
+              let plan = ModelAccountCheck(rawValue: model.routeID),
+              connections.entry(plan.rawValue)?.row.state == .working else { return false }
+        return connections.hasSetupModel(model)
+    }
+
+    func refreshSystemAccess() {
+        permissions.refresh()
+        login.refresh()
         refresh()
     }
 
@@ -86,6 +104,36 @@ final class SettingsHost: ObservableObject {
     }
 
     // MARK: Reading
+
+    private var restarting = false
+
+    private var helperIdle: Bool {
+        session.canApplySetup && session.voiceHandoff == nil && !session.reviewedVoice.isActive && session.pausedTask == nil
+            && session.pendingApproval == nil && session.lesson == nil && session.lessonResume == nil
+            && !session.backgroundSchedule.running && session.pipWatch.phase == .closed
+            && !session.micEnabled && !session.taskStarted && !session.voiceChoice.busy
+            && session.voiceHandoff == nil
+    }
+
+    private var escapeReadiness: EscapeReadiness {
+        .resolve(
+            active: session.isRunning || session.liveEnabled || session.isLiveStreaming || session.taskStarted
+                || session.connection != nil || session.connectionAttempt != nil,
+            inputAllowed: permissions.snapshot.inputMonitoring, accessibilityAllowed: permissions.snapshot.accessibility,
+            tapHealthy: session.takeoverDetector?.isMonitoring == true, appKitInstalled: session.inputDriver.escapeMonitorsInstalled
+        )
+    }
+
+    // Monitor health and connection attempts can change without publishing a new permission snapshot.
+    func watchAccess() async {
+        while !Task.isCancelled {
+            permissions.refresh()
+            if content.escapeReadiness != escapeReadiness || content.canRestartHelper != (!restarting && helperIdle) {
+                refresh()
+            }
+            try? await Task.sleep(for: PermissionWatcher.interval)
+        }
+    }
 
     private var canChangeAppHints: Bool {
         !session.isRunning && !session.liveEnabled && !session.nativeActionPending && !session.conversations.isPrivate
@@ -99,10 +147,14 @@ final class SettingsHost: ObservableObject {
             ($0, Self.access(permissions.state($0), $0))
         })
         next.login = login.status.isOn
+        next.loginRequiresApproval = login.status == .requiresApproval
         next.loginNote = login.errorMessage ?? (login.status == .requiresApproval || login.status == .unavailable ? login.status.summary : nil)
         next.showPip = choices.showPip
+        next.listenOnOpen = choices.listenOnOpen
         next.saveHistory = choices.saveHistory
         next.taskRunning = session.isRunning
+        next.canRestartHelper = !restarting && helperIdle
+        next.escapeReadiness = escapeReadiness
         next.claudeSDKSelected = session.claudeSDKSelected
         next.canSelectClaudeSDK = session.canSelectClaudeSDK
         next.shortcuts = AssistantShortcut.allCases.map(\.title)
@@ -116,6 +168,15 @@ final class SettingsHost: ObservableObject {
         next.language = SettingsContent.Language(voice.selection.language)
         next.speech = switch voice.selection.provider { case .typing: .off; case .apple: .apple; case .whisper: .whisper }
         next.appleAvailable = voice.selection.language.onDevice
+        next.speechAccess = nil
+        if next.speech == .apple {
+            next.speechAccess = switch SFSpeechRecognizer.authorizationStatus() {
+            case .authorized: "Allowed for Apple Speech drafts."
+            case .notDetermined: "Choose Record to request access for Apple Speech drafts."
+            case .restricted: "Restricted on this Mac. You can type instead."
+            default: "Access is off. Allow Speech Recognition in System Settings or keep typing."
+            }
+        }
         next.whisperCopies = voice.installed
         next.activeWhisper = voice.liveRoute() == nil ? nil : voice.selection.model
         next.permittedWhisper = Set(WhisperModel.allCases.filter { voice.permitted(.whisper, model: $0) })
@@ -157,6 +218,7 @@ final class SettingsHost: ObservableObject {
         } else {
             nil
         }
+        next.windowSharingStatus = session.windowSharingStatus
         next.learnAppHints = session.appExperience.hints.enabled
         next.canChangeAppHints = canChangeAppHints
         next.hasAppHints = !session.appExperience.hints.entries.isEmpty
@@ -195,7 +257,9 @@ final class SettingsHost: ObservableObject {
         next.discovery = switch connections.search {
         case .looking: .looking
         case .failed: .failed
-        case .found: .results(connections.entries.map(\.row))
+        case .found: .results(connections.entries.filter {
+            $0.kind != .key || $0.row.state != .found
+        }.map(\.row))
         }
         next.plans = Set(connections.entries.filter { $0.kind == .plan }.map(\.id)).union(ModelIdentity.plans.keys)
         next.codexMessage = connections.codexMessage
@@ -218,6 +282,10 @@ final class SettingsHost: ObservableObject {
         next.active = main.map { model in
             let id = Self.row(model)
             let who = ModelIdentity(model)
+            if let hosted = saved.approvedHostedModel, hosted.selection == model {
+                return connections.entry(id)?.row ?? ModelRow(id: id, name: model.modelID,
+                    company: hosted.recipient, state: .keySaved)
+            }
             return connections.entry(id)?.row ?? ModelRow(id: id, name: who.name, company: who.isKnown ? who.company : "its server", state: .keySaved)
         }
         next.alternative = session.plannerFallback.map { model in
@@ -249,6 +317,8 @@ final class SettingsHost: ObservableObject {
         case .chosenAppsOnly: .limited
         case .needsReopen: .reopen
         case .olderCopy: .lost
+        case .denied: .denied
+        case .revoked: .revoked
         }
     }
 
@@ -316,6 +386,14 @@ final class SettingsHost: ObservableObject {
             defaults.set((next.steady ? PointerTolerance.assistive : .standard).rawValue, forKey: PointerTolerance.defaultsKey)
         }
         if next.speech != old.speech || next.language != old.language { applyVoice(next) }
+        if next.listenOnOpen != old.listenOnOpen {
+            if next.listenOnOpen { permissions.refresh() }
+            if !next.listenOnOpen || (permissions.state(.microphone).isAllowed && session.voiceChoice.liveRoute() != nil) {
+                choices.setListenOnOpen(next.listenOnOpen)
+            } else {
+                notice = "Allow microphone access and verify a Whisper model before enabling listening on open."
+            }
+        }
         if next.microphone != old.microphone, session.voiceChoice.showsMicrophoneChoice {
             session.voiceChoice.selectMicrophone(next.microphone)
         }
@@ -344,17 +422,20 @@ final class SettingsHost: ObservableObject {
         }
     }
 
-    func saveKey(_ company: String, _ key: String) {
-        notice = connections.saveKey(key, for: company) ? nil : "macOS couldn’t save this key. Nothing was changed. Try again."
-        refresh()
-    }
-
     // MARK: Requests
 
     func send(_ request: SettingsRequest) {
         notice = nil
         defer { refresh() }
         switch request {
+        case .openLoginItems: login.openSystemSettings()
+        case .recheckAccess:
+            permissions.refresh()
+            login.refresh()
+        case .openSpeechPermission:
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition") {
+                actions.openURL(url)
+            }
         case .allow(let permission): Task { await permissions.ask(permission) }
         case .openPermission(let permission): actions.openURL(permission.systemSettingsURL)
         case .revokeScreenPermission:
@@ -392,12 +473,18 @@ final class SettingsHost: ObservableObject {
         case .signIn(let row): connections.signIn(row.id)
         case .help(let row): actions.openURL(ModelHelp.page(for: row.id))
         case .getOllama: actions.openURL(ModelHelp.ollama)
-        case .use(let row, _, _): connections.use(row.id, agreed: true)
+        case .use(let row, _, _):
+            if connections.requiresClaudeSDKDisconnect(row.id) { notice = LiveSessionController.claudeSDKDisconnectMessage }
+            else { connections.use(row.id, agreed: true) }
         case .alternative(nil):
             connections.cancelBackupCheck()
             if !session.saveBackupModel(nil) { notice = "Canopy couldn’t save this. Nothing was changed. Try again." }
             session.applyModelChangeWhenIdle()
         case .alternative(let row?):
+            guard !connections.requiresClaudeSDKDisconnect(row.id, as: .backup) else {
+                notice = LiveSessionController.claudeSDKDisconnectMessage
+                return
+            }
             connections.droppedBackup = nil
             connections.use(row.id, agreed: true, as: .backup)
         case .localOnly(let on):
@@ -440,7 +527,21 @@ final class SettingsHost: ObservableObject {
             session.setPairedObservationAllowed(false, for: id)
         case .previewReport: sheet = .report
         case .activity: actions.activity()
-        case .restart: Task { await session.restartHelper(); notice = "Canopy’s helper starts again with your next task."; refresh() }
+        case .restart:
+            guard !restarting, helperIdle else {
+                notice = "Restart is available when Canopy is idle."
+                return
+            }
+            restarting = true
+            Task {
+                defer { restarting = false; refresh() }
+                guard helperIdle else {
+                    notice = "Canopy became busy. The helper was left running."
+                    return
+                }
+                await session.restartHelper()
+                notice = "Canopy’s helper starts again with your next task."
+            }
         }
     }
 
@@ -451,6 +552,10 @@ final class SettingsHost: ObservableObject {
             return
         }
         // The store must be able to refresh its snapshot after the file is removed.
+        if category == .notes && (session.liveEnabled || session.reviewedVoice.isActive || session.pausedTask != nil) {
+            notice = "End the task, listening and sharing before deleting memory. Nothing was deleted."
+            return
+        }
         if category == .history && !session.conversations.canChangeSelection() {
             notice = "Stop voice input or screen sharing before deleting history. Nothing was deleted."
             return
@@ -460,7 +565,14 @@ final class SettingsHost: ObservableObject {
             notice = try removal.confirmPendingDeletion().message
             switch category {
             case .history: break
-            case .notes: session.appNotes.reload()
+            case .notes:
+                session.appNotes.reload()
+                session.appExperience.hints.clear()
+                if let preview = session.memoryMutationPreview {
+                    session.memoryMutationPreview = nil
+                    session.clearLocalMemoryReply(matching: preview.message)
+                }
+                notice = "Cleared app notes and hints. Task history and API keys were kept."
             case .keys: connections.keysWereDeleted()
             }
         } catch { notice = error.localizedDescription }
@@ -507,9 +619,9 @@ struct SettingsHostView: View {
     @ObservedObject private var session: LiveSessionController
     @ObservedObject var preferences: Preferences
     @ObservedObject var removal: DataRemovalService
-    let startFresh: () -> Void
+    let startFresh: () -> Bool
 
-    init(host: SettingsHost, startFresh: @escaping () -> Void) {
+    init(host: SettingsHost, startFresh: @escaping () -> Bool) {
         self.host = host
         session = host.session
         preferences = host.session.preferences
@@ -522,7 +634,8 @@ struct SettingsHostView: View {
             UnreadableSettings(startFresh: startFresh)
         } else {
             SettingsScreen(content: host.binding, requestedPage: $session.requestedSettingsPage,
-                           send: host.send, saveKey: host.saveKey)
+                           send: host.send, saveKey: host.connections.testAndUse)
+                .environment(\.modelManagement, ModelManagement(connections: host.connections))
                 .sheet(item: $host.sheet) { sheet in
                     switch sheet {
                     case .notes: AppNotesSettings(notes: host.session.appNotes, conversations: host.session.conversations)
@@ -538,23 +651,41 @@ struct SettingsHostView: View {
                     Button(item.confirmButtonTitle, role: .destructive) { host.deleteUnresolved() }
                     Button(item.cancelButtonTitle, role: .cancel) {}
                 } message: { Text($0.message) }
-                .task { await host.permissions.watch() }
+                .task { await host.watchAccess() }
                 .onAppear { host.open() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    host.refreshSystemAccess()
+                }
         }
     }
 }
 
 struct UnreadableSettings: View {
-    let startFresh: () -> Void
+    @KitState private var confirmingReset = false
+    @KitState private var resetFailed = false
+    private let resetFailure = "Canopy couldn’t confirm that fresh settings were saved. Try again or quit."
+    let startFresh: () -> Bool
 
     var body: some View {
         VStack(spacing: Theme.Space.l) {
             Pip(.blocked, width: 84)
-            MessageCard(message: "Pip couldn’t read your saved settings. Your choices were not changed.", tone: .caution) {
-                Button("Start with fresh settings", action: startFresh).buttonStyle(.canopySecondary)
+            MessageCard(message: "Canopy couldn’t read your saved settings. Your choices were not changed.", tone: .caution) {
+                Button("Start with fresh settings…") { confirmingReset = true }.buttonStyle(.canopySecondary)
+                    .confirmationDialog("Replace unreadable settings?", isPresented: $confirmingReset, titleVisibility: .visible) {
+                        Button("Replace settings", role: .destructive) {
+                            resetFailed = !startFresh()
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("This replaces your saved preferences with defaults. It does not clear task history or API keys.")
+                    }
                 Button("Quit") { NSApp.terminate(nil) }.buttonStyle(.canopyQuiet)
             }
+            if resetFailed {
+                MessageCard(message: resetFailure, tone: .caution)
+            }
         }
+        .announces(resetFailed ? resetFailure : nil)
         .padding(Theme.Space.xxl)
         .frame(width: Theme.Size.settings.width, height: Theme.Size.settings.height)
         .background(.canopyCanvas)

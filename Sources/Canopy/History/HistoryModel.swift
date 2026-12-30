@@ -82,6 +82,10 @@ final class HistoryModel: ObservableObject {
                 self.problem = nil
                 self.query = ""
                 self.chosenID = nil
+                self.deleteCandidate = nil
+                self.reuseCandidate = nil
+                self.clearScope = nil
+                self.confirmClear = false
                 self.pendingRemoval = []
                 self.confirmRemoveKept = false
                 self.refresh()
@@ -116,8 +120,8 @@ final class HistoryModel: ObservableObject {
 
     var isPrivate: Bool { store.isPrivate }
     var hasSaveProblem: Bool { !isPrivate && problem == nil && store.failure == .save }
-    var isSearching: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    var isEmpty: Bool { store.conversations.isEmpty }
+    var isSearching: Bool { !isPrivate && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var isEmpty: Bool { store.historyTasks.isEmpty }
 
     private func receiptIDs(of task: Conversation) -> Set<String> {
         Set(task.entries.compactMap { $0.receiptID?.lowercased() })
@@ -177,14 +181,14 @@ final class HistoryModel: ObservableObject {
         store.canChangeSelection() && !store.conversations.contains { $0.entries.contains { $0.status == .running } }
     }
 
-    var canClear: Bool { canChange && (isPrivate ? !visibleTasks.isEmpty : store.ownsHistory && recordsProblem == nil && store.failure != .recovery && store.failure != .changed) }
+    var canClear: Bool { canChange && (isPrivate ? !store.conversations.isEmpty : store.ownsHistory && recordsProblem == nil && store.failure != .recovery && store.failure != .changed) }
 
     func beginClear() {
         clearScope = nil
         refresh()
         guard canClear else { return }
         if isPrivate {
-            clearScope = .transient(visibleTasks)
+            clearScope = .transient(store.conversations)
         } else if case let .loaded(snapshot) = activity {
             do { clearScope = .saved(store.conversations, try store.taskRevision(), snapshot) }
             catch {
@@ -195,10 +199,10 @@ final class HistoryModel: ObservableObject {
         confirmClear = true
     }
 
-    var clearLabel: String { isPrivate ? "Forget these private tasks…" : "Clear history…" }
+    var clearLabel: String { isPrivate ? "Forget private tasks…" : "Clear history…" }
 
     var clearPrompt: String {
-        if isPrivate { return "Forget the private tasks shown here? Saved history isn’t touched." }
+        if isPrivate { return "Forget all private tasks in this session? Saved history isn’t touched." }
         let kept: Int
         if case .saved(_, _, let snapshot) = clearScope { kept = snapshot.unresolved.count }
         else if let count = records?.count { kept = count }
@@ -210,7 +214,7 @@ final class HistoryModel: ObservableObject {
     /// Tasks with something to show, newest first, grouped by day.
     var sections: [Section] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let tasks = store.conversations
+        let tasks = store.historyTasks
             .filter { task in
                 guard !task.entries.isEmpty else { return false }
                 return term.isEmpty || task.title.localizedStandardContains(term)
@@ -240,7 +244,7 @@ final class HistoryModel: ObservableObject {
 
     func delete(_ task: Conversation) {
         refresh()
-        guard canChange else { return }
+        guard !isPrivate, canChange else { return }
         deleteCandidate = task
     }
 
@@ -250,7 +254,7 @@ final class HistoryModel: ObservableObject {
         problem = nil
         notice = nil
         guard canChange else { problem = Self.runningText; return }
-        guard store.conversations.contains(task) else { problem = Self.changedText; return }
+        guard store.historyTasks.contains(task) else { problem = Self.changedText; return }
         store.delete(task.id)
         if store.conversations.contains(where: { $0.id == task.id }) {
             problem = "Couldn’t delete this task. Nothing was changed."
@@ -311,7 +315,7 @@ final class HistoryModel: ObservableObject {
 
     /// The latest request of the task, ready to edit and send again.
     func canReuse(_ task: Conversation) -> Bool {
-        onReuse != nil && canChange && task.entries.last?.status != .running
+        onReuse != nil && canChange && store.historyTasks.contains(task) && task.entries.last?.status != .running
     }
 
     func doAgain(_ task: Conversation) {
@@ -342,12 +346,14 @@ final class HistoryModel: ObservableObject {
     }
 
     func copy(_ task: Conversation, write: (String) -> Bool) {
+        guard store.historyTasks.contains(task) else { return }
         copied = write(copyText(for: task))
         problem = copied ? nil : "Canopy couldn’t copy this task."
     }
 
     func copyText(for task: Conversation) -> String {
-        task.entries.map { entry in
+        guard !isPrivate else { return "" }
+        return task.entries.map { entry in
             [entry.goal, entry.reply].compactMap { $0 }.joined(separator: "\n")
         }.joined(separator: "\n\n")
     }
@@ -362,7 +368,7 @@ final class HistoryModel: ObservableObject {
         guard let scope = clearScope else { return }
         switch scope {
         case .transient(let shown):
-            guard isPrivate, shown.allSatisfy(store.conversations.contains) else { refresh(); return }
+            guard isPrivate, shown == store.conversations else { refresh(); return }
             for task in shown { store.delete(task.id) }
             notice = "Private tasks forgotten. Saved history wasn’t touched."
             refresh()
@@ -425,6 +431,7 @@ final class HistoryModel: ObservableObject {
 
     /// While searching, the part of the task that matched, so a hit makes sense.
     func matchSnippet(for task: Conversation) -> String? {
+        guard !isPrivate else { return nil }
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty, task.title.localizedStandardRange(of: term) == nil else { return nil }
         let texts = task.entries.flatMap { entry in

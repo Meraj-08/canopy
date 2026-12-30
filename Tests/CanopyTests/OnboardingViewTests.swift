@@ -124,7 +124,7 @@ struct OnboardingWordsTests {
             #expect(models.choices.first?.row.recommended == nil)
             #expect(models.checking?.id == (state == .checking ? key.id : nil))
             #expect(models.working?.id == (state == .working ? key.id : nil))
-            #expect(models.continueTitle == (state == .working ? "Continue" : "Continue without a model"))
+            #expect(models.canContinue == (state == .working))
         }
     }
 
@@ -305,7 +305,7 @@ private enum Example {
         let ended = if case .ended = state { true } else { false }
         return TaskView(request: OnboardingRequest.act.text, app: "TextEdit", steps: [
             TaskStepItem(id: 1, text: "Opened TextEdit with a new document", mark: .checked),
-            TaskStepItem(id: 2, text: ended ? "Typed “Hello from Pip”" : "Typing “Hello from Pip”", mark: last ?? (ended ? .checked : .working))
+            TaskStepItem(id: 2, text: ended ? "Typed “Hello from Canopy”" : "Typing “Hello from Canopy”", mark: last ?? (ended ? .checked : .working))
         ], state: state)
     }
 }

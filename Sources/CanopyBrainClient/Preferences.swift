@@ -31,6 +31,9 @@ public final class Preferences: ObservableObject {
         public fileprivate(set) var revision = 0
         public var step: Step = .meet
         fileprivate var setupDecisionRecorded: Bool?
+        public var reviewedSetupAccess: Bool?
+        public var setupCheckedModel: String?
+        public var setupKeyVersion: String?
         public var draft: Proposal?
         // Exact progress for the legacy screens, never applied as runtime grants.
         var setupProgress: Data?
@@ -54,7 +57,18 @@ public final class Preferences: ObservableObject {
         public var integration = BrainIntegrationMode.canopyUsesPlanner.rawValue
         public var maxSpendUSD = 2.0
         public var providerChain = ""
-        public var preferredPlannerModel: String?
+        public var preferredPlannerModel: String? {
+            didSet { if oldValue != preferredPlannerModel { setupKeyVersion = nil } }
+        }
+        /// Non-secret destination approved with the exact primary model. Never used for a backup.
+        public var hostedModel: HostedModel? {
+            didSet { if oldValue != hostedModel { setupKeyVersion = nil } }
+        }
+        public var approvedHostedModel: HostedModel? {
+            guard let hostedModel, preferredPlannerModel == hostedModel.selection.providerSpec,
+                  providerChain.isEmpty, plannerFallback == nil else { return nil }
+            return hostedModel
+        }
         public var retiredModel: String?
         public var needsRouteSelection: Bool?
         fileprivate var confirmedCompanies: [String]?
@@ -117,8 +131,11 @@ public final class Preferences: ObservableObject {
             let own = preferred == nil ? paired : [preferred?.providerSpec, fallback?.providerSpec].compactMap { $0 }
             personal = own
             providers = own + paired.filter { !own.contains($0) }
-            let names = ["openai": "OpenAI", "codex-app-server": "OpenAI", "anthropic": "Anthropic",
+            var names = ["openai": "OpenAI", "codex-app-server": "OpenAI", "anthropic": "Anthropic",
                          "gemini": "Google", "antigravity-acp": "Google", "grok-acp": "xAI"]
+            if let hosted = record.approvedHostedModel {
+                names[hosted.selection.routeID] = hosted.recipient
+            }
             var found: [String] = []
             for spec in providers where !Self.local(spec) {
                 guard let model = PlannerModelSelection(providerSpec: spec), let name = names[ModelAccountCheck.canonicalRoute(model.routeID)] else {
@@ -133,7 +150,8 @@ public final class Preferences: ObservableObject {
             let legacy = own.prefix(1).compactMap {
                 PlannerModelSelection(providerSpec: $0).flatMap { names[ModelAccountCheck.canonicalRoute($0.routeID)] }
             }
-            confirmed = !record.localOnly && Set(found).isSubset(of: record.confirmedCompanies ?? legacy)
+            let prior = record.approvedHostedModel == nil ? legacy : []
+            confirmed = !record.localOnly && Set(found).isSubset(of: record.confirmedCompanies ?? prior)
         }
     }
 
@@ -292,6 +310,9 @@ public final class Preferences: ObservableObject {
         let chain = old.providerChain.components(separatedBy: ",")
         let primary = old.preferredPlannerModel ?? chain[0]
         record.preferredPlannerModel = available(old.preferredPlannerModel)
+        if record.hostedModel?.selection.providerSpec != record.preferredPlannerModel {
+            record.hostedModel = nil
+        }
         if available(primary) == nil {
             // An unavailable selection must never activate a dormant fallback.
             if let choice = PlannerModelSelection(providerSpec: primary), choice.routeID != "fake" {
@@ -401,6 +422,10 @@ public final class Preferences: ObservableObject {
         change(&next)
         if value.step == .finished || defaults.bool(forKey: Self.completedKey) { next.step = .finished }
         if next.step == .finished { next.draft = nil }
+        if next.step == .finished || next.preferredPlannerModel != value.preferredPlannerModel ||
+            next.hostedModel != value.hostedModel {
+            next.setupCheckedModel = nil
+        }
         if !value.localOnly && !next.localOnly {
             let previous = Set(value.plannerRoutes.companies ?? [])
             if next.plannerRoutes.companies.map({ !Set($0).isSubset(of: previous) }) ?? true {
@@ -408,7 +433,7 @@ public final class Preferences: ObservableObject {
             }
         }
         if !next.providerChain.isEmpty || next.preferredPlannerModel != nil { next.needsRouteSelection = nil }
-        if next.providerChain != value.providerChain || next.preferredPlannerModel != value.preferredPlannerModel ||
+        if next.hostedModel != value.hostedModel || next.providerChain != value.providerChain || next.preferredPlannerModel != value.preferredPlannerModel ||
             next.plannerFallback != value.plannerFallback ||
             next.localOnly != value.localOnly || next.maxSpendUSD != value.maxSpendUSD ||
             next.integration != value.integration || next.subscriptionAllowCloud != value.subscriptionAllowCloud {

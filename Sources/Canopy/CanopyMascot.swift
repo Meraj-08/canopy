@@ -10,7 +10,7 @@ struct CanopyMascot: View {
     var body: some View {
         Pip(expression, width: width)
             .pipSpeaks(expression)
-            .help("Pip: " + expression.label)
+            .help("Canopy: " + expression.label)
     }
 }
 

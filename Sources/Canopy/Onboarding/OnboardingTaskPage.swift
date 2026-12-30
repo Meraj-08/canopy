@@ -2,7 +2,7 @@ import CanopyBrainClient
 import CanopyCore
 import SwiftUI
 
-/// Step 4. The task itself runs in Pip's panel. This page starts it and shows
+/// Step 4. The task itself runs in Canopy's panel. This page starts it and shows
 /// the steps and the result that were really reported.
 struct OnboardingTaskPage: View {
     let task: OnboardingTask
@@ -13,7 +13,7 @@ struct OnboardingTaskPage: View {
     var body: some View {
         OnboardingPage(look: look, title: title, text: text) {
             if !task.hasAccessibility && !task.isRunning {
-                MessageCard("Pip needs Accessibility",
+                MessageCard("Canopy needs Accessibility",
                             message: "Allow Canopy in System Settings, then return here and press Start. Your task won’t run automatically.",
                             tone: .caution)
             } else {
@@ -21,8 +21,8 @@ struct OnboardingTaskPage: View {
                 case .choosing: choices
                 case .askingPointer:
                     MessageCard("Turn on pointer and keyboard for Act?",
-                                message: "Saves this for future Act tasks until you turn it off in Settings > Safety. "
-                                    + "Pip will switch apps, click and type, and still ask before sensitive steps. "
+                                message: "Saves this for future Act tasks until you turn it off in Settings > Advanced. "
+                                    + "Canopy will switch apps, click and type, and still ask before sensitive steps. "
                                     + "Click or type in the app it’s using to take over. "
                                     + "Turning it on returns to Start without running your task yet. "
                                     + "Keep off remembers to leave it off in Act.",
@@ -32,7 +32,7 @@ struct OnboardingTaskPage: View {
                     }
                 case .needsPointer:
                     MessageCard("Pointer and keyboard are off",
-                                message: "To run it, turn on “Let Pip use my pointer and keyboard” in Settings > Safety. Or choose another task.",
+                                message: "To run it, turn on “Let Canopy use my pointer and keyboard” in Settings > Advanced. Or choose another task.",
                                 symbol: "cursorarrow.motionlines") {
                         Button("Open Settings") { send(.openSettings) }.buttonStyle(.canopyPrimary)
                         Button("Choose another task") { send(.tryAnotherTask) }.buttonStyle(.canopySecondary)
@@ -49,11 +49,11 @@ struct OnboardingTaskPage: View {
 
     @ViewBuilder private var choices: some View {
         CardSection {
-            example(.act, "Pip does it for you, in a new document")
-            // Without a model Pip can only follow direct commands.
+            example(.act, "Canopy does it for you, in a new document")
+            // Without a model Canopy can only follow direct commands.
             if task.hasModel {
                 RowDivider(inset: 42)
-                example(.guide, "Pip shows you where, and you click")
+                example(.guide, "Canopy shows you where, and you click")
             }
         }
         VStack(alignment: .leading, spacing: Theme.Space.s) {
@@ -73,7 +73,7 @@ struct OnboardingTaskPage: View {
                 .canopyField(isFocused: fieldFocused)
             if !task.hasModel {
                 Button("Choose a model for more complex tasks") { send(.fixModel) }.buttonStyle(.canopySecondary)
-                Text("Without a model, Pip follows direct commands, like “open Safari”.")
+                Text("Without a model, Canopy follows direct commands, like “open Safari”.")
                     .font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 2)
@@ -92,7 +92,7 @@ struct OnboardingTaskPage: View {
 
     @ViewBuilder private func inputMonitoring(_ state: OnboardingPermission) -> some View {
         CardSection {
-            OnboardingPermissionRow(permission: .inputMonitoring, state: state, why: "So Pip notices when you take over",
+            OnboardingPermissionRow(permission: .inputMonitoring, state: state, why: "So Canopy notices when you take over",
                                     symbol: "keyboard", send: send)
         }
         if state == .needsReopen { OnboardingReopenCard(send: send) }
@@ -127,17 +127,17 @@ struct OnboardingTaskPage: View {
         guard task.hasAccessibility || task.isRunning else { return (start.title, start.text, .blocked) }
         switch task.phase {
         case .choosing: return (start.title, start.text, .idle)
-        case .askingPointer: return ("One question first", "Saved for future Act tasks. You can change this anytime in Settings > Safety.", .waitingApproval)
-        case .needsPointer: return ("This task needs your pointer and keyboard", "Pip didn’t start it. Nothing was changed.", .blocked)
-        case .inputMonitoring: return ("One more thing from macOS", "Pip must notice your own mouse and keys, to stop when you take over.", .waitingApproval)
+        case .askingPointer: return ("One question first", "Saved for future Act tasks. You can change this anytime in Settings > Advanced.", .waitingApproval)
+        case .needsPointer: return ("This task needs your pointer and keyboard", "Canopy didn’t start it. Nothing was changed.", .blocked)
+        case .inputMonitoring: return ("One more thing from macOS", "Canopy must notice your own mouse and keys, to stop when you take over.", .waitingApproval)
         case .task(let view):
-            if view.blocker != nil { return ("Pip couldn’t go on", "Pip’s panel says why, and what to do next.", .blocked) }
+            if view.blocker != nil { return ("Canopy couldn’t go on", "Canopy’s panel says why, and what to do next.", .blocked) }
             switch view.state {
             case .ended(let end):
                 let result = OnboardingResult(view, end: end)
                 return (result.title, result.text, result.look)
-            case .asking: return ("Pip has a question", "Answer it in the card on your screen.", .waitingApproval)
-            case .idle, .looking, .working: return ("Pip is on it", "Follow along in Pip’s panel.", .working)
+            case .asking: return ("Canopy has a question", "Answer it in the card on your screen.", .waitingApproval)
+            case .idle, .looking, .working: return ("Canopy is on it", "Follow along in Canopy’s panel.", .working)
             }
         }
     }

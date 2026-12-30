@@ -77,7 +77,8 @@ public enum BrainServerEvent: Sendable, Equatable {
     indirect case terminalBudget(BudgetReport, result: BrainServerEvent)
     case privacyRedacted(count: Int)
     case liveState(String)
-    case voiceReady(VoiceRoute)
+    case voiceReady(VoiceRoute), controlsReady(VoiceRoute)
+    case spokenTaskStop, spokenMicOff
     case voiceStopped(message: String)
     case voiceUnavailable(String)
     case voiceFeedback(String)
@@ -282,6 +283,8 @@ public enum BrainServerEvent: Sendable, Equatable {
             if task["lesson_id"] != nil || data["route"] as? String == "lesson" {
                 return LessonEvent.parse(type, data: task)
             }
+            if expectedSession != nil, task["status"] as? String == "stopped",
+               data["control"] as? String == "stop_task" { return .spokenTaskStop }
             return taskResult(task, data: data)
 
         case "budget.reserve":
@@ -307,13 +310,17 @@ public enum BrainServerEvent: Sendable, Equatable {
 
         case "live.state":
             guard let state = data["state"] as? String else { return nil }
+            if expectedSession != nil, state == "stopped" {
+                if data["control"] as? String == "stop_task" { return .spokenTaskStop }
+                if data["control"] as? String == "mic_off" { return .spokenMicOff }
+            }
             if state == "stopped",
                let message = (data["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                !message.isEmpty {
                 return .voiceStopped(message: message)
             }
             if state == "listening", data["provider"] as? String == "whisper.cpp", let route = VoiceRoute(wire: data["voice_route"]) {
-                return .voiceReady(route)
+                return (data["controls_only"] as? Bool == true) ? .controlsReady(route) : .voiceReady(route)
             }
             return .liveState(state)
         case "voice.draft.offer":
@@ -1198,7 +1205,7 @@ public actor BrainConnection {
     public func sendAudioPCM16(_ pcm: Data, seq: UInt32, timestamp: Double = Date().timeIntervalSince1970) async throws {
         // The queued result owns teardown. A late callback must neither send PCM
         // nor report a connection failure that would cancel result delivery.
-        guard voiceGate != .endingAtBudgetLimit else { return }
+        guard voiceGate != .endingAtBudgetLimit, voiceGate != .endingAtTaskStop else { return }
         guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
         guard case .listening = voiceGate, state == .connected, !Task.isCancelled,
               authority?.allowsLiveAudio == true else { throw CancellationError() }
@@ -1258,7 +1265,7 @@ public actor BrainConnection {
     }
 
     public func setLive(_ enabled: Bool, route: VoiceRoute? = nil, reviewDraft: Bool = false,
-                        liveCorrections: Bool = false, strokeRevisions: Bool = false) async throws {
+                        liveCorrections: Bool = false, strokeRevisions: Bool = false, controlsOnly: Bool = false) async throws {
         guard !enabled || !voiceRefreshUnavailable else {
             throw BrainProtocolError.invalidEnvelope("Update Canopy Brain to confirm the voice route before listening")
         }
@@ -1269,8 +1276,9 @@ public actor BrainConnection {
         guard let route, VoiceRoute.allowedModels.contains(route.modelID), voiceGate == .idle, authority?.isActive == true else {
             throw BrainProtocolError.invalidEnvelope("A new authenticated voice session is required")
         }
-        voiceGate = .pending(route)
+        voiceGate = controlsOnly ? .pendingControls(route) : .pending(route)
         var data: [String: Any] = ["language_hint": route.language, "voice_route": route.wire]
+        if controlsOnly { data["controls_only"] = true }
         if liveCorrections {
             data["live_corrections"] = true
             data["correction_sequences"] = true
@@ -1308,8 +1316,21 @@ public actor BrainConnection {
         state = .stopped
     }
 
+#if DEBUG
+    private(set) var loopbackEnvelopes: [Data]?
+    func beginEnvelopeLoopback(session: String = "offline") {
+        precondition(task == nil && sessionID == nil)
+        sessionID = session
+        loopbackEnvelopes = []
+    }
+#endif
+
     private func sendEnvelope(type: String, data: [String: Any]) async throws {
+#if DEBUG
+        guard task != nil || loopbackEnvelopes != nil else { throw BrainProtocolError.invalidEnvelope("Not connected") }
+#else
         guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
+#endif
         let env: [String: Any] = [
             "type": type,
             "id": UUID().uuidString.prefix(16).lowercased(),
@@ -1323,12 +1344,19 @@ public actor BrainConnection {
         }
         // Stop can revoke native authority before the disconnect reaches this actor.
         // Keep the pause, readback and result channels available for settlement.
-        let scopedInput = authority != nil && type == "input.text.append"
+        let scopedInput = authority != nil && (type == "input.text.append" || type == "task.resume")
         if scopedInput || supportsLocalPlanner && ["input.text.append", "undo.request", "task.resume", "confirm.reply",
                                                    "ax.elements", "ax.result", "ax.text.pending", "ax.text.confirm"].contains(type) {
             guard authority?.isActive == true, !Task.isCancelled else { throw CancellationError() }
         }
         if isHistoryOnly && type != "task.dismiss" && type != "history.checked" { throw CancellationError() }
+#if DEBUG
+        if loopbackEnvelopes != nil {
+            loopbackEnvelopes?.append(bytes)
+            return
+        }
+        guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
+#endif
         try await task.send(.string(text))
     }
 }

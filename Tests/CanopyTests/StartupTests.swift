@@ -1,6 +1,7 @@
 import AppKit
 import CanopyBrainClient
 import CanopySpeech
+import CoreServices
 import SwiftUI
 import Testing
 @testable import Canopy
@@ -9,6 +10,10 @@ import Testing
 final class ScriptedChecks: ModelChecking, @unchecked Sendable {
     private let lock = NSLock()
     private var _findings: ModelFindings
+    private var _lookups = 0
+    private var _failLookup = false
+    var lookups: Int { lock.withLock { _lookups } }
+    func failLookup() { lock.withLock { _failLookup = true } }
     private var _answer: Result<Double, any Error> = .success(0)
     private var _asked: [String] = []
     private var _localOnly: [Bool] = []
@@ -34,8 +39,15 @@ final class ScriptedChecks: ModelChecking, @unchecked Sendable {
     var budgets: [Double] { lock.withLock { _budgets } }
 
     func look(askAbout plan: ModelAccountCheck?, saved: PlannerModelSelection?) async throws -> ModelFindings {
-        if let plan { lock.withLock { _asked.append("account " + plan.rawValue) } }
-        return findings
+        try lock.withLock {
+            _lookups += 1
+            if let plan { _asked.append("account " + plan.rawValue) }
+            if _failLookup { throw ModelConnectionError.helperUnavailable }
+            return _findings
+        }
+    }
+    func testKey(_ key: String, candidate: APIKeyCandidate, limit: Double) async throws -> Double {
+        try await reply(from: candidate.model, localOnly: false, remainingUSD: limit)
     }
     func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double {
         lock.withLock { _asked.append(model.providerSpec); _localOnly.append(localOnly); _budgets.append(remainingUSD) }
@@ -99,6 +111,8 @@ final class TestMac {
     let suite = "Canopy.StartupTests." + UUID().uuidString
     let defaults: UserDefaults
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("canopy-startup-" + UUID().uuidString)
+    let notesStore = InMemorySecretStore()
+    let keys = InMemorySecretStore()
     let login = FakeLogin()
     let checks = ScriptedChecks(ScriptedChecks.everything)
     var granted: Set<CanopyPermission> = []
@@ -126,14 +140,16 @@ final class TestMac {
 
     private weak var previousStore: ConversationStore?
 
-    func launch(signature: String = "one", voiceChoice: VoiceChoice? = nil) -> Run {
+    func launch(signature: String = "one", voiceChoice: VoiceChoice? = nil,
+                foreground: @escaping @MainActor () -> DesktopTarget? = { nil }) -> Run {
         let preferences = Preferences(defaults: UserDefaults(suiteName: suite)!, hasPriorData: FileManager.default.fileExists(atPath: folder.path), modelExists: RetiredModels.exists)
         previousStore?.close()
         let directory = folder.appendingPathComponent("Conversations")
         let conversations = ConversationStore(fileURL: directory.appendingPathComponent("history.json"))
         previousStore = conversations
-        let session = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: conversations,
-                                            preferences: preferences, voiceChoice: voiceChoice)
+        let session = LiveSessionController(defaults: defaults, foreground: foreground, conversations: conversations,
+                                            preferences: preferences, voiceChoice: voiceChoice,
+                                            appNotes: AppNotes(storage: notesStore), isolatedKeys: keys)
         let connections = ModelConnections(session: session, checks: checks)
         let permissions = PermissionWatcher(history: PermissionGrantHistory(defaults: defaults, signature: signature), read: { [unowned self] in
             PermissionSnapshot(screenRecording: granted.contains(.screenRecording), accessibility: granted.contains(.accessibility),
@@ -146,7 +162,7 @@ final class TestMac {
             OnboardingHost(session: session, connections: connections, permissions: permissions, store: store, runner: runner, startingAt: $0)
         }
         let removal = DataRemovalService(store: DataRemovalStore(anchorDirectory: folder, conversationsDirectory: directory,
-            runHistoryDirectory: folder.appendingPathComponent("RunHistory"), notesStore: InMemorySecretStore(), apiKeysStore: session.keychain),
+            runHistoryDirectory: folder.appendingPathComponent("RunHistory"), notesStore: notesStore, apiKeysStore: session.keychain),
             notificationCenter: NotificationCenter())
         let settings = SettingsHost(session: session, shortcut: nil, connections: connections, permissions: permissions, choices: choices,
                                     login: OpenAtLoginService(controller: login),
@@ -159,8 +175,57 @@ final class TestMac {
     }
 }
 
+extension TestMac.Run {
+    @MainActor func checkSetupModel() async throws {
+        await connections.look().value
+        let check = try #require(connections.use("ollama:qwen3-vl:8b", agreed: false))
+        await check.value
+        introduction?.refresh()
+        try #require(introduction?.screen.models.canContinue == true)
+    }
+}
+
 @MainActor
 struct StartupTests {
+    @Test func listeningRequiresAnExplicitForegroundOpenEvent() {
+        func event(_ id: AEEventID) -> NSAppleEventDescriptor {
+            NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass), eventID: id,
+                                   targetDescriptor: nil, returnID: AEReturnID(kAutoGenerateReturnID),
+                                   transactionID: AETransactionID(kAnyTransactionID))
+        }
+        #expect(!CanopyOpenEvent.allowsListening(nil, active: true))
+        let open = event(AEEventID(kAEOpenApplication))
+        #expect(CanopyOpenEvent.allowsListening(open, active: true))
+        #expect(!CanopyOpenEvent.allowsListening(open, active: false))
+        for key in [keyAELaunchedAsLogInItem, keyAELaunchedAsServiceItem] {
+            let automatic = event(AEEventID(kAEOpenApplication))
+            automatic.setParam(NSAppleEventDescriptor(boolean: true), forKeyword: AEKeyword(key))
+            #expect(!CanopyOpenEvent.allowsListening(automatic, active: true))
+        }
+        let reopen = event(AEEventID(kAEReopenApplication))
+        #expect(!CanopyOpenEvent.allowsListening(reopen, active: false))
+        reopen.setParam(NSAppleEventDescriptor(boolean: true), forKeyword: AEKeyword(kAEApplicationActivationExpected))
+        #expect(CanopyOpenEvent.allowsListening(reopen, active: false))
+        reopen.setParam(NSAppleEventDescriptor(boolean: false), forKeyword: AEKeyword(kAEApplicationActivationExpected))
+        #expect(!CanopyOpenEvent.allowsListening(reopen, active: true))
+    }
+
+    @Test func voiceSettingsRejectUnverifiedLaunchOptInWithoutStartingCapture() {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let run = mac.launch()
+        #expect(!run.choices.listenOnOpen && !run.settings.content.listenOnOpen)
+        #expect(OnboardingStep.welcome.title == "Hi, I’m Canopy.")
+        var content = run.settings.content
+        content.listenOnOpen = true
+        run.settings.apply(content)
+        #expect(!run.choices.listenOnOpen && !run.session.liveEnabled)
+        mac.granted = [.microphone]
+        run.settings.apply(content)
+        #expect(!run.settings.content.canChangeLaunchListening)
+        #expect(!mac.launch().settings.content.listenOnOpen && mac.asked.isEmpty)
+    }
+
     private func mac(_ body: (TestMac) async throws -> Void) async rethrows {
         let mac = TestMac()
         defer { mac.erase() }
@@ -172,28 +237,134 @@ struct StartupTests {
 
     @Test func firstLaunchOpensOnceAndQuittingKeepsTheStep() async throws {
         try await mac { mac in
-            var host = try #require(mac.launch().introduction)
+            var current = mac.launch()
+            var host = try #require(current.introduction)
             #expect(host.screen.step == .welcome)
             for step in [OnboardingStep.model, .permissions, .firstTask] {
+                if step == .permissions { try await current.checkSetupModel() }
                 host.send(.next)
                 #expect(host.screen.step == step)
-                host = try #require(mac.launch().introduction)
+                let lookups = mac.checks.lookups
+                current = mac.launch()
+                host = try #require(current.introduction)
                 #expect(host.screen.step == step)
+                if step != .model {
+                    try #require(await until { host.screen.savedModelState == .ready })
+                    #expect(mac.checks.lookups == lookups + 1)
+                    #expect(mac.checks.asked == ["ollama:qwen3-vl:8b"])
+                }
             }
             var closed = 0
             host.close = { closed += 1 }
-            host.send(.finish)
+            host.send(.activate)
             #expect(closed == 1)
             #expect(mac.launch().introduction == nil)
             #expect(mac.launch().introduction == nil)
         }
     }
 
-    @Test func skippingIsFinal() async throws {
+    @Test(arguments: [OnboardingStep.permissions, .firstTask], [false, true])
+    func resumeRejectsMissingOrUnconfirmedModel(step: OnboardingStep, empty: Bool) async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+            host.send(.next)
+            try await run.checkSetupModel()
+            host.send(.next)
+            if step == .firstTask { host.send(.next) }
+            mac.checks.findings = empty ? ModelFindings() : ModelFindings(connections: [ScriptedChecks.ollama])
+            let resumed = mac.launch()
+            let intro = try #require(resumed.introduction)
+            let action: OnboardingAction = step == .firstTask ? .activate : .next
+            #expect(intro.screen.savedModelState == .checking)
+            intro.send(action)
+            #expect(intro.screen.step == step)
+            try #require(await until { intro.screen.savedModelState != .checking })
+            #expect(intro.screen.savedModelState == .unavailable)
+            #expect(resumed.connections.search == .found && resumed.connections.entries.isEmpty == empty)
+            intro.send(action)
+            #expect(intro.screen.step == .model && intro.problem != nil)
+            #expect(resumed.session.preferences.value.step == .model)
+            #expect(mac.checks.asked == ["ollama:qwen3-vl:8b"] && mac.asked.isEmpty)
+        }
+    }
+
+    @Test func failedResumeOffersModelReviewAndReplayNeverDiscovers() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+            host.send(.next)
+            try await run.checkSetupModel()
+            host.send(.next)
+            mac.checks.failLookup()
+            let resumed = mac.launch()
+            let intro = try #require(resumed.introduction)
+            try #require(await until { intro.screen.savedModelState == .unavailable })
+            #expect(resumed.connections.search == .failed)
+            intro.send(.fixModel)
+            #expect(intro.screen.step == .model)
+            #expect(mac.checks.asked == ["ollama:qwen3-vl:8b"] && mac.asked.isEmpty)
+        }
+        await mac { mac in
+            mac.defaults.set(true, forKey: "canopy.setup.completed")
+            let run = mac.launch()
+            let host = OnboardingHost(session: run.session, connections: run.connections, permissions: run.permissions,
+                                      store: OnboardingStore(defaults: mac.defaults), runner: run.runner, startingAt: .permissions)
+            host.send(.next)
+            #expect(host.screen.showsActivation && host.screen.savedModelState == .ready)
+            host.send(.activate)
+            await settle()
+            #expect(mac.checks.lookups == 0 && mac.checks.asked.isEmpty && mac.asked.isEmpty)
+        }
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func resumeChecksExactKeyOnRelaunchAndAtStart(hosted: Bool, removedBeforeLaunch: Bool) async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+            let candidate = try #require(APIKeyCandidate(company: hosted ? "DeepSeek" : "OpenAI",
+                                                         model: hosted ? "deepseek-flash" : "gpt-6-luna"))
+            host.send(.next)
+            host.send(.addKey(nil))
+            let failure = await host.testAndUseKey(candidate, "fixture")
+            try #require(failure == nil)
+            await run.connections.look().value
+            host.keyRequest = nil
+            host.send(.next)
+            try #require(host.screen.step == .permissions)
+            let before = mac.checks.asked
+            if hosted { mac.checks.findings = ModelFindings() }
+            if removedBeforeLaunch { try mac.keys.deleteSecret(for: candidate.account) }
+            let resumed = mac.launch()
+            let intro = try #require(resumed.introduction)
+            try #require(await until { intro.screen.savedModelState != .checking })
+            if removedBeforeLaunch {
+                #expect(intro.screen.savedModelState == .unavailable)
+                intro.send(.next)
+            } else {
+                #expect(intro.screen.savedModelState == .ready)
+                intro.send(.next)
+                try #require(intro.screen.showsActivation)
+                try resumed.session.keychain.deleteSecret(for: candidate.account)
+                intro.send(.activate)
+            }
+            #expect(intro.screen.step == .model && intro.problem != nil)
+            #expect(resumed.session.preferences.value.step == .model)
+            #expect(mac.checks.asked == before && mac.asked.isEmpty)
+        }
+    }
+
+    @Test func onlyPreviouslySavedSkipsAreFinal() async throws {
         try await mac { mac in
             let host = try #require(mac.launch().introduction)
             host.send(.next)
             host.send(.skipSetup)
+            #expect(mac.launch().introduction?.screen.step == .model)
+            mac.defaults.removePersistentDomain(forName: mac.suite)
+            var state = OnboardingState()
+            state.skip()
+            #expect(OnboardingStore(defaults: mac.defaults).save(state))
             #expect(mac.launch().introduction == nil)
         }
     }
@@ -218,7 +389,7 @@ struct StartupTests {
         }
     }
 
-    @Test func recoversEmptyFirstMigrationThenResumesAndHonorsSkip() async throws {
+    @Test func recoversEmptyFirstMigrationAndRejectsPrematureFinish() async throws {
         try await mac { mac in
             var empty = Preferences.Record()
             empty.step = .finished
@@ -232,8 +403,8 @@ struct StartupTests {
             host.send(.next)
             let resumed = try #require(mac.launch().introduction)
             #expect(resumed.screen.step == .model)
-            resumed.send(.skipSetup)
-            #expect(mac.launch().introduction == nil)
+            resumed.send(.finish)
+            #expect(mac.launch().introduction?.screen.step == .model)
             #expect(mac.asked.isEmpty)
         }
     }
@@ -247,9 +418,79 @@ struct StartupTests {
             host.send(.choose("ollama:qwen3-vl:8b"))
             try #require(await until { host.screen.models.working != nil })
             host.send(.finish)
+            #expect(run.session.preferences.value.step == .model)
+            host.send(.next)
+            host.send(.next)
+            host.send(.activate)
             let reopened = mac.launch()
             #expect(reopened.introduction == nil && reopened.session.hasPlannerModel)
             #expect(mac.asked.isEmpty && !reopened.session.preferences.value.driveConsent)
+        }
+    }
+
+    enum SetupPlanChange: CaseIterable, Sendable {
+        case none, failedCheck, disconnect, changedSelection
+    }
+
+    @Test(arguments: [ModelAccountCheck.codex, .antigravity], SetupPlanChange.allCases)
+    func voiceSettingsKeepsOnlyTheVerifiedSetupPlan(_ plan: ModelAccountCheck, change: SetupPlanChange) async throws {
+        try await mac { mac in
+            let ready = plan == .codex ? Self.readyCodex : Self.readyAntigravity
+            let unchecked = ScriptedChecks.connection(#"{"route_id":"\#(plan.rawValue)","name":"\#(plan.toolName)","recipient":"\#(plan.recipient)","local":false,"installed":true,"usable":false,"code":"consent_required","detail":"Not checked","models":[]}"#)
+            mac.checks.findings = ModelFindings(connections: [unchecked])
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+            host.send(.next)
+            await run.connections.look().value
+            mac.checks.findings = ModelFindings(connections: [ready])
+            await run.connections.look(askAbout: plan.rawValue).value
+            host.send(.choose(plan.rawValue))
+            host.send(.use(plan.rawValue, sendNamesAndText: false))
+            try #require(await until { host.screen.models.working != nil })
+            let model = try #require(run.session.preferredPlannerModel)
+            host.send(.next)
+            host.send(.next)
+            try #require(host.screen.showsActivation && host.screen.savedModelState == .ready)
+
+            let calls = mac.checks.asked
+            let lookups = mac.checks.lookups
+            mac.checks.findings = ModelFindings(connections: [unchecked])
+            host.openVoice = {
+                run.session.requestVoiceSettings()
+                run.settings.open()
+            }
+            host.send(.openVoice)
+            try #require(await until { !run.connections.discovering })
+            host.refresh()
+            #expect(run.session.requestedSettingsPage == .voice)
+            #expect(host.screen.showsActivation && host.screen.savedModelState == .ready)
+            #expect(run.connections.entry(plan.rawValue)?.row.state == .working)
+            #expect(mac.checks.asked == calls && mac.checks.lookups == lookups)
+            #expect(mac.asked.isEmpty)
+
+            switch change {
+            case .none: break
+            case .failedCheck:
+                let signedOut = ScriptedChecks.connection(#"{"route_id":"\#(plan.rawValue)","name":"\#(plan.toolName)","recipient":"\#(plan.recipient)","local":false,"installed":true,"usable":false,"code":"signed_out","detail":"Signed out","models":[]}"#)
+                mac.checks.findings = ModelFindings(connections: [signedOut])
+                await run.connections.look(askAbout: plan.rawValue).value
+                #expect(run.connections.entry(plan.rawValue)?.row.state == .signedOut)
+            case .disconnect:
+                await run.connections.disconnect(plan.recipient)?.value
+                try #require(await until { !run.connections.discovering })
+                #expect(run.session.preferredPlannerModel == nil)
+            case .changedSelection:
+                try #require(run.session.saveChosenModel(PlannerModelSelection(routeID: "ollama", modelID: "qwen3-vl:8b")))
+            }
+            host.refresh()
+            host.send(.activate)
+            if change == .none {
+                #expect(run.session.preferences.value.step == .finished)
+                #expect(run.session.preferredPlannerModel == model)
+            } else {
+                #expect(host.screen.step == .model && host.problem != nil)
+                #expect(run.session.preferences.value.step == .model)
+            }
         }
     }
 
@@ -272,11 +513,13 @@ struct StartupTests {
         }
     }
 
-    @Test func dockSetupEntryTargetsTheIntroduction() throws {
+    @Test func dockEntryTargetsTheSingleSettingsWindow() throws {
         let delegate = CanopyAppDelegate()
-        let item = try #require(delegate.applicationDockMenu(NSApplication.shared)?.item(withTitle: "Open Setup"))
+        let menu = try #require(delegate.applicationDockMenu(NSApplication.shared))
+        #expect(menu.items.map(\.title) == ["Settings…"])
+        let item = try #require(menu.item(withTitle: "Settings…"))
         #expect(item.target === delegate)
-        #expect(item.action == #selector(CanopyAppDelegate.openSetup))
+        #expect(item.action == #selector(CanopyAppDelegate.openSettings))
     }
 
     @Test func oldIntroductionPreservesSkipAndImportsPartialProgressOnlyOnce() async throws {
@@ -317,6 +560,10 @@ struct StartupTests {
             let before = run.session.preferences.value
             #expect(host.screen.step == .welcome)
             host.send(.next)
+            host.send(.addKey(nil))
+            let candidate = try #require(APIKeyCandidate(company: "DeepSeek", model: "deepseek-flash"))
+            let error = await host.testAndUseKey(candidate, "replay-fixture")
+            #expect(error != nil && host.keyRequest == nil && mac.checks.asked.isEmpty)
             host.send(.next)
             #expect(run.session.preferences.value == before)
             #expect(mac.launch().introduction == nil)
@@ -356,6 +603,291 @@ struct StartupTests {
         #expect(entries.map(\.id) == ["anthropic-api"])
     }
 
+    @Test func liveCandidateOnlyHandsTheTypedKeyToTheApprovedHelper() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let launcher = root.appending(path: ".venv/bin/python3")
+        try FileManager.default.createDirectory(at: launcher.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"""
+        #!/bin/sh
+        [ -z "$OPENAI_API_KEY$GEMINI_API_KEY$ANTHROPIC_API_KEY$DEEPSEEK_API_KEY" ] || exit 1
+        [ "$CANOPY_COMPATIBLE_API_KEY" = "typed-fixture" ] || exit 2
+        /usr/bin/sed 's|^{|{"recipient":"https://one.example/v1/chat/completions","schema_version":1,"code":"answered","reserved_usd":0.002,|'
+        """#.utf8).write(to: launcher)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
+        let server = try #require(CompatibleServer(baseURL: "https://one.example/v1", model: "chat",
+                                                   inputPerMillion: 1, outputPerMillion: 2))
+        let candidate = try #require(APIKeyCandidate(company: APIKeyCandidate.custom, model: "chat", server: server))
+        let saved = InMemorySecretStore()
+        try saved.setSecret("old-fixture", for: candidate.account)
+        let checks = LiveModelChecks(root: root, secrets: saved)
+        let cost = try await checks.testKey("typed-fixture", candidate: candidate, limit: 0.01)
+        #expect(cost == 0.002)
+        let previous = try saved.getSecret(for: candidate.account)
+        #expect(previous == "old-fixture")
+    }
+
+    @Test func cancelledKeyTestDoesNotSaveALateReply() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let candidate = try #require(APIKeyCandidate(company: "DeepSeek", model: "deepseek-flash"))
+            mac.checks.pauseNextReply()
+            let test = Task { await run.connections.testAndUse(candidate, key: "fixture") }
+            defer { mac.checks.releaseReply() }
+            try #require(await until { mac.checks.isWaiting })
+            test.cancel()
+            mac.checks.releaseReply()
+            let failure = await test.value
+            #expect(failure != nil)
+            let saved = try run.session.keychain.getSecret(for: candidate.account)
+            #expect(saved == nil && run.session.preferredPlannerModel == nil)
+        }
+    }
+
+    @Test func testedDestinationSurvivesFailureAndRelaunch() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let server = try #require(CompatibleServer(baseURL: "https://example.test/v1", model: "chat",
+                                                       inputPerMillion: 1, outputPerMillion: 2))
+            let candidate = try #require(APIKeyCandidate(company: APIKeyCandidate.custom, model: "chat", server: server))
+            #expect(APIKeyCandidate(company: "OpenAI", model: "chat", server: server) == nil)
+            #expect(APIKeyCandidate(company: APIKeyCandidate.custom, model: "other", server: server) == nil)
+            let host = try #require(run.introduction)
+            host.send(.next)
+            host.send(.addKey(nil))
+            let success = await host.testAndUseKey(candidate, "original-fixture")
+            #expect(success == nil)
+            await run.connections.look().value
+            #expect(run.connections.entry("compatible:chat")?.row.state == .working)
+            host.keyRequest = nil
+            host.refresh()
+            #expect(host.screen.models.canContinue)
+            host.send(.next)
+            #expect(host.screen.step == .permissions)
+            #expect(run.session.preferences.value.setupCheckedModel == candidate.model.providerSpec)
+            #expect(run.connections.hasSetupModel(candidate.model))
+            #expect(run.session.plannerRoutes.companies == [server.recipient])
+            #expect(!run.session.plannerLocalOnly)
+            #expect(!run.session.canSelectPlannerModel(server.selection))
+            #expect(!run.session.saveBackupModel(.init(routeID: "openai", modelID: "gpt-6-luna")))
+            mac.checks.answer = .failure(ModelReplyCheckError.rejected("auth_required"))
+            let failure = await run.connections.testAndUse(candidate, key: "rejected-fixture")
+            #expect(failure != nil && failure?.contains("fixture") == false)
+            let saved = try run.session.keychain.getSecret(for: candidate.account)
+            #expect(saved == "original-fixture")
+            let after = mac.launch()
+            #expect(after.session.preferences.effective.approvedHostedModel == candidate.hosted)
+            #expect(after.session.plannerRoutes.companies == [server.recipient])
+            #expect(!after.session.plannerLocalOnly)
+            #expect(after.connections.entry("compatible:chat") == nil)
+            #expect(!after.connections.hasSetupModel(candidate.model))
+            let calls = mac.checks.asked
+            await after.connections.look().value
+            #expect(after.connections.hasSetupModel(candidate.model))
+            let restored = try #require(after.connections.entry(candidate.model.providerSpec))
+            #expect(restored.company == server.recipient && restored.keyCompany == APIKeyCandidate.custom)
+            #expect(restored.row.state == .keySaved && restored.selection == candidate.model)
+            #expect(restored.charge?.contains(candidate.taskDisclosure) == true)
+            #expect(after.connections.use(restored.id, agreed: false) == nil)
+            #expect(mac.checks.asked == calls)
+            mac.checks.answer = .success(0.001)
+            await after.connections.use(restored.id, agreed: true)?.value
+            #expect(after.connections.entry(restored.id)?.row.state == .working)
+            #expect(after.session.preferences.effective.approvedHostedModel == candidate.hosted)
+            let other = try #require(CompatibleServer(baseURL: "https://second.test/v1", model: "chat",
+                                                      inputPerMillion: 1, outputPerMillion: 2))
+            #expect(after.session.preferences.update { $0.hostedModel = .compatible(other) })
+            #expect(after.session.preferences.value.setupCheckedModel == nil)
+            #expect(!after.connections.hasSetupModel(candidate.model))
+        }
+    }
+
+    @Test func removingCustomKeyImmediatelyRevokesReadiness() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let server = try #require(CompatibleServer(baseURL: "https://example.test/v1", model: "chat",
+                                                       inputPerMillion: 1, outputPerMillion: 2))
+            let candidate = try #require(APIKeyCandidate(hosted: .compatible(server)))
+            let failure = await run.connections.testAndUse(candidate, key: "fixture")
+            #expect(failure == nil)
+            await run.connections.look().value
+            let id = candidate.model.providerSpec
+            #expect(run.connections.entry(id)?.row.state == .working)
+            #expect(run.connections.removeKey(for: APIKeyCandidate.custom))
+            #expect(run.connections.entry(id) == nil)
+            #expect(!run.connections.canRetry(id))
+            #expect(!run.connections.savedKeys.contains(APIKeyCandidate.custom))
+            #expect(run.session.preferences.effective.approvedHostedModel == nil)
+            let key = try run.session.keychain.getSecret(for: candidate.account)
+            #expect(key == nil)
+            await run.connections.look().value
+            #expect(run.connections.entry(id) == nil)
+            let calls = mac.checks.asked
+            let after = mac.launch()
+            await after.connections.look().value
+            #expect(after.connections.entry(id) == nil)
+            #expect(after.session.preferredPlannerModel == nil)
+            #expect(!after.connections.hasSetupModel(candidate.model))
+            #expect(mac.checks.asked == calls)
+        }
+    }
+
+    @Test func hostedPresenceAndRevisionMustMatchDiscovery() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let candidate = try #require(APIKeyCandidate(hosted: .deepSeekFlash))
+            let failure = await run.connections.testAndUse(candidate, key: "fixture")
+            try #require(failure == nil)
+            let calls = mac.checks.asked
+            let scan = run.connections.look()
+            #expect(run.connections.discovering && !run.connections.hasSetupModel(candidate.model))
+            await scan.value
+            #expect(run.connections.hasSetupModel(candidate.model))
+            #expect(!run.connections.hasSetupModel(HostedModel.deepSeekPro.selection))
+            let cancelled = run.connections.look()
+            cancelled.cancel()
+            await cancelled.value
+            #expect(!run.connections.discovering && !run.connections.hasSetupModel(candidate.model))
+            await run.connections.look().value
+            #expect(run.connections.hasSetupModel(candidate.model))
+            try run.session.keychain.setSecret("replacement-fixture", for: candidate.account)
+            #expect(!run.connections.hasSetupModel(candidate.model))
+            await run.connections.look().value
+            #expect(run.connections.entry(candidate.model.providerSpec)?.row.state == .keySaved)
+            #expect(!run.connections.hasSetupModel(candidate.model))
+            try run.session.keychain.deleteSecret(for: candidate.account)
+            #expect(!run.connections.hasSetupModel(candidate.model))
+            await run.connections.look().value
+            #expect(run.connections.entry(candidate.model.providerSpec) == nil)
+            #expect(mac.checks.asked == calls)
+        }
+    }
+
+    @Test func explicitRecheckBeforeRediscoveryAcceptsOnlyTheVerifiedReplacement() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+            host.send(.next)
+            try #require(host.screen.step == .model)
+            let candidate = try #require(APIKeyCandidate(hosted: .deepSeekFlash))
+            let id = candidate.model.providerSpec
+            let failure = await run.connections.testAndUse(candidate, key: "fixture")
+            try #require(failure == nil)
+            await run.connections.look().value
+            let calls = mac.checks.asked
+            try mac.keys.setSecret("replacement-fixture", for: candidate.account)
+            #expect(!run.connections.hasSetupModel(candidate.model))
+            #expect(run.connections.use(id, agreed: false) == nil)
+            let check = try #require(run.connections.use(id, agreed: true))
+            await check.value
+            #expect(run.connections.entry(id)?.row.state == .working)
+            #expect(run.connections.hasSetupModel(candidate.model))
+            host.refresh()
+            host.send(.next)
+            try #require(host.screen.step == .permissions && host.screen.savedModelState == .ready)
+            host.send(.next)
+            #expect(host.screen.showsActivation)
+            #expect(mac.checks.asked == calls + [id])
+            await run.connections.look().value
+            #expect(run.connections.hasSetupModel(candidate.model))
+            #expect(mac.checks.asked == calls + [id])
+        }
+    }
+
+    @Test func lateReplyCannotApproveReplacementAcrossLaunches() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let candidate = try #require(APIKeyCandidate(hosted: .deepSeekFlash))
+            let id = candidate.model.providerSpec
+            let failure = await run.connections.testAndUse(candidate, key: "fixture")
+            try #require(failure == nil)
+            await run.connections.look().value
+            mac.checks.pauseNextReply()
+            defer { mac.checks.releaseReply() }
+            let pending = try #require(run.connections.use(id, agreed: true))
+            try #require(await until { mac.checks.isWaiting })
+            let calls = mac.checks.asked
+            try mac.keys.setSecret("replacement-fixture", for: candidate.account)
+            await run.connections.look().value
+            mac.checks.releaseReply()
+            await pending.value
+            #expect(!run.connections.hasSetupModel(candidate.model))
+            #expect(!run.connections.canRetry(id))
+            let after = mac.launch()
+            await after.connections.look().value
+            #expect(!after.connections.hasSetupModel(candidate.model))
+            #expect(after.connections.use(id, agreed: false) == nil)
+            #expect(mac.checks.asked == calls)
+            await after.connections.use(id, agreed: true)?.value
+            #expect(mac.checks.asked == calls + [id])
+            #expect(after.connections.hasSetupModel(candidate.model))
+            let unchanged = mac.launch()
+            await unchanged.connections.look().value
+            #expect(unchanged.connections.hasSetupModel(candidate.model))
+            #expect(mac.checks.asked == calls + [id])
+            let data = try #require(mac.defaults.data(forKey: Preferences.key))
+            #expect(data.range(of: Data("fixture".utf8)) == nil)
+        }
+    }
+
+    @Test func delayedCustomReplacementCannotRestoreRemovedKey() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let server = try #require(CompatibleServer(baseURL: "https://example.test/v1", model: "chat",
+                                                       inputPerMillion: 1, outputPerMillion: 2))
+            let candidate = try #require(APIKeyCandidate(hosted: .compatible(server)))
+            let failure = await run.connections.testAndUse(candidate, key: "fixture")
+            try #require(failure == nil)
+            await run.connections.look().value
+            mac.checks.pauseNextReply()
+            let late = Task { await run.connections.testAndUse(candidate, key: "replacement-fixture") }
+            defer { mac.checks.releaseReply() }
+            try #require(await until { mac.checks.isWaiting })
+            try #require(run.connections.removeKey(for: APIKeyCandidate.custom))
+            mac.checks.releaseReply()
+            let result = await late.value
+            #expect(result != nil)
+            let key = try run.session.keychain.getSecret(for: candidate.account)
+            #expect(key == nil && run.session.preferredPlannerModel == nil)
+            #expect(run.connections.entry(candidate.model.providerSpec) == nil)
+        }
+    }
+
+    @Test func grokCannotUseAStaleReadyReport() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let stale = ScriptedChecks.connection(#"{"route_id":"grok-acp","name":"Grok","recipient":"xAI","local":false,"installed":true,"signed_in":true,"usable":true,"code":"ready","detail":"Plan","models":["fixture"]}"#)
+            mac.checks.findings = ModelFindings(connections: [stale])
+            await run.connections.look().value
+            let row = try #require(run.connections.entry("grok-acp"))
+            #expect(row.toolsUnverified && !row.canUse && row.selection == nil)
+            #expect(run.connections.signIn(row.id) == nil)
+            #expect(run.connections.use(row.id, agreed: true) == nil)
+            #expect(mac.checks.asked.isEmpty)
+        }
+    }
+
+    @Test func planReadinessRequiresReplyAndExpiresOnSignOut() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            for (id, model) in [("codex-app-server", "gpt-6-luna"), ("antigravity-acp", "gemini-4-neon-high")] {
+                let signed = ScriptedChecks.connection(#"{"route_id":"\#(id)","name":"Plan","recipient":"Company","local":false,"installed":true,"signed_in":true,"usable":false,"code":"billing_unverified","detail":"Plan","models":["\#(model)"]}"#)
+                mac.checks.findings = ModelFindings(connections: [signed])
+                await run.connections.look(askAbout: id).value
+                #expect(run.connections.entry(id)?.row.state == .signedIn)
+                #expect(run.connections.use(id, agreed: false) == nil)
+                await run.connections.use(id, agreed: true)?.value
+                #expect(run.connections.entry(id)?.row.state == .working)
+                #expect(mac.checks.asked.last == id + ":" + model)
+                let expired = ScriptedChecks.connection(#"{"route_id":"\#(id)","name":"Plan","recipient":"Company","local":false,"installed":true,"signed_in":false,"usable":false,"code":"signed_out","detail":"Expired","models":[]}"#)
+                mac.checks.findings = ModelFindings(connections: [expired])
+                await run.connections.look().value
+                #expect(run.connections.entry(id)?.row.state == .signedOut)
+                #expect(!run.connections.canRetry(id))
+            }
+        }
+    }
+
     @Test func onlineModelIsSavedOnlyAfterUseAndARealAnswer() async throws {
         try await mac { mac in
             let run = mac.launch()
@@ -376,16 +908,23 @@ struct StartupTests {
             #expect(host.screen.models.problem?.title == "Google didn’t accept your key")
 
             #expect(!run.connections.canRetry(id))
-            #expect(run.connections.saveKey("replacement", for: "Google"))
-            try #require(await until { run.connections.entry(id)?.canUse == true })
             mac.checks.answer = .success(0.01)
-            let retry = try #require(run.connections.use(id, agreed: true))
-            await retry.value
+            let google = try #require(APIKeyCandidate(company: "Google", model: "gemini-3.5-flash-lite"))
+            let failure = await run.connections.testAndUse(google, key: "replacement")
+            #expect(failure == nil)
+            await run.connections.look().value
             await settle()
             #expect(host.screen.models.working?.id == id)
             #expect(run.session.preferredPlannerModel?.providerSpec == id && !run.session.plannerLocalOnly)
             let after = mac.launch()
             #expect(after.session.preferredPlannerModel?.providerSpec == id && !after.session.plannerLocalOnly)
+            await after.connections.look().value
+            #expect(after.connections.hasSetupModel(google.model))
+            let calls = mac.checks.asked
+            try mac.keys.setSecret("different-fixture", for: google.account)
+            await after.connections.look().value
+            #expect(!after.connections.hasSetupModel(google.model))
+            #expect(mac.checks.asked == calls)
         }
     }
 
@@ -464,7 +1003,10 @@ struct StartupTests {
         try await mac { mac in
             let run = mac.launch()
             let host = try #require(run.introduction)
-            for _ in 0..<3 { host.send(.next) }
+            host.send(.next)
+            try await run.checkSetupModel()
+            host.send(.next)
+            host.send(.next)
             #expect(host.screen.step == .firstTask)
             #expect(LiveSessionController.isNewTextEditSubmission(OnboardingRequest.act.text))
             host.send(.start(.act))
@@ -503,6 +1045,7 @@ struct StartupTests {
             upgraded.session.taskView = result
             #expect(await until { resumed.screen.task.phase == .task(result) })
             resumed.send(.finish)
+            resumed.send(.activate)
             #expect(mac.launch(signature: "three").introduction == nil)
             #expect(mac.asked == [.accessibility])
         }
@@ -1228,7 +1771,9 @@ struct StartupTests {
         await mac { mac in
             let run = mac.launch()
             await run.connections.look().value
-            #expect(run.connections.saveKey("fixture", for: "OpenAI"))
+            let candidate = APIKeyCandidate(company: "OpenAI", model: "gpt-6-luna")!
+            let failure = await run.connections.testAndUse(candidate, key: "fixture")
+            #expect(failure == nil)
             #expect(run.connections.savedKeys == ["OpenAI"])
             await run.connections.look().value
             await run.connections.use("openai:gpt-6-luna", agreed: true)?.value
@@ -1488,7 +2033,7 @@ struct StartupPictureTests {
         func settings(_ name: String, _ page: SettingsScreen.Page) throws {
             run.settings.refresh()
             for look in RenderSupport.Look.both {
-                let view = SettingsScreen(content: .constant(run.settings.content), page: page, send: { _ in }, saveKey: { _, _ in })
+                let view = SettingsScreen(content: .constant(run.settings.content), page: page, send: { _ in }, saveKey: { _, _ in nil })
                 let image = try RenderSupport.image(of: view, size: Theme.Size.settings, look: look)
                 #expect(RenderSupport.colourCount(image, step: 15) > 10)
                 try RenderSupport.save(image, "host-\(name)-\(look.name)")
@@ -1500,7 +2045,7 @@ struct StartupPictureTests {
         try settings("model-online-backup", .model)
         try settings("privacy-online", .privacy)
         for look in RenderSupport.Look.both {
-            let view = SettingsScreen(content: .constant(run.settings.content), page: .model, send: { _ in }, saveKey: { _, _ in }).defaultScrollAnchor(.bottom)
+            let view = SettingsScreen(content: .constant(run.settings.content), page: .model, send: { _ in }, saveKey: { _, _ in nil }).defaultScrollAnchor(.bottom)
             try RenderSupport.save(try RenderSupport.image(of: view, size: Theme.Size.settings, look: look), "host-model-bottom-\(look.name)")
         }
         run.settings.send(.localOnly(true))
@@ -1517,8 +2062,11 @@ struct StartupPictureTests {
         try settings("model-retired", .model)
 
         mac.defaults.removePersistentDomain(forName: mac.suite)
-        let host = try #require(mac.launch().introduction)
+        let setup = mac.launch()
+        let host = try #require(setup.introduction)
         for step in OnboardingStep.allCases {
+            #expect(host.screen.step == step)
+            if step == .model { try await setup.checkSetupModel() }
             try RenderSupport.pictures("host-intro-\(step.rawValue)", of: OnboardingHostView(host: host), size: Theme.Size.onboarding)
             host.send(.next)
             try await Task.sleep(for: .milliseconds(50))
@@ -1527,9 +2075,9 @@ struct StartupPictureTests {
 
     @Test func sheets() throws {
         try RenderSupport.pictures("sheet-about", of: AboutSheet(content: .current(bundle: Bundle(for: CanopyAppDelegate.self))))
-        try RenderSupport.pictures("sheet-unreadable", of: UnreadableSettings {})
-        try RenderSupport.pictures("sheet-key", of: KeySheet(company: nil) { _, _ in })
-        try RenderSupport.pictures("sheet-key-google", of: KeySheet(company: "Google") { _, _ in })
+        try RenderSupport.pictures("sheet-unreadable", of: UnreadableSettings { true })
+        try RenderSupport.pictures("sheet-key", of: KeySheet(company: nil) { _, _ in nil })
+        try RenderSupport.pictures("sheet-key-google", of: KeySheet(company: "Google") { _, _ in nil })
         let notes = AppNotes(storage: InMemorySecretStore()), store = ConversationStore(inMemory: true)
         try RenderSupport.pictures("sheet-notes-empty", of: AppNotesSettings(notes: notes, conversations: store))
         try notes.save("New drafts go in the Work folder.", id: nil, bundle: "com.apple.TextEdit", name: "TextEdit")

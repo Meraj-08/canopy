@@ -12,6 +12,7 @@ final class PermissionWatcher: ObservableObject {
     @Published private(set) var snapshot: PermissionSnapshot
     @Published private var asked: Set<CanopyPermission> = []
     @Published private var showsWindowNames = false
+    private var requesting: Set<CanopyPermission> = []
     private let history: PermissionGrantHistory
     private let read: @MainActor () -> PermissionSnapshot
     private let request: @MainActor (CanopyPermission) async -> Void
@@ -26,12 +27,15 @@ final class PermissionWatcher: ObservableObject {
         self.request = request
         self.windowNames = windowNames
         snapshot = read()
+        history.record(snapshot)
     }
 
     func refresh() {
         let next = read()
         if next != snapshot { snapshot = next }
         history.record(next)
+        let granted = asked.filter { next.isGranted($0) }
+        if !granted.isEmpty { asked.subtract(granted) }
         let names = !next.screenRecording && asked.contains(.screenRecording) && windowNames()
         if names != showsWindowNames { showsWindowNames = names }
     }
@@ -46,6 +50,8 @@ final class PermissionWatcher: ObservableObject {
 
     /// Call only from a button the user pressed.
     func ask(_ permission: CanopyPermission) async {
+        guard requesting.insert(permission).inserted else { return }
+        defer { requesting.remove(permission) }
         await request(permission)
         asked.insert(permission)
         refresh()
@@ -55,8 +61,10 @@ final class PermissionWatcher: ObservableObject {
         if permission == .accessibility, snapshot.accessibilityChosenAppsOnly { return .chosenAppsOnly }
         if snapshot.isGranted(permission) { return .allowed }
         if permission == .screenRecording, showsWindowNames { return .needsReopen }
-        if asked.contains(permission) { return .waiting }
-        return history.belongsToOlderBuild(permission, in: snapshot) ? .olderCopy : .missing
+        if history.belongsToOlderBuild(permission, in: snapshot) { return .olderCopy }
+        if history.wasGranted(permission) { return .revoked }
+        if permission == .microphone && snapshot.microphoneDenied { return .denied }
+        return asked.contains(permission) ? .waiting : .missing
     }
 
     /// macOS gives other apps' window names only after Screen Recording was allowed.

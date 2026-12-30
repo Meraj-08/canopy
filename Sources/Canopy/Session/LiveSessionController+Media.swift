@@ -10,9 +10,48 @@ import os
 import SwiftUI
 
 extension LiveSessionController {
+    var listeningWhileTakenOver: Bool {
+        micEnabled && pausedTask != nil && correctionPhase == .idle
+    }
+
+    func endFailedVoice(_ reason: String) {
+        if listeningWhileTakenOver { setMicrophoneEnabled(false) }
+        else { emergencyStop(reason: reason) }
+    }
+
+    var pipScreenOnly: Bool { screenCaptureEnabled && !micEnabled && !pipNeedsTaskStop }
+
+    var pipStopLabel: String {
+        if pipNeedsTaskStop { return "Stop task" }
+        if micEnabled { return screenCaptureEnabled ? "End live session" : "Turn off microphone" }
+        return pipScreenOnly ? "Stop sharing" : "Stop recording"
+    }
+
+    func stopPipMedia() {
+        if micEnabled { setMicrophoneEnabled(false) }
+        else if pipScreenOnly { setScreenCaptureEnabled(false) }
+    }
+
+    func stopPipActivity(on surface: ResponseTiming.PresentationSurface) {
+        if reviewedVoice.isActive { reviewedVoice.stop() }
+        if pipNeedsTaskStop {
+            stopTask(stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: surface))
+        } else {
+            stopPipMedia()
+        }
+    }
+
     func setMicrophoneEnabled(_ enabled: Bool) {
         guard enabled != micEnabled else { return }
-        guard enabled else { return emergencyStop(reason: "Microphone stopped") }
+        guard enabled else {
+            let parked = pausedTask != nil && !taskStarted && !isRunning &&
+                (!nativeActionPending || listeningWhileTakenOver) && authority?.hasUnresolvedWrite != true
+            // Keep the checkpoint, never its old media grants.
+            resumeLiveMicrophone = false
+            correctionScreenTarget = nil
+            return emergencyStop(reason: parked ? "Paused. Microphone off. Type Resume to continue." : "Microphone stopped",
+                                 preservingCorrection: parked)
+        }
         voiceStartFailure = nil
         guard voiceStartIssue == nil else { return }
         let joiningTask = isRunning
@@ -82,6 +121,37 @@ extension LiveSessionController {
         }
     }
 
+    // A task socket has one authenticated recording. Retire it completely, including
+    // pending transcription, before forwarding new audio. Do not observe the window
+    // here: only a subsequent, admitted request may ask for a fresh observation.
+    func handoffListening(to target: DesktopTarget?) {
+        let epoch = generation
+        // Retain consumed request IDs across sockets until the physical mic is off.
+        statusLine = pausedTask == nil ? "Stopped · Reconnecting microphone…" : "Paused · Reconnecting microphone…"
+        voiceHandoff = Task { [weak self] in
+            guard let self, generation == epoch, !Task.isCancelled else { return }
+            guard captureID != nil, let old = confirmedVoice, let route = voiceChoice.liveRoute(),
+                  voiceChoice.liveRoute(recording: old.recording) == old,
+                  voiceAccessBlocker() == nil, foreground() == target, canStart(activeMode, target: target)
+            else { return endFailedVoice("Listening ended. Check the window and microphone.") }
+            requestedVoice = route
+            do {
+                try await handoffConnect(self)
+                guard generation == epoch, !Task.isCancelled else { return }
+                guard let conn = connection, foreground() == target, hudVisible != false,
+                      micEnabled, !isRunning, !taskStarted else { throw CancellationError() }
+                boundTarget = target
+                voiceStartupTarget = target
+                try await handoffStart(conn, route, activeMode == .drive, listeningWhileTakenOver)
+                guard generation == epoch, !Task.isCancelled else { return }
+                try await Task.sleep(for: .seconds(30))
+                if generation == epoch { stopVoiceStart(.confirmation) }
+            } catch {
+                if generation == epoch && !Task.isCancelled { stopVoiceStart(.connection) }
+            }
+        }
+    }
+
     func endSharing(revokeVoiceDraft: Bool = true) {
         if screenCaptureEnabled && revokeVoiceDraft { revokeVoiceDraftRecovery() }
         writtenHints.cancel()
@@ -97,14 +167,16 @@ extension LiveSessionController {
 
     /// `windows` is replaced only in tests, which never capture the screen.
     func makeWindowStream(for target: DesktopTarget, windows: WindowFacts = .live) -> WindowFrameStream {
-        WindowFrameStream(target: target, authorized: { [weak self] in
-            guard let self, self.screenCaptureEnabled, self.hudVisible != false,
+        let epoch = screenGeneration
+        return WindowFrameStream(target: target, authorized: { [weak self] in
+            guard let self, self.screenGeneration == epoch, self.screenCaptureEnabled, self.hudVisible != false,
                   self.authority?.isActive == true else { return false }
             if let required = self.productionE2ETargetDocument,
                !target.matchesDocument(required) { return false }
             return self.worksBehind || self.foreground() == target
         }, lostConsent: { [weak self] in
-            self?.emergencyStop(reason: "Shared window changed or became unavailable", interrupted: true)
+            guard let self, self.screenGeneration == epoch, self.screenCaptureEnabled else { return }
+            self.emergencyStop(reason: "Shared window changed or became unavailable", interrupted: true)
         }, windows: windows)
     }
 
@@ -132,7 +204,7 @@ extension LiveSessionController {
             }
             return
         }
-        guard hudVisible != false, !isRunning, !reviewedVoice.isActive, correctionPhase == .idle else { return }
+        guard !listeningWhileTakenOver, voiceHandoff == nil, hudVisible != false, !isRunning, !reviewedVoice.isActive, correctionPhase == .idle else { return }
         followPointerChoice()
         let target = foreground()
         guard canStart(activeMode, target: target) else { return }
@@ -198,17 +270,23 @@ extension LiveSessionController {
         }
     }
 
+    func audioDestination(captured: ContinuousClock.Instant) -> BrainConnection? {
+        guard isLiveStreaming, micEnabled, voiceHandoff == nil,
+              acceptAudioAfter.map({ captured > $0 }) ?? true else { return nil }
+        return connection
+    }
+
     func activeVoiceGeneration(on conn: BrainConnection) -> Int? {
-        connection === conn && isLiveStreaming ? mediaGeneration : nil
+        connection === conn && isLiveStreaming && voiceHandoff == nil ? mediaGeneration : nil
     }
 
     func forwardCapturedAudio(_ pcm: Data, seq: UInt32, generation: Int, on conn: BrainConnection) async {
         await Self.sendCapturedAudio(generation: generation, activeGeneration: {
             self.activeVoiceGeneration(on: conn)
         }, send: {
-            try await conn.sendAudioPCM16(pcm, seq: seq)
+            try await self.sendVoicePCM(conn, pcm, seq)
         }, onFailure: {
-            self.emergencyStop(reason: "Voice connection lost.")
+            self.endFailedVoice("Voice connection lost.")
         })
     }
 
@@ -237,6 +315,28 @@ extension LiveSessionController {
 
     // A missing speech provider must never leave the microphone running.
     func beginCapture(_ route: VoiceRoute) async throws {
+        if voiceHandoff != nil {
+            guard requestedVoice?.recording == route.recording else { return }
+            guard isLiveStreaming, liveAudioIsCurrent(), voiceStartupTargetIsCurrent,
+                  requestedVoice == route, voiceChoice.liveRoute(recording: route.recording) == route,
+                  authority?.isActive == true, captureDeviceCurrent(), voiceAccessBlocker() == nil,
+                  hudVisible != false else { return stopVoiceStart(.confirmation) }
+            if listeningWhileTakenOver {
+                // This socket can carry audio but may never write or observe a window.
+                authority?.pauseForCorrection()
+            }
+            voiceHandoff?.cancel()
+            voiceHandoff = nil
+            if activeMode == .drive { inputDriver.removeEscapeMonitors() }
+            acceptAudioAfter = .now
+            localVoicePause.startRecording()
+            voiceStartupTarget = nil
+            statusLine = listeningWhileTakenOver ? "Paused. Listening for Stop or Mic off. Type Resume to continue."
+                : "Stopped · Listening"
+            companion.transition(to: .listening, text: statusLine)
+            if listeningWhileTakenOver { presentVoiceFeedback(statusLine) }
+            return
+        }
         guard let conn = connectionForVoiceConfirmation(route) else { return }
         let current = mediaGeneration
         do {
@@ -253,6 +353,8 @@ extension LiveSessionController {
             }
             guard voiceStartupTargetIsCurrent else { return stopVoiceStart(.target) }
             guard microphoneAllowed() else { return stopVoiceStart(.microphone) }
+            let deviceSession = UUID()
+            captureID = deviceSession
             let selectedUID = voiceChoice.selectedMicrophoneUID
             let selectedDeviceID: AudioDeviceID?
             if let selectedUID {
@@ -263,16 +365,16 @@ extension LiveSessionController {
                 guard inputMonitor.start(targetDevice: {
                     VoiceInputDeviceMonitor.inputDevice(forUID: selectedUID)
                 }, onInterruption: { [weak self] in
-                    guard let self, self.connection === conn, current == self.mediaGeneration else { return }
-                    self.emergencyStop(reason: VoiceInputDeviceMonitor.interruptionMessage)
+                    guard let self, self.captureID == deviceSession else { return }
+                    self.endFailedVoice(VoiceInputDeviceMonitor.interruptionMessage)
                 }) else {
                     return stopVoiceStart(.device)
                 }
             } else {
                 selectedDeviceID = nil
                 guard inputMonitor.start(onInterruption: { [weak self] in
-                    guard let self, self.connection === conn, current == self.mediaGeneration else { return }
-                    self.emergencyStop(reason: VoiceInputDeviceMonitor.interruptionMessage)
+                    guard let self, self.captureID == deviceSession else { return }
+                    self.endFailedVoice(VoiceInputDeviceMonitor.interruptionMessage)
                 }) else {
                     return stopVoiceStart(.device)
                 }
@@ -284,23 +386,25 @@ extension LiveSessionController {
             overlayController.update(annotations: [], companion: companion)
             try overlayController.startWhileListening {
                 try audio.startMicrophone(preferredDeviceID: selectedDeviceID) { [weak self] pcm, seq, rms in
+                    let captured = ContinuousClock.now
                     Task { @MainActor [weak self] in
-                        guard let self, self.connection === conn, self.isLiveStreaming,
-                              current == self.mediaGeneration else { return }
-                        guard self.inputMonitor.isCurrent else {
-                            self.emergencyStop(reason: VoiceInputDeviceMonitor.interruptionMessage)
+                        guard let self, self.captureID == deviceSession, self.isLiveStreaming else { return }
+                        guard self.captureDeviceCurrent() else {
+                            self.endFailedVoice(VoiceInputDeviceMonitor.interruptionMessage)
                             return
                         }
                         // An overdue callback must not renew an expired recording
                         // just because the main actor has not run the watchdog yet.
                         guard self.liveAudioIsCurrent() else {
-                            self.emergencyStop(reason: "Voice interrupted. Start again or keep typing.")
+                            self.endFailedVoice("Voice interrupted. Start again or keep typing.")
                             return
                         }
                         let now = ContinuousClock.now
+                        self.lastAudio = now
+                        guard let conn = self.audioDestination(captured: captured) else { return }
+                        let current = self.mediaGeneration
                         self.observeVoiceLevel(rms, samples: pcm.count / 2, seq: seq, now: now)
                         guard self.connection === conn, current == self.mediaGeneration else { return }
-                        self.lastAudio = now
                         if self.correctionPhase == .idle,
                            VoiceMeter.detectsSound(rms: Float(rms), previouslyActive: false) {
                             self.responseTiming.speechStarted()
@@ -323,7 +427,11 @@ extension LiveSessionController {
             voiceWatch = Task { [weak self] in
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-                    guard let self, self.requestedVoice == route, current == self.mediaGeneration else { return }
+                    guard let self, self.captureID == deviceSession, let route = self.requestedVoice else { return }
+                    if self.listeningWhileTakenOver, self.voiceHandoff == nil,
+                       self.foreground() != self.boundTarget {
+                        return self.setMicrophoneEnabled(false)
+                    }
                     if self.voiceDraftBinding != nil && !self.voiceDraftPrivacyAllowed {
                         self.revokeVoiceDraftRecovery()
                     } else {
@@ -331,7 +439,7 @@ extension LiveSessionController {
                     }
                     guard self.liveAudioIsCurrent(),
                           self.voiceChoice.liveRoute(recording: route.recording) == route else {
-                        self.emergencyStop(reason: "Voice interrupted. Start again or keep typing.")
+                        self.endFailedVoice("Voice interrupted. Start again or keep typing.")
                         return
                     }
                 }

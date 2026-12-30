@@ -4170,7 +4170,7 @@ class CanopyBrainServer:
                          and not context.evidence.rejection_reason() and not session.privacy.scrub_request(text)[1])
                 intent = _stroke_pause_intent(" ".join(command.split())) if valid and addressed else None
                 if intent == "stop":
-                    await spoken_stop("Stopped.")
+                    await spoken_control("Stopped.", "voice_stop")
                     return True
                 if not correction_paused:
                     if intent == "local_pause" or (
@@ -4459,12 +4459,20 @@ class CanopyBrainServer:
                 await emit("voice.draft.offer", {"recording_id": selected["recording_id"], "command": command})
                 return True
 
-            can_offer_draft = (selected is not None and selected["language_hint"] == "en"
+            controls_only = selected is not None and data.get("controls_only") is True
+
+            async def paused_feedback(text: str, context: VoiceContext, packets: tuple[int, int] | None) -> bool:
+                # Stop and Mic off have already been handled by VoiceInput.
+                await voice_feedback("Paused. Type Resume to continue, or say Stop or Mic off.")
+                return True
+
+            can_offer_draft = (not controls_only and selected is not None and selected["language_hint"] == "en"
                                and data.get("review_draft") is True and session.local_only
                                and session.mode != ExecutionMode.DRIVE)
-            can_preliminary = refresh_voice and isinstance(recognizer, (LocalWhisperSTT, WhisperCppServerSTT))
+            can_preliminary = (not controls_only and refresh_voice
+                               and isinstance(recognizer, (LocalWhisperSTT, WhisperCppServerSTT)))
             correction_sequences = data.get("correction_sequences") is True
-            stroke_changes = bool(selected and data.get("live_corrections") is True
+            stroke_changes = bool(not controls_only and selected and data.get("live_corrections") is True
                                   and data.get("stroke_revisions") is True)
             interrupt_task = correction_interrupt if selected and data.get("live_corrections") is True else interrupt
 
@@ -4483,11 +4491,13 @@ class CanopyBrainServer:
                 on_interrupt=speech_interrupt,
                 on_error=voice_feedback,
                 on_draft_offer=draft_offer if can_offer_draft else None,
-                on_stop=spoken_stop,
+                on_voice_control=spoken_control,
+                on_stop=voice_ended,
                 on_dictation=voice_dictation,
                 on_partial=voice_partial,
                 on_partial_clear=voice_partial_clear,
-                on_settled=(settled_correction if data.get("live_corrections") is True and selected else None),
+                on_settled=(paused_feedback if controls_only else
+                            settled_correction if data.get("live_corrections") is True and selected else None),
                 # Local recognition only, so a pause never costs money or sends more audio out.
                 on_early=voice_early if can_preliminary else None,
                 on_early_retract=voice_early_retract,
@@ -4515,13 +4525,16 @@ class CanopyBrainServer:
             if selected:
                 session.voice_v1 = True
                 state.data["voice_route"] = selected
+                if controls_only:
+                    state.data["controls_only"] = True
             await emit("live.state", state.data)
 
         async def revocation_error() -> None:
             # A terminal task update would make the client forget its pending resume ID.
             await emit("error", {"code": "bad_revocations", "message": "Reconnect to retry revoking paused tasks."})
 
-        async def shutdown(reason: str, *, written_reply: str | None = None, revoke: str | None = None) -> None:
+        async def shutdown(reason: str, *, written_reply: str | None = None, revoke: str | None = None,
+                           task_stop: bool = False) -> None:
             nonlocal voice, current_lesson, checkpoint_on_disconnect
             checkpoint_on_disconnect = reason == "disconnect" and not correction_paused and not session.scoped_background
             if reason != "disconnect" or session.scoped_background:
@@ -4550,7 +4563,7 @@ class CanopyBrainServer:
             session.latest_frame_seq = 0
             jobs.update(session.close_local_planner())
             jobs.update(session.router.close_connections())
-            live_stop = reason in ("live.stop", "voice_stop")
+            live_stop = reason in ("live.stop", "voice_stop", "mic_off")
             if session.live_bridge:
                 session.live_bridge.revoke(reason)
                 if not live_stop:
@@ -4564,7 +4577,7 @@ class CanopyBrainServer:
             # Cancel input before touching disk. A stop may also carry a grant
             # from a previous socket. Attempt both even if one deletion fails.
             tokens = {revoke} if revoke is not None else set()
-            if reason != "disconnect" and correction_paused and session.tasks:
+            if reason not in ("disconnect", "mic_off") and correction_paused and session.tasks:
                 tokens.add(next(reversed(session.tasks.values())).resume_id)
             revoked = True
             for token in tokens:
@@ -4580,15 +4593,24 @@ class CanopyBrainServer:
                     await revocation_error()
                     return
                 if live_stop:
+                    # Only the first terminal envelope carries the user control. Older
+                    # clients still see a normal stop, including on recognition failure.
+                    control = {"control": "stop_task"} if task_stop else {}
                     if interrupted_task:
-                        await emit("task.updated", {"task": {"status": "stopped", "summary": "Interrupted"}})
-                    await emit("live.state", {**state.data, **({"message": written_reply} if written_reply else {})})
+                        await emit("task.updated", {"task": {"status": "stopped", "summary": "Interrupted"}, **control})
+                        control = {}
+                    if reason == "mic_off":
+                        control = {"control": "mic_off"}
+                    await emit("live.state", {**state.data, **control, **({"message": written_reply} if written_reply else {})})
                 elif reason == "task.dismiss":
                     await emit("task.updated", {"task": {"status": "stopped", "summary": "Stopped"}})
             finally:
                 await asyncio.gather(*jobs, return_exceptions=True)
 
-        async def spoken_stop(message: str) -> None:
+        async def spoken_control(message: str, reason: str) -> None:
+            await shutdown(reason, written_reply=message, task_stop=reason == "voice_stop")
+
+        async def voice_ended(message: str) -> None:
             await shutdown("voice_stop", written_reply=message)
 
         try:

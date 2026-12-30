@@ -44,7 +44,7 @@ extension LiveSessionController {
                 if !correctionControlAvailable(trimmed) { emergencyStop(reason: "Starting a new request.") }
             }
             if paragraph != nil || paragraphReceipt != nil || paragraphEdit != nil, CommandIntentParser.isBareStop(trimmed) {
-                emergencyStop(reason: "Stopped", stopTiming: .init(inputMs: typedStopInputMs))
+                stopTask(stopTiming: .init(inputMs: typedStopInputMs))
                 return true
             }
             if routedTarget == nil, spokenPoints == nil, mode == .drive, let intent = ParagraphIntent(trimmed),
@@ -82,7 +82,7 @@ extension LiveSessionController {
            let watch = WatchSubmission.classify(trimmed, mode: mode) {
             switch watch {
             case .stopAll:
-                emergencyStop(reason: "Stopped", stopTiming: .init(inputMs: typedStopInputMs))
+                stopTask(stopTiming: .init(inputMs: typedStopInputMs))
             case .stopWatch:
                 pipWatch.dismiss()
             case .explain(let message):
@@ -119,7 +119,8 @@ extension LiveSessionController {
         }
         // No fallback to observation, routing, a model or execution for a local request.
         guard !localReply else { return false }
-        if micEnabled && (!isLiveStreaming || mode != activeMode || continuation) {
+        if listeningWhileTakenOver { setMicrophoneEnabled(false) }
+        if micEnabled && (voiceHandoff != nil || !isLiveStreaming || mode != activeMode || continuation) {
             emergencyStop(reason: "Switched to typed input")
         }
         let target = routedTarget ?? foreground()
@@ -140,7 +141,9 @@ extension LiveSessionController {
             guard admitRequest(assembled) else { return false }
         }
         let correcting = Self.isMidTaskCorrection(trimmed)
-        let resumeID = showsTaskSteps ? pausedTask : nil
+        // Takeover can precede the first visible step. Resume still requires the
+        // original conversation, privacy scope and a live Drive checkpoint.
+        let resumeID = (continuation ? progressInCurrentConversation : showsTaskSteps) ? pausedTask : nil
         if continuation || correcting {
             guard resumeID != nil, mode == .drive, notes == nil, requiredReviewTarget == nil else {
                 statusLine = "No paused task in this conversation."
@@ -153,8 +156,14 @@ extension LiveSessionController {
             }
             guard !reviewUnresolvedDriveIntent() else { return false }
             guard drivePause.allowsResume(confirmed: confirmedResume) else {
-                if pausedTask == nil { discardPausedTask() }
-                statusLine = pausedTask == nil ? "The paused task expired." : "Review the remaining steps before continuing."
+                if pausedTask == nil {
+                    discardPausedTask()
+                    statusLine = "The paused task expired."
+                } else {
+                    statusLine = taskSteps.contains { !$0.done }
+                        ? "Review the remaining steps before continuing."
+                        : "Confirm to continue the paused task."
+                }
                 return true
             }
         }
@@ -321,17 +330,24 @@ extension LiveSessionController {
         let requestedGeneration = generation
         let requestedTurn = currentTurn
         let reviewedFollowUp = taskView.requiresFollowUpReview
-        Task { @MainActor [self, notesRevision = appNotes.revision] in
+        let submission = Task { @MainActor [self, notesRevision = appNotes.revision] in
             guard requestedGeneration == generation, isRunning, currentTurn === requestedTurn else { return }
             defer {
                 if pointing, currentTurn === requestedTurn { pendingSpokenPoints = nil }
             }
             var predicate = "entry.authenticated_route"
             do {
+#if DEBUG
+                if let submissionFixture { try submissionFixture.connect(self, mode) }
+                else { try await ensureConnected(mode: mode) }
+#else
                 try await ensureConnected(mode: mode)
+#endif
                 guard requestedGeneration == generation, currentTurn === requestedTurn, let conn = connection,
                       let turn = authority?.activeRevision else { return }
                 // A reused session still watches the last task's app.
+                if mode == .drive, let detector = takeoverDetector, detector.scope == .nothing,
+                   !detector.claimInput(quietMs: 0) { throw CancellationError() }
                 if worksBehind {
                     takeoverDetector?.watch(backgroundSchedule.scope ?? target.map { .app($0.pid) } ?? .nothing)
                 }
@@ -373,7 +389,12 @@ extension LiveSessionController {
                     scope = .ordinary
                 }
                 let expectedObservation = observationGeneration &+ 1
+#if DEBUG
+                if let submissionFixture { try submissionFixture.observe(self, conn, target) }
+                else { try await observeTarget(on: conn, target: target, routed: routed, continuity: scope) }
+#else
                 try await observeTarget(on: conn, target: target, routed: routed, continuity: scope)
+#endif
                 guard requestedGeneration == generation, currentTurn === requestedTurn, connection === conn, !taskStarted,
                       authority?.activeRevision == turn else { return }
                 let current = routed
@@ -525,5 +546,10 @@ extension LiveSessionController {
                 }
             }
         }
+#if DEBUG
+        submissionFixture?.task = submission
+#else
+        _ = submission
+#endif
     }
 }

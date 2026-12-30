@@ -18,7 +18,7 @@ struct FirstRunPictureTests {
 
         let settings = SettingsScreen(content: .constant(run.settings.content), page: .voice,
                                       send: { _ in Issue.record("Unexpected Settings action") },
-                                      saveKey: { _, _ in Issue.record("Unexpected key save") })
+                                      saveKey: { _, _ in Issue.record("Unexpected key save"); return nil })
         try pictures("first-launch-introduction", of: OnboardingHostView(host: introduction), size: Theme.Size.onboarding)
         try pictures("first-launch-settings-voice", of: settings, size: Theme.Size.settings)
 
@@ -62,7 +62,7 @@ struct FirstRunPictureTests {
         var body: some View {
             SettingsScreen(content: .constant(content), requestedPage: $session.requestedSettingsPage,
                            send: { _ in Issue.record("Unexpected Settings action") },
-                           saveKey: { _, _ in Issue.record("Unexpected key save") })
+                           saveKey: { _, _ in Issue.record("Unexpected key save"); return nil })
         }
     }
 

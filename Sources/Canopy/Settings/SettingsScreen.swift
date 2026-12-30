@@ -11,12 +11,34 @@ struct SavedModel: Equatable {
     var recipient: Recipient
 }
 
+enum EscapeReadiness: Equatable {
+    case idle, monitoring, registered, unavailable
+
+    static func resolve(active: Bool, inputAllowed: Bool, accessibilityAllowed: Bool,
+                        tapHealthy: Bool, appKitInstalled: Bool) -> Self {
+        if !active && (inputAllowed || accessibilityAllowed) { return .idle }
+        if active && inputAllowed && tapHealthy { return .monitoring }
+        // Registration alone does not demonstrate delivery of global keystrokes.
+        if active && accessibilityAllowed && appKitInstalled { return .registered }
+        return .unavailable
+    }
+
+    var detail: String {
+        switch self {
+        case .idle: "Keyboard access granted. Canopy checks Esc twice monitoring when a session starts."
+        case .monitoring: "Keyboard monitor active. Press Esc twice to end work and listening."
+        case .registered: "Keyboard monitor registered. Global Esc twice is unconfirmed. Use Stop and switch off the mic."
+        case .unavailable: "Global Esc twice is unconfirmed. Use Stop and switch off the mic. Review Input Monitoring and Accessibility in Permissions."
+        }
+    }
+}
+
 struct SettingsContent {
-    /// What takes control back from Pip. Keep in step with `HumanTakeoverDetector`.
+    /// What takes control back from Canopy. Keep in step with `HumanTakeoverDetector`.
     /// When pointer movement takes over again: "Move the mouse or press a key to take over."
-    static let takeoverText = "Click, scroll or type in the app Pip is using. You can keep working in other apps. "
+    static let takeoverText = "Click, scroll or type in the app Canopy is using. You can keep working in other apps. "
         + "When a step needs the app in front, any click, key or big pointer move takes over."
-    enum Access: Equatable { case missing, waiting(String), allowed, limited, reopen, lost }
+    enum Access: Equatable { case missing, waiting(String), allowed, limited, reopen, lost, denied, revoked }
     enum Discovery { case looking, failed, results([ModelRow]) }
     enum Speed: String, CaseIterable {
         case quick = "Quick", standard = "Standard", calm = "Calm"
@@ -58,15 +80,22 @@ struct SettingsContent {
     var whisperSize: String
     var keyCompanies: [String]
     var permissions: [CanopyPermission: Access] = [:]
-    /// Listed only while Act is held up by it.
+    /// Only pointer tasks require it. The Permissions page always offers it.
     var needsInputMonitoring: Bool {
         guard pointer, let access = permissions[.inputMonitoring] else { return false }
         return access != .allowed
     }
     var login = false
+    var loginRequiresApproval = false
     var showPip = true
+    var listenOnOpen = false
     var saveHistory = true
     var taskRunning = false
+    var canRestartHelper = false
+    var escapeReadiness: EscapeReadiness = .unavailable
+    var canChangeLaunchListening: Bool {
+        listenOnOpen || (permissions[.microphone] == .allowed && activeWhisper != nil)
+    }
     var claudeSDKSelected = false
     var canSelectClaudeSDK = false
     var pointer = false
@@ -75,6 +104,7 @@ struct SettingsContent {
     var steady = false
     var speech = Speech.off
     var appleAvailable = false
+    var speechAccess: String?
     var whisperCopies: Set<WhisperModel> = []
     var whisperInstalled: Bool { !whisperCopies.isEmpty }
     var activeWhisper: WhisperModel?
@@ -104,6 +134,7 @@ struct SettingsContent {
     var pairedAgents: [PairedAgentRow] = []
     var pairedObservationBlock: String?
     var hasActivity = false
+    var windowSharingStatus = "Off"
     var learnAppHints = false
     var canChangeAppHints = false
     var hasAppHints = false
@@ -246,6 +277,7 @@ struct SettingsContent {
 }
 
 enum SettingsRequest {
+    case recheckAccess, openSpeechPermission, openLoginItems
     case allow(CanopyPermission), reopen, introduction, licences, source, history, clearHistory
     case forgetAppHints
     case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String), signOut(ModelAccountCheck)
@@ -264,14 +296,18 @@ struct SettingsScreen: View {
     }
 
     enum Page: String, CaseIterable {
-        case general = "General", model = "Model", privacy = "Privacy", safety = "Safety"
-        case voice = "Voice", history = "History", advanced = "Advanced"
+        case general = "General", voice = "Voice", model = "Intelligence"
+        case privacy = "Permissions", history = "Memory & History", advanced = "Advanced"
+
+        // Older deep links to pointer controls still land on those controls.
+        static let safety = Page.advanced
     }
 
     @Binding var content: SettingsContent
     @Binding var requestedPage: Page?
     let send: (SettingsRequest) -> Void
-    let saveKey: (String, String) -> Void
+    let saveKey: KeySheet.Test
+    @Environment(\.modelManagement) var modelManagement
     @KitState var page: Page? = .general
     @KitState var keyCompany: String?
     @KitState var backupDecision: ModelRow?
@@ -282,7 +318,7 @@ struct SettingsScreen: View {
         var title: String {
             switch self {
             case .history: "history"
-            case .notes: "notes"
+            case .notes: "app notes and hints"
             case .keys: "keys"
             case .key(let company): "\(company) API key"
             }
@@ -301,7 +337,7 @@ struct SettingsScreen: View {
     @Environment(\.accessibilityReduceTransparency) private var solid
 
     init(content: Binding<SettingsContent>, page: Page = .general, requestedPage: Binding<Page?> = .constant(nil),
-         send: @escaping (SettingsRequest) -> Void, saveKey: @escaping (String, String) -> Void) {
+         send: @escaping (SettingsRequest) -> Void, saveKey: @escaping KeySheet.Test) {
         _content = content
         _requestedPage = requestedPage
         _page = State(initialValue: requestedPage.wrappedValue ?? page)
@@ -312,9 +348,9 @@ struct SettingsScreen: View {
     var body: some View {
         HStack(spacing: 0) {
             CanopySidebar(selection: $page, groups: [
-                [.init(.general, "General", symbol: "gearshape"), .init(.model, "Model", symbol: "cpu"),
-                 .init(.privacy, "Privacy", symbol: "hand.raised.fill"), .init(.safety, "Safety", symbol: "shield.lefthalf.filled"),
-                 .init(.voice, "Voice", symbol: "mic.fill"), .init(.history, "History", symbol: "clock.arrow.circlepath")],
+                [.init(.general, "General", symbol: "gearshape"), .init(.voice, "Voice", symbol: "mic.fill"),
+                 .init(.model, "Intelligence", symbol: "cpu"), .init(.privacy, "Permissions", symbol: "hand.raised.fill"),
+                 .init(.history, "Memory & History", symbol: "clock.arrow.circlepath")],
                 [.init(.advanced, "Advanced", symbol: "wrench.and.screwdriver")]
             ]) {
                 HStack {
@@ -357,13 +393,22 @@ struct SettingsScreen: View {
                                         symbol: "desktopcomputer")
                         }
                         switch page ?? .general {
-                        case .general: general
+                        case .general:
+                            general
+                            if let session = modelManagement?.session {
+                                CardSection("Microphone") { MicrophoneTestView(session: session, allowed: content.permissions[.microphone] == .allowed) }
+                            }
                         case .model: models
-                        case .privacy: privacy
-                        case .safety: safety
+                        case .privacy:
+                            accessControls
+                            privacy
                         case .voice: voice
-                        case .history: history
-                        case .advanced: advanced
+                        case .history:
+                            taskHistory
+                            taskMemory
+                        case .advanced:
+                            safety
+                            advanced
                         }
                     }
                     .buttonStyle(.canopySecondary)
@@ -404,7 +449,7 @@ struct SettingsScreen: View {
             }
         }
         .sheet(isPresented: Binding(get: { keyCompany != nil }, set: { if !$0 { keyCompany = nil } })) {
-            if let keyCompany { SettingsKeyEntry(company: keyCompany, save: saveKey) }
+            if let keyCompany { KeySheet(company: keyCompany, save: saveKey) }
         }
         .confirmationDialog("Delete saved \(deletion?.title ?? "") from this Mac? This can’t be undone.",
                             isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),

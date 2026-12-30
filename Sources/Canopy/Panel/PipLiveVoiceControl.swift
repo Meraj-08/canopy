@@ -35,8 +35,10 @@ struct PipLiveVoiceControl: View {
         if let issue { return issue.message }
         if session.micEnabled {
             let scope = session.isRunning || session.screenCaptureEnabled ? " Ending voice stops the whole session." : ""
+            if session.voiceHandoff != nil { return "Reconnecting microphone…" }
+            if session.hudControlsOnly { return "Mic on · " + HUDPresentation.controlsOnlyInstructions }
             guard session.confirmedVoice != nil else { return "Starting live voice… Microphone off." + scope }
-            return "Listening. Say “Canopy” before each request. Say “Stop” to end." + scope
+            return "Listening. Say “Canopy” before each request. Say “Stop” to stop the task." + scope
         }
         return "Live voice sends “Canopy…” requests directly. Dictation makes a draft."
     }

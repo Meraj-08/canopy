@@ -29,6 +29,8 @@ class CompatibleServer:
         host = url.hostname
         if not host or url.port == 0 or any(x in (".", "..") for x in url.path.split("/")):
             raise ValueError("Invalid server address")
+        if url.scheme == "http" and host not in {"127.0.0.1", "::1"}:
+            raise ValueError("HTTP requires a literal loopback address")
         if host not in LOOPBACK_HOSTS:
             if url.scheme != "https":
                 raise ValueError("Use HTTPS outside this Mac")

@@ -142,7 +142,7 @@ extension LiveSessionController {
         }
         switch command {
         case .stop:
-            emergencyStop(reason: "Stopped", stopTiming: .init(inputMs: spoken ? nil : stopInputMs))
+            stopTask(stopTiming: .init(inputMs: spoken ? nil : stopInputMs))
         case .pause, .revise:
             if case .revise(let correction) = command {
                 guard admitRequest(correction) else { return .handled }

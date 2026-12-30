@@ -168,7 +168,7 @@ struct PlannerModelPicker: View {
                     session.selectPlannerModel(nil)
                     presentation.isPresented = false
                 }
-                .disabled(session.isRunning || session.liveEnabled || !session.canSelectPlannerModel)
+                .disabled(session.isRunning || session.liveEnabled || !session.canSelectPlannerModel || session.claudeSDKSelected)
                 Spacer()
                 if !localOnly && subscriptionCloud {
                     Menu {
@@ -180,10 +180,13 @@ struct PlannerModelPicker: View {
                         Text(session.plannerFallback.map { "Quota fallback: \($0.providerSpec)" } ?? "Quota fallback: None")
                     }
                     .accessibilityLabel("Fallback model for included quota exhaustion")
-                    .disabled(session.isRunning || session.liveEnabled)
+                    .disabled(session.isRunning || session.liveEnabled || session.claudeSDKSelected)
                 }
             }
-            if !localOnly && !subscriptionCloud {
+            if session.claudeSDKSelected {
+                Text(LiveSessionController.claudeSDKDisconnectMessage)
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if !localOnly && !subscriptionCloud {
                 Text("Enable subscription planner access in Settings to use signed-in models.")
                     .font(.caption).foregroundStyle(.secondary)
             }

@@ -9,6 +9,22 @@ struct OnboardingScreen: Equatable {
     var task = OnboardingTask()
     /// The shortcut actually registered by the session, including any fallback.
     var registeredShortcut: AssistantShortcut?
+    var preferredShortcut: AssistantShortcut = .controlSpace
+    var shortcutStatus = ""
+    var listenOnOpen = false
+    var whisperReady = false
+    var replay = false
+    enum SavedModelState: Equatable { case checking, ready, unavailable }
+    var savedModelState: SavedModelState = .ready
+    var savedModelName: String?
+
+    var showsActivation: Bool { step == .firstTask && task.phase == .choosing }
+    var canChangeLaunchListening: Bool { !replay && (listenOnOpen || (permissions.microphone.isAllowed && whisperReady)) }
+    var listeningDetail: String {
+        if !permissions.microphone.isAllowed { return "Allow Microphone in Permissions to speak. You can keep typing." }
+        if !whisperReady { return "Apple Speech creates drafts for review. Set up a verified live model in Voice or keep typing." }
+        return listenOnOpen ? "Start Canopy will try to listen when a supported window is ready." : "Start with the microphone off and type instead."
+    }
 }
 
 /// One way to connect a model: the shared row, plus the facts the connection
@@ -89,7 +105,7 @@ struct OnboardingModels: Equatable {
     var checking: OnboardingChoice? { choices.first { $0.row.state == .checking } }
     var working: OnboardingChoice? { choices.first { $0.row.state == .working } }
 
-    var continueTitle: String { working == nil ? "Continue without a model" : "Continue" }
+    var canContinue: Bool { working != nil && checking == nil && asking == nil && failed == nil }
 
     var problem: OnboardingProblem? {
         guard let choice = choices.first(where: { $0.id == failed }), case .blocked(let blocker) = choice.row.state else { return nil }
@@ -112,7 +128,7 @@ enum OnboardingPermission: Equatable {
     /// macOS keeps saying no until Canopy is opened again.
     case needsReopen
     /// macOS still lists the copy from before an update.
-    case olderCopy
+    case olderCopy, denied, revoked
 
     var isAllowed: Bool { self == .allowed || self == .chosenAppsOnly }
 }
@@ -120,9 +136,10 @@ enum OnboardingPermission: Equatable {
 struct OnboardingPermissions: Equatable {
     var accessibility: OnboardingPermission = .missing
     var screenRecording: OnboardingPermission = .missing
+    var microphone: OnboardingPermission = .missing
 
     var all: [(CanopyPermission, OnboardingPermission)] {
-        [(.accessibility, accessibility), (.screenRecording, screenRecording)]
+        [(.screenRecording, screenRecording), (.accessibility, accessibility), (.microphone, microphone)]
     }
 }
 
@@ -173,7 +190,7 @@ struct OnboardingRequest: Equatable {
     var mode: PipMode
 
     /// Needs no internet, no model, and touches nothing the user already has.
-    static let act = Self(text: "Open TextEdit, create a new blank document, and type Hello from Pip", mode: .act)
+    static let act = Self(text: "Open TextEdit, create a new blank document, and type Hello from Canopy", mode: .act)
     /// A new TextEdit document is made with the pointer and keyboard.
     @MainActor var needsPointer: Bool {
         LiveSessionController.isNewTextEditSubmission(text)
@@ -184,6 +201,7 @@ struct OnboardingRequest: Equatable {
 /// Everything the user can do here. Nothing is decided by the screen itself.
 enum OnboardingAction: Equatable {
     case next, back, skipSetup, finish, openVoice, fixModel
+    case activate, selectShortcut(AssistantShortcut), listenOnOpen(Bool)
     // Model
     case lookAgain, getOllama
     case checkSignIn(String), signIn(String), howToGet(String), howToStart(String)
@@ -196,6 +214,7 @@ enum OnboardingAction: Equatable {
     case cancelUse
     case showProblem(String), tryAgain(String), keepWaiting(String), stopCheck(String), chooseAnother
     // Permissions
+    case recheckAccess
     case allow(CanopyPermission), openSystemSettings(CanopyPermission), reopenCanopy
     // First task
     case start(OnboardingRequest), allowPointer, declinePointer, openSettings, stopTask, tryAnotherTask, fixAccessibility

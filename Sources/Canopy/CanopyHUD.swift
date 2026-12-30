@@ -14,6 +14,7 @@ final class HUDEditor: ObservableObject {
     @Published var hovering = false
     @Published var hoveringPanel = false
     @Published var dismissedReply: UUID?
+    @Published var expandedReply: UUID?
 
     func showsHideButton(expanded: Bool) -> Bool {
         hovering || (!expanded && hoveringPanel)
@@ -23,6 +24,7 @@ final class HUDEditor: ObservableObject {
         cloudPress = PipPress()
         hitRegions = []
         artwork = nil
+        expandedReply = nil
         hovering = false
         hoveringPanel = false
         voiceOpen = false
@@ -35,7 +37,6 @@ struct CanopyHUD: View {
     @ObservedObject var liveSession: LiveSessionController
     @Binding var expanded: Bool
     let openWorkspace: () -> Void
-    let openSetup: () -> Void
     let openSettings: () -> Void
     let hideAssistant: () -> Void
     let maximumExpandedSize: CGSize
@@ -64,7 +65,6 @@ struct CanopyHUD: View {
 
     init(liveSession: LiveSessionController, expanded: Binding<Bool>, openWorkspace: @escaping () -> Void,
          openSettings: @escaping () -> Void, editor: HUDEditor, hideAssistant: @escaping () -> Void,
-         openSetup: @escaping () -> Void = {},
          maximumExpandedSize: CGSize = CGSize(width: 446, height: 600),
          maximumCompactBubbleSize: CGSize? = CGSize(width: 328, height: 146),
          tracksPassiveReplyTarget: Bool = false,
@@ -73,7 +73,6 @@ struct CanopyHUD: View {
         self.liveSession = liveSession
         _expanded = expanded
         self.openWorkspace = openWorkspace
-        self.openSetup = openSetup
         self.openSettings = openSettings
         self.editor = editor
         self.hideAssistant = hideAssistant
@@ -131,6 +130,7 @@ struct CanopyHUD: View {
 
     private var phase: HUDActivity { presentation.activity }
     private var activity: HUDPresentation.Label? { presentation.compactLabel }
+    private var compactStatusTitle: String? { presentation.startupAwareTitle }
 
     private var voiceStatus: String? {
         guard voiceAvailable else { return nil }
@@ -197,7 +197,7 @@ struct CanopyHUD: View {
         let bubbleSize = reply == nil ? nil : maximumCompactBubbleSize
         return VStack(spacing: expanded ? 5 : 2) {
             cloudButton
-                .contextMenu { Button("Open Setup…", action: openSetup) }
+                .contextMenu { Button("Settings…", action: openSettings) }
                 .zIndex(compactActivity ? 1 : 0)
             if expanded {
                 if approvalPending {
@@ -213,7 +213,7 @@ struct CanopyHUD: View {
                     HStack {
                         if let activity { Text(activity.title).font(.callout) }
                         if !panelHasStop {
-                            Button("Stop", role: .destructive, action: stop)
+                            expandedStopButton
                         }
                     }.pipRegion()
                 }
@@ -265,10 +265,13 @@ struct CanopyHUD: View {
                 }
             }
             if !expanded {
-                HUDConnectionIndicator(health: liveSession.connectionHealth)
                 if let reply, let bubbleSize {
+                    let readingFullAnswer = editor.expandedReply == reply.id
                     ConversationBubble(text: reply.text, maximumSize: bubbleSize, isStreaming: reply.isStreaming,
-                                       open: { expanded = true }, dismiss: { editor.dismissedReply = reply.id })
+                                       previewLines: readingFullAnswer ? nil : 3,
+                                       readingFullAnswer: readingFullAnswer,
+                                       open: { editor.expandedReply = readingFullAnswer ? nil : reply.id },
+                                       dismiss: { editor.dismissedReply = reply.id })
                         .id(reply.id).pipRegion()
                 } else if let reply, !reply.isStreaming {
                     replyReadyPill.buttonStyle(.plain)
@@ -280,6 +283,7 @@ struct CanopyHUD: View {
         }
         .fixedSize()
         .onChange(of: replyID, initial: true) { _, _ in compactReplyGeometryChanged() }
+        .onChange(of: editor.expandedReply) { _, _ in compactReplyGeometryChanged() }
         .task(id: trackedReplyID) {
             guard trackedReplyID != nil else { return }
             await ConversationBubbleTargetTracking.watch(
@@ -294,10 +298,21 @@ struct CanopyHUD: View {
     }
 
     private var showsCompactDetails: Bool {
-        activity != nil || voiceStatus != nil || compactSessionStatus != nil
+        activity != nil || voiceStatus != nil || compactSessionStatus != nil || launchVoiceIssue != nil
+    }
+
+    private var launchVoiceIssue: VoiceStartIssue? {
+        guard liveSession.launchVoiceAttempted, !liveSession.micEnabled else { return nil }
+        return liveSession.voiceStartIssue
     }
 
     private var compactSessionStatus: String? {
+        switch phase {
+        case .thinking, .working, .listening, .microphone, .requesting, .requestingScreen, .sharing:
+            return nil
+        default:
+            break
+        }
         guard let sessionStatus,
               sessionStatus != liveSession.conversationBubbleText?
                 .trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
@@ -306,21 +321,21 @@ struct CanopyHUD: View {
 
     private var compactDetails: some View {
         VStack(spacing: 2) {
-            if let activity, canStop {
+            if let compactStatusTitle, canStop {
                 HStack(spacing: 1) {
-                    Text(activity.title).font(.callout.weight(.medium))
-                    Button(role: .destructive, action: stop) {
-                        RoundedRectangle(cornerRadius: 1.2)
-                            .fill(.black)
-                            .frame(width: 6, height: 6)
-                            .frame(width: 16, height: 16)
-                            .background(.white, in: Circle())
-                            .frame(width: 27, height: 27)
-                            .contentShape(Circle())
+                    Text(compactStatusTitle).font(.callout.weight(.medium))
+                    if liveSession.pipNeedsTaskStop && liveSession.micEnabled {
+                        Button {
+                            liveSession.setMicrophoneEnabled(false)
+                        } label: {
+                            Image(systemName: "mic.slash")
+                                .frame(width: 26, height: 27)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Turn off microphone")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Stop")
-                    .help("Stop the current activity")
+                    compactStopButton
+                        .buttonStyle(.plain)
                 }
                 .padding(.leading, 10)
                 .padding(.trailing, 1)
@@ -334,13 +349,28 @@ struct CanopyHUD: View {
                     Label(activity.title, systemImage: activity.icon)
                 }
             }
-            if let title = liveSession.hudTaskTitle { HUDTaskTitleView(title: title) }
             if let voiceStatus, voiceStatus != activity?.title {
                 detailPill(voiceStatus, icon: voice.activity == .blocked ? "exclamationmark.circle" : "waveform")
                     .buttonStyle(.plain)
             }
             if let compactSessionStatus {
                 detailPill(compactSessionStatus, icon: nil).buttonStyle(.plain)
+            }
+            if let issue = launchVoiceIssue {
+                pill { Label("Mic off", systemImage: "mic.slash") }
+                    .accessibilityHint(issue.message)
+                HStack {
+                    Button("Type instead") {
+                        if liveSession.preparePreviewTyping() { expanded = true }
+                    }
+                    if let page = issue.settings {
+                        Button("Settings…") {
+                            liveSession.requestedSettingsPage = page
+                            openSettings()
+                        }
+                    }
+                }
+                .controlSize(.small)
             }
         }
     }
@@ -354,7 +384,13 @@ struct CanopyHUD: View {
         PipButton(editor: editor, expanded: expanded, compactActivity: compactActivity,
                   artwork: PipArtwork(phase: phase, level: liveMic ? liveSession.companion.audioLevel : nil,
                                       enlarged: editor.hovering && !reduceMotion),
-                  status: activity?.title, stopsWork: canStop, toggle: { expanded.toggle() }, openSetup: openSetup, hide: hide)
+                  status: presentation.accessibilityValue, stopsWork: canStop,
+                  toggle: {
+                      if !expanded && !liveSession.accessibilityAllowed() {
+                          _ = liveSession.preparePreviewTyping()
+                      }
+                      expanded.toggle()
+                  }, openSettings: openSettings, hide: hide)
     }
 
     private func hide() {
@@ -470,14 +506,27 @@ struct CanopyHUD: View {
         .accessibilityHint("Open Canopy to read the full message")
     }
 
-    private func stop() {
-        if voice.isActive { voice.stop() }
-        if liveSession.pipNeedsSessionStop {
-            liveSession.emergencyStop(
-                reason: "Stopped",
-                stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .assistantPanel)
-            )
+    var expandedStopButton: some View {
+        Button(liveSession.pipStopLabel, role: .destructive, action: stop)
+            .help(liveSession.pipStopLabel)
+    }
+
+    var compactStopButton: some View {
+        Button(role: .destructive, action: stop) {
+            RoundedRectangle(cornerRadius: 1.2)
+                .fill(.black)
+                .frame(width: 6, height: 6)
+                .frame(width: 16, height: 16)
+                .background(.white, in: Circle())
+                .frame(width: 27, height: 27)
+                .contentShape(Circle())
         }
+        .accessibilityLabel(liveSession.pipStopLabel)
+        .help(liveSession.pipStopLabel)
+    }
+
+    private func stop() {
+        liveSession.stopPipActivity(on: .assistantPanel)
     }
 
     private func focusComposer() {
@@ -565,7 +614,7 @@ struct PipButton: View {
     var stopsWork = false
     var hideLabel: String { stopsWork ? "Hide and stop" : "Hide Assistant" }
     let toggle: () -> Void
-    let openSetup: () -> Void
+    let openSettings: () -> Void
     let hide: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -597,7 +646,7 @@ struct PipButton: View {
         .accessibilityLabel(expanded ? "Collapse Canopy" : "Open Canopy")
         .accessibilityValue(status ?? "Ready")
         .help(expanded ? "Collapse Canopy" : "Open Canopy")
-        .accessibilityAction(named: "Open Setup") { openSetup() }
+        .accessibilityAction(named: "Settings") { openSettings() }
         .accessibilityAction(named: Text(hideLabel), hide)
         .overlay(alignment: .topLeading) {
             if editor.showsHideButton(expanded: expanded) {
@@ -627,6 +676,17 @@ struct PipButton: View {
 }
 
 extension LiveSessionController {
+    /// The user chose to type while desktop access or live voice is unavailable.
+    /// A preview cannot act and the next task returns to the saved mode.
+    @discardableResult
+    func preparePreviewTyping() -> Bool {
+        guard !isRunning, !liveEnabled, !reviewedVoice.isActive, pendingApproval == nil,
+              historyCheck == nil, pausedTask == nil, !unresolvedIntentPanel.isPresenting else { return false }
+        enterPlanOnly()
+        launchVoiceAttempted = false
+        return true
+    }
+
     var pipHasWindowFrame: Bool {
         screenCaptureEnabled && pipCaptureConfirmed && windowStream?.consentIsCurrent == true &&
             executor?.captureHeld != true && executor?.scopeRevoked != true &&
@@ -650,8 +710,10 @@ extension LiveSessionController {
         pipWatch.cancelPicker()
     }
 
-    var pipNeedsSessionStop: Bool {
-        isRunning || liveEnabled || nativeActionPending || pendingApproval != nil || correctionPhase != .idle
+    var pipNeedsSessionStop: Bool { pipNeedsTaskStop || liveEnabled }
+
+    var pipNeedsTaskStop: Bool {
+        isRunning || nativeActionPending || pendingApproval != nil || correctionPhase != .idle || pausedTask != nil
     }
 }
 

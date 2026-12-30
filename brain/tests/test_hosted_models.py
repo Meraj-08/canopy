@@ -78,7 +78,9 @@ class HostedModels(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.calls)
 
     def test_validate_addresses_and_prices(self):
-        for url in ["http://one.example", "http://127.1", "https://localhost@one.example",
+        for url in ["http://127.0.0.1:8080/v1", "http://[::1]:8080/v1", "https://localhost:8080/v1"]:
+            self.assertEqual(CompatibleServer(url, "chat").recipient, url + "/chat/completions")
+        for url in ["http://localhost:8080/v1", "http://one.example", "http://127.1", "https://localhost@one.example",
                     "https://example.org?q=x", "https://one.example/#fragment", "https://one.example/../v1",
                     "https://example.org:90000", "https://one.example/%2f", "https://one.example\\@other",
                     "https://169.254.169.254", "http://localhost.example", "https://.example.org"]:
@@ -87,6 +89,38 @@ class HostedModels(unittest.IsolatedAsyncioTestCase):
         for rate in [None, -1, 0, float("inf"), True]:
             with self.assertRaises(ValueError):
                 replace(self.server, input_per_million=rate)
+
+    async def test_custom_connection_on_loopback(self):
+        seen = []
+        replies = iter([(200, answer("chat")), (200, answer("other")),
+                        (401, {"error": "custom-fixture"}), (429, {"error": "custom-fixture"})])
+
+        async def handle(reader, writer):
+            headers = await reader.readuntil(b"\r\n\r\n")
+            length = next(int(line.split(b":")[1]) for line in headers.splitlines()
+                          if line.lower().startswith(b"content-length:"))
+            seen.append((headers, json.loads(await reader.readexactly(length))))
+            status, data = next(replies)
+            body = json.dumps(data).encode()
+            writer.write(f"HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\n"
+                         f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        async with await asyncio.start_server(handle, "127.0.0.1", 0) as listener:
+            port = listener.sockets[0].getsockname()[1]
+            server = replace(self.server, base_url=f"http://127.0.0.1:{port}/v1")
+            for expected in ["answered", "unverified", "auth_required", "quota_exhausted"]:
+                result = await reply.check(request(server))
+                self.assertEqual(result["code"], expected)
+                self.assertNotIn("fixture", str(result))
+        self.assertEqual(len(seen), 4)
+        for headers, body in seen:
+            self.assertIn(b"POST /v1/chat/completions ", headers)
+            self.assertIn(b"Bearer custom-fixture", headers)
+            self.assertNotIn(b"other-fixture", headers)
+            self.assertEqual(body["model"], "chat")
 
     async def test_redirect_never_gets_key(self):
         seen = []

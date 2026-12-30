@@ -88,6 +88,7 @@ public struct PermissionSnapshot: Sendable, Equatable {
     public let microphone: Bool
     public let camera: Bool
     public let inputMonitoring: Bool
+    public let microphoneDenied: Bool
 
     public init(
         screenRecording: Bool,
@@ -95,7 +96,8 @@ public struct PermissionSnapshot: Sendable, Equatable {
         microphone: Bool,
         inputMonitoring: Bool,
         camera: Bool = false,
-        accessibilityChosenAppsOnly: Bool = false
+        accessibilityChosenAppsOnly: Bool = false,
+        microphoneDenied: Bool = false
     ) {
         self.accessibilityChosenAppsOnly = accessibilityChosenAppsOnly
         self.screenRecording = screenRecording
@@ -103,6 +105,7 @@ public struct PermissionSnapshot: Sendable, Equatable {
         self.microphone = microphone
         self.camera = camera
         self.inputMonitoring = inputMonitoring
+        self.microphoneDenied = microphoneDenied
     }
 
     public func isGranted(_ permission: CanopyPermission) -> Bool {
@@ -150,16 +153,17 @@ public enum PermissionManager {
     public static func currentSnapshot() -> PermissionSnapshot {
         let screen = CGPreflightScreenCaptureAccess()
         let reach = accessibilityReach
-        let mic = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        let mic = AVCaptureDevice.authorizationStatus(for: .audio)
         let cam = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
         let listen = CGPreflightListenEventAccess()
         return PermissionSnapshot(
             screenRecording: screen,
             accessibility: reach != .none,
-            microphone: mic,
+            microphone: mic == .authorized,
             inputMonitoring: listen,
             camera: cam,
-            accessibilityChosenAppsOnly: reach == .chosenApps
+            accessibilityChosenAppsOnly: reach == .chosenApps,
+            microphoneDenied: mic == .denied || mic == .restricted
         )
     }
 }

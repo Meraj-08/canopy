@@ -7,6 +7,17 @@ import SwiftUI
 @main
 enum CanopyEntry {
     @MainActor static func main() {
+        guard !CanopyInstallLocation.requiresMove(Bundle.main.bundleURL) else {
+            let app = NSApplication.shared
+            _ = app.setActivationPolicy(.regular)
+            app.activate()
+            let alert = NSAlert()
+            alert.messageText = "Move Canopy to Applications"
+            alert.informativeText = "Copy Canopy to Applications or your Applications folder, then open it from there."
+            alert.addButton(withTitle: "Quit")
+            alert.runModal()
+            exit(0)
+        }
         if let status = InstalledModelTrial.launch(arguments: CommandLine.arguments, bundle: .main) {
             exit(status)
         }
@@ -30,7 +41,7 @@ struct CanopyApp: App {
                         choice: delegate.liveSession.voiceChoice, reviewed: delegate.liveSession.reviewedVoice, assistant: delegate.assistant,
                         shortcut: delegate.shortcut, openWorkspace: delegate.openWorkspace,
                         openHistory: delegate.openHistory, openAnnotations: delegate.openAnnotations,
-                        openSetup: delegate.openSetup, openSettings: delegate.openSettings)
+                        openSettings: delegate.openSettings)
         }
         .menuBarExtraStyle(.window)
         .commands {
@@ -39,7 +50,7 @@ struct CanopyApp: App {
                     .keyboardShortcut(",", modifiers: .command)
             }
             CommandGroup(after: .newItem) {
-                Button("Show Assistant", action: delegate.showAssistant)
+                Button("Show Canopy", action: delegate.showAssistant)
                 Button("Open Command Panel", action: delegate.openCommandPanel)
                 Button("Open Workspace", action: delegate.openWorkspace)
                 Button("Open Annotations", action: delegate.openAnnotations)
@@ -65,7 +76,6 @@ private struct MenuBarHost: View {
     var openWorkspace: () -> Void
     var openHistory: () -> Void
     var openAnnotations: () -> Void
-    var openSetup: () -> Void
     var openSettings: () -> Void
     @StateObject private var presentation = MenuBarPresentation()
 
@@ -84,9 +94,13 @@ private struct MenuBarHost: View {
                 .controlSize(.small)
             }
             Group {
-                if let route = liveSession.confirmedVoice {
-                    Text("Listening · Confirmed local \(route.modelTitle) · \(VoiceRoute.revision.prefix(8)) · \(route.language)")
-                    Text("Say “Canopy” before each request. The mic stays on until you say “Stop” or switch it off.")
+                if liveSession.voiceHandoff != nil {
+                    Text("Reconnecting microphone…")
+                } else if liveSession.hudControlsOnly {
+                    Text(HUDPresentation.controlsOnlyInstructions)
+                } else if let route = liveSession.confirmedVoice {
+                    Text("Listening · \(route.modelTitle)")
+                    Text("Say “Canopy” before each request. Say “Stop” to stop the task. Use the mic button to stop listening.")
                 } else if liveSession.micEnabled {
                     Text("Starting live voice… Waiting for confirmation. Microphone off.")
                 } else {
@@ -124,10 +138,16 @@ private struct MenuBarHost: View {
     }
 
     var body: some View {
+        let status = liveSession.hudPresentation()
         VStack(spacing: 0) {
+            Label(status.accessibilityValue, systemImage: status.icon)
+                .font(.callout.weight(.medium))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
             ConnectedMenuBar(
                 session: liveSession,
-                openPip: { assistant.showExpanded() },
+                openPip: { assistant.activate() },
                 openHistory: openHistory,
                 openSettings: openSettings
             )
@@ -149,21 +169,13 @@ private struct MenuBarHost: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 14)
-            } else if !liveSession.statusLine.isEmpty {
-                Text(liveSession.statusLine)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 6)
             }
             Divider()
             HStack {
                 Button("Command Panel") { assistant.showExpanded() }
-                Button("Show Assistant") { assistant.showCompact() }
+                Button("Show Canopy") { assistant.activate() }
                 if assistant.isVisible {
-                    Button(liveSession.pipHideStopsWork ? "Hide and stop" : "Hide Assistant") { assistant.hide() }
+                    Button(liveSession.pipHideStopsWork ? "Hide and stop" : "Hide Canopy") { assistant.hide() }
                 }
                 Spacer()
                 Button("Settings…", action: openSettings)

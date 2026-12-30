@@ -202,7 +202,9 @@ class TestContinuousVoiceSafety(VoiceSessionFixture):
                 await self.listen()
                 self.feed(1)
                 stop = await self.read("live.state")
-                self.assertEqual(stop.data, {"state": "stopped", "reason": "voice_stop", "message": reply})
+                self.assertEqual(stop.data, {
+                    "state": "stopped", "reason": "voice_stop", "control": "stop_task", "message": reply,
+                })
                 self.assertFalse(self.session.mic_authorized)
                 self.feed(2)
                 await self.assert_no_action()
