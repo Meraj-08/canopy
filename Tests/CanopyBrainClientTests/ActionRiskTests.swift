@@ -535,7 +535,7 @@ struct ActionRiskTests {
         let buying = ["4K TVs", "65 inch TVs", "with a gift card", "via bank transfer"]
         let paying = ["with a gift card", "via bank transfer", "your bill", "my invoice", "the balance", "this total",
                       "for your order", "for my order", "for an order", "for the order", "for this order", "your order"]
-        let questions = [("buy", buying), ("pay", paying)].flatMap { verb, items in
+        let questions = [("buy", buying), ("purchase", buying + ["tickets"]), ("pay", paying)].flatMap { verb, items in
             ([""] + items).flatMap { item in
                 let phrase = item.isEmpty ? verb : verb + " " + item
                 return ["How to " + phrase, "Where to " + phrase].map { ($0, phrase) }
@@ -566,7 +566,7 @@ struct ActionRiskTests {
         }
         for prefix in ["How do I", "Where do I", "How can I", "Where can I",
                        "How do we", "Where could I", "How should I", "Where can we"] {
-            for phrase in ["pay my bill", "pay for my order", "buy 4K TVs", "place an order"] {
+            for phrase in ["pay my bill", "pay for my order", "buy 4K TVs", "purchase tickets", "place an order"] {
                 let question = prefix + " " + phrase
                 let slug = "/help/" + question.lowercased().replacingOccurrences(of: " ", with: "-")
                 #expect(link(question + "?", "/help") == .ask)
@@ -697,6 +697,29 @@ struct ActionRiskTests {
                                       web: true, url: "https://www.bestbuy.com" + path, page: "https://example.org/")
             return outcome(.drivePress(control))
         }
+        for (title, path) in [
+            ("Order history — A complete guide", "/order-history/complete-guide"),
+            ("Order tracking: Complete instructions", "/order-tracking/complete-instructions"),
+            ("A complete overview • Order history", "/complete-overview/order-history")
+        ] {
+            #expect(link(title, "/help") == .ask)
+            #expect(link("Read more", path) == .ask)
+            #expect(link(title, path) == .ask)
+            #expect(link(title + " — Complete your order", path) == .refuse)
+            #expect(link(title, path + "/order/complete") == .refuse)
+            #expect(link(title, path + "?action=complete_order") == .refuse)
+            #expect(link(title, "/checkout") == .refuse)
+            let button = RiskControl(role: "AXButton", label: title, bundle: "com.apple.Safari",
+                                     web: true, page: "https://shop.example/cart", form: .inside)
+            #expect(outcome(.drivePress(button)) == .refuse)
+        }
+        for verb in ["place", "submit", "confirm", "complete"] {
+            #expect(link("Read more", "/order/" + verb) == .refuse)
+            #expect(link("Read more", "/" + verb + "/order") == .refuse)
+            #expect(link("Order history — " + verb + " now", "/help") == .refuse)
+        }
+        #expect(link("Where can I purchase tickets? Purchase tickets", "/help") == .refuse)
+        #expect(link("Read more", "/help/how-to-purchase-tickets/purchase") == .refuse)
         let receipts = "/account/receipts"
         for status in ["Your order is complete", "Order is complete", "Your order is now complete"] {
             let title = status + " — View receipt"

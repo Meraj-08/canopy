@@ -992,6 +992,10 @@ extension GeneralActionTests {
         let gitDocs = RiskControl(role: "AXLink", label: "git checkout", bundle: "com.apple.Safari",
                                   web: true, url: "https://git-scm.com/docs/git-checkout", page: base)
         let navigationLinks = [
+            ("Where can I purchase tickets?", "/help"),
+            ("Read more", "/help/how-to-purchase-tickets"),
+            ("Order history — A complete guide", "/help"),
+            ("Read more", "/order-history/complete-guide"),
             ("How do I pay my bill?", "/help"),
             ("Read more", "/help/how-do-i-pay-my-bill"),
             ("Your order is complete — View receipt", "/account/receipts"),

@@ -454,7 +454,7 @@ extension ActionRisk {
             // Match each instruction locally. A qualifier or price elsewhere in
             // the title may describe a product or an unrelated article.
             var hasIndependentPaymentWord = false
-            var questionOrders = Set<Int>()
+            var questionTerms = Set<Int>()
             for index in terms.indices where paymentWords.contains(terms[index]) {
                 let before = terms.prefix(index)
                 let after = terms.dropFirst(index + 1)
@@ -473,7 +473,8 @@ extension ActionRisk {
                 // A product number or payment method can qualify a question.
                 // Scope that reading to this verb so later instructions still count.
                 let question = helpQuestion(before)
-                let buyQuestion = question && terms[index] == "buy"
+                let buyQuestion = question && ["buy", "purchase"].contains(terms[index])
+                if buyQuestion && terms[index] == "purchase" { questionTerms.insert(index) }
                 let payQuestion = question && terms[index] == "pay"
                 // A trailing “pay” can end a help question or “equal pay”.
                 // A separate /pay segment still starts its own command.
@@ -490,7 +491,7 @@ extension ActionRisk {
                 if ["a", "an", "the", "my", "your", "this"].contains(object.first ?? "") {
                     object = object.dropFirst()
                 }
-                if payQuestion && object.first == "order" { questionOrders.insert(object.startIndex) }
+                if payQuestion && object.first == "order" { questionTerms.insert(object.startIndex) }
                 if !payQuestion, let noun = object.first, ["invoice", "bill", "balance", "total"].contains(noun) {
                     return true
                 }
@@ -501,10 +502,10 @@ extension ActionRisk {
             // Skip only the informational phrase. Another cue in the same
             // title or slug can still be a payment instruction.
             for index in terms.indices where ["purchase", "payment", "order"].contains(terms[index]) {
+                if questionTerms.contains(index) { continue }
                 let next = terms.dropFirst(index + 1).first
                 if next == "history" || (terms[index] == "order" && next == "status") { continue }
                 if terms[index] == "order" {
-                    if questionOrders.contains(index) { continue }
                     let prefix = terms.prefix(index)
                     let lookup = prefix.contains(where: ["track", "view", "find", "check"].contains) ||
                         next == "tracking" || next == "details" || next == "lookup"
@@ -576,6 +577,12 @@ extension ActionRisk {
                             guard context == .link || context == .route else { return true }
                             let before = terms.prefix(index)
                             let after = terms.dropFirst(index + 1)
+                            // “Complete” can modify a document in a separate clause.
+                            // A bare verb in /order/complete still requires handoff.
+                            if terms[index] == "complete", !terms.contains("order"),
+                               let noun = after.first, ["guide", "overview", "instructions", "reference", "tutorial"].contains(noun) {
+                                continue
+                            }
                             let article = ["an", "the", "my", "your", "this"].contains(after.first ?? "")
                             let orderObject = after.dropFirst(article ? 1 : 0).first == "order"
                             if terms[index] == "complete", !orderObject,
