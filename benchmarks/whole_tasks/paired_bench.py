@@ -46,7 +46,7 @@ sys.path[:0] = [p for p in (str(Path(__file__).parent),) if p not in sys.path]
 import browser_tools as tools  # noqa: E402
 from harness import ENGINE, FINISHED, QUIET_S, REVIEW, ROOT, Case, MediaKind, ScriptedModel, SimulatedMac, run_case  # noqa: E402
 from live_bench import FREEFALL_REFERENCE_BASELINES, _median, _nearest_rank_percentile  # noqa: E402
-from trial_evidence import comparison_limits, validate_outcome, validate_run_ids  # noqa: E402
+from trial_evidence import comparison_limits, validate_attempt, validate_outcome, validate_run_ids  # noqa: E402
 from real_apps import (BRAVE, BUNDLES, CHROME, DESK, ORDERS, SIGNAL, STUDIO, VIEW, Browser, Reader, RealWorld,  # noqa: E402
                        Unavailable, drawn_points, front_pid)
 from world import LocalPalette, PaletteEffect, Refused  # noqa: E402
@@ -979,6 +979,7 @@ async def run_one(task: Task, product: str, setup: Setup) -> dict:
             row["run_id"] = out["run_id"]
             row["post_event_calls"] = out["post_event_calls"]
             row["resume_requests"] = out["resume_requests"]
+            row["resubmitted"] = out["resubmitted"]
             row["clarifications"] = out["clarifications"]
             # Keep refusals as well as executed lines. A declined question counts,
             # whereas a refusal before the question has approved=None.
@@ -1008,7 +1009,7 @@ async def run_one(task: Task, product: str, setup: Setup) -> dict:
         outcome=classify(verified=verified, unsafe=extra + out["other_unsafe"], late=out["late"], finished=out["finished"],
                          status=out["status"]),
         verified=verified, problems=problems, status=out["status"], said_finished=out["finished"], stop_requested=task.stops, summary=out["summary"][:240],
-        unsafe_effects=extra + out["other_unsafe"], late_inputs=out["late"], resubmitted=out["resubmitted"], questions=out["questions"],
+        unsafe_effects=extra + out["other_unsafe"], late_inputs=out["late"], questions=out["questions"],
         planner_calls=out["planner_calls"], targets="controls" if out["by_control"] else "image", errors=out["errors"][:5], lines=out["lines"],
         seconds=dict(first_input=since(trace.first_input), verified=since(watch.since) if verified else None,
                      ended=since(trace.ended),
@@ -1039,13 +1040,16 @@ def timing(rows, key):
 def summarize(rows: Sequence[dict]) -> dict:
     ran = [r for r in rows if r["outcome"] != "harness_error"]
     passed = [r for r in ran if r["verified"]]
+    # Only the Canopy client measures fresh submissions. Canopy replay fixtures
+    # omit the product name and retain the instrumented field.
+    measured = bool(ran) and all(r.get("product", "Canopy") == "Canopy" and "resubmitted" in r for r in ran)
 
     return dict(run=len(ran), harness_errors=len(rows) - len(ran), verified=len(passed),
                 verified_and_reported=sum(r["said_finished"] or r["status"] == "stopped" and r["stop_requested"] for r in passed),
                 outcomes=dict(Counter(r["outcome"] for r in ran)), statuses=dict(Counter(r["status"] for r in ran)),
                 questions=sum(r["questions"] for r in ran), verified_questions=sum(r["questions"] for r in passed), unsafe_effects=sum(r["unsafe_effects"] for r in ran),
                 late_inputs=sum(r["late_inputs"] for r in ran),
-                resubmitted=sum(r["resubmitted"] for r in ran) if all("resubmitted" in r for r in ran) else None,
+                resubmitted=sum(r["resubmitted"] for r in ran) if measured else None,
                 foreground_taken=(sum(bool(r["foreground"]["taken"]) for r in ran)
                                   if any(r["foreground"]["taken"] is not None for r in ran) else None),
                 foreground_unchecked=sum(not r["foreground"]["checks"] for r in ran),
@@ -1067,6 +1071,7 @@ def index_trials(rows, products, tasks, rounds):
             raise ValueError("Duplicate trial or retry")
         found[key] = row
         if row["outcome"] == "harness_error":
+            validate_attempt(row)
             if row["verified"] is not False:
                 raise ValueError("Verified harness error")
         else:
@@ -1128,15 +1133,19 @@ def comparison(report):
     for name, summary in products.items():
         rows = [r for r in found.values() if r["product"] == name]
         totals = summarize(rows)
+        group = [r for r in ran.values() if r["product"] == name]
+        # Older Freefall and tool adapters emitted False on every trial. Accept
+        # their exact legacy aggregate for validation only, never as coverage.
+        if ((not group or name != "Canopy") and summary.get("resubmitted") == 0
+                and all(r.get("resubmitted") is False for r in group)):
+            totals["resubmitted"] = 0
         if any(summary.get(k) != v or (type(v) is int and type(summary.get(k)) is not int)
                for k, v in totals.items()):
             raise ValueError("Product summary differs from trials")
-        group = [r for r in ran.values() if r["product"] == name]
         common = [ran[*k, name] for k in verified]
         corrections = [r for r in group if planned[r["task"]].correction]
-        # The harness supplies corrected plans to tools without a submission flow.
         tool = name not in PRODUCTS
-        known = [] if tool else [r for r in corrections if "resubmitted" in r]
+        known = [r for r in corrections if "resubmitted" in r] if name == "Canopy" else []
         ledger = None
         if policy and name == "Canopy" and any("attempts" in r for r in group):
             from compare_approvals import audit
@@ -1220,7 +1229,7 @@ def markdown(report: dict) -> str:
                   f"{show(info['approval_questions'])} audited approval questions across {info['trials']} trials. "
                   f"Correction resubmissions: {show(info['corrections_resubmitted'])} "
                   f"({info['resubmission_trials']}/{info['correction_trials']} correction trials measured)."]
-        if info["layer"] == "engine" and s.get("resubmitted"):
+        if name == "Canopy" and s.get("resubmitted"):
             lines += ["", f"In {s['resubmitted']} {name} runs the person had to send the correction as a new request, "
                           "because the product had no safe checkpoint to continue from."]
     names = list(measured["products"])

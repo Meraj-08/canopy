@@ -264,6 +264,46 @@ class ComparisonScopeTests(unittest.TestCase):
         self.assertIsNone(old["corrections_resubmitted"])
         self.assertIn("Correction resubmissions: unknown", bench.markdown(archive("8268b52f")))
 
+    def test_freefall_resubmissions_are_unmeasured(self):
+        report = archive()
+        empty = live_bench.build_report("all", [], [], max_usd=None, max_tokens=1, max_calls=1)
+        card = live_bench.build_matched_scorecard(empty, paired_reports=[report])
+        for scope in (compare_approvals.archive_summary(report)["comparison"], card["rows"][0]["comparison"]):
+            freefall = scope["products"]["Freefall"]
+            self.assertEqual((freefall["correction_trials"], freefall["resubmission_trials"]), (8, 0))
+            self.assertIsNone(freefall["corrections_resubmitted"])
+            canopy = scope["products"]["Canopy"]
+            self.assertEqual((canopy["corrections_resubmitted"], canopy["resubmission_trials"]), (4, 8))
+        self.assertIn("Correction resubmissions: unknown (0/8 correction trials measured)", bench.markdown(report))
+        # Previously saved scorecards can already contain the placeholder aggregate.
+        card["rows"][0]["comparison"]["products"]["Freefall"].update(corrections_resubmitted=0, resubmission_trials=8)
+        text = live_bench.render_markdown_report(empty, matched_scorecard=card)
+        self.assertIn("unknown resubmissions (0/8 correction trials measured)", text)
+        self.assertIn("4 resubmissions (8/8 correction trials measured)", text)
+        report["measured"]["products"]["Freefall"]["resubmitted"] = 1
+        with self.assertRaisesRegex(ValueError, "summary"):
+            bench.comparison(report)
+        rows = [row(p, 1, task="correct-midway", category="correction") for p in bench.PRODUCTS]
+        measured = campaign(rows)["measured"]
+        for totals in (measured["products"], measured["tasks"][0]["results"]):
+            self.assertIsNone(totals["Freefall"]["resubmitted"])
+            self.assertEqual(totals["Canopy"]["resubmitted"], 0)
+
+    def test_harness_error_requires_first_attempt(self):
+        gap = row("Canopy", 1, False, outcome="harness_error", attempt=1, retry=False, retries=0)
+        report = campaign([gap])
+        report["environment"] = archive()["environment"]
+        info = live_bench.normalize_paired_report(report)[0]["comparison"]["products"]["Canopy"]
+        self.assertEqual((info["harness_errors"], info["trials"]), (1, 0))
+        self.assertIn("Matched trials: 0/2", bench.markdown(report))
+        for marker in (dict(attempt=2), dict(retry=True), dict(retries=1)):
+            changed = gap | marker
+            report["measured"]["runs"] = [changed]
+            for check, arg in ((campaign, [changed]), (bench.compare, [changed]),
+                               (live_bench.normalize_paired_report, report), (bench.markdown, report)):
+                with self.subTest(marker=marker, check=check), self.assertRaisesRegex(ValueError, "retry"):
+                    check(arg)
+
     def test_duplicate_failed_trial_retry_and_reused_run_are_rejected(self):
         first = row("Canopy", 1, False, run_id="one")
         for second in (row("Canopy", 1), row("Canopy", 2, run_id="one"),

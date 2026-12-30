@@ -746,6 +746,9 @@ def render_markdown_report(
                               f"{scope['matched']}/{scope['scheduled_per_product']} matched, "
                               f"{scope['jointly_verified']} jointly verified."])
                 for product, counts in scope["products"].items():
+                    # Saved scorecards may include uninstrumented adapter placeholders.
+                    if product != "Canopy":
+                        counts = dict(counts, corrections_resubmitted=None, resubmission_trials=0)
                     lines.append(f"- {product}: {counts['verified_on_matched']}/{scope['matched']} verified on matched trials, "
                                  f"{integer(counts['questions'])} questions across {counts['trials']} trials, "
                                  f"{integer(counts['questions_on_joint_success'])} questions on joint successes, "
