@@ -109,15 +109,24 @@ struct NativeGateTests {
         "draw_capture_refused", "draw_moved", "draw_resized", "draw_lost", "draw_scrolled", "draw_verify_stop"
     ])
     func signedManipulationUsesProductionDispatch(_ primitive: String) async throws {
+        try await dispatchFixture(primitive)
+    }
+
+    func dispatchFixture(_ primitive: String, loopback: MotionLoopback? = nil) async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
         let broker = try ExecutionBroker(directory: folder)
-        guard case .accepted(let grant) = try broker.admit(caller: "test", request: "r", body: "b") else {
+        let grant: ExecutionBroker.Grant
+        if loopback != nil {
+            grant = try broker.local("Move the pointer")
+        } else if case .accepted(let accepted) = try broker.admit(caller: "test", request: "r", body: "b") {
+            grant = accepted
+        } else {
             throw ExecutionBroker.Failure.unavailable
         }
-        let authority = LiveExecutionAuthority(mode: .drive)
-        #expect(authority.admit { { true } })
-        let executor = DesktopActionExecutor(ownerToken: "token", authority: authority)
+        let authority = loopback?.authority ?? LiveExecutionAuthority(mode: .drive)
+        if loopback == nil { #expect(authority.admit { { true } }) }
+        let executor = DesktopActionExecutor(ownerToken: loopback?.token ?? "token", authority: authority)
         executor.isolatedBroker = broker
         executor.generalActions = true
         executor.generalConsent = { true }
@@ -501,9 +510,9 @@ struct NativeGateTests {
             }
         }
         let receiptCase = primitive.hasPrefix("move_read_ack")
-        let command = try signed(kind, args: args, bundle: bundle, bound: true,
+        let command = try loopback?.action ?? signed(kind, args: args, bundle: bundle, bound: true,
                                  id: receiptCase ? "move-task_12345678-c" : "c")
-        execution = Task { await executor.execute(command, sessionID: "ss", mode: .drive, grant: grant) }
+        execution = Task { await executor.execute(command, sessionID: loopback?.session ?? "ss", mode: .drive, grant: grant) }
         let result = try #require(await execution?.value)
         // Everything is up before the call returns, which P0.5 waits for.
         let ups = transport.events.count { if case .mouseUp = $0 { true } else { false } }
@@ -536,6 +545,11 @@ struct NativeGateTests {
             if primitive == "move_read_duplicate" {
                 let duplicate = await executor.execute(command, sessionID: "ss", mode: .drive, grant: grant)
                 #expect(!duplicate.ok && duplicate.dispatchCertainty == .notSent)
+            }
+            if let loopback {
+                try await loopback.settle(result, executor: executor, broker: broker, grant: grant)
+                #expect(transport.events.isEmpty && approved == 1)
+                return
             }
             if receiptCase {
                 let refusal = try #require(MotionRefusal(executor: executor, action: command, result: result,

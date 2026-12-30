@@ -4,12 +4,14 @@ from contextlib import AsyncExitStack
 from unittest.mock import AsyncMock, patch
 
 if __package__:
+    from .test_preliminary_voice import Socket
     from .test_general_act import GeneralActFixture, MediaRequirement, ReviewFixture, refused
 else:
+    from test_preliminary_voice import Socket
     from test_general_act import GeneralActFixture, MediaRequirement, ReviewFixture, refused
 
 
-from canopy_brain.protocol import Envelope, MediaKind, encode_media_frame
+from canopy_brain.protocol import Envelope, MediaKind, encode_media_frame, make_owner_proof
 from canopy_brain.server import CanopyBrainServer
 
 
@@ -125,6 +127,116 @@ class MotionConnectionTests(ReviewFixture):
         self.assertTrue(data["task"]["summary"])
         row, = data["results"]
         return row
+
+    async def stage_check(self):
+        reply = await self.start_move()
+        self.post("action.result", **reply)
+        terminal = (await self.read("task.updated")).data
+        await self.read("budget.update")
+        return dict(request_id=terminal["motion_check"], task_id=terminal["task"]["task_id"],
+                    cmd_id=reply["cmd_id"])
+
+    async def check(self, request, matched):
+        self.post("motion.check", **request)
+        self.assertEqual((await self.read("motion.checked")).data,
+                         dict(request_id=request["request_id"], matched=matched))
+        task = next(reversed(self.session.tasks.values()))
+        self.assertEqual(task.status, "failed")
+        self.assertFalse(task.resumable)
+        self.session.router.stream_plan.assert_awaited_once()
+
+    async def test_motion_check_is_consumed_once(self):
+        request = await self.stage_check()
+        await self.check(request, True)
+        await self.check(request, False)
+
+    async def test_peer_join_and_disconnect_spends_motion_check(self):
+        request = await self.stage_check()
+        peer = Socket()
+        handler = asyncio.create_task(self.server.handle_connection(peer))
+        try:
+            nonce = "second-motion-owner"
+            options = dict(self.options, owner_nonce=nonce, owner_proof=make_owner_proof(self.owner_token, nonce))
+            peer.inbox.put_nowait(Envelope("session.create", options).to_json())
+            created = await asyncio.wait_for(peer.sent.get(), 1)
+            self.assertEqual(created.type, "session.created")
+            self.assertEqual(set(self.server.sessions), {self.sid, created.session})
+        finally:
+            peer.inbox.put_nowait(None)
+            await asyncio.wait_for(handler, 1)
+        self.assertEqual(set(self.server.sessions), {self.sid})
+        await self.check(request, False)
+        await self.check(request, False)
+
+    async def test_wrong_command_spends_check(self):
+        request = await self.stage_check()
+        await self.check(dict(request, cmd_id=request["cmd_id"] + "-other"), False)
+        await self.check(request, False)
+
+    async def test_wrong_task_spends_check(self):
+        request = await self.stage_check()
+        await self.check(dict(request, task_id="task_00000000"), False)
+        await self.check(request, False)
+
+    async def test_wrong_request_spends_check(self):
+        request = await self.stage_check()
+        await self.check(dict(request, request_id="00000000-0000-4000-8000-000000000000"), False)
+        await self.check(request, False)
+
+    async def test_malformed_id_is_not_echoed(self):
+        request = await self.stage_check()
+        self.post("motion.check", **dict(request, request_id="x" * 36))
+        self.assertEqual((await self.read("motion.checked")).data, dict(request_id=None, matched=False))
+        await self.check(request, False)
+
+    async def test_no_extra_fields(self):
+        request = await self.stage_check()
+        await self.check(dict(request, approved=True), False)
+        await self.check(request, False)
+
+    async def test_recheck_after_expiry(self):
+        request = await self.stage_check()
+        with patch("canopy_brain.server.time.time", return_value=10**12):
+            await self.check(request, False)
+
+    async def test_recheck_after_generation_change(self):
+        request = await self.stage_check()
+        self.session.capture_generation += 1
+        await self.check(request, False)
+
+    async def test_recheck_after_window_change(self):
+        request = await self.stage_check()
+        self.session.observed_window_id += 1
+        await self.check(request, False)
+
+    async def test_recheck_stop_clears_pending(self):
+        await self.stage_check()
+        timer = self.session._motion_timer
+        self.session.stop_all()
+        self.assertTrue(timer.cancelled())
+        self.assertIsNone(self.session._motion_check)
+
+    async def test_recheck_after_monotonic_expiry(self):
+        request = await self.stage_check()
+        self.session._motion_check[1].deadline = 0
+        await self.check(request, False)
+
+    async def test_recheck_after_scope_change(self):
+        request = await self.stage_check()
+        self.session.scope_id = "other"
+        await self.check(request, False)
+
+    async def test_recheck_after_revoke_and_restore(self):
+        request = await self.stage_check()
+        self.session.set_mode(self.session.mode, drive_consent=False)
+        self.session.set_mode(self.session.mode, drive_consent=True)
+        await self.check(request, False)
+
+    async def test_wrong_session_spends_check(self):
+        request = await self.stage_check()
+        self.incoming.put_nowait(Envelope("motion.check", request, session="other").to_json())
+        await self.read("error")
+        await self.check(request, False)
 
     async def test_clean_move_retains_native_correlation(self):
         reply = await self.start_move()
