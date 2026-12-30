@@ -21,7 +21,8 @@ from .goal_check import task_steps
 from .task_plan import ConstraintKind, TaskPlan
 
 
-DAY = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|Today|Yesterday|Tomorrow)"
+DAY = (r"(?:Day after tomorrow|Day before yesterday|Monday|Tuesday|Wednesday|"
+       r"Thursday|Friday|Saturday|Sunday|Today|Yesterday|Tomorrow)")
 _DAY_WORD = re.compile(rf"\b{DAY}\b", re.I)
 
 

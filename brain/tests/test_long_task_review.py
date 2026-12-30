@@ -396,6 +396,40 @@ class DismissalReview(ReviewFixture):
         self.assertNotIn(token, self.server.paused)
         self.assertIsNotNone(self.session.pending_effect)
 
+    async def test_spoken_resume_replaces_entire_directional_date(self):
+        token, _ = await self.pending_second_edit(pause_with_result=True)
+        task_id = next(iter(self.session.tasks))
+
+        async def pending(**kw):
+            await asyncio.Future()
+
+        for index, (cue, expected) in enumerate((
+            ("nahi, aane wale parso ka", "Day after tomorrow"),
+            ("nahi, beete parso wala", "Day before yesterday"),
+            ("actually, use Friday", "Friday"),
+        ), start=2):
+            if index > 2:
+                self.post("task.pause")
+                await self.read("task.pausing")
+            self.assertEqual((await self.read("task.paused")).data["resume_id"], token)
+            await self.reconnect(f"date-{index}")
+            self.session.router.stream_plan = pending
+            self.target["scope_id"] = f"{index:08d}-1111-1111-1111-111111111111"
+            self.post("ax.elements", **self.target)
+            self.post("task.resume", resume_id=token, text="resume", correction=cue,
+                      spoken_takeover=True, confirmed=False)
+            await self.read("task.started")
+            inspect = (await self.read("action.execute")).data
+            self.assertEqual(inspect["kind"], "inspect")
+            self.post("ax.elements", **self.target, cmd_id=inspect["cmd_id"])
+            self.post("action.result", cmd_id=inspect["cmd_id"], **verified("Inspected"))
+            progress = (await self.read("task.progress")).data
+            self.assertNotEqual(progress["id"], token)
+            token = progress["id"]
+            self.assertEqual(self.session.tasks[task_id].text, f'first type "Prefix" then type "{expected}"')
+            self.assertEqual([(s["request"], s["done"]) for s in progress["steps"]],
+                             [('type "Prefix"', True), (f'type "{expected}"', False)])
+
     async def test_live_pause_resumes_revised_goal_on_fresh_socket(self):
         self.observe_target()
 
