@@ -15,6 +15,13 @@ final class ConversationTurn {
     private var finished = false
     private var uncertainCommands = Set<String>()
     private(set) var hasVerifiedAction = false
+    // Local terminal evidence only. Never copied to conversation history or a subsequent request.
+    private(set) var confirmedDraftDecline = false
+    func confirmDraftDecline() {
+        guard !finished, !uncertain else { return }
+        confirmedDraftDecline = true
+    }
+
     var previewObservationRetired = false
     private(set) var observationVerifiedAt: Date?
     private(set) var appNotesUse: AnswerProvenance.AppNotesUse?

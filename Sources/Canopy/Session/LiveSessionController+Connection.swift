@@ -575,6 +575,15 @@ extension LiveSessionController {
     }
 
     func installEventReader(on conn: BrainConnection) async {
+        await conn.onDraftDecline { [weak self, weak conn] review in
+            guard let self, let conn, self.connection === conn, self.authority === conn.authority,
+                  self.isRunning, self.taskStarted, self.activeMode == .drive, self.correctionPhase == .idle,
+                  let turn = self.currentTurn, !turn.uncertain, !turn.confirmedDraftDecline,
+                  self.executor?.currentDraftDecline(review, turn: turn.entryID, current: {
+                      self.generalAccess(reviewing: true).allowed && self.targetIsCurrent
+                  }) == true else { return }
+            turn.confirmDraftDecline()
+        }
         let stream = await conn.eventStream(onHistory: { [weak self, weak conn] notice in
             guard let self, let conn, self.connection === conn else { return }
             self.receiveHistoryCheck(notice)

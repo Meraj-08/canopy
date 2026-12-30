@@ -9,6 +9,7 @@ struct DocumentBlankness: Equatable, Sendable {
         let creationID: String
         let scopeID: UUID
         let windowID: UInt32
+        var draftTaskID: String? = nil
 
         func matchesReview(prior: WindowCaptureScope, resolved: WindowCaptureScope, scope: UUID,
                            task: UUID, revision: UInt64?) -> Bool {

@@ -137,12 +137,12 @@ extension LiveSessionController {
             return
         }
         guard gate.activeRevision == turn else { throw CancellationError() }
-        // Diagnostic only. The terminal reply has no correlated correction
-        // receipt, so no identity or approval can cross the task boundary.
+        var compared = rawObservation
         if let declinedDraft {
             defer { declinedDraft.invalidate() }
             if let entry = currentTurn?.entryID, let actionSession, let actionID,
-               !executor.compareDeclinedDraft(declinedDraft, turn: entry, session: actionSession, command: actionID) {
+               !executor.compareDeclinedDraft(declinedDraft, turn: entry, session: actionSession, command: actionID,
+                                              observation: &compared) {
                 noteTextEditFailure("new_document.declined_identity")
             }
         }
@@ -163,7 +163,7 @@ extension LiveSessionController {
             observation: observationID)
         // From here the user can work in other apps. Reaching into this one takes over.
         if worksBehind { takeoverDetector?.watch(backgroundSchedule.scope ?? .app(observed.pid)) }
-        let observation = executor.lessonObservation(rawObservation, workflow: lesson?.workflow).selecting([])
+        let observation = executor.lessonObservation(compared, workflow: lesson?.workflow).selecting([])
         // Selected rows are read content. They leave only with a shared window,
         // and later steps on a page then ask first.
         func releasingSelections() -> DesktopObservation {

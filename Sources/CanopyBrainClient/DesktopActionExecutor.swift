@@ -176,6 +176,7 @@ public struct DesktopObservation: Sendable {
     public private(set) var selections: [AXSelection]
     // Kept separate from AX elements and approval state.
     fileprivate(set) var documentBlankness: DocumentBlankness?
+    var draftReview: DraftReview?
 
     #if DEBUG
     func withSyntheticBlankness(_ evidence: DocumentBlankness) -> Self {
@@ -2317,23 +2318,33 @@ public final class DesktopActionExecutor {
     }
 
     package func compareDeclinedDraft(_ draft: DeclinedDraft<AXUIElement>, turn: UUID,
-                                      session: String, command: String) -> Bool {
-        draft.compare(turn: turn, session: session, command: command, window: window, field: focused) { origin in
+                                      session: String, command: String, observation: inout DesktopObservation) -> Bool {
+        draft.compare(turn: turn, session: session, command: command, window: window, field: focused,
+                      matched: { observation.draftReview = $0 }) { origin in
             guard let window, let focused else { return nil }
             return blankDraftScan(origin, command: command, editor: (window, focused))
         }
     }
 
+    // The action-local generalConsent callback is gone by terminal delivery.
+    package func currentDraftDecline(_ review: DraftReview, turn: UUID, current: @escaping () -> Bool) -> Bool {
+        guard let window, let focused, review.turn == turn, review.current,
+              blankDraftScan(review.fresh.origin, command: review.command, editor: (window, focused), current: current) == review.fresh
+        else { return false }
+        return review.current
+    }
+
     private func blankDraftScan(_ origin: DocumentBlankness.Origin, command: String,
-                                editor: DocumentEditor) -> DocumentBlankness.Scan? {
+                                editor: DocumentEditor, current: (() -> Bool)? = nil) -> DocumentBlankness.Scan? {
+        let allowed = current ?? { self.generalConsent?() == true }
         guard let authority, let grant = inputTargets.grant, let broker = isolatedBroker ?? ExecutionBroker.shared,
               let app, authority.stopTimingSnapshot().stopRequestedAt == nil,
-              broker.lastCommandSettled(grant, command: command), generalConsent?() == true, let scan = documentScan(origin, editor: editor),
+              broker.lastCommandSettled(grant, command: command), allowed(), let scan = documentScan(origin, editor: editor),
               handles.values.filter({ $0 == editor.field }).count == 1 else { return nil }
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.04)
         guard NewDocumentAction.blankDocument(editor.window, field: editor.field, root: root, pid: app.processIdentifier),
-              observationCurrent(scan.binding), generalConsent?() == true, !Task.isCancelled,
+              observationCurrent(scan.binding), allowed(), !Task.isCancelled,
               broker.lastCommandSettled(grant, command: command), authority.activeRevision == origin.revision,
               !authority.hasUnresolvedWrite, authority.stopTimingSnapshot().stopRequestedAt == nil else { return nil }
         return scan
@@ -2874,7 +2885,8 @@ public final class DesktopActionExecutor {
            activeListTaskID == task, authority.activeRevision == revision,
            let scope = boundScope, let resolved = VerifiedTarget.resolve(scope) {
             documentOrigin = .init(sessionID: sessionID, localTaskID: task, revision: revision,
-                                   creationID: action.id, scopeID: scopeID, windowID: resolved.windowID)
+                                   creationID: action.id, scopeID: scopeID, windowID: resolved.windowID,
+                                   draftTaskID: DraftReview.verifiedTask(action))
         } else if let before, activeListTaskID == task, authority.activeRevision == revision,
                   before.scan.binding == binding,
                   before.scan.generation == captureGeneration, !authority.hasUnresolvedWrite {
