@@ -143,7 +143,7 @@ jobs:
         env:
           PYTHONPATH: brain/src
           FILTER: ${{ needs.changes.outputs.macos_filter }}
-          EXPECTED_FILTER: AssistantDispatchTests|SharingSessionTests|LiveSessionRuntimeTests|ContinuousVisionTests|ContinuousVisionSessionTests|DocumentBlanknessLoopbackTests|WindowUndoRequestTests|InterruptRedirectTests
+          EXPECTED_FILTER: AssistantDispatchTests|SharingSessionTests|LiveSessionRuntimeTests|ContinuousVisionTests|ContinuousVisionSessionTests|DocumentBlanknessLoopbackTests|WindowUndoRequestTests|InterruptRedirectTests|DeferredApprovalBridgeTests
         run: |
           export CANOPY_TEST_BRAIN_PYTHON="$(python3 -c 'import sys; print(sys.executable)')"
           if [[ -n "$FILTER" && "$FILTER" != "$EXPECTED_FILTER" ]]; then

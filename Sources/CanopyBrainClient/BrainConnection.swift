@@ -835,6 +835,12 @@ public actor BrainConnection {
     }
 
     private func closeTransportHealth() {
+#if DEBUG
+        if let approvalProbe {
+            self.approvalProbe = nil
+            Task { @MainActor in approvalProbe.close() }
+        }
+#endif
         guard let transportClosed else { return }
         self.transportClosed = nil
         Task { @MainActor in transportClosed() }
@@ -1280,6 +1286,40 @@ public actor BrainConnection {
         let current = valid && authority?.isActive == true && !Task.isCancelled
         try await sendEnvelope(type: "reference.checked", data: request.reply(valid: current))
     }
+
+#if DEBUG
+    private var probeClaimed = false
+    private var approvalProbe: DeferredCommandProbe?
+
+    /// One isolated owner for this connection. No negotiated capability or
+    /// incoming message creates a probe.
+    package func claimApprovalProbe(directory: URL, bundle: String, binding: CaptureGrantBinding)
+        async throws -> DeferredCommandProbe {
+        guard !probeClaimed, authenticatedLocalSession, let authority, let ownerToken, let sessionID
+        else { throw CancellationError() }
+        probeClaimed = true
+        let probe = try await DeferredCommandProbe(directory: directory, authority: authority,
+            token: ownerToken, session: sessionID, bundle: bundle, binding: binding)
+        guard authenticatedLocalSession, self.sessionID == sessionID else {
+            await probe.close()
+            throw CancellationError()
+        }
+        approvalProbe = probe
+        return probe
+    }
+
+    package func sendDeferredResult() async throws {
+        guard authenticatedLocalSession, let approvalProbe,
+              let receipt = await approvalProbe.takeReceipt(), receipt.session == sessionID,
+              authenticatedLocalSession, !Task.isCancelled else { throw CancellationError() }
+        var data = receipt.raw.wire(id: receipt.command)
+        data["approved"] = false
+        data["decision"] = "deferred"
+        data["question_id"] = receipt.question.uuidString.lowercased()
+        data["permit_id"] = receipt.permit
+        try await sendEnvelope(type: "action.result", data: data)
+    }
+#endif
 
     public func sendActionResult(id: String, result: DesktopResult) async throws {
         try await sendEnvelope(type: "action.result", data: result.wire(id: id))

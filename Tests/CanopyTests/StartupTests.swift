@@ -118,13 +118,17 @@ final class TestMac {
     var granted: Set<CanopyPermission> = []
     var asked: [CanopyPermission] = []
     var windowNames = false
+    var microphoneDenied = false
 
-    init() {
-        defaults = UserDefaults(suiteName: suite)!
+    private let profile: UserDefaults?
+
+    init(profile: UserDefaults? = nil) {
+        self.profile = profile
+        defaults = profile ?? UserDefaults(suiteName: suite)!
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     }
     func erase() {
-        defaults.removePersistentDomain(forName: suite)
+        if profile == nil { defaults.removePersistentDomain(forName: suite) }
         try? FileManager.default.removeItem(at: folder)
     }
 
@@ -142,7 +146,8 @@ final class TestMac {
 
     func launch(signature: String = "one", voiceChoice: VoiceChoice? = nil,
                 foreground: @escaping @MainActor () -> DesktopTarget? = { nil }) -> Run {
-        let preferences = Preferences(defaults: UserDefaults(suiteName: suite)!, hasPriorData: FileManager.default.fileExists(atPath: folder.path), modelExists: RetiredModels.exists)
+        let profile = self.profile ?? UserDefaults(suiteName: suite)!
+        let preferences = Preferences(defaults: profile, hasPriorData: FileManager.default.fileExists(atPath: folder.path), modelExists: RetiredModels.exists)
         previousStore?.close()
         let directory = folder.appendingPathComponent("Conversations")
         let conversations = ConversationStore(fileURL: directory.appendingPathComponent("history.json"))
@@ -153,7 +158,8 @@ final class TestMac {
         let connections = ModelConnections(session: session, checks: checks)
         let permissions = PermissionWatcher(history: PermissionGrantHistory(defaults: defaults, signature: signature), read: { [unowned self] in
             PermissionSnapshot(screenRecording: granted.contains(.screenRecording), accessibility: granted.contains(.accessibility),
-                               microphone: granted.contains(.microphone), inputMonitoring: granted.contains(.inputMonitoring))
+                               microphone: granted.contains(.microphone), inputMonitoring: granted.contains(.inputMonitoring),
+                               microphoneDenied: microphoneDenied)
         }, request: { [unowned self] in asked.append($0) }, windowNames: { [unowned self] in windowNames })
         let choices = AppChoices(defaults: defaults, conversations: conversations)
         let store = OnboardingStore(defaults: defaults), runner = FakeRunner()

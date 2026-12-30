@@ -89,6 +89,7 @@ from .protocol import (
 )
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ProviderSpec, compute_route_digest,
                         validate_subscription_chain)
+from .deferred import DeferredStep, TestOwner
 from .recovery import requested_by_user, observed_directives, screen_directives, SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary, user_handoff
 from .recovery import local_question, planner_answer, reconcile_readback
 from .instant_shortcuts import browser_request
@@ -552,6 +553,9 @@ class BrainSession:
         self.planner_producers: set[asyncio.Task] = set()
         self.tracked_observations = False
         self.voice_v1 = False
+        # Only the offline harness injects this. Never negotiated by a client.
+        self._deferred_owner: TestOwner | None = None
+        self._deferred_step: DeferredStep | None = None
         self.pending_effect: PendingEffect | None = None
         self._document_origin: CreatedDocument | None = None
         self._document_bindings: set[uuid.UUID] = set()
@@ -943,6 +947,8 @@ class BrainSession:
         self._forget_task_plan()
         self._document_origin = None
         self.stopped = True
+        if self._deferred_step:
+            self._deferred_step.close()
         self.mail_selection = None
         if self.live_bridge:
             self.live_bridge.revoke("session_stopped")
@@ -983,6 +989,8 @@ class BrainSession:
             self.safety.drive_consent = drive_consent
 
     def invalidate_observation(self) -> None:
+        if self._deferred_step:
+            self._deferred_step.close()
         self.close_local_planner()
         self.app_hints = None
         self.window_text = None
@@ -1071,6 +1079,8 @@ class BrainSession:
             self.action_vision.cancel()
         self.selections = ()
         self._forget_task_plan()
+        if self._deferred_step:
+            self._deferred_step.close()
         self.capture_held = True
         self.capture_hold_reason = reason
         self.capture_generation = max(self.capture_generation + 1, int(new_generation or 0))
@@ -1103,6 +1113,8 @@ class BrainSession:
             self.action_vision.cancel()
         self.selections = ()
         self._forget_task_plan()
+        if self._deferred_step:
+            self._deferred_step.close()
         self.scope_revoked = True
         self.omission_reason = reason
         self.capture_generation += 1
@@ -1487,6 +1499,7 @@ class BrainSession:
                               live_turn: _LiveTurn | None = None,
                               defer_document_receipt: bool = False,
                               document_proofs: list[BlanknessCheck] | None = None,
+                              deferred_step: DeferredStep | None = None,
                               retry_current: Callable[[], bool] | None = None,
                               edit_receipt: dict[str, str] | None = None, save_stamp: str | None = None,
                               repeated: bool = False, repeat_position: tuple[int, int] | None = None) -> dict[str, Any]:
@@ -1776,7 +1789,8 @@ class BrainSession:
             needs_review = task and (task.redirected or (native_paragraph and cmd.kind == CommandKind.PRESS) or (
                 task.resumed and (save_stamp is not None or cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET))))
             panel_review = save_stamp is not None and save_stamp.startswith("untitled:")
-            if provider_name == "local:pointing" or repeated or needs_review or panel_review or unrequested or (assessment.decision == SafetyDecision.CONFIRM
+            if deferred_step or provider_name == "local:pointing" or repeated or needs_review or panel_review or unrequested or (
+                            assessment.decision == SafetyDecision.CONFIRM
                             and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET)
                             and not defer_return_to_mac):
                 cmd = replace(cmd, args={**cmd.args, "review": "required"})
@@ -1838,6 +1852,9 @@ class BrainSession:
                 or proposed_revision != (self.observation_id, self.active_app, self.mode, self.scope_id, self.target_app)):
             record_outcome(cmd_id, False, failed_reason="stale")
             return {"ok": False, "status": "stale", "reason": "Observation changed before dispatch"}
+        if deferred_step and not deferred_step.ready(task, cmd):
+            record_outcome(cmd_id, False, failed_reason="stale")
+            return {"ok": False, "status": "stale", "reason": "Approval is no longer current"}
         if retry_current and (not review or not retry_current()):
             record_outcome(cmd_id, False, failed_reason="stale")
             return {"ok": False, "status": "stale", "reason": "Document retry no longer current"}
@@ -1876,6 +1893,7 @@ class BrainSession:
             frame_seq=self.latest_frame_seq,
             reviewed_gesture=gesture,
             native_question=general or undoing,
+            precise_issue_time=deferred_step is not None and deferred_step.phase == "issuing",
             capture_generation=self.capture_generation if bind_capture else None,
             window_id=self.bound_window_id,
             display_id=self.bound_display_id,
@@ -1958,6 +1976,8 @@ class BrainSession:
             if native and task and observed_plan and self._plan_observation is observed_plan:
                 owner = native.start(task.task_id, cmd_id, self.route_digest())
                 wire_command = dict(command, reference_owner=owner)
+            if deferred_step:
+                deferred_step.bind(wire_command, permit)
             # A general checkpoint cannot describe a verified partial stroke.
             # Keep this independent of the recovery loop restoring resumable.
             # Match the native reader. Unknown operations require proof, and
@@ -4971,6 +4991,13 @@ class CanopyBrainServer:
                     # Capture pre-mutation fields so fallback/privacy rewrites cannot turn
                     # a contradictory NOT_SENT payload into a clean fence release.
                     raw_result = env.data.copy()
+                    step = session._deferred_step
+                    deferred = step is not None and step.matches(raw_result)
+                    if step and ((raw_result.get("decision") == "deferred" and not deferred)
+                                 or step.contradicts_fresh(raw_result)):
+                        # Refuse contradictory or unbound deferrals without clearing the write fence.
+                        env.data.update(ok=False, verified=False, retryable=False, partial_change=False,
+                                        dispatch_certainty=DispatchCertainty.POSSIBLY_SENT, evidence="")
                     effect = session.pending_effect
                     # A contradictory refusal cannot settle the document write.
                     # Check before privacy or observation fallback rewrites flags.
@@ -5017,7 +5044,11 @@ class CanopyBrainServer:
                         # Preserve the readback even if the worker is cancelled
                         # before it can consume the native result.
                         session.pending_effect = replace(effect, confirmed=True)
-                    if not (session.desktop and session.desktop.receive(env)) and not confirmed:
+                    received = session.desktop and session.desktop.receive(env)
+                    if received and deferred:
+                        # receive accepted this session and the first pending command only.
+                        step.accept()
+                    if not received and not confirmed:
                         late_mail = (
                             not session.stopped
                             and env.session == session.session_id
@@ -5076,12 +5107,16 @@ class CanopyBrainServer:
                     revoked_flag = env.data.get("scope_revoked") is True
                     pending_now = session.desktop.pending if session.desktop else None
                     in_flight = busy or bool(pending_now and not pending_now[1].done())
+                    step = session._deferred_step
                     if speech and (voice_ready is None or voice_ready.done() or voice_frame is not None
                                    or env.data.get("request_id") != voice_query or cmd_id is not None):
                         await emit("error", {"code": "unexpected_observation",
                                              "message": "No matching voice request"})
                         continue
+                    refreshing = not speech and step is not None and step.take_refresh(env)
                     if obs_gen is not None and obs_gen < session.capture_generation:
+                        if refreshing:
+                            step.close()
                         if speech and voice_ready is not None and not voice_ready.done():
                             voice_ready.set_result(False)
                         else:
@@ -5112,7 +5147,7 @@ class CanopyBrainServer:
                             continue
                         voice_frame = seq
                         voice_frame_gen = obs_gen
-                    elif bind_observation and (in_flight or cmd_id is not None):
+                    elif bind_observation and not refreshing and (in_flight or cmd_id is not None):
                         pending = session.desktop.pending if session.desktop else None
                         effect = session.pending_effect
                         # A busy worker rejects untagged refreshes without installing
@@ -5234,6 +5269,10 @@ class CanopyBrainServer:
                     screen_reading.receive(session, env.data.get("screen_text"))
                     session.receive_window_text(env.data)
                     session.receive_selections(env.data)
+                    if refreshing:
+                        step.observed()
+                    elif step and not speech:
+                        step.original_observed(cmd_id)
                     screen_binding = None
                     if (isinstance(observed, str) and observed.strip() and observed == session.active_app
                             and session.scope_id and type(win_id) is int and win_id > 0

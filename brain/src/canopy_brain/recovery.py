@@ -15,6 +15,7 @@ from . import mail_workflow as mail
 from .commands import (Command, CommandKind as K, CommandParseError, GENERAL_STEPS, MANIPULATION_STEPS,
                        MANIPULATION_IMAGE_STEPS, MANIPULATION_HANDOFF_STEPS, REVIEWED_GESTURES,
                        is_selection_shortcut, parse_command)
+from .deferred import DeferredStep
 from .decider import direct_only
 from .redirect import ArchiveRevision
 from .instant import DirectRequest
@@ -2931,9 +2932,17 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 is_return = cmd.kind == K.PRESS and cmd.args.get("keys") == "return"
                 editor_before_input = return_target() if is_return or cmd.kind == K.TYPE else ""
                 document_proofs = []
+                step = None
+                if (session._deferred_owner is not None and general and mode == ExecutionMode.DRIVE
+                        and session.tracked_observations and cmd.kind == K.TYPE and set(cmd.args) == {"text"}
+                        and not (repeated or document_action or resuming or redactions or rejected or sent
+                                 or unproven or task.redirected or session._deferred_step)):
+                    step = DeferredStep(session, task, cmd, session._deferred_owner)
+                    session._deferred_step = step
+                    cleanup.callback(step.release)
                 result = await session.process_command(
                     cmd, provider_name=used, task=task, trace_context=active_turn_ctx,
-                    document_proofs=document_proofs,
+                    document_proofs=document_proofs, deferred_step=step,
                     live_turn=turn if turn.risk else None,
                     defer_document_receipt=document_action,
                     edit_receipt=edit_receipt, save_stamp=save_stamp,
@@ -2941,6 +2950,20 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     gesture_frame=(frame_seq, frame) if cmd.kind in REVIEWED_GESTURES | MANIPULATION_IMAGE_STEPS else None,
                     repeated=repeated and not benign_next_round,
                 )
+                if step and step.phase == "accepted":
+                    # Stay on this worker and validated head. Neither a paused task
+                    # nor the planner can resume or retry a deferred approval.
+                    if await step.wait(result):
+                        turn.check_stream()
+                        task.commands_dispatched += 1
+                        results.append(result)
+                        revision = session.observation_id
+                        binding = session.current_capture_binding()
+                        result = await session.process_command(
+                            cmd, provider_name=used, task=task, trace_context=active_turn_ctx,
+                            deferred_step=step, edit_receipt=edit_receipt)
+                    result["retryable"] = False
+                    result.pop("superseded", None)
                 # Only a settled, correlated NOT_SENT can enter here. Never ask
                 # the planner for a replacement or carry proof across turns.
                 if bound_edit and document_proofs and not document_retried:
