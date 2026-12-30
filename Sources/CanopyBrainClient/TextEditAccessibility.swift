@@ -8,8 +8,15 @@ struct TextEditSelection {
     let range: NSRange
     let text: String
 
-    func matches(focused: Bool?, ranges: [NSRange]?, selected: String?) -> Bool {
-        focused == true && ranges == [range] && range.length > 0 && !text.isEmpty &&
+    // A change outside the range can change the whole-word matches we approved.
+    let replacementField: String?
+
+    func matches(focused: Bool?, ranges: [NSRange]?, selected: String?, field: String? = nil) -> Bool {
+        if let replacementField {
+            guard let field, field.utf8.count <= Self.documentByteLimit,
+                  field.utf8.elementsEqual(replacementField.utf8) else { return false }
+        }
+        return focused == true && ranges == [range] && range.length > 0 && !text.isEmpty &&
             selected?.utf8.elementsEqual(text.utf8) == true
     }
 
@@ -23,17 +30,20 @@ struct TextEditSelection {
     // One uncached, bounded request after the cover hold. Multiple selections
     // can otherwise make a menu command affect text outside the preview.
     func current(_ editor: AXUIElement) -> Bool {
-        let keys = [kAXFocusedAttribute, kAXSelectedTextRangesAttribute, kAXSelectedTextAttribute]
+        var keys = [kAXFocusedAttribute, kAXSelectedTextRangesAttribute, kAXSelectedTextAttribute]
+        if replacementField != nil { keys.append(kAXValueAttribute) }
         var raw: CFArray?
         guard AXUIElementSetMessagingTimeout(editor, 0.04) == .success,
               AXUIElementCopyMultipleAttributeValues(editor, keys as CFArray, [], &raw) == .success,
-              let values = raw as? [CFTypeRef], values.count == 3,
+              let values = raw as? [CFTypeRef], values.count == keys.count,
               let ranges = values[1] as? [CFTypeRef], ranges.count == 1,
               CFGetTypeID(ranges[0]) == AXValueGetTypeID() else { return false }
         var span = CFRange()
         guard AXValueGetValue(ranges[0] as! AXValue, .cfRange, &span) else { return false }
         return matches(focused: values[0] as? Bool, ranges: [NSRange(location: span.location, length: span.length)],
-                       selected: values[2] as? String)
+                       selected: values[2] as? String,
+                       field: replacementField == nil ? nil : AXEditorEvidence.text(
+                           status: .success, value: values[3], characterCount: nil, selection: nil))
     }
 }
 
@@ -77,7 +87,9 @@ extension EverydayAccessibility {
         }
 
         guard let before = contents(), let r = Range(range, in: before.string) else { throw missing }
-        let selection = TextEditSelection(range: range, text: String(before.string[r]))
+        let replacementField: String?
+        if case .replaceSelection = intent { replacementField = before.string } else { replacementField = nil }
+        let selection = TextEditSelection(range: range, text: String(before.string[r]), replacementField: replacementField)
         guard ParagraphTransfer.accepts(selection.text, protected: false), !ActionRisk.disguised(selection.text),
               selection.current(editor) else { throw missing }
         let action: String

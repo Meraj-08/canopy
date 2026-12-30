@@ -164,7 +164,7 @@ struct TextEditPrecisionTests {
     }
 
     @Test func lastReadRequiresOneFocusedExactSelection() {
-        let approved = TextEditSelection(range: range, text: "Tea")
+        let approved = TextEditSelection(range: range, text: "Tea", replacementField: nil)
         #expect(approved.matches(focused: true, ranges: [range], selected: "Tea"))
         #expect(!approved.matches(focused: false, ranges: [range], selected: "Tea"))
         #expect(!approved.matches(focused: nil, ranges: [range], selected: "Tea"))
@@ -174,12 +174,31 @@ struct TextEditPrecisionTests {
         #expect(!approved.matches(focused: true, ranges: [range], selected: nil))
         #expect(!approved.matches(focused: true, ranges: [range], selected: ""))
         #expect(!approved.matches(focused: true, ranges: [range], selected: "tea"))
-        let accent = TextEditSelection(range: range, text: "Café")
+        let accent = TextEditSelection(range: range, text: "Café", replacementField: nil)
         #expect(!accent.matches(focused: true, ranges: [range], selected: "Cafe\u{301}"))
     }
 
+    @Test func replacementRechecksWholeFieldAfterHold() {
+        let original = "X\nTea\nCafé"
+        let approved = TextEditSelection(range: range, text: "Tea", replacementField: original)
+        for observed: String? in [original, nil, "XaTea\nCafé", "X\nTea\nCafe\u{301}", "X\nTea\nOther"] {
+            var field: String? = original
+            let refusal = TextEditSelection.precommit(approved, hold: {
+                field = observed
+                return nil
+            }, read: {
+                $0.matches(focused: true, ranges: [range], selected: "Tea", field: field)
+            })
+            if observed?.utf8.elementsEqual(original.utf8) == true {
+                #expect(refusal == nil)
+            } else {
+                #expect(refusal?.isCleanUnsentResult == true)
+            }
+        }
+    }
+
     @Test func coverThenOneLiveRead() {
-        let selection = TextEditSelection(range: range, text: "Tea")
+        let selection = TextEditSelection(range: range, text: "Tea", replacementField: nil)
         for covered in [true, false] {
             var events: [String] = []
             var text = "Tea"

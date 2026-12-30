@@ -415,8 +415,13 @@ struct ContextualApprovalTests {
         #expect(!s.isWaiting && s.deadline == nil && f.requests == 0 && f.answers.isEmpty)
         f.now += .seconds(3600)
         s.respond("yes", for: try #require(s.responseID))
-        s.complete(try #require(f.requested), action: f.context, permit: f.issue(), validate: f.validate)
-        #expect(f.requests == 1 && f.answers == [.allowed])
+        let request = try #require(f.requested)
+        let fresh = f.issue()
+        for _ in 0..<2 {
+            s.complete(request, action: f.context, permit: fresh, validate: f.validate)
+        }
+        #expect(f.requests == 1 && f.permits == 1 && f.validations == 1)
+        #expect(f.commits == 1 && f.answers == [.allowed])
     }
 
     @Test(arguments: ["stop", "changed"])
