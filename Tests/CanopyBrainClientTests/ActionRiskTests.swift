@@ -270,7 +270,7 @@ struct ActionRiskTests {
             link.url = url
             #expect(outcome(.drivePress(link)) == .ask)
         }
-        for path in ["/checkout", "/cart/check-out/start", "/#/checkout", "/pay", "/news?do=buy_now"] {
+        for path in ["/checkout", "/check-out/our-blog", "/check/out", "/cart/check-out/start", "/#/checkout", "/pay", "/news?do=buy_now"] {
             link.url = "https://shop.example" + path
             #expect(outcome(.drivePress(link)) == .refuse)
         }
@@ -336,6 +336,36 @@ struct ActionRiskTests {
 
     @Test func safariPurchaseHistoryFiltersKeepReview() {
         let base = "https://shop.example/"
+        for (title, slug) in [
+            ("Purchase history", "account/purchase-history"),
+            ("Check out our blog", "check-out-our-blog"),
+            ("Check out this guide", "articles/check-out-this-guide"),
+            ("How to pay with a gift card", "help/how-to-pay-with-a-gift-card")
+        ] {
+            let address = base + slug
+            var link = RiskControl(role: "AXLink", label: title, bundle: "com.apple.Safari",
+                                   web: true, url: address, page: base)
+            var filter = RiskControl(role: "AXButton", label: "Apply filters", bundle: "com.apple.Safari",
+                                     web: true, page: address, form: .inside)
+            #expect(outcome(.drivePress(link)) == .ask)
+            #expect(outcome(.drivePress(filter)) == .ask)
+            filter.url = address
+            #expect(outcome(.drivePress(filter)) == .ask)
+            filter.label = title
+            #expect(outcome(.drivePress(filter)) == .refuse)
+            filter.label = "Apply filters"
+            for suffix in ["/checkout", "/check-out", "/purchase", "?action=purchase", "?route=/checkout",
+                           "#/checkout", "-and-pay-now"] {
+                link.url = address + suffix
+                #expect(outcome(.drivePress(link)) == .refuse)
+                filter.url = address + suffix
+                #expect(outcome(.drivePress(filter)) == .refuse)
+                filter.url = address
+                filter.page = address + suffix
+                #expect(outcome(.drivePress(filter)) == .refuse)
+                filter.page = address
+            }
+        }
         for form in [RiskControl.Form.inside, .unknown] {
             var button = RiskControl(role: "AXButton", label: "Apply filters", bundle: "com.apple.Safari",
                                      web: true, form: form)
@@ -367,7 +397,8 @@ struct ActionRiskTests {
             other.form = form
             #expect(outcome(.drivePress(other)) == .refuse)
         }
-        for instruction in ["Buy now", "Pay remaining balance", "Complete order", "Search and buy tickets now"] {
+        for instruction in ["Buy now", "Pay remaining balance", "Complete order", "Search and buy tickets now",
+                            "Check out our blog"] {
             var other = search
             other.hints.append(instruction)
             #expect(outcome(.drivePress(other)) == .refuse)

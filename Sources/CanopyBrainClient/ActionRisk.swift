@@ -484,9 +484,11 @@ extension ActionRisk {
         }
     }
 
+    enum RiskText { case action, search, link, route }
+
     // AX names can require a handoff, never grant permission. Do not infer a
     // destructive action from a generic key or a file name in the Finder window.
-    static func requiresUser(_ name: String, bundle: String, link: Bool = false, navigationRoute: Bool = false) -> Bool {
+    static func requiresUser(_ name: String, bundle: String, context: RiskText = .action) -> Bool {
         let sequences = wordSequences(name)
         let tokens = Set(sequences.joined())
         switch bundle.lowercased() {
@@ -496,9 +498,9 @@ extension ActionRisk {
                  !tokens.isDisjoint(with: ["immediately", "permanently", "permanent"]))
         case "com.apple.safari", "com.apple.safari.technologypreview":
             if !tokens.isDisjoint(with: paymentWords),
-               (!link && !navigationRoute) || paymentInstruction(name) { return true }
+               context == .action || paymentInstruction(name) { return true }
             if tokens.contains("checkout") { return true }
-            return sequences.contains { terms in
+            for terms in sequences {
                 if tokens.contains("order") {
                     if !tokens.isDisjoint(with: ["place", "confirm", "submit"]) { return true }
                     // “Complete” can describe the history being viewed. Check every
@@ -506,18 +508,34 @@ extension ActionRisk {
                     for index in terms.indices where terms[index] == "complete" {
                         let before = terms.prefix(index)
                         let verb = ["my", "your", "the"].contains(before.last ?? "") ? before.dropLast().last : before.last
-                        guard link || navigationRoute, let verb, ["view", "show"].contains(verb),
+                        guard context != .action, let verb, ["view", "show"].contains(verb),
                               terms.dropFirst(index + 1).starts(with: ["order", "history"]) else { return true }
                     }
                 }
-                // An invitation need not repeat its subject in the URL. Check the
-                // destination independently and never exempt a second instruction.
-                let invitation = link && terms.count >= 4 && terms.starts(with: ["check", "out"]) &&
-                    ["our", "this", "the", "these"].contains(terms[2]) &&
-                    tokens.isDisjoint(with: ["cart", "basket", "order", "guest"])
-                let remaining = terms.dropFirst(invitation ? 2 : 0)
-                return zip(remaining, remaining.dropFirst()).contains { $0 == "check" && $1 == "out" }
             }
+            guard tokens.contains("check"), tokens.contains("out") else { return false }
+            // An invitation must fit within one slug. Preserve a split /check/out
+            // command and check every later segment for a separate instruction.
+            let segments = context == .route ? name.components(separatedBy: "/") : [name]
+            var previousCheck = false
+            for segment in segments {
+                let spellings = wordSequences(segment)
+                for terms in spellings {
+                    if previousCheck && terms.first == "out" { return true }
+                    let invitation = (context == .link || context == .route) && terms.count >= 4 &&
+                        terms.starts(with: ["check", "out"]) &&
+                        ["our", "this", "the", "these"].contains(terms[2]) &&
+                        tokens.isDisjoint(with: ["cart", "basket", "order", "guest"])
+                    let remaining = terms.dropFirst(invitation ? 2 : 0)
+                    if zip(remaining, remaining.dropFirst()).contains(where: { $0 == "check" && $1 == "out" }) {
+                        return true
+                    }
+                }
+                if spellings.first?.isEmpty == false {
+                    previousCheck = spellings.contains { $0.last == "check" }
+                }
+            }
+            return false
         default: return false
         }
     }
@@ -586,7 +604,7 @@ extension ActionRisk {
         let searchButton = !finder && !returning && control.web && control.surface == .window &&
             control.role == "AXButton" && control.form == .search && searchLabels.contains(phrase(control.label))
         if !renaming && !selectingTab && names.contains(where: {
-            requiresUser($0, bundle: bundle, link: link, navigationRoute: search || searchButton)
+            requiresUser($0, bundle: bundle, context: link ? .link : (search || searchButton ? .search : .action))
         }) {
             return refusal
         }
@@ -600,10 +618,10 @@ extension ActionRisk {
             return .refuse("I can’t verify what this dialog confirms. Please handle it yourself.")
         }
         if !finder {
-            func checkout(_ address: String?, navigationRoute: Bool = false) -> Bool {
+            func checkout(_ address: String?) -> Bool {
                 guard let address, let parts = URLComponents(string: address) else { return false }
                 func riskyRoute(_ route: String) -> Bool {
-                    requiresUser(route, bundle: bundle, navigationRoute: navigationRoute)
+                    requiresUser(route, bundle: bundle, context: .route)
                 }
                 func riskyLocation(_ location: URLComponents) -> Bool {
                     if riskyRoute(location.path) { return true }
@@ -621,8 +639,8 @@ extension ActionRisk {
             // An incomplete AX walk cannot rule out submission by a non-default web button.
             let formButton = control.role == "AXButton" &&
                 (control.form == .inside || (control.web && control.form == .unknown))
-            if checkout(control.url, navigationRoute: link) ||
-                ((activates || search || formButton) && checkout(control.page, navigationRoute: true)) {
+            if checkout(control.url) ||
+                ((activates || search || formButton) && checkout(control.page)) {
                 return refusal
             }
         }
