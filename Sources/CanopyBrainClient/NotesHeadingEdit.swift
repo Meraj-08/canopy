@@ -18,6 +18,13 @@ final class NotesHeadingEdit<Handle: Equatable> {
                 state.text.prefix(while: { !$0.isNewline }).utf8.elementsEqual(state.selected.utf8)
         }
 
+        func permitsHeading(_ expected: String) -> Bool {
+            // AX font names and sizes alone cannot prove where a mixed run starts.
+            guard state.style == .heading, state.fonts.count == 1 else { return false }
+            let title = String(expected.prefix(while: { !$0.isNewline }))
+            return title == state.selected || !state.titles.contains(title)
+        }
+
         func sameNote(as other: Observation) -> Bool {
             readable && folder == other.folder && list == other.list && row == other.row && editor == other.editor &&
                 state.folder.utf8.elementsEqual(other.state.folder.utf8)
@@ -33,14 +40,14 @@ final class NotesHeadingEdit<Handle: Equatable> {
     init?(original: Observation, prior: String, selection: NSRange, replacement: String,
           observe: @escaping (Bool) -> Observation?) {
         let state = original.state
-        guard original.readable, state.style == .heading, !state.fonts.isEmpty,
+        guard original.readable,
               state.text.utf8.elementsEqual(prior.utf8), state.range == selection,
               selection.length > 0, let range = AXPresentationPolicy.editorRange(selection, in: prior),
               !replacement.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               replacement.rangeOfCharacter(from: .newlines.union(.controlCharacters)) == nil,
               !ActionRisk.disguised(replacement), !ActionRisk.disguised(String(prior[range])),
               let expected = DesktopActionExecutor.inserting(replacement, into: prior, selection: selection),
-              !expected.utf8.elementsEqual(prior.utf8) else { return nil }
+              !expected.utf8.elementsEqual(prior.utf8), original.permitsHeading(expected) else { return nil }
         var start = 0, end = 0
         (prior as NSString).getParagraphStart(&start, end: nil, contentsEnd: &end,
             for: NSRange(location: selection.location, length: 0))
@@ -57,7 +64,7 @@ final class NotesHeadingEdit<Handle: Equatable> {
         guard !claimed else { return refusal }
         claimed = true
         guard text.utf8.elementsEqual(replacement.utf8), let fresh = observe(true),
-              fresh.sameNote(as: original), fresh.state.style == .heading,
+              fresh.sameNote(as: original), fresh.permitsHeading(expected),
               fresh.state.fonts == original.state.fonts, fresh.state.range == original.state.range,
               fresh.state.text.utf8.elementsEqual(original.state.text.utf8) else {
             lost = true

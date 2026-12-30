@@ -91,6 +91,68 @@ struct NotesHeadingEditTests {
         #expect(Edit.applies(bundle: "com.apple.Notes", role: "AXTextArea", selection: range, marked: { true }))
     }
 
+    @Test func mixedFontRunsCannotBeBoundWithoutRanges() throws {
+        let original = note(prior)
+        func mixed(_ italicSuffix: Int) -> Edit.Observation {
+            let length = original.state.range.length
+            let runs: [(NSRange, NoteState.Font)] = [
+                (.init(location: 0, length: length - italicSuffix), .init(name: "Helvetica", size: 18)),
+                (.init(location: length - italicSuffix, length: italicSuffix), .init(name: "Helvetica-Oblique", size: 18))
+            ]
+            var state = original.state
+            state.fonts = runs.map { $0.1 } // Same projection as EverydayAccessibility.fonts.
+            return .init(folder: 1, list: 2, row: 3, editor: 4, state: state)
+        }
+        let before = mixed(3), changed = mixed(4)
+        #expect(before.state.fonts == changed.state.fonts)
+        let candidate = Edit(original: before, prior: prior, selection: before.state.range,
+                             replacement: "Saturday", observe: { _ in changed })
+        #expect(candidate == nil)
+        if let candidate { #expect(candidate.precommit("Saturday") != nil) }
+        let edit = try #require(Edit(original: original, prior: prior, selection: original.state.range,
+                                     replacement: "Saturday", observe: { _ in changed }))
+        #expect(edit.precommit("Saturday")?.dispatchCertainty == .notSent)
+    }
+
+    @Test(arguments: ["existing", "duringReview", "unique", "staleList"])
+    func firstHeadingMustRemainUnique(_ scenario: String) throws {
+        func title(_ name: String, collision: Bool) -> Edit.Observation {
+            var state = note(name + "\nBody").state
+            state.selected = name
+            state.titles = [name, collision ? "Budget" : "Projects"]
+            state.range = NSRange(location: 0, length: name.utf16.count)
+            return .init(folder: 1, list: 2, row: 3, editor: 4, state: state)
+        }
+        let original = title("Plan", collision: scenario == "existing")
+        let candidate = Edit(original: original, prior: original.state.text, selection: original.state.range,
+                             replacement: "Budget", observe: { beforeWrite in
+            if beforeWrite { return title("Plan", collision: scenario == "duringReview" || scenario == "existing") }
+            if scenario == "staleList" {
+                var stale = original.state
+                stale.text = "Budget\nBody"
+                return .init(folder: 1, list: 2, row: 3, editor: 4, state: stale)
+            }
+            return title("Budget", collision: false)
+        })
+        var writes = 0
+        if scenario == "existing" { #expect(candidate == nil) }
+        else { try #require(candidate != nil) }
+        if let edit = candidate {
+            if let refusal = edit.precommit("Budget") {
+                #expect(refusal.dispatchCertainty == .notSent)
+            } else {
+                writes += 1
+                if scenario == "staleList" {
+                    #expect(edit.effect() == .none)
+                    #expect(edit.precommit("Budget") != nil)
+                } else {
+                    guard case .verified = edit.effect() else { Issue.record("Rename was not verified"); return }
+                }
+            }
+        }
+        #expect(writes == (scenario == "unique" || scenario == "staleList" ? 1 : 0))
+    }
+
     @Test func exactParagraphOnly() {
         let original = note(prior)
         for selection in [NSRange(location: 8, length: 3), NSRange(location: 8, length: 0)] {
