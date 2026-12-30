@@ -141,6 +141,7 @@ extension LiveConversationTests {
                     expectedSession: "fixture"))
             }
             var first: (query: UUID, entry: UUID, revision: UUID, answer: String)?
+            let markerHeading = "Look for the highlighted area."
             for (index, question) in ["Canopy, where is the outward route?", "Canopy, what about the return route?"].enumerated() {
                 let message = try #require(SpokenInterrupt.addressedText(question))
                 let query = UUID()
@@ -187,7 +188,8 @@ extension LiveConversationTests {
                 }
                 let x: Double = index == 0 ? 0.125 : 0.75
                 await session.handleServerEvent(.drawAnnotation(revision: revision, id: request, kind: "circle",
-                                                               x: x, y: 0.25, width: 0.125, height: 0.25, label: nil))
+                                                               x: x, y: 0.25, width: 0.125, height: 0.25,
+                                                               label: index == 0 ? "Start here" : nil))
                 let detail = draft + String(repeating: " follows the marked path.", count: 100)
                 let answer = detail + (index == 1 ? " Example key: AKIAIOSFODNN7EXAMPLE" : "")
                 let expected = detail + (index == 1 ? " Example key: [REDACTED:AWS_KEY]" : "")
@@ -218,21 +220,28 @@ extension LiveConversationTests {
                     #expect(session.replyReference(for: first.entry) == nil)
                     checkCaption("Pointing", expected)
                     // Stay expanded through completion, then repeat via the no-room
-                    // control with no placement. Each render must have one safe row.
+                    // control with no placement. The marker heading must never repeat
+                    // the raw answer, even when a distinct warning replaces the status.
                     try #require(probe.expanded)
+                    try #require(session.statusLine == answer && session.annotationStore.items.last?.label == nil)
                     _ = try mount(nil)
-                    #expect(probe.lines == [expected])
+                    #expect(probe.lines == [markerHeading, expected])
                     try expand(overflow: false)
-                    #expect(probe.lines == [expected])
+                    #expect(probe.lines == [markerHeading, expected])
                     #expect(probe.expansions == 2)
                     let warning = "The window changed. Check the target."
                     session.statusLine = warning
                     _ = try mount(nil)
-                    #expect(probe.lines == [expected, warning])
+                    #expect(probe.lines == [markerHeading, expected, warning])
                     try checkCompactMenuReply(session, expected: expected)
                     #expect(session.statusLine == warning && session.confirmedVoice == recording)
                     try checkCompactWarning(session, warning: warning, bundle: target.bundle)
                     session.statusLine = answer
+                    probe.expanded = false
+                } else {
+                    probe.expanded = true
+                    _ = try mount(nil)
+                    #expect(probe.lines == ["Start here", expected])
                     probe.expanded = false
                 }
                 let reply = try #require(session.compactConversationBubble(dismissed: editor.dismissedReply))
@@ -261,7 +270,7 @@ extension LiveConversationTests {
             session.statusLine = "  " + rejected + "  "
             probe.expanded = true
             _ = try mount(nil)
-            #expect(probe.lines == ["This reply couldn’t be displayed safely."])
+            #expect(probe.lines == [markerHeading, "This reply couldn’t be displayed safely."])
             session.showLocalMemoryReply("A local answer")
             #expect(session.activeEntryID == nil && !session.hasGuidePanelReply)
         }
