@@ -1,4 +1,4 @@
-"""One command's advisory blank-editor evidence. Never an approval or retry."""
+"""Live creation identity and advisory blank-editor evidence. Never an approval."""
 
 from __future__ import annotations
 
@@ -49,6 +49,36 @@ class CreatedDocument:
     window: int
     revision: int
     editor: int
+    generation: int = 0
+
+    def current(self, s: BrainSession, task_id: str) -> bool:
+        # Unsaved documents have no persistent file ID. The native executor
+        # retains the actual AX window/field pair only for this live creation.
+        focused = [el for el in s.elements.values() if el.focused]
+        return (self.session_id == s.session_id and self.task_id == task_id
+                and s.mode == ExecutionMode.DRIVE and s.safety.drive_consent
+                and not s.stopped and not s.scope_revoked and not s.capture_held
+                and not s.observation_invalidated.is_set() and not s.transient_layer
+                and s.scan_status == "complete" and not s.has_secure_control()
+                and s.active_app == "com.apple.TextEdit" and self.scope == s.scope_id
+                and self.window == s.observed_window_id and self.revision == s.observation_id
+                and self.generation == s.capture_generation
+                and len(focused) == 1 and focused[0].ref == self.editor
+                and focused[0].role == "AXTextArea" and focused[0].enabled
+                and not focused[0].ambiguous and focused[0].value_preview in (None, ""))
+
+    @classmethod
+    def from_scan(cls, session_id: str, effect: PendingEffect, scope: object, window: object,
+                  editor: int, generation: int) -> CreatedDocument | None:
+        # Only a candidate until native command-specific readback and settlement.
+        previous, current = _uuid(effect.scope), _uuid(scope)
+        if (not effect.document_task or effect.app != "com.apple.TextEdit"
+                or not isinstance(scope, str) or not previous or not current or previous == current
+                or type(effect.window) is not int or not 0 < effect.window < 2**32 or effect.window == window
+                or type(window) is not int or not 0 < window < 2**32):
+            return None
+        return cls(session_id, effect.document_task, effect.command_id, scope, window,
+                   effect.revision + 1, editor, generation)
 
     @classmethod
     def verified(cls, s: BrainSession, effect: PendingEffect) -> CreatedDocument | None:

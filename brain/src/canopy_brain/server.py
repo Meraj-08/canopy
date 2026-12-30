@@ -229,9 +229,31 @@ class PendingEffect:
     mail_keep: int | None = None
     expected_archive_proof: str | None = None
     capture_generation: int = 0
+    creation_scan: CreatedDocument | None = None
     document_edit: bool = False
     document_task: str | None = None
     blankness: BlanknessCheck | None = field(default=None, repr=False, compare=False)
+
+    def with_creation_scan(self, session_id: str, data: dict) -> PendingEffect:
+        # Validate before normalizing elements into a ref-keyed map. Neither
+        # duplicate refs nor an absent generation may disappear in that step.
+        generation = data.get("capture_generation")
+        controls = data.get("elements")
+        if (self.kind != CommandKind.NEW_DOCUMENT or not self.document_task
+                or self.command_id != data.get("cmd_id") or data.get("active_app") != self.app
+                or type(generation) is not int or not 0 < self.capture_generation < generation < 2**64
+                or data.get("transient_layer") is not None or data.get("omission_reason") is not None
+                or data.get("capture_held", False) is not False or data.get("scope_revoked", False) is not False
+                or not CanopyBrainServer._valid_voice_controls(controls)):
+            return self
+        focused = [e for e in controls if e.get("focused")]
+        if (len(focused) != 1 or focused[0].get("enabled") is not True
+                or focused[0].get("secure") is not False or focused[0].get("value") not in (None, "")
+                or focused[0].get("value_preview") not in (None, "")):
+            return self
+        scan = CreatedDocument.from_scan(session_id, self, data.get("scope_id"), data.get("window_id"),
+                                         focused[0]["ref"], generation)
+        return replace(self, creation_scan=scan)
 
     def matches_readback(self, data: dict) -> bool:
         """One native read-only check after revocation, independent of action.result."""
@@ -1807,7 +1829,8 @@ class BrainSession:
             needs_review = task and (task.redirected or (native_paragraph and cmd.kind == CommandKind.PRESS) or (
                 task.resumed and (save_stamp is not None or cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET))))
             panel_review = save_stamp is not None and save_stamp.startswith("untitled:")
-            if deferred_step or provider_name == "local:pointing" or repeated or needs_review or panel_review or unrequested or (
+            draft_edit = cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET) and cmd.args.get("expect") == "new_document"
+            if draft_edit or deferred_step or provider_name == "local:pointing" or repeated or needs_review or panel_review or unrequested or (
                             assessment.decision == SafetyDecision.CONFIRM
                             and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET)
                             and not defer_return_to_mac):
@@ -1870,6 +1893,13 @@ class BrainSession:
                 or proposed_revision != (self.observation_id, self.active_app, self.mode, self.scope_id, self.target_app)):
             record_outcome(cmd_id, False, failed_reason="stale")
             return {"ok": False, "status": "stale", "reason": "Observation changed before dispatch"}
+        if (general and self.tracked_observations and defer_document_receipt
+                and cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET)
+                and (not origin or not task or not origin.current(self, task.task_id)
+                     or cmd.args.get("expect") != "new_document" or cmd.args.get("review") != "required"
+                     or (cmd.kind == CommandKind.AX_SET and cmd.element_ref != origin.editor))):
+            record_outcome(cmd_id, False, failed_reason="stale")
+            return {"ok": False, "status": "stale", "reason": "New document binding expired"}
         if deferred_step and not deferred_step.ready(task, cmd):
             record_outcome(cmd_id, False, failed_reason="stale")
             return {"ok": False, "status": "stale", "reason": "Approval is no longer current"}
@@ -2220,10 +2250,16 @@ class BrainSession:
                 or effect.kind not in (CommandKind.NEW_DOCUMENT, CommandKind.TYPE, CommandKind.AX_SET)
                 or self.observation_id != effect.revision + 1 or self.observation_invalidated.is_set()):
             return False
+        origin = None
+        if effect.kind == CommandKind.NEW_DOCUMENT and self.general_act and self.tracked_observations:
+            origin = effect.creation_scan
+            if (not origin or origin.command_id != cmd_id or not effect.document_task
+                    or not origin.current(self, effect.document_task)):
+                return False
         if not self._record_effect(JournalStatus.VERIFIED, reconcile=True):
             return False
         if effect.kind == CommandKind.NEW_DOCUMENT:
-            self._document_origin = CreatedDocument.verified(self, effect)
+            self._document_origin = origin or CreatedDocument.verified(self, effect)
         self.pending_effect = None
         self._reconcile_dispatch_effect(effect.command_id)
         return True
@@ -5116,6 +5152,16 @@ class CanopyBrainServer:
                         env.data.update(ok=False, verified=False, retryable=False, partial_change=False,
                                         dispatch_certainty=DispatchCertainty.POSSIBLY_SENT, evidence="")
                     effect = session.pending_effect
+                    # Do not infer native certainty from legacy success flags
+                    # or treat a signed review requirement as the user's answer.
+                    if (effect and session.general_act and effect.document_task
+                            and raw_result.get("cmd_id") == effect.command_id and raw_result.get("ok") is True
+                            and (raw_result.get("dispatch_certainty") != DispatchCertainty.OBSERVED_EFFECT
+                                 or raw_result.get("partial_change") is not False
+                                 or (effect.document_edit and raw_result.get("approved") is not True))):
+                        env.data.update(ok=False, verified=False, retryable=False, partial_change=False,
+                                        dispatch_certainty=DispatchCertainty.POSSIBLY_SENT,
+                                        evidence="", message="Incomplete native document receipt.")
                     # A contradictory refusal cannot settle the document write.
                     # Check before privacy or observation fallback rewrites flags.
                     if (effect and effect.document_edit and raw_result.get("cmd_id") == effect.command_id
@@ -5294,6 +5340,8 @@ class CanopyBrainServer:
                         if (effect and effect.kind == CommandKind.MAIL and cmd_id == effect.command_id
                                 and effect.matches_mail_snapshot(env.data, session=session)):
                             mail_snapshot = effect
+                        if effect and session.general_act and effect.kind == CommandKind.NEW_DOCUMENT:
+                            session.pending_effect = effect.with_creation_scan(session.session_id, env.data)
                         last_observed_command = cmd_id
                     session.lesson_document = None
                     session.lesson_status_verified = False

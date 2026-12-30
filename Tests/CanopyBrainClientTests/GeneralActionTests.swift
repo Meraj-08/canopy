@@ -34,8 +34,9 @@ struct GeneralActionTests {
         var onWrite: () -> Void = {}
     }
 
-    private func action(kind: String = "ax_press", review: String? = nil, expires: Double = 60) throws -> DesktopAction {
+    private func action(kind: String = "ax_press", expect: String? = nil, review: String? = nil, expires: Double = 60) throws -> DesktopAction {
         var args: [String: Any] = [:]
+        if let expect { args["expect"] = expect }
         if let review { args["review"] = review }
         let now = Date().timeIntervalSince1970
         let wire: [String: Any] = ["cmd_id": "c", "kind": kind, "element": 1, "args": args, "permit": [
@@ -69,6 +70,24 @@ struct GeneralActionTests {
             effect: { app.onEffect(); return app.effect },
             evidence: "Pressed.", timing: .init(settle: .milliseconds(60), interval: .milliseconds(10)))
         return gate.endCommand(result)
+    }
+
+    @Test func createdEditorChangesDuringCoverCheck() async throws {
+        let app = App()
+        let gate = try gate()
+        let edit = try action(kind: "type", expect: "new_document", review: "required")
+        let revision = try #require(gate.activeRevision)
+        try #require(gate.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 60))
+        let outcome = await GeneralAction.perform(edit, authority: gate, risk: .run,
+            confirm: { app.asked.append($0); return true },
+            current: { true }, recheck: { .run }, ready: { app.ready },
+            precommit: { app.ready = false; return nil },
+            write: { app.writes += 1; return .delivered }, effect: { .none }, evidence: "Fixture")
+        let result = gate.endCommand(outcome)
+        #expect(app.asked.count == 1)
+        #expect(!app.ready)
+        #expect(!result.ok)
+        #expect(app.writes == 0)
     }
 
     enum PixelChange: CaseIterable { case expired, changed, unchanged }

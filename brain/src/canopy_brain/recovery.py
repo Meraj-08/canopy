@@ -2215,6 +2215,17 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     _, activate_each_once = goal_activation_requirement(goal)
     needs_document = requests_document(goal)
     insertion = document_insertion(goal) if needs_document else None
+    # A fragment like "open TextEdit, new document, type ..." is not
+    # explicit creation authority. Do not fall back to an existing editor.
+    draft_fragment = (session.general_act and not needs_document and any(
+        re.fullmatch(r"(?:a )?new (?:textedit )?(?:document|doc|draft)", part, re.I)
+        for part in _clauses(goal)))
+    # Only this live, short Drive sequence can use the open as its baseline.
+    # A verified open is progress, never evidence of an empty or new editor.
+    live_draft = (session.general_act and session.tracked_observations and session.mode == ExecutionMode.DRIVE
+                  and insertion and insertion[0] == len(task.steps) - 1 and len(task.steps) in (2, 3)
+                  and (len(task.steps) == 2 or (requested_app(task.steps[0]["request"]) or "").casefold() == "textedit"))
+    draft_baseline = session._plan_target() if live_draft and session.active_app == "com.apple.TextEdit" else None
     new_editor = None
     document_id = None
     document_edited = False
@@ -2824,6 +2835,21 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("blocked", "Use an observed control")
                 if cmd.kind == K.OPEN and not destination:
                     return finish("blocked", "Unsupported application")
+                if draft_fragment and cmd.kind in (K.TYPE, K.AX_SET):
+                    return finish("blocked", "Ask explicitly to create a new TextEdit document before typing.")
+                if live_draft and not cmd.is_read_only:
+                    if cmd.kind == K.OPEN:
+                        if receipts or destination != "com.apple.TextEdit":
+                            return finish("blocked", "The requested open cannot be repeated or redirected.")
+                    elif cmd.kind == K.NEW_DOCUMENT:
+                        if (new_editor or draft_baseline != session._plan_target()
+                                or not session.observed_window_id or not session.scope_id
+                                or session.scan_status != "complete" or session.has_secure_control()
+                                or (len(task.steps) == 3 and (cursor != 1 or len(receipts) != 1
+                                    or receipts[0]["action"] != "open"))):
+                            return finish("stale", "Check the original TextEdit window before creating a document.")
+                    elif cmd.kind not in (K.TYPE, K.AX_SET):
+                        return finish("blocked", "Only the requested document and text are authorized.")
                 if cmd.kind == K.NEW_DOCUMENT and (not needs_document or not allows_textedit_creation(goal)):
                     return finish("blocked", "Creating a blank document requires an explicit request")
                 # Compare model instructions before adding internal execution constraints.
@@ -3356,11 +3382,14 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         if (new_editor is None or new_editor[0] in previous_refs
                                 or (binding.window_id is not None and new_editor[1] == binding.window_id)):
                             return finish("unverified", "Expected a newly focused document editor")
-                        document_id = f"draft-{session.observation_id}"
+                        # An opaque receipt join key, never authority to edit.
+                        document_id = fingerprint((task.task_id, result.get("cmd_id"), new_editor))
                     if bound_edit:
                         if _document_editor(session) != new_editor:
                             return finish("stale", "Document changed after editing")
                         document_edited = True
+                    if live_draft and cmd.kind == K.OPEN:
+                        draft_baseline = session._plan_target()
                     if document_action and not session.settle_document_effect(result.get("cmd_id")):
                         return finish("stale", "TextEdit receipt no longer matches the pending action")
                     task.commands_verified += 1
