@@ -1,4 +1,5 @@
 """Synthetic goals, scripted replies and disposable observations only."""
+import asyncio
 from dataclasses import replace
 import json
 import unittest
@@ -160,11 +161,12 @@ class PlanLoopTests(GeneralActFixture):
             with self.assertRaises(ValueError):
                 TaskPlan.parse(goal, too_large)
 
-    async def stream_plan(self, *packets):
+    async def stream_plan(self, *packets, body=Body, structured=True):
         goal, payload = self.maximum_plan()
-        prefix = f"plan 1 {payload} :: "
-        replies = iter([Body(delta(prefix[:90]), delta(prefix[90:]), *packets),
-                        Body(delta('say "Check"'), DONE)])
+        if structured:
+            prefix = f"plan 1 {payload} :: "
+            packets = (delta(prefix[:90]), delta(prefix[90:]), *packets)
+        replies = iter([body(*packets), Body(delta('say "Check"'), DONE)])
         requests = []
 
         def respond(request):
@@ -256,11 +258,45 @@ class PlanLoopTests(GeneralActFixture):
         self.assertEqual(len(requests), 1)
         self.assertFalse(self.commands or self.permits)
 
+    async def test_stop_during_structured_reply_discards_late_completion(self):
+        late = asyncio.Event()
+        stop = self.s.stop_all
+
+        class LateCompletion(Body):
+            async def __aiter__(self):
+                async for packet in super().__aiter__():
+                    yield packet
+                asyncio.get_running_loop().call_soon(stop)
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    late.set()
+                    yield DONE
+
+        with patch.object(self.s.permits, "issue", wraps=self.s.permits.issue) as issue:
+            task, requests = await asyncio.wait_for(
+                self.stream_plan(delta("open TextEdit\n"), body=LateCompletion), 2)
+        self.assertTrue(late.is_set())
+        self.assertEqual(task["status"], "stopped", task)
+        self.assertEqual(len(requests), 1)
+        issue.assert_not_called()
+        self.assertFalse(self.commands or self.s.planner_producers)
+
+    async def test_plain_head_dispatches_while_stream_is_open(self):
+        self.outcomes = [(verified("Foreground app verified"), [], "com.apple.TextEdit")]
+        task, requests = await asyncio.wait_for(
+            self.stream_plan(delta("open TextEdit\n"), asyncio.Event(), structured=False), 2)
+        self.assertEqual(task["status"], "handoff", task)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual([c["kind"] for c in self.commands], ["open"])
+
     async def test_structured_lookahead_cannot_hide_token_cutoff(self):
         self.outcomes = [(verified("Foreground app verified"), [], "com.apple.TextEdit")]
-        task, requests = await self.stream_plan(
-            delta("open TextEdit\nnode 2 :: ax_press #9\n"),
-            event({"choices": [{"finish_reason": "length"}]}))
+        with patch.object(self.s.permits, "issue", wraps=self.s.permits.issue) as issue:
+            task, requests = await self.stream_plan(
+                delta("open TextEdit\nnode 2 :: ax_press #9\n"),
+                event({"choices": [{"finish_reason": "length"}]}))
+        issue.assert_not_called()
         self.assertFalse(self.commands or self.permits)
         self.assertEqual(task["status"], "failed", task)
         self.assertEqual(len(requests), 1)
