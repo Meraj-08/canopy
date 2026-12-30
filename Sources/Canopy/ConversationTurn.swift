@@ -10,6 +10,7 @@ final class ConversationTurn {
     private let liveVoice: Bool
     private let transientReply: Bool
     private var appNotesName: String?
+    private(set) var lastResultID: String?
     private var pendingAction: (id: String, kind: String)?
     private var writtenReply: String?
     private var finished = false
@@ -88,6 +89,7 @@ final class ConversationTurn {
     private func record(id: String, kind: String, verified: Bool, certainty: DispatchCertainty,
                         counts: TaskProgressNote.ArchiveCounts?) {
         guard !finished else { return }
+        lastResultID = id
         if pendingAction?.id == id { pendingAction = nil }
         // A successful zero-input readback (including an already matching
         // placement) is evidence of a check only. Dispatch alone proves nothing.

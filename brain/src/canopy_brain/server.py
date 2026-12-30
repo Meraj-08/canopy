@@ -1860,6 +1860,11 @@ class BrainSession:
                 blankness = BlanknessCheck(origin, cmd_id, review_deadline)
         else:
             cmd_id = self.next_cmd_id()
+        if (task and gesture_frame and cmd.kind == CommandKind.VISUAL_ACT
+                and cmd.args.get("operation") == "move" and not task.resumed and not task.redirected):
+            # Bind the ordinary planner task to the already signed command ID.
+            # A terminal result can acknowledge this refusal without exporting AX evidence.
+            cmd_id = f"move-{task.task_id}-{cmd_id}"
         if native_paragraph:
             # The permit binds the ID. A late action cannot fall through to a generic menu or key.
             cmd_id = "paragraph-" + cmd_id

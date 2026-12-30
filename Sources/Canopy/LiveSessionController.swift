@@ -128,6 +128,7 @@ final class LiveSessionController: ObservableObject {
     }
     var paragraph: ParagraphHandoff?
     var paragraphReceipt: EditDestination<AXUIElement>?
+    var pendingMotion: PendingMotion?
     var continuity: (scope: ContinuityScope, retiredSource: DesktopTarget?)?
     var editReviews = EditReviewAdmission()
     @Published var textEditFirstFailure: String?
@@ -135,7 +136,10 @@ final class LiveSessionController: ObservableObject {
     static let textEditLog = Logger(subsystem: "dev.canopy.Canopy", category: "TextEditEntry")
     @Published var activeEntryID: UUID? {
         didSet {
-            if activeEntryID != oldValue { instantReplyEntryID = nil }
+            if activeEntryID != oldValue {
+                pendingMotion = nil
+                instantReplyEntryID = nil
+            }
         }
     }
     /// Instant commands retain a checked outcome, but their text is also a written reply.
@@ -806,6 +810,7 @@ final class LiveSessionController: ObservableObject {
     var windowStream: WindowFrameStream? {
         didSet {
             guard oldValue !== windowStream else { return }
+            pendingMotion = nil
             oldValue?.publicationChanged = nil
             let confirmed = windowStream?.hasPublishedFrame == true
             if pipCaptureConfirmed != confirmed { pipCaptureConfirmed = confirmed }
@@ -898,7 +903,10 @@ final class LiveSessionController: ObservableObject {
     var takeoverDetector: HumanTakeoverDetector?
     @Published var boundTarget: DesktopTarget? {
         didSet {
-            if boundTarget == nil || oldValue != boundTarget { continuity = nil }
+            if boundTarget == nil || oldValue != boundTarget {
+                pendingMotion = nil
+                continuity = nil
+            }
             if boundTarget != nil { pairedObservationAllowsWindowlessTask = false }
         }
     }
@@ -997,6 +1005,7 @@ final class LiveSessionController: ObservableObject {
     var connectionAttempt: Task<Void, Error>?
     var generation = 0 {
         didSet {
+            pendingMotion = nil
             activeGroundedGuide = nil
             if let preview = memoryMutationPreview {
                 memoryMutationPreview = nil

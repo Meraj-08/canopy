@@ -3239,6 +3239,13 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("stopped", "Stopped")
                 await cleanup.aclose()
                 turn.check_stream()
+                unsent_move = (cmd.kind == K.VISUAL_ACT and cmd.args.get("operation") == "move"
+                        and result.get("dispatched") and not result["ok"]
+                        and result.get("dispatch_certainty") == DispatchCertainty.NOT_SENT
+                        and not result.get("superseded"))
+                if unsent_move:
+                    # No Resume or automatic replan of an unsent pointer move.
+                    task.resumable = False
                 if result.get("superseded"):
                     task.resumable = previously_safe
                     if not superseded(cmd):
@@ -3299,7 +3306,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             archive.prepared = False
                         if cmd.args.get("operation") == "archive":
                             mail_review_invalidated = True
-                    if live_mail or not (cmd.kind not in REVIEWED_GESTURES and fresh and result.get("status") not in ("timeout", "stopped")
+                    if unsent_move or live_mail or not (cmd.kind not in REVIEWED_GESTURES and fresh and result.get("status") not in ("timeout", "stopped")
                             and result.get("dispatch_certainty") == DispatchCertainty.NOT_SENT
                             and result.get("retryable") and rejected < 2 and
                             (session.active_app, session.mode, session.scope_id) == (app, mode, scope)):

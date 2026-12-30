@@ -75,7 +75,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case taskStarted(mode: BrainExecutionMode, target: String?)
     case appNotesBypassed
     case taskBlocked(Blocker, summary: String)
-    case plannerResult(status: String, summary: String)
+    case plannerResult(status: String, summary: String, motion: MotionReceipt? = nil)
     case taskUpdated(status: String, summary: String)
     case windowRestoreVerified(command: String, summary: String)
     case budgetReservation(UUID, committedUSD: Double?)
@@ -143,7 +143,7 @@ public enum BrainServerEvent: Sendable, Equatable {
         if case .taskBlocked(_, let summary) = self {
             return .taskUpdated(status: "blocked", summary: summary)
         }
-        if case .plannerResult(let status, let summary) = self {
+        if case .plannerResult(let status, let summary, _) = self {
             return .taskUpdated(status: status, summary: summary)
         }
         if case .instantReply(let text) = self {
@@ -152,7 +152,7 @@ public enum BrainServerEvent: Sendable, Equatable {
         return self
     }
 
-    private static func taskResult(_ task: [String: Any], data: [String: Any]) -> Self? {
+    private static func taskResult(_ task: [String: Any], data: [String: Any], session: String? = nil) -> Self? {
         guard let status = task["status"] as? String else { return nil }
         let summary = task["summary"] as? String
         let code = task["code"] as? String ?? data["code"] as? String ?? data["provider_error"] as? String
@@ -163,7 +163,7 @@ public enum BrainServerEvent: Sendable, Equatable {
         if data["route"] as? String == "planner", status != "stopped",
            let provider = data["provider"] as? String, !provider.isEmpty {
             guard !provider.lowercased().hasPrefix("fake:") else { return .noModel }
-            return .plannerResult(status: status, summary: summary ?? status)
+            return .plannerResult(status: status, summary: summary ?? status, motion: MotionReceipt(data, session: session))
         }
         // Only a verified instant command uses the localized reply as its summary.
         let isReply = data["route"] as? String == "instant" && status == "completed"
@@ -293,7 +293,7 @@ public enum BrainServerEvent: Sendable, Equatable {
             }
             if expectedSession != nil, task["status"] as? String == "stopped",
                data["control"] as? String == "stop_task" { return .spokenTaskStop }
-            return taskResult(task, data: data)
+            return taskResult(task, data: data, session: expectedSession)
 
         case "budget.reserve":
             guard let raw = data["request_id"] as? String, let id = UUID(uuidString: raw) else { return nil }
