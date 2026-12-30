@@ -16,6 +16,7 @@ OPEN = 'plan 1 [[],[["app","TextEdit",[]],["document","create a new document",[1
 CREATE = 'node 2 :: new_document'
 TYPE = 'node 3 :: type amber'
 REVIEW = "12345678-ABCD-4ABC-8ABC-123456789012"
+REQUEST = "AAAAAAAA-1111-4222-8333-444444444444"
 PROOF = "AX verified a new focused blank unsaved TextEdit document"
 FIELD = dict(ref=2, label="Body", role="AXTextArea", focused=True, enabled=True, secure=False,
              frame=[20, 20, 500, 300])
@@ -80,6 +81,14 @@ class DocumentSession:
         scan = dict(self.draft, capture_generation=self.session.capture_generation + 1,
                     elements=[dict(FIELD, ref=7)], draft_review=review)
         return edit, scan
+
+    async def terminal_receipt(self):
+        edit, scan = await self.draft_scan()
+        self.observation("ax.elements", scan, cmd_id=edit)
+        self.refuse_draft(edit)
+        receipt = (await self.read("task.updated")).data["draft_decline"]
+        await self.read("budget.update")
+        return receipt
 
     def refuse_draft(self, edit, **changes):
         refusal = dict(ok=False, verified=False, dispatch_certainty="not_sent", retryable=False,
@@ -590,6 +599,13 @@ class TestDraftProgress(DocumentSession, PairedOpenFixture):
 
         self.socket.send = capture
 
+    async def test_progress_does_not_reopen_task(self):
+        receipt = await self.terminal_receipt()
+        self.assertTrue(self.progress)
+        self.submit("draft.correction.check", draft_decline=receipt, request_id=REQUEST)
+        self.assertTrue((await self.read("draft.correction.checked")).data["matched"])
+        self.assertFalse(self.session.tasks[receipt["task_id"]].resumable)
+
     async def test_decline_receipt_cannot_resume_with_replacement(self):
         edit, scan = await self.draft_scan()
         self.observation("ax.elements", scan, cmd_id=edit)
@@ -608,3 +624,186 @@ class TestDraftProgress(DocumentSession, PairedOpenFixture):
         self.assertIsNone(self.session._draft_decline)
         self.assertIsNone(self.session._document_origin)
         self.assertIsNone(self.session.pending_effect)
+
+
+class TestPrivateDraft(DocumentSession, PairedOpenFixture):
+    spoken = False
+    options = dict(PairedOpenFixture.options, private_history=True)
+
+    async def test_private_receipt_is_not_retained(self):
+        receipt = await self.terminal_receipt()
+        self.assertIsNone(self.session._deferred_draft)
+        self.submit("draft.correction.check", draft_decline=receipt, request_id=REQUEST)
+        self.assertEqual((await self.read("draft.correction.checked")).data, dict(request_id=REQUEST, matched=False))
+
+
+class TestDeferredDraft(DocumentSession, PairedOpenFixture):
+    spoken = False
+
+    async def check(self, receipt, matched=False, **changes):
+        data = dict(draft_decline=receipt, request_id=REQUEST)
+        self.submit("draft.correction.check", **dict(data, **changes))
+        reply = await self.read("draft.correction.checked")
+        self.assertEqual(reply.data, dict(request_id=changes.get("request_id", REQUEST), matched=matched))
+
+    async def test_one_match_never_dispatches(self):
+        receipt = await self.terminal_receipt()
+        calls = len(self.prompts)
+        await self.check(receipt, True)
+        await self.check(receipt)
+        self.assertEqual(len(self.prompts), calls)
+        self.assertEqual(len(self.actions), 3)
+        self.assertEqual(list(self.session.tasks), [receipt["task_id"]])
+        self.assertFalse(self.session.tasks[receipt["task_id"]].resumable)
+        self.assertIsNone(self.session.pending_effect)
+        self.assertIsNone(self.session._document_origin)
+
+    async def test_rejects_literal_without_echo_or_retry(self):
+        receipt = await self.terminal_receipt()
+        calls = len(self.prompts)
+        await self.check(receipt, text="  Blue  ")
+        await self.check(receipt)
+        self.assertEqual(len(self.prompts), calls)
+
+    async def test_review_uuid_is_not_a_new_request(self):
+        receipt = await self.terminal_receipt()
+        await self.check(receipt, request_id=REVIEW.lower())
+        await self.check(receipt)
+
+    async def test_bad_request_id_never_echoed(self):
+        receipt = await self.terminal_receipt()
+        self.submit("draft.correction.check", draft_decline=receipt, request_id="private text")
+        self.assertEqual((await self.read("draft.correction.checked")).data, {"matched": False})
+        await self.check(receipt)
+
+    async def test_wrong_session_spends_attempt(self):
+        receipt = await self.terminal_receipt()
+        data = dict(draft_decline=receipt, request_id=REQUEST)
+        self.socket.inbox.put_nowait(Envelope("draft.correction.check", data, session="other").to_json())
+        self.assertEqual((await self.read("error")).data["code"], "no_session")
+        await self.check(receipt)
+
+    async def test_resume_id_is_not_a_new_request(self):
+        receipt = await self.terminal_receipt()
+        await self.check(receipt, request_id=self.session.tasks[receipt["task_id"]].resume_id)
+
+    async def test_consent_revocation_cannot_be_reversed(self):
+        receipt = await self.terminal_receipt()
+        self.session.set_mode(self.session.mode, drive_consent=False)
+        self.session.set_mode(self.session.mode, drive_consent=True)
+        await self.check(receipt)
+
+    async def test_uncertain_decline_never_correlates(self):
+        edit, scan = await self.draft_scan()
+        self.observation("ax.elements", scan, cmd_id=edit)
+        self.refuse_draft(edit, dispatch_certainty="possibly_sent")
+        terminal = (await self.read("task.updated")).data
+        self.assertNotIn("draft_decline", terminal)
+        await self.read("budget.update")
+        await self.check(dict(session_id=self.sid, task_id=terminal["task"]["task_id"], review_id=REVIEW,
+                              creation_cmd_id=self.actions[1]["cmd_id"], declined_cmd_id=edit))
+
+    async def test_stale_target(self):
+        receipt = await self.terminal_receipt()
+        self.session.observed_window_id += 1
+        await self.check(receipt)
+
+    async def test_expired_before_timer_fires(self):
+        receipt = await self.terminal_receipt()
+        self.session._deferred_draft.expires = 0
+        await self.check(receipt)
+
+    async def test_idle_expiry_clears_metadata(self):
+        receipt = await self.terminal_receipt()
+        draft = self.session._deferred_draft
+        draft.expires = 0
+        self.session.defer_draft(draft)
+        await asyncio.sleep(0.01)
+        self.assertIsNone(self.session._deferred_draft)
+        self.assertIsNone(self.session._draft_timer)
+        await self.check(receipt)
+
+    async def test_stop(self):
+        receipt = await self.terminal_receipt()
+        self.submit("live.stop")
+        await self.read("live.state")
+        await self.check(receipt)
+
+    async def test_revocation(self):
+        receipt = await self.terminal_receipt()
+        self.submit("observation.held", reason="scope_revoked")
+        await self.check(receipt)
+        self.assertTrue(self.session.scope_revoked)
+
+    async def test_takeover(self):
+        receipt = await self.terminal_receipt()
+        self.submit("task.pause")
+        await self.read("task.pausing")
+        self.assertIsNone((await self.read("task.paused")).data["resume_id"])
+        await self.check(receipt)
+
+    async def test_duplicate_result(self):
+        receipt = await self.terminal_receipt()
+        self.refuse_draft(receipt["declined_cmd_id"])
+        await self.read("error")
+        await self.check(receipt)
+
+    async def test_malformed_frame(self):
+        receipt = await self.terminal_receipt()
+        self.socket.inbox.put_nowait("{")
+        await self.read("error")
+        await self.check(receipt)
+
+    async def test_disconnect(self):
+        await self.terminal_receipt()
+        await self.disconnect()
+        self.assertIsNone(self.session._deferred_draft)
+        self.assertIsNone(self.session._draft_timer)
+
+    async def test_peer_cannot_use_or_restore_receipt(self):
+        receipt = await self.terminal_receipt()
+        peer = Socket()
+        handler = asyncio.create_task(self.server.handle_connection(peer))
+        try:
+            nonce = "second-draft-owner"
+            options = dict(self.options, owner_nonce=nonce, owner_proof=make_owner_proof("test-owner", nonce))
+            peer.inbox.put_nowait(Envelope("session.create", options).to_json())
+            created = await asyncio.wait_for(peer.sent.get(), 1)
+            self.assertEqual(created.type, "session.created")
+            data = dict(draft_decline=receipt, request_id=REQUEST)
+            peer.inbox.put_nowait(Envelope("draft.correction.check", data, session=created.session).to_json())
+            reply = await asyncio.wait_for(peer.sent.get(), 1)
+            self.assertEqual(reply.data, dict(request_id=REQUEST, matched=False))
+        finally:
+            peer.inbox.put_nowait(None)
+            await asyncio.wait_for(handler, 1)
+        await self.check(receipt)
+
+    async def test_early_check_during_terminal_send(self):
+        send = self.socket.send
+        release = asyncio.Event()
+
+        async def suspend(wire):
+            await send(wire)
+            if Envelope.from_json(wire).type == "budget.update":
+                await release.wait()
+
+        self.socket.send = suspend
+        try:
+            receipt = await self.terminal_receipt()
+            await self.check(receipt)
+        finally:
+            release.set()
+        await self.check(receipt)
+
+
+def wrong_receipt(field):
+    async def test(self):
+        receipt = await self.terminal_receipt()
+        await self.check(dict(receipt, **{field: "other"}))
+        await self.check(receipt)
+    return test
+
+
+for field in ("session_id", "task_id", "review_id", "creation_cmd_id", "declined_cmd_id", "extra"):
+    setattr(TestDeferredDraft, "test_wrong_" + field, wrong_receipt(field))

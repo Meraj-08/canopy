@@ -44,7 +44,7 @@ from .dispatch import (
     execute_capability_plan,
     step_to_command,
 )
-from .document_blankness import BlanknessCheck, CreatedDocument, DraftDecline
+from .document_blankness import BlanknessCheck, CreatedDocument, DraftDecline, correction_check
 from .action_vision import ACTION_VISION, ActionVision
 from .capture.vision import VISION_CAPABILITY, VisualMemory
 from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseError,
@@ -599,6 +599,8 @@ class BrainSession:
         self.pending_effect: PendingEffect | None = None
         self._document_origin: CreatedDocument | None = None
         self._draft_decline: DraftDecline | None = None
+        self._deferred_draft: DraftDecline | None = None
+        self._draft_timer: asyncio.TimerHandle | None = None
         self._document_bindings: set[uuid.UUID] = set()
         self.mail_selection: tuple[int, str] | None = None
         self.journal: ActionJournal | None = None
@@ -983,11 +985,25 @@ class BrainSession:
         if expected == plan:
             self._plan_observation = _PlanObservation(task, plan, target, result)
 
+    def take_deferred_draft(self) -> DraftDecline | None:
+        draft, self._deferred_draft = self._deferred_draft, None
+        if self._draft_timer:
+            self._draft_timer.cancel()
+            self._draft_timer = None
+        return draft
+
+    def defer_draft(self, draft: DraftDecline) -> None:
+        self.take_deferred_draft()
+        self._deferred_draft = draft
+        self._draft_timer = asyncio.get_running_loop().call_later(
+            draft.expires - time.monotonic(), self.take_deferred_draft)
+
     def stop_all(self) -> None:
         """Immediate Esc x2 kill-switch: revokes all outstanding permits and halts live session."""
         self._forget_task_plan()
         self._document_origin = None
         self._draft_decline = None
+        self.take_deferred_draft()
         self.stopped = True
         if self._deferred_step:
             self._deferred_step.close()
@@ -1022,6 +1038,7 @@ class BrainSession:
         self.app_hints = None
         self.scroll_memory = ScrollFollowupMemory()
         if mode != self.mode or drive_consent is False:
+            self.take_deferred_draft()
             self._forget_task_plan()
             self.close_local_planner()
             if self.live_bridge:
@@ -1032,6 +1049,7 @@ class BrainSession:
 
     def invalidate_observation(self) -> None:
         self._draft_decline = None
+        self.take_deferred_draft()
         if self._deferred_step:
             self._deferred_step.close()
         self.close_local_planner()
@@ -1112,6 +1130,7 @@ class BrainSession:
         new_generation: int | None = None,
         invalidate_review: bool = True,
     ) -> int:
+        self.take_deferred_draft()
         self.window_text = None
         self.screen_text = None
         self.vision.clear()
@@ -1145,6 +1164,7 @@ class BrainSession:
         return self.capture_generation
 
     def revoke_capture_scope(self, reason: str = "scope_revoked") -> int:
+        self.take_deferred_draft()
         self.scroll_memory = ScrollFollowupMemory()
         self.window_text = None
         self.screen_text = None
@@ -1549,6 +1569,7 @@ class BrainSession:
         """Run a single Command through StreamGuard -> SafetyGate -> PermitIssuer -> Telemetry."""
         # Never carry a creation or approval through another command attempt.
         self._draft_decline = None
+        self.take_deferred_draft()
         origin, self._document_origin = self._document_origin, None
         blankness = None
         if self.scoped_background and not cmd.is_read_only:
@@ -3680,6 +3701,9 @@ class CanopyBrainServer:
                         and not asyncio.current_task().cancelling() and not correction_paused
                         and (receipt := draft.receipt(session, data["task"]))):
                     data = dict(data, draft_decline=receipt)
+                    if (len(self.sessions) == 1 and session.journal is self.journal
+                            and not session.scoped_background and not voice and not current_lesson):
+                        session.defer_draft(draft)
             await websocket.send(Envelope(kind, data, session=sid).to_json())
 
         # No paid submission until the authenticated owner has recorded its
@@ -4782,6 +4806,7 @@ class CanopyBrainServer:
                            task_stop: bool = False) -> None:
             nonlocal voice, current_lesson, checkpoint_on_disconnect
             session._draft_decline = None
+            session.take_deferred_draft()
             checkpoint_on_disconnect = reason == "disconnect" and not correction_paused and not session.scoped_background
             if reason != "disconnect" or session.scoped_background:
                 for task in session.tasks.values():
@@ -4865,6 +4890,11 @@ class CanopyBrainServer:
                     env = None if isinstance(message, bytes) else Envelope.from_json(message)
                 except ValueError:
                     env = None
+                # The very next inbound frame spends the opportunity, even
+                # malformed input, a different session ID, or an early check.
+                if session and (env is None or env.type != "draft.correction.check"
+                                or env.session != session.session_id):
+                    session.take_deferred_draft()
                 if session and session._draft_decline:
                     if (env is None or not self.owner_token or self.host not in LOOPBACK_HOSTS
                             or (env.type == "ax.elements" and not self._valid_voice_controls(env.data.get("elements")))
@@ -4948,6 +4978,8 @@ class CanopyBrainServer:
                         revocations_processed = True
                         reply["revocations_processed"] = True
                     session.on_mail_settled = self._retire_history_offers
+                    for peer in self.sessions.values():
+                        peer.take_deferred_draft()
                     self.sessions[session.session_id] = session
                     task_events = "task.started" in reply["capabilities"]
                     stream_replies = REPLY_CAPABILITY in reply["capabilities"]
@@ -4973,6 +5005,14 @@ class CanopyBrainServer:
                 if (session is None or env.session not in (None, session.session_id)
                         or (task_events and env.session is None)):
                     await emit("error", {"code": "no_session", "message": "Session mismatch"})
+                    continue
+                if env.type == "draft.correction.check" and not session.scoped_background:
+                    idle = (self.owner_token and self.host in LOOPBACK_HOSTS and len(self.sessions) == 1
+                            and env.session == session.session_id and worker and worker.done()
+                            and not worker.cancelled() and not worker.exception()
+                            and not (voice or current_lesson or hints or correction_paused
+                                     or session.review or session.history_offer))
+                    await emit("draft.correction.checked", correction_check(session, env.data, idle=bool(idle)))
                     continue
                 if env.type in ("reference.created", "reference.checked"):
                     if session._native_refs:

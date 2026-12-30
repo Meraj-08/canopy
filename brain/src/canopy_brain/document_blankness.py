@@ -255,3 +255,24 @@ class DraftDecline:
             return dict(session_id=o.session_id, task_id=o.task_id, creation_cmd_id=o.command_id,
                         review_id=self.review, declined_cmd_id=self.command)
         return None
+
+
+def correction_check(s: BrainSession, data: dict, *, idle: bool) -> dict:
+    """Correlate metadata only. This cannot prove native identity or approve an edit."""
+    draft = s.take_deferred_draft()
+    request = data.get("request_id")
+    key = _uuid(request)
+    if not key or key.version != 4:
+        return {"matched": False}
+    reply = {"request_id": request, "matched": False}
+    if (not draft or key == _uuid(draft.origin.scope) or key in s._document_bindings
+            or len(s._document_bindings) >= 1024):
+        return reply
+    s._document_bindings.add(key)
+    task = s.tasks.get(draft.origin.task_id)
+    if (idle and data.keys() == {"request_id", "draft_decline"} and task and not task.resumable
+            and key != _uuid(task.resume_id) and s._resume_history_clear()
+            and not (task.resumed or task.redirected or task.saw_directives)
+            and (receipt := draft.receipt(s, task.to_dict())) and receipt == data["draft_decline"]):
+        reply["matched"] = True
+    return reply
