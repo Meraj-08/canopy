@@ -7,6 +7,7 @@ package final class DeclinedDraft<Handle: Equatable> {
     private struct Review {
         let id, turn: UUID
         let command, proof: String
+        let declinedHash: Int
         let scan: DocumentBlankness.Scan
         let expires: ContinuousClock.Instant
         let permitExpiry: Double?
@@ -43,7 +44,8 @@ package final class DeclinedDraft<Handle: Equatable> {
                   permit.windowID == scan.origin.windowID, permit.captureGeneration == scan.generation,
                   action.referenceOwner.map({ $0.task_id == task }) ?? true else { return invalidate() }
         }
-        state = .declined(Review(id: review, turn: turn, command: action.id, proof: proof, scan: scan,
+        state = .declined(Review(id: review, turn: turn, command: action.id, proof: proof,
+                                 declinedHash: displayed.hashValue, scan: scan,
                                  expires: now + .seconds(10), permitExpiry: action.permit?.expiresAt,
                                  display: action.permit?.displayID))
     }
@@ -80,7 +82,8 @@ package final class DeclinedDraft<Handle: Equatable> {
               fresh.fieldRef > 0, .now < card.expires else { return false }
         if let expiry = card.permitExpiry, let display = card.display, let task = before.origin.draftTaskID {
             matched(DraftReview(id: card.id, turn: turn, task: task, command: command,
-                                fresh: fresh, display: display, expires: card.expires, permitExpiry: expiry))
+                                declinedHash: card.declinedHash, fresh: fresh, display: display,
+                                expires: card.expires, permitExpiry: expiry))
         }
         return true
     }

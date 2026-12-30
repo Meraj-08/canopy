@@ -489,7 +489,7 @@ public actor BrainConnection {
         check.completion.resume(returning: matched && currentDraft(check.review))
     }
 
-    package func checkDraft(_ match: DraftComparison.Match) async -> Bool {
+    func checkDraft(_ match: DraftComparison.Match) async -> Bool {
         let review = match.review
         guard deferredDraft == review else { return false }
         deferredDraft = nil

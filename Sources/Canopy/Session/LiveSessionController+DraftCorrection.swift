@@ -8,10 +8,10 @@ final class PendingDraftCorrection {
     let revision: UUID
     let deadline: ContinuousClock.Instant
     let current: @MainActor () -> Bool
-    let compare: @MainActor () -> Bool
+    let compare: @MainActor (Substring) -> Bool
 
     init(entry: UUID, revision: UUID, deadline: ContinuousClock.Instant,
-         current: @escaping @MainActor () -> Bool, compare: @escaping @MainActor () -> Bool) {
+         current: @escaping @MainActor () -> Bool, compare: @escaping @MainActor (Substring) -> Bool) {
         self.entry = entry
         self.revision = revision
         self.deadline = deadline
@@ -86,29 +86,33 @@ extension LiveSessionController {
         guard Self.draftCorrectionRequested(text) else { return false }
         let conflicting = pendingMotion != nil
         pendingMotion = nil
+        let revision = draft.revision
         let matched = edited && composerFocused && !conflicting && typed && draft.isTypedSubmission(text) && draft.text.utf8.elementsEqual(text.utf8) &&
-            Self.draftReplacement(text) != nil && draft.followUpReview == nil && draft.spokenRequest == nil &&
+            !reviewedVoice.isActive && draft.followUpReview == nil && draft.spokenRequest == nil &&
             !liveEnabled && !isLiveStreaming && !external && !conversations.isPrivate && activeMode == .drive &&
             !isRunning && !taskStarted && currentTurn == nil && grant == nil && !nativeActionPending &&
             pendingApproval == nil && correctionPhase == .idle && pausedTask == nil && historyCheck == nil &&
             pending.map {
-                $0.revision != draft.revision && $0.entry == activeEntryID &&
-                conversations.selectedConversation?.entries.last?.id == $0.entry &&
-                conversations.selectedConversation?.entries.last?.status == .refused &&
-                ContinuousClock.now < $0.deadline && $0.current() && $0.compare() && $0.current()
+                guard let replacement = Self.draftReplacement(text) else { return false }
+                return $0.revision != draft.revision && $0.entry == activeEntryID &&
+                    conversations.selectedConversation?.entries.last?.id == $0.entry &&
+                    conversations.selectedConversation?.entries.last?.status == .refused &&
+                    ContinuousClock.now < $0.deadline && $0.current() && $0.compare(replacement) && $0.current()
             } == true
         let unavailable = "Draft correction unavailable. Nothing was sent."
         draft.notice = unavailable
         statusLine = unavailable
-        guard matched, let pending, let comparison = pending.comparison, let match = comparison.takeMatch(),
+        guard matched, let pending, let comparison = pending.comparison,
               let conn = connection, let gate = authority, conn.authority === gate else { return true }
-        let revision = draft.revision
         draftCheckTask = Task { @MainActor [weak self, weak conn, weak gate] in
             guard let self, let conn, let gate else { return }
             defer { if !Task.isCancelled { self.draftCheckTask = nil } }
             @MainActor func current() -> Bool {
                 !Task.isCancelled && self.connection === conn && self.authority === gate && !conn.isHistoryOnly &&
-                    self.draft.revision == revision && self.activeEntryID == pending.entry &&
+                    self.draft.revision == revision && self.draft.isTypedSubmission(text) &&
+                    self.draft.text.utf8.elementsEqual(text.utf8) && self.draft.followUpReview == nil &&
+                    self.draft.spokenRequest == nil && !self.reviewedVoice.isActive && self.voiceDraftReview.stage == .idle &&
+                    self.activeEntryID == pending.entry &&
                     self.conversations.selectedConversation?.entries.last?.id == pending.entry &&
                     self.conversations.selectedConversation?.entries.last?.status == .refused &&
                     self.draft.notice == unavailable && self.statusLine == unavailable &&
@@ -117,9 +121,9 @@ extension LiveSessionController {
                     self.grant == nil && !self.nativeActionPending && self.pendingApproval == nil &&
                     self.correctionPhase == .idle && self.pausedTask == nil && self.historyCheck == nil &&
                     self.pendingMotion == nil && self.pendingDraftCorrection == nil &&
-                    self.composerFocused && pending.current() && match.isCurrent(for: gate)
+                    self.composerFocused && pending.current()
             }
-            guard current(), await conn.checkDraft(match), current() else { return }
+            guard await comparison.confirmBlank(on: conn, current: current) else { return }
             self.draft.notice = "The original draft was blank when checked. Correction approval is unavailable. Nothing was sent."
             self.statusLine = self.draft.notice
         }

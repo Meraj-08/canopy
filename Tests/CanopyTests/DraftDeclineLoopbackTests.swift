@@ -14,7 +14,8 @@ struct DraftDeclineLoopbackTests {
     @Test(.enabled(if: python != nil, "Requires the brain test environment"),
           arguments: ["typed", "voice", "legacy", "stale", "absent", "malformed", "wrongTask",
                       "ambiguous", "intervening", "duplicate",
-                      "check-ok", "check-panel", "check-edit", "check-session", "check-request", "check-false", "check-number", "check-extra",
+                      "check-ok", "check-panel", "check-same", "check-reload-read", "check-new-window", "check-new-field",
+                      "check-mic", "check-takeover", "check-revoke-read", "check-transcript", "check-edit", "check-session", "check-request", "check-false", "check-number", "check-extra",
                       "check-field", "check-window", "check-preempted", "check-revoked", "check-intervening", "check-budget",
                       "check-late", "check-missing", "check-disconnect", "check-replay", "check-stop",
                       "check-replacement", "check-session-change", "check-observation", "check-blur", "check-scope", "check-supersede", "check-outbound"])
@@ -109,6 +110,19 @@ struct DraftDeclineLoopbackTests {
             let comparison = DraftComparison(review: review, window: 11, field: 22) {
                 reads += 1
                 guard originalFieldValue.isEmpty else { return nil }
+                if scenario == "check-reload-read" {
+                    let text = session.draft.text
+                    session.draft.editorText.wrappedValue = ""
+                    session.draft.editorText.wrappedValue = text
+                }
+                if reads == 2 {
+                    switch scenario {
+                    case "check-new-window": return (12, [22])
+                    case "check-new-field": return (11, [23])
+                    case "check-revoke-read": gate.revoke()
+                    default: break
+                    }
+                }
                 return (scenario == "check-window" ? 12 : 11, scenario == "check-field" ? [22, 23] : [22])
             }
             session.stageDraftComparison(comparison, turn: original, current: { scopeCurrent })
@@ -214,7 +228,7 @@ struct DraftDeclineLoopbackTests {
                 await session.handleServerEvent(event)
                 settlements += 1
                 if scenario == "check-preempted" && settlements == 1 { continue }
-                let request = "Correct declined draft to Blue"
+                let request = "Correct declined draft to " + (scenario == "check-same" ? "amber" : "Blue")
                 session.composerFocusChanged { true }
                 let paste = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true))
                 paste.flags = .maskCommand
@@ -222,18 +236,22 @@ struct DraftDeclineLoopbackTests {
                 detector.receive(.keyDown, paste)
                 session.draft.editorText.wrappedValue = request
                 if scenario == "check-revoked" { gate.revoke() }
-                let panelRequest = ["check-panel", "check-replacement", "check-edit"].contains(scenario)
+                let heldReply = ["check-panel", "check-replacement", "check-edit", "check-mic",
+                                 "check-takeover", "check-transcript"].contains(scenario)
+                let secondRead = ["check-ok", "check-panel", "check-new-window", "check-new-field",
+                                  "check-revoke-read"].contains(scenario)
+                let panelRequest = heldReply || secondRead || ["check-same", "check-reload-read"].contains(scenario)
                 if panelRequest {
                     let panel = PanelConnection(session: session, stopPending: false, mode: .act, openPip: {},
                                                 openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
                     let revision = session.draft.revision
                     _ = panel.perform(.submit(request))
-                    #expect(session.draft.revision == revision)
+                    if heldReply || secondRead { #expect(session.draft.revision == revision) }
                 } else {
                     #expect(!session.submitDraft())
                 }
                 let check = session.draftCheckTask
-                if panelRequest || ["check-stop", "check-session-change", "check-observation",
+                if heldReply || ["check-stop", "check-session-change", "check-observation",
                                     "check-blur", "check-scope", "check-supersede", "check-outbound"].contains(scenario) {
                     let deadline = ContinuousClock.now + .seconds(2)
                     let received = scratch.appending(path: "received")
@@ -243,9 +261,12 @@ struct DraftDeclineLoopbackTests {
                     try #require(FileManager.default.fileExists(atPath: received.path))
                     switch scenario {
                     case "check-panel":
-                        // The same editor can change after the one AX read, before Brain confirms the receipt.
+                        // The original editor changed while Brain checked the receipt.
                         try #require(reads == 1)
                         originalFieldValue = "Changed by another process"
+                    case "check-mic": session.micEnabled = true
+                    case "check-takeover": detector.observeMouseClick(at: .zero)
+                    case "check-transcript": session.draft.pendingTranscript = "pending"
                     case "check-edit": session.draft.editorText.wrappedValue = request + " sky"
                     case "check-replacement": session.draft.load(request)
                     case "check-session-change": session.generation += 1
@@ -263,17 +284,20 @@ struct DraftDeclineLoopbackTests {
                     try await Task.sleep(for: .milliseconds(400))
                 }
                 let observed = "The original draft was blank when checked. Correction approval is unavailable. Nothing was sent."
-                #expect((session.statusLine == observed) == ["check-ok", "check-panel"].contains(scenario))
+                #expect((session.statusLine == observed) == (scenario == "check-ok"))
                 #expect(!session.statusLine.contains("still blank"))
-                if scenario == "check-panel" {
-                    #expect(session.draft.notice == observed && !originalFieldValue.isEmpty)
-                    #expect(reads == 1 && gate.lastWriteTimestamp == nil)
+                if panelRequest {
+                    #expect((session.draft.notice == observed) == (scenario == "check-ok"))
+                    #expect(gate.lastWriteTimestamp == nil)
                     #expect(session.grant == nil && session.pendingApproval == nil && !session.nativeActionPending)
                 }
+                if scenario == "check-mic" { session.micEnabled = false }
+                if scenario == "check-transcript" { session.draft.pendingTranscript = nil }
                 #expect(!session.submitDraft())
                 #expect(session.statusLine != observed)
                 let expected = scenario == "check-edit" ? request + " sky" : request
-                #expect(session.draft.text == expected && reads == 1)
+                let expectedReads = secondRead ? 2 : (scenario == "check-same" ? 0 : 1)
+                #expect(session.draft.text == expected && reads == expectedReads)
                 #expect(session.currentTurn == nil && session.pendingApproval == nil && session.grant == nil)
                 #expect(!session.isRunning && !session.taskStarted && session.pendingDraftCorrection == nil)
                 if scenario == "check-intervening" { continue }

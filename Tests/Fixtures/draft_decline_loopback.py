@@ -91,7 +91,8 @@ async def run(case):
                         data["matched"] = 1
                     if case == "check-extra":
                         data["extra"] = True
-                    if case in ("check-stop", "check-scope", "check-supersede", "check-outbound", "check-blur",
+                    if case in ("check-mic", "check-transcript", "check-takeover",
+                                "check-stop", "check-scope", "check-supersede", "check-outbound", "check-blur",
                                 "check-replacement", "check-session-change", "check-observation", "check-edit", "check-panel"):
                         Path("received").touch()
                         async with asyncio.timeout(3):
@@ -147,7 +148,8 @@ async def run(case):
 
     if checked:
         assert len(settled) == 1
-        assert len(checks) == (0 if case in ("check-field", "check-window", "check-revoked", "check-preempted") else 1)
+        local_only = ("check-same", "check-reload-read", "check-field", "check-window", "check-revoked", "check-preempted")
+        assert len(checks) == (0 if case in local_only else 1)
     assert actions == ["open", "new_document", "type"]
     assert len(reviews) == (0 if case == "legacy" else 1)
     if reviews:
