@@ -6,6 +6,7 @@ extension LiveSessionController {
     struct PendingMotion {
         let refusal: MotionRefusal
         let grantID: UUID
+        let authorityCurrent: @MainActor () -> Bool
         let compare: @MainActor (MotionReference) -> Bool
         let current: @MainActor () -> Bool
         var draftWatch: AnyCancellable?
@@ -34,9 +35,15 @@ extension LiveSessionController {
         let window = stream.currentScope
         // The command's write consent ends with executeServerAction. This check belongs
         // to the local comparison and must remain valid through the entire AX read.
+        let authorityCurrent: @MainActor () -> Bool = { [weak self, weak gate] in
+            guard let self, let gate else { return false }
+            return self.authority === gate && self.takeoverDetector?.isArmed == true &&
+                self.correctionPhase == .idle && !Task.isCancelled &&
+                gate.motionComparisonCurrent(revision: revision, command: command)
+        }
         let current: @MainActor () -> Bool = {
-            [weak self, weak conn, weak stream, weak executor, weak gate] in
-            guard let self, let conn, let stream, let gate, let executor else { return false }
+            [weak self, weak conn, weak stream, weak executor] in
+            guard let self, let conn, let stream, let executor else { return false }
             return self.connection === conn && self.connectionState == .connected &&
                 self.activeEntryID == entry && self.observationGeneration == observation &&
                 self.activeMode == .drive && !self.external && !self.micEnabled && !self.isLiveStreaming &&
@@ -49,13 +56,11 @@ extension LiveSessionController {
                 self.screenCaptureEnabled && self.picturesAllowed && self.actionScopeIsCurrent(scope) &&
                 !self.preferences.unreadable && self.preferences.effective.driveConsent &&
                 self.preferences.effective.confirmations && self.groundedGuideStillValid &&
-                self.takeoverDetector?.isArmed == true && self.authority === gate && !gate.takeoverVetoed &&
-                gate.awaitingFirstWrite(of: command) && !gate.hasUnresolvedWrite &&
-                gate.stopTimingSnapshot().stopRequestedAt == nil &&
-                gate.activeRevision == revision && self.correctionPhase == .idle && !Task.isCancelled
+                authorityCurrent()
         }
         guard current() else { return false }
-        let pending = PendingMotion(refusal: refusal, grantID: grant.id, compare: { [weak executor] reference in
+        let pending = PendingMotion(refusal: refusal, grantID: grant.id, authorityCurrent: authorityCurrent,
+                                    compare: { [weak executor] reference in
             executor?.compareMotion(reference, in: target, readAllowed: current) == true
         }, current: current)
         retainMotion(pending, until: refusal.frameDeadline)
@@ -137,7 +142,8 @@ extension LiveSessionController {
             return true
         }
         let revision = draft.revision
-        let matched = pending.refusal.request(text, typed: typed, draft: revision) { reference in
+        let matched = pending.refusal.request(text, typed: typed, draft: revision,
+                                              authorityCurrent: pending.authorityCurrent) { reference in
             pending.current() && pending.compare(reference) && pending.current() &&
                 draft.revision == revision && draft.isTypedSubmission(text)
         }

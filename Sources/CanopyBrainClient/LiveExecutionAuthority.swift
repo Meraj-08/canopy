@@ -248,6 +248,16 @@ public final class LiveExecutionAuthority: Sendable {
         state.withLock { $0.active && $0.unwrittenCommand == command }
     }
 
+    /// A local comparison cannot outlive the original unwritten command.
+    /// Check monitor health outside the lock, then sample every veto together.
+    package func motionComparisonCurrent(revision: UInt64, command: String) -> Bool {
+        checkMonitor()
+        return state.withLock {
+            $0.active && $0.revision == revision && !$0.takeoverVeto && $0.stopRequestedAt == nil &&
+                !$0.unresolved && $0.unwrittenCommand == command
+        }
+    }
+
     func takeUnsentCorrectionCommand() -> String? {
         state.withLock { state in
             guard state.correctionPaused, !state.unresolved else { return nil }

@@ -544,7 +544,8 @@ struct NativeGateTests {
                 let old = UUID(), next = UUID()
                 let text = "Move the pointer to that same target"
                 if primitive == "move_read_ack_early" {
-                    #expect(!refusal.request(text, typed: true, draft: next, compare: { _ in true }))
+                    let reused = refusal.request(text, typed: true, draft: next, authorityCurrent: { true }, compare: { _ in true })
+                    #expect(!reused)
                 }
                 let wrong = try #require(BrainServerEvent.parse(jsonString: raw.replacingOccurrences(
                     of: "12345678-c", with: "12345678-d"), expectedSession: "ss"))
@@ -582,7 +583,8 @@ struct NativeGateTests {
                 var scans = 0
                 let matched = refusal.request(primitive == "move_read_ack_click" ? "Click that same target" : text,
                                               typed: primitive != "move_read_ack_generated",
-                                              draft: primitive == "move_read_ack_old" ? old : next) { reference in
+                                              draft: primitive == "move_read_ack_old" ? old : next,
+                                              authorityCurrent: { authority.isActive }) { reference in
                     scans += 1
                     if primitive == "move_read_ack_during" { consent = false }
                     return reference.matches(window: 51, limit: 2, current: { true },
@@ -593,7 +595,8 @@ struct NativeGateTests {
                 #expect(matched == expected)
                 #expect(scans == (expected || primitive == "move_read_ack_during" ? 1 : 0))
                 #expect(!refusal.acknowledge(event, draft: next))
-                #expect(!refusal.request(text, typed: true, draft: UUID(), compare: { _ in true }))
+                let reused = refusal.request(text, typed: true, draft: UUID(), authorityCurrent: { true }, compare: { _ in true })
+                #expect(!reused)
                 #expect(transport.events.isEmpty && approved == 1)
                 return
             }

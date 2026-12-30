@@ -103,7 +103,7 @@ package final class MotionRefusal {
 
     /// A comparison consumes the reference before any blocking read, including on failure.
     package func request(_ text: String, typed: Bool, draft: UUID,
-                         compare: (MotionReference) -> Bool) -> Bool {
+                         authorityCurrent: @MainActor () -> Bool, compare: (MotionReference) -> Bool) -> Bool {
         let previous = phase
         phase = .spent
         let original = reference
@@ -115,7 +115,9 @@ package final class MotionRefusal {
             guard let limit = MotionComparison.deadline else { return false }
             @MainActor func available() -> Bool { !Task.isCancelled && comparisonNow() < limit }
             @MainActor func valid() -> Bool {
-                available() && sourceCurrent() && available()
+                // A takeover or Stop can arrive on the input thread while
+                // the privacy scan is blocked. Finish with a local gate check.
+                available() && sourceCurrent() && available() && authorityCurrent() && available()
             }
             return valid() && compare(original) && valid()
         }

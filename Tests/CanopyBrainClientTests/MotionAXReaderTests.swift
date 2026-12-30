@@ -133,7 +133,7 @@ extension MotionAXReaderTests {
         let event = try #require(BrainServerEvent.parse(jsonString: MotionReceiptTests.raw, expectedSession: "ss"))
         try #require(refusal.acknowledge(event, draft: UUID()))
         let text = "Move the pointer to that same target"
-        let result = refusal.request(text, typed: true, draft: UUID()) { _ in
+        let result = refusal.request(text, typed: true, draft: UUID(), authorityCurrent: { true }) { _ in
             comparisons += 1
             #expect(MotionComparison.deadline == end)
             time += .milliseconds(scenario == "comparison" ? 400 : 100)
@@ -143,7 +143,8 @@ extension MotionAXReaderTests {
         #expect(comparisons == (scenario.hasPrefix("initial") ? 0 : 1))
         #expect(checks == (scenario.hasPrefix("initial") || scenario == "comparison" ? 1 : 2))
         #expect(MotionComparison.deadline == nil)
-        #expect(!refusal.request(text, typed: true, draft: UUID(), compare: { _ in true }))
+        let reused = refusal.request(text, typed: true, draft: UUID(), authorityCurrent: { true }, compare: { _ in true })
+        #expect(!reused)
     }
 }
 
@@ -209,5 +210,35 @@ extension MotionAXReaderTests {
         try #require(matched)
         changed = true
         #expect(sameWindow() == ["clear", "absent"].contains(scenario))
+    }
+}
+
+extension MotionAXReaderTests {
+    @Test(arguments: ["AXToolbar", "AXTable", "AXOutline", "AXUnknown", "AXCustomContainer", "AXStaticText"],
+          ["noValue", "unsupported", "zero"])
+    func missingChildCount(_ role: String, _ scenario: String) throws {
+        let window = AXUIElementCreateApplication(.max)
+        let button = AXUIElementCreateApplication(.max - 1)
+        let sibling = AXUIElementCreateApplication(.max - 2)
+        let reference = try #require(MotionReference(.init(element: AnyHashable(button), role: "AXButton",
+            frame: .zero, parents: [AnyHashable(window)])))
+        let reader = MotionAXReader(budget: .init(deadline: .now + .milliseconds(700)), configure: { _, _ in true }) {
+            _, key in key == kAXRoleAttribute ? (.success, role as CFString) : (.attributeUnsupported, nil)
+        }
+        let matched = reference.matches(window: window, limit: 4, current: { reader.available },
+            readRole: { $0 == button ? "AXButton" : $0 == window ? "AXWindow" : role },
+            parent: { _ in window }, children: { node, limit in
+                if node == window { return ([button, sibling], .complete) }
+                if node == button { return ([], .complete) }
+                return reader.children(node, limit, count: { _, count in
+                    count = 0
+                    switch scenario {
+                    case "zero": return .success
+                    case "unsupported": return .attributeUnsupported
+                    default: return .noValue
+                    }
+                }, copy: { _, _, _ in Issue.record("Unexpected child copy"); return .cannotComplete })
+            })
+        #expect(matched == (scenario == "zero" || role == "AXStaticText"))
     }
 }

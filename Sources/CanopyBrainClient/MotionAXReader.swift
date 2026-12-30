@@ -123,9 +123,9 @@ final class MotionAXReader {
         let status = call(node) { readCount($0, &count) }
         if status == .noValue || status == .attributeUnsupported {
             let role = text(node, kAXRoleAttribute)
-            let container = ["AXWindow", "AXSheet", "AXDialog", "AXMenu", "AXPopover", "AXWebArea",
-                             "AXGroup", "AXScrollArea"].contains(role)
-            return ([], available && !role.isEmpty && !container ? .complete : .unavailable)
+            // Missing enumeration is not a zero count. Only a known leaf
+            // can be complete without positive evidence about its children.
+            return ([], available && role == kAXStaticTextRole ? .complete : .unavailable)
         }
         guard status == .success, count >= 0 else { return ([], .unavailable) }
         guard count <= limit else { return ([], .truncated) }
