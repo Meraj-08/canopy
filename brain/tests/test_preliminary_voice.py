@@ -30,7 +30,7 @@ from canopy_brain.preliminary import (
     extract_preliminary_action,
     is_reversible_command,
 )
-from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, make_owner_proof
+from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, MediaKind, encode_media_frame, make_owner_proof
 from canopy_brain.storage.checkpoints import CheckpointStore
 from canopy_brain.task_progress import fingerprint, input_identity
 from canopy_brain.providers import ProviderSpec, parse_provider_spec
@@ -769,7 +769,8 @@ class PairedOpenFixture(VoiceSessionFixture):
             if len(self.prompts) == 1 and self.pause_before_edit:
                 self.waiting.set()
                 await asyncio.Future()
-            self.prompts.append(json.loads(request.content)["messages"][-1]["content"])
+            content = json.loads(request.content)["messages"][-1]["content"]
+            self.prompts.append(content[0]["text"] if isinstance(content, list) else content)
             return httpx.Response(200, stream=Body(delta(next(lines).replace("amber", self.literal)), DONE))
 
         self.session.router = AppNotesRouter([parse_provider_spec("ollama:fixture")], budget=self.session.budget,
@@ -777,15 +778,34 @@ class PairedOpenFixture(VoiceSessionFixture):
         self.observe = Mock(wraps=self.session.observe_task_plan)
         self.session.observe_task_plan = self.observe
 
+    def share_frontmost_window(self):
+        self.initial = dict(self.opened, media_requirement="image_required", screen_authorized=True,
+                            window_shared=True, display_scale=2, window_bounds=[0, 0, 800, 600])
+        self.opened = dict(self.initial, capture_generation=4)
+        self.rescanned = dict(self.initial, capture_generation=6)
+
+    def observation(self, kind, data, **fields):
+        if data.get("media_requirement") == "image_required":
+            seq = data["capture_generation"]
+            self.submit(kind, frame_seq=seq, **fields, **data)
+            self.socket.inbox.put_nowait(encode_media_frame(MediaKind.SCREEN_FRAME, b"fixture", seq))
+        else:
+            self.submit(kind, **fields, **data)
+
+    def edited(self, cmd_id):
+        increment = 2 if self.opened.get("media_requirement") == "image_required" else 1
+        self.observation("ax.elements", dict(self.opened, capture_generation=self.session.capture_generation + increment),
+                         cmd_id=cmd_id)
+
     async def begin(self, spoken, *, final=None, stop=False, fail=False, refused=False, wrong_app=False,
-                    invalid_identity=False):
+                    invalid_identity=False, missing_picture=False):
         if spoken:
             stt = LocalScript("Canopy, open TextEdit", "Canopy, " + self.goal)
             self.enterContext(patch("canopy_brain.server.route.prepare", return_value=stt))
             await self.listen()
             self.feed(1, SPEECH + PAUSE)
             query = await self.read("ax.query")
-            self.submit("ax.result", request_id=query.data["request_id"], **self.initial)
+            self.observation("ax.result", self.initial, request_id=query.data["request_id"])
         else:
             self.submit("ax.elements", **self.initial)
             self.submit("input.text.append", text=self.goal)
@@ -801,10 +821,13 @@ class PairedOpenFixture(VoiceSessionFixture):
             await self.read("budget.update")
             self.feed(2, SPEECH + QUIET * 26)
             query = await self.read("ax.query")
-            self.submit("ax.result", request_id=query.data["request_id"], **self.initial)
+            self.observation("ax.result", self.initial, request_id=query.data["request_id"])
             await self.read("task.started")
             return action["cmd_id"]
-        self.submit("ax.elements", cmd_id=action["cmd_id"], **self.opened)
+        if missing_picture:
+            self.submit("ax.elements", cmd_id=action["cmd_id"], **self.opened)
+        else:
+            self.observation("ax.elements", self.opened, cmd_id=action["cmd_id"])
         bundle = "com.apple.Safari" if wrong_app else "com.apple.TextEdit"
         self.submit("action.result", cmd_id=action["cmd_id"], ok=True, verified=True,
                     evidence=f"Frontmost application verified: {bundle} (current Space=visible, minimized=no)")
@@ -812,7 +835,7 @@ class PairedOpenFixture(VoiceSessionFixture):
             self.assertEqual((await self.read("task.updated")).data["task"]["status"], "completed")
             await self.read("budget.update")
             self.feed(2, SPEECH + QUIET * 26)
-            if refused or wrong_app or invalid_identity:
+            if refused or wrong_app or invalid_identity or missing_picture:
                 self.assertEqual((await self.read("error")).data["code"], "voice_feedback" if refused else "voice_error")
                 return
             query = await self.read("ax.query")
@@ -821,7 +844,7 @@ class PairedOpenFixture(VoiceSessionFixture):
                 self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stopped")
                 await self.read("live.state")
                 return
-            self.submit("ax.result", request_id=query.data["request_id"], **(final or self.rescanned))
+            self.observation("ax.result", final or self.rescanned, request_id=query.data["request_id"])
             if not final:
                 await self.read("task.started")
         return action["cmd_id"]
@@ -866,13 +889,13 @@ class TestDurableOpen(PairedOpenFixture):
         self.session.router = AppNotesRouter([parse_provider_spec("ollama:fixture")], budget=self.session.budget)
         self.session.router.stream_plan = AsyncMock(side_effect=[
             ("ollama:fixture", ["type Sunday"], 1), ("ollama:fixture", ['say "Check the field"'], 1)])
-        self.submit("ax.elements", **self.opened)
+        self.observation("ax.elements", self.opened)
         self.submit("task.resume", text="resume", resume_id=progress["id"], correction="Actually, use Sunday",
                     spoken_takeover=spoken, confirmed=False)
         await self.read("task.started")
         inspect = (await self.read("action.execute")).data
         self.assertEqual(inspect["kind"], "inspect")
-        self.submit("ax.elements", cmd_id=inspect["cmd_id"], **self.rescanned)
+        self.observation("ax.elements", self.rescanned, cmd_id=inspect["cmd_id"])
         self.submit("action.result", cmd_id=inspect["cmd_id"], ok=True, verified=True, evidence="Inspected")
         revised = (await self.read("task.progress")).data
         self.assertEqual([(s["request"], s["done"]) for s in revised["steps"]],
@@ -882,8 +905,7 @@ class TestDurableOpen(PairedOpenFixture):
         edit = (await self.read("action.execute")).data
         self.assertEqual(edit["kind"], "type")
         self.assertEqual(edit["args"], {"text": "Sunday", "review": "required"})
-        self.submit("ax.elements", cmd_id=edit["cmd_id"],
-                    **dict(self.opened, capture_generation=self.session.capture_generation + 1))
+        self.edited(edit["cmd_id"])
         self.submit("action.result", cmd_id=edit["cmd_id"], ok=True, verified=True,
                     evidence="AX selection replacement matched")
         self.assertTrue(all(s["done"] for s in (await self.read("task.progress")).data["steps"]))
@@ -892,6 +914,10 @@ class TestDurableOpen(PairedOpenFixture):
 
     async def test_typed_resume(self):
         await self.resume_open(False)
+
+    async def test_picture_resume(self):
+        self.share_frontmost_window()
+        await self.resume_open(True)
 
     async def test_spoken_resume(self):
         await self.resume_open(True)
@@ -904,8 +930,7 @@ class TestPairedOpen(PairedOpenFixture):
         self.assertEqual(edit["kind"], "type")
         self.assertEqual(edit["args"]["text"], "amber")
         self.assertNotEqual(edit["cmd_id"], key)
-        self.submit("ax.elements", cmd_id=edit["cmd_id"],
-                    **dict(self.opened, capture_generation=self.session.capture_generation + 1))
+        self.edited(edit["cmd_id"])
         self.submit("action.result", cmd_id=edit["cmd_id"], ok=True, verified=True,
                     evidence="AX selection replacement matched")
         task = (await self.read("task.updated")).data["task"]
@@ -951,6 +976,35 @@ class TestPairedOpen(PairedOpenFixture):
 
     async def test_changed_scope(self):
         await self.assert_changed_target(scope_id="22222222-2222-2222-2222-222222222222")
+
+    async def test_picture_open(self):
+        self.share_frontmost_window()
+        await self.check_open(True)
+
+    async def test_picture_missing_readback_frame(self):
+        self.share_frontmost_window()
+        await self.begin(True, missing_picture=True)
+        self.assertFalse(self.prompts)
+
+    async def test_picture_short_generation(self):
+        self.share_frontmost_window()
+        await self.assert_changed_target(capture_generation=5)
+
+    async def test_picture_skipped_generation(self):
+        self.share_frontmost_window()
+        await self.assert_changed_target(capture_generation=7)
+
+    async def test_picture_changed_window(self):
+        self.share_frontmost_window()
+        await self.assert_changed_target(window_id=23)
+
+    async def test_picture_to_ax(self):
+        self.share_frontmost_window()
+        await self.assert_changed_target(media_requirement="ax_sufficient")
+
+    async def test_ax_to_picture(self):
+        await self.assert_changed_target(media_requirement="image_required", screen_authorized=True,
+                                         window_shared=True, display_scale=2, window_bounds=[0, 0, 800, 600])
 
     async def test_changed_display(self):
         await self.assert_changed_target(display_id=2)

@@ -202,6 +202,11 @@ class HistoryOffer:
     expires_at: float = field(default_factory=lambda: time.monotonic() + 120)
 
 
+def _next_capture_generation(generation: int, media: MediaRequirement) -> int:
+    # Native observe advances once. Binding the matching picture advances again.
+    return generation + (2 if media == MediaRequirement.IMAGE_REQUIRED else 1)
+
+
 @dataclass(frozen=True, slots=True)
 class PendingEffect:
     command_id: str
@@ -300,7 +305,7 @@ class PendingEffect:
         # session and command ID before accepting the snapshot.
         generation = data.get("capture_generation")
         media = session.media_requirement
-        successor = self.capture_generation + (2 if media == MediaRequirement.IMAGE_REQUIRED else 1)
+        successor = _next_capture_generation(self.capture_generation, media)
         if (type(generation) is not int or not 0 < generation < 2**64
                 or self.capture_generation <= 0 or generation not in (self.capture_generation, successor)
                 or self.window is None
@@ -394,6 +399,7 @@ class _PreliminaryOpen:
     evidence: str
     revision: int
     generation: int
+    media: MediaRequirement
     binding: tuple
 
 
@@ -3800,6 +3806,7 @@ class CanopyBrainServer:
             if (session.mode == ExecutionMode.DRIVE and session.general_act and session.scope_id
                     and (session.observed_window_id or 0) > 0 and (session.observed_display_id or 0) > 0
                     and explicit_generation == session.capture_generation > 0
+                    and not session.is_visual_turn_blocked()
                     and session.scan_status == "complete" and not session.transient_layer
                     and session.current_capture_binding().is_actionable and not session.observation_invalidated.is_set()
                     and not session.stopped and not session.pending_effect):
@@ -3828,10 +3835,9 @@ class CanopyBrainServer:
                 open_identity = input_identity(before, session.observed_window_id, initial.commands[0],
                                                None, session.elements)
             if preliminary_receipts and (proof := preliminary_receipts[0].pop("_open_proof", None)):
-                # The native executor advances capture generation on each observe,
-                # including the final voice query on an unchanged window.
                 if (session.observation_id != proof.revision + 1
-                        or session.capture_generation != proof.generation + 1
+                        or session.media_requirement != proof.media
+                        or session.capture_generation != _next_capture_generation(proof.generation, proof.media)
                         or open_binding() != proof.binding):
                     await emit("task.updated", {"task": {"status": "stale", "summary":
                         "The opened window changed. Check the target and repeat the request."}})
@@ -3918,7 +3924,8 @@ class CanopyBrainServer:
                         and not result.get("partial_change")
                         and evidence in (expected + "no)", expected + "unknown)")):
                     opened = _PreliminaryOpen(open_identity, result["cmd_id"], before, evidence,
-                                              session.observation_id, session.capture_generation, binding)
+                                              session.observation_id, session.capture_generation,
+                                              session.media_requirement, binding)
             await report_result(outcome)
             return opened
 
