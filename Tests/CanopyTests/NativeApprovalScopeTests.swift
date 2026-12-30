@@ -52,7 +52,9 @@ struct NativeApprovalScopeTests {
             }
             return true
         }
-        func current() -> Bool { gate.activeRevision == revision && session.actionScopeIsCurrent(scope) }
+        let current: @MainActor @Sendable () -> Bool = {
+            gate.activeRevision == revision && session.actionScopeIsCurrent(scope)
+        }
         let result = await GeneralAction.perform(action, authority: gate, risk: .ask("Review"), confirm: { reason in
             await session.reviewPanel.confirmAction(.init(app: "Editor", title: "Press?", detail: "Button", reason: reason),
                                                     pointer: { _ in nil }, current: current)
