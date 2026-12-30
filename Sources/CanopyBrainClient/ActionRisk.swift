@@ -535,12 +535,18 @@ extension ActionRisk {
                 func riskyRoute(_ route: String) -> Bool {
                     requiresUser(route, bundle: bundle, navigationRoute: navigationRoute)
                 }
-                if riskyRoute(parts.path) || riskyRoute(parts.fragment ?? "") { return true }
-                // URLComponents decodes each occurrence. Search terms are not routes.
-                return parts.queryItems?.contains { item in
-                    ["route", "path", "page", "action", "controller", "dispatch"].contains(item.name.lowercased()) &&
-                        riskyRoute(item.value ?? "")
-                } == true
+                func riskyLocation(_ location: URLComponents) -> Bool {
+                    if riskyRoute(location.path) { return true }
+                    return location.queryItems?.contains { item in
+                        ["route", "path", "page", "action", "controller", "dispatch"].contains(item.name.lowercased()) &&
+                            riskyRoute(item.value ?? "")
+                    } == true
+                }
+                if riskyLocation(parts) { return true }
+                guard let fragment = parts.percentEncodedFragment else { return false }
+                // Parse as a relative path before decoding so escaped query separators stay data.
+                guard let route = URLComponents(string: "./" + fragment) else { return riskyRoute(parts.fragment ?? "") }
+                return riskyLocation(route)
             }
             // An incomplete AX walk cannot rule out submission by a non-default web button.
             let formButton = control.role == "AXButton" &&

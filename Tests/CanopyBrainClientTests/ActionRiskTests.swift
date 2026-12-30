@@ -264,6 +264,32 @@ struct ActionRiskTests {
         }
     }
 
+    @Test func safariHashRoutesSeparateSearchTermsFromCheckout() {
+        let safari = "com.apple.Safari", base = "https://shop.example/"
+        var link = RiskControl(role: "AXLink", label: "Next", bundle: safari, web: true, page: base)
+        var field = RiskControl(role: "AXSearchField", label: "Search", bundle: safari, web: true, focusOnly: true)
+        var button = RiskControl(role: "AXButton", label: "Next", bundle: safari, web: true, form: .unknown)
+        for (route, expected) in [
+            ("search?q=checkout", Outcome.ask), ("search?q=pay%26route%3Dcheckout", .ask),
+            ("account/purchase-history?q=checkout", .ask), ("account/purchase-history/checkout", .refuse),
+            ("checkout", .refuse), ("search?route=checkout", .refuse),
+            ("search?q=cart&route=help&Route=%2Fpa%79", .refuse), ("check%6Fut?q=help", .refuse)
+        ] {
+            for prefix in ["", "#/"] {
+                let address = base + prefix + route
+                link.url = address
+                field.page = address
+                button.page = address
+                #expect(outcome(.drivePress(link)) == expected, "\(address)")
+                #expect(outcome(.drivePress(field)) == expected, "\(address)")
+                #expect(outcome(.shortcut("return", bundle: safari, field: field)) == expected, "\(address)")
+                #expect(outcome(.drivePress(button)) == expected, "\(address)")
+            }
+        }
+        link.url = base + "?route=checkout#/search?q=cart"
+        #expect(outcome(.drivePress(link)) == .refuse)
+    }
+
     @Test func safariRoutesDistinguishCheckoutFromSearchTerms() {
         let base = "https://shop.example/index.php?"
         var link = RiskControl(role: "AXLink", label: "Next", bundle: "com.apple.Safari", web: true, page: base)
