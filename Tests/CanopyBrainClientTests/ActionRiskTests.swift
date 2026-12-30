@@ -354,6 +354,16 @@ struct ActionRiskTests {
             return outcome(.drivePress(control))
         }
         #expect(link("Where to buy", "/stores") == .ask)
+        #expect(link("Where to buy Apple products", "/stores") == .ask)
+        #expect(link("Read more", "/where-to-buy-google-pixel") == .ask)
+        #expect(link("Where to buy Apple products", "/checkout") == .refuse)
+        #expect(link("Apple Pay options", "/stores") == .refuse)
+        #expect(link("Read more", "/google-pay-options") == .refuse)
+        for wallet in ["Apple Pay", "Google Pay"] {
+            let button = RiskControl(role: "AXButton", label: wallet, bundle: "com.apple.Safari",
+                                     web: true, page: "https://example.org/stores")
+            #expect(outcome(.drivePress(button)) == .refuse)
+        }
         #expect(link("How to buy", "/help/how-to-buy") == .ask)
         #expect(link("How to pay", "/help") == .ask)
         #expect(link("Read more", "/help/how-to-pay") == .ask)

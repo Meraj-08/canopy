@@ -420,7 +420,7 @@ extension ActionRisk {
             guard !tokens.isDisjoint(with: paymentWords) else { return false }
             if !tokens.isDisjoint(with: ["now", "with", "via", "securely", "confirm", "submit",
                                          "button", "invoice", "bill", "balance", "total",
-                                         "tap", "click", "here", "express", "apple", "google",
+                                         "tap", "click", "here", "express",
                                          "complete", "proceed", "quick", "instant", "please", "start"]) ||
                 part.contains(where: \.isCurrencySymbol) { return true }
             // “To” also occurs in informational titles. Match an action
@@ -431,10 +431,11 @@ extension ActionRisk {
                     return true
                 }
             }
-            // A bare amount follows the instruction. Dates and article numbers
-            // elsewhere in the title or slug do not identify a payment.
+            // Match wallet names and amounts as adjacent words. A product brand
+            // or a date elsewhere in the title does not identify a payment.
             if zip(terms, terms.dropFirst()).contains(where: { word, next in
-                paymentWords.contains(word) && next.first?.isNumber == true
+                (["apple", "google"].contains(word) && next == "pay") ||
+                    (paymentWords.contains(word) && next.first?.isNumber == true)
             }) { return true }
             // Only the word immediately before “history” describes past activity.
             // Check every other payment or order cue in the same title or slug.
