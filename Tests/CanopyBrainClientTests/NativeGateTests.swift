@@ -197,6 +197,8 @@ struct NativeGateTests {
             title: "Destination", current: { true },
             hit: { _ in .init() }, containsLabel: { _ in drop && primitive != "unverified_drop" }, focus: { focused = true; return focused })
         let blank = CanvasVerificationTests.frame()
+        // Keep synthetic raster generation outside the bounded verification retries.
+        let offPath = primitive == "draw_off_path" ? CanvasVerificationTests.frame { x, _ in x == 400 } : nil
         var reads = 0
         executor.isolatedManipulation = ManipulationBoundary(source: source,
             image: .init(binding: image, preview: frame, current: { true }, matchingTimestamp: {
@@ -225,8 +227,7 @@ struct NativeGateTests {
                                      (100...230).contains(x) && y == 125 + (x - 100) * 115 / 130
                                  }
                              }
-                             if primitive == "draw_off_path" { return CanvasVerificationTests.frame { x, _ in x == 400 } }
-                             return blank
+                             return offPath ?? blank
                          }, cachedCanvas: { _, _ in
                              (blank, CanvasVerificationTests.frame { x, y in
                                  (80...100).contains(x) && y == 100 + (x - 80) * 25 / 20
@@ -331,7 +332,8 @@ struct NativeGateTests {
         case "draw", "draw_off_path":
             #expect(result.dispatchCertainty == .possiblySent && !result.ok && !result.verified && !result.retryable)
             #expect(authority.hasUnresolvedWrite && broker.hasBlockingReceipts)
-            #expect(result.message.contains("couldn’t verify") && penDowns == 1)
+            #expect(result.message.contains("couldn’t verify"), "\(result), reads \(reads)")
+            #expect(penDowns == 1)
         case "draw_covered_at_end", "draw_stopped_at_end",
              "draw_capture_refused", "draw_moved", "draw_resized", "draw_lost", "draw_scrolled", "draw_verify_stop":
             // The last mouse-up was sent. The result is unknown, not partway.
