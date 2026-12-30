@@ -79,7 +79,7 @@ struct NativeGateTests {
     }
 
     @Test(arguments: [
-        "move_read_ack_session", "move_read_ack_newer",
+        "move_read_ack_session", "move_read_ack_newer", "move_read_ack_expired",
         "move_read_ack", "move_read_ack_click", "move_read_ack_old", "move_read_ack_generated",
         "move_read_ack_duplicate", "move_read_ack_early", "move_read_ack_wrong", "move_read_ack_revoked",
         "move_read_relocated", "move_read_closed", "move_read_late_stop", "move_read_late_consent",
@@ -555,6 +555,10 @@ struct NativeGateTests {
                 broker.finish(grant)
                 if primitive == "move_read_ack_duplicate" {
                     #expect(!refusal.acknowledge(event, draft: old))
+                }
+                if primitive == "move_read_ack_expired" {
+                    try await Task.sleep(until: refusal.frameDeadline + .milliseconds(20))
+                    #expect((refusal.editorDeadline ?? .now) > .now)
                 }
                 if primitive == "move_read_ack_revoked" { consent = false }
                 if primitive == "move_read_ack_newer" {

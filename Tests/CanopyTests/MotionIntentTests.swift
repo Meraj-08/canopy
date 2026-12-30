@@ -19,6 +19,7 @@ struct MotionIntentTests {
     }
 
     enum Input: CaseIterable {
+        case delayed, delayedFocus, lostScope, lateReceipt, superseded
         case letter, paste, escape, target, unknown, shortcut, noFocus, lostFocus, stop, duplicate, replacement, beforeReceipt
     }
 
@@ -47,17 +48,29 @@ struct MotionIntentTests {
         session.currentTurn?.record(id: command, kind: "visual_act", verified: false, certainty: .notSent)
         let refusal = MotionRefusal(target: .init(element: 1, role: "AXButton", frame: .zero), goal: .zero,
                                     session: "ss", command: command, expiry: Date.distantFuture.timeIntervalSince1970,
-                                    frameDeadline: .now + .seconds(1.5)) { true }
-        session.pendingMotion = .init(refusal: refusal, grantID: grant.id) { gate.isActive }
-        if input != .noFocus, input != .paste { session.motionComposerFocusChanged(true) }
+                                    frameDeadline: input == .lateReceipt ? .now : .now + .seconds(1.5)) { true }
+        var inScope = true
+        let pending = LiveSessionController.PendingMotion(refusal: refusal, grantID: grant.id) { gate.isActive && inScope }
+        session.retainMotion(pending, until: refusal.frameDeadline)
+        if input != .noFocus, input != .paste, input != .delayedFocus { session.motionComposerFocusChanged(true) }
         if input == .beforeReceipt {
             try key(detector, code: 46, pid: getpid())
             #expect(!gate.isActive && !detector.isArmed)
             return
         }
         await session.handleServerEvent(try receipt())
+        if input == .lateReceipt {
+            #expect(session.pendingMotion == nil && session.pendingApproval == nil && session.grant == nil)
+            try key(detector, code: 46, pid: getpid())
+            #expect(!gate.isActive && !detector.isArmed)
+            return
+        }
         try #require(session.pendingMotion != nil && session.grant == nil && !session.isRunning)
-        if input == .paste { session.motionComposerFocusChanged(true) }
+        if [.delayed, .delayedFocus, .lostScope, .superseded].contains(input) {
+            try await Task.sleep(until: refusal.frameDeadline + .milliseconds(20))
+            #expect(session.pendingApproval == nil && session.grant == nil)
+        }
+        if input == .paste || input == .delayedFocus { session.motionComposerFocusChanged(true) }
         switch input {
         case .stop:
             session.stopTask()
@@ -66,6 +79,11 @@ struct MotionIntentTests {
         case .duplicate:
             await session.handleServerEvent(try receipt())
             #expect(session.pendingMotion == nil)
+        case .superseded:
+            // A different submission consumes the local request even if routing refuses it.
+            let target = try #require(DesktopTarget(pid: 100001, bundle: "test.editor", window: nil))
+            #expect(!session.submitCommand("Another request", mode: .drive, notes: nil, routedTarget: target))
+            #expect(session.pendingMotion == nil && session.grant == nil && session.connection == nil)
         case .replacement:
             session.grant = try broker.local("Another request")
             #expect(session.pendingMotion == nil)
@@ -79,7 +97,7 @@ struct MotionIntentTests {
         let pid: pid_t = input == .target ? 501 : input == .unknown ? 0 : getpid()
         let code: UInt16 = input == .escape ? 53 : input == .paste ? 9 : 46
         try key(detector, code: code, pid: pid, flags: input == .paste || input == .shortcut ? .maskCommand : [])
-        guard input == .letter || input == .paste else {
+        guard [.letter, .paste, .delayed, .delayedFocus, .lostScope].contains(input) else {
             #expect(!gate.isActive && !detector.isArmed)
             session.draft.editorText.wrappedValue = "Move the pointer to that same target"
             #expect(!session.sendCommand(session.draft.text, mode: .drive))
@@ -89,13 +107,38 @@ struct MotionIntentTests {
         #expect(gate.isActive && detector.isArmed)
         session.draft.editorText.wrappedValue = "Move the pointer to that same target"
         try key(detector, code: 36, pid: getpid())
+        if input == .lostScope { inScope = false }
         #expect(!session.submitDraft())
-        #expect(session.draft.notice.contains("New move requested"))
+        if input == .lostScope {
+            #expect(session.draft.notice == "No current target for this request. Nothing moved.")
+        } else if input == .delayed || input == .delayedFocus {
+            #expect(session.draft.notice.contains("fresh check"))
+        } else {
+            #expect(session.draft.notice.contains("New move requested"))
+        }
+        #expect(session.pendingApproval == nil && !session.nativeActionPending)
         #expect(session.pendingMotion == nil && session.grant == nil && session.currentTurn == nil)
         #expect(!session.sendCommand(session.draft.text, mode: .drive))
         #expect(session.draft.notice.contains("No current target"))
         try key(detector, code: 46, pid: getpid())
         #expect(!gate.isActive && !detector.isArmed)
+    }
+
+    @Test func permitExpiresDuringTyping() async throws {
+        let expiry = Date().timeIntervalSince1970 + 0.4
+        let refusal = MotionRefusal(target: .init(element: 1, role: "AXButton", frame: .zero), goal: .zero,
+                                    session: "ss", command: "move-task_12345678-c", expiry: expiry,
+                                    frameDeadline: .now + .seconds(1.5)) { true }
+        let event = try receipt()
+        try #require(refusal.acknowledge(event, draft: UUID()))
+        let deadline = try #require(refusal.editorDeadline)
+        try await Task.sleep(for: .milliseconds(450))
+        #expect(refusal.editorDeadline == deadline)
+        #expect(ContinuousClock.now < refusal.frameDeadline)
+        let text = "Move the pointer to that same target"
+        #expect(refusal.request(text, typed: true, draft: UUID()) == nil)
+        #expect(refusal.editorDeadline == nil)
+        #expect(!refusal.acknowledge(event, draft: UUID()))
     }
 
     @Test func expiredComposerDoesNotSpareInput() throws {
