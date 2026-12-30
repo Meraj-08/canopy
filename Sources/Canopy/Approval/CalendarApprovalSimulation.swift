@@ -19,7 +19,8 @@ final class CalendarApprovalSimulation {
             guard fields.allSatisfy({ ApprovalText.line($0) == $0 && !$0.isEmpty }),
                   start < end, let timeZone = TimeZone(identifier: zone),
                   [start, end].allSatisfy({
-                      let seconds = $0.timeIntervalSince1970
+                      // Converting to Unix seconds can round away a stored fraction.
+                      let seconds = $0.timeIntervalSinceReferenceDate
                       return seconds.isFinite && seconds.rounded() == seconds
                   }) else { return nil }
             let format = Date.ISO8601FormatStyle(timeZoneSeparator: .colon, timeZone: timeZone)

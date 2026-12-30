@@ -134,7 +134,7 @@ struct CalendarApprovalTests {
     }
 
     @Test func invalidOrAmbiguousDetailsNeverOpenReview() {
-        for field in ["account", "calendar", "zone", "interval", "title", "fraction"] {
+        for field in ["account", "calendar", "zone", "interval", "title", "fraction", "tinyFraction"] {
             let fixture = Simulation()
             var draft = event
             switch field {
@@ -143,6 +143,9 @@ struct CalendarApprovalTests {
             case "zone": draft.zone = "Unknown/Zone"
             case "interval": draft.end = draft.start
             case "title": draft.title = "Plan\nInvitees: None"
+            case "tinyFraction":
+                draft.start = Date(timeIntervalSinceReferenceDate: 0)
+                draft.end = Date(timeIntervalSinceReferenceDate: 0.00000001)
             default: draft.start.addTimeInterval(0.1)
             }
             #expect(fixture.review(draft) == nil)
