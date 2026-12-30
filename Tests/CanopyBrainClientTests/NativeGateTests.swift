@@ -79,6 +79,7 @@ struct NativeGateTests {
     }
 
     @Test(arguments: [
+        "move_consent_step", "move_consent_arrival",
         "move_lookup_fresh", "move_lookup_step", "move_lookup_arrival",
         "move_static", "move_noise", "move_unrelated", "move_preflight", "move_motion", "move_arrival",
         "move_consent", "move_expired", "move_pause", "move_during_scan", "move_takeover", "move_refresh",
@@ -124,7 +125,13 @@ struct NativeGateTests {
         var simulatedTime: Double?
         var lookupPending = false
         var lookupRan = false
+        var duringConsent: (() -> Void)?
         func consentCheck() -> Bool {
+            if let change = duringConsent {
+                duringConsent = nil
+                lookupRan = true
+                change()
+            }
             if lookupPending {
                 lookupPending = false
                 lookupRan = true
@@ -272,6 +279,12 @@ struct NativeGateTests {
         var reads = 0
         executor.isolatedManipulation = ManipulationBoundary(source: source,
             image: .init(binding: image, preview: frame, current: { true }, matchingTimestamp: {
+                             // After a post, matchingTimestamp runs at the final checkpoint.
+                             // Keep the frame fresh while the capture queue changes the goal.
+                             if !lookupRan && ((primitive == "move_consent_step" && distances.count == 1) ||
+                                               (primitive == "move_consent_arrival" && distances.count == 5)) {
+                                 duringConsent = targetChange
+                             }
                              if let now = simulatedTime, !lookupRan {
                                  // Scan begins 0.5s after capture and takes 0.9s. Only the
                                  // frame crosses 1.5s during the final consent lookup.
@@ -436,10 +449,10 @@ struct NativeGateTests {
                     && authority.hasUnresolvedWrite && broker.hasBlockingReceipts && approved == 1 && penDowns == 1, "\(result)")
             let drawn = transport.events.count { if case .mouseDragged = $0 { true } else { false } }
             #expect(drawn == 3)
-        case "move_lookup_step", "move_lookup_arrival":
+        case "move_lookup_step", "move_lookup_arrival", "move_consent_step", "move_consent_arrival":
             #expect(lookupRan && !result.ok && !result.verified && !result.retryable)
             #expect(result.dispatchCertainty == .possiblySent && authority.hasUnresolvedWrite)
-            #expect(distances.count == (primitive == "move_lookup_arrival" ? 5 : 1))
+            #expect(distances.count == (primitive.hasSuffix("_arrival") ? 5 : 1))
         case "move_static", "move_noise", "move_unrelated", "move_lookup_fresh":
             if primitive == "move_lookup_fresh" { #expect(lookupRan) }
             #expect(result.dispatchCertainty == .dispatched && approved == 1 && transport.cursorLocation == goal)

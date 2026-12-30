@@ -67,15 +67,15 @@ struct ManipulationBoundary {
 
         private func current() -> Bool {
             let binding = image.binding
-            guard let stream = image.motionStream, stream.isStreaming,
+            guard let stream = image.motionStream else { return false }
+            let reading = stream.localMotionReading
+            guard reading.consented, stream.isStreaming,
                   stream.currentScope == binding.scope,
                   stream.currentGeneration == binding.captureGeneration,
                   stream.currentLayoutRevision == binding.layoutRevision else { return false }
             // A still can precede the first sample. Losing an existing reading
             // cannot restore that initial state.
-            guard let signal = stream.latestLocalMotionSignal else {
-                return !observed && stream.consentIsCurrent
-            }
+            guard let signal = reading.signal else { return !observed }
             observed = true
             switch signal.kind {
             case .invalidated, .largeSceneChange: return false

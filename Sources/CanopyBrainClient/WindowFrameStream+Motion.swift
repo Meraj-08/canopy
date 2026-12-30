@@ -14,8 +14,17 @@ extension WindowFrameStream {
     /// consent is gone, comes back as `.invalidated` without any motion rather than as nil:
     /// a caller treats nil as "nothing against moving", so nil would lift a veto.
     package var latestLocalMotionSignal: LocalMotionSignal? {
-        guard !isStreamClosed, let signal = activeMotionCache?.latestMotionSignal else { return nil }
-        return isCurrentLocalMotion(signal) ? signal : signal.withdrawn()
+        localMotionReading.signal
+    }
+
+    /// Consent may block on AX while capture continues. Read the cache afterwards,
+    /// even for a first sample, and never repeat the consent walk on an empty cache.
+    var localMotionReading: (consented: Bool, signal: LocalMotionSignal?) {
+        guard !isStreamClosed, let cache = activeMotionCache else { return (false, nil) }
+        let consented = consentIsCurrent
+        guard let signal = cache.latestMotionSignal else { return (consented, nil) }
+        let current = consented && matchesMotionSource(signal, now: Date().timeIntervalSince1970)
+        return (consented, current ? signal : signal.withdrawn())
     }
 
     /// Cumulative local motion processing metrics for the currently active stream lifetime.
@@ -46,13 +55,17 @@ extension WindowFrameStream {
         _ signal: LocalMotionSignal,
         now: Double = Date().timeIntervalSince1970
     ) -> Bool {
+        matchesMotionSource(signal, now: now) && consentIsCurrent
+    }
+
+    private func matchesMotionSource(_ signal: LocalMotionSignal, now: Double) -> Bool {
         guard !isStreamClosed, isStreaming,
               signal.kind != .invalidated,
               signal.captureGeneration == currentGeneration,
               signal.layoutRevision == currentLayoutRevision,
               signal.windowID == currentScope?.windowID,
               signal.timestamp <= now, now - signal.timestamp <= WindowFrameCache.maxAge else { return false }
-        return consentIsCurrent
+        return true
     }
 
     private func queuedLocalMotion() -> AsyncStream<LocalMotionSignal> {
