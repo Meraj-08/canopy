@@ -448,7 +448,7 @@ extension ActionRisk {
     }
 
     private static func paymentInstruction(_ name: String, context: RiskText) -> Bool {
-        instructionClauses(name).lazy.flatMap { wordSequences(String($0)) }.contains { terms in
+        instructionClauses(name).lazy.flatMap { wordSequences(String($0)).enumerated() }.contains { spelling, terms in
             let tokens = Set(terms)
             guard !tokens.isDisjoint(with: paymentWords) else { return false }
             // Match each instruction locally. A qualifier or price elsewhere in
@@ -470,8 +470,12 @@ extension ActionRisk {
                 let previous = before.last ?? ""
                 let next = after.first ?? ""
                 if previous == "complete" && viewingHistory(terms, completeAt: index - 1) { continue }
-                // A conjunction can introduce the same imperative as a clause boundary.
-                if before.isEmpty || ["and", "or", "then"].contains(previous) {
+                // Only the original spelling establishes a standalone verb in a link.
+                // Camel-case splits still expose commands like buyTicketsNow and payWithCard.
+                let standalone = spelling == 0 || (context != .link && context != .route)
+                let commandObject = ["tickets", "ticket", "remaining", "outstanding"].contains(next) ||
+                    after.dropFirst().first == "now"
+                if (standalone || commandObject), before.isEmpty || ["and", "or", "then"].contains(previous) {
                     // “Pay” can modify a compensation topic. Keep checking the rest of the clause.
                     let compensationTopic = ["gap", "transparency", "equity", "parity"].contains(next)
                     if terms[index] == "buy" || (terms[index] == "pay" && !compensationTopic) { return true }

@@ -509,6 +509,22 @@ struct ActionRiskTests {
                                       web: true, url: "https://example.org" + path, page: "https://example.org/")
             return outcome(.drivePress(control))
         }
+        for (title, path) in [
+            ("PayScale Salary Calculator", "/salary-calculator"), ("PayPal Help Center", "/help"),
+            ("PayGuide Reports", "/PayGuide"), ("BuyGuide Research", "/BuyGuide"),
+            ("OrderTracker Help", "/OrderTracker"), ("Benefits and PayScale", "/benefits")
+        ] {
+            #expect(link(title, path) == .ask)
+            #expect(link("Read more", "/" + title.replacingOccurrences(of: " ", with: "-")) == .ask)
+            #expect(link(title + " and pay now", path) == .refuse)
+            #expect(link(title, "/checkout") == .refuse)
+            #expect(link(title, path + "?action=payNow") == .refuse)
+        }
+        for command in ["Pay", "Pay remaining balance", "Pay vendor", "payNow", "payWithCard",
+                        "buyNow", "buyTicketsNow", "Buy tickets", "orderNow"] {
+            #expect(link(command, "/help") == .refuse)
+            #expect(link("PayPal Help Center", "/" + command.replacingOccurrences(of: " ", with: "-")) == .refuse)
+        }
         for separator in [", ", ",", ". ", "! ", "? ", "… ", "，", "。", "！", "？", ": ", "; ", " | ", "\n", "\r\n",
                           ":", "：", "﹕", ";", "；", "|", "｜", "/", "／", "&", "＆", ".", "．", " － ",
                           " • ", " · ", " ▪ ", " ‣ ", " - ", " – ", " — ", "  -  ", "\t-\t"] {
