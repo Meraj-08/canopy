@@ -401,17 +401,25 @@ extension ActionRisk {
 
     // AX names can require a handoff, never grant permission. Do not infer a
     // destructive action from a generic key or a file name in the Finder window.
-    static func requiresUser(_ name: String, bundle: String) -> Bool {
-        let tokens = Set(words(name))
+    static func requiresUser(_ name: String, bundle: String, linkPath: String? = nil) -> Bool {
+        let terms = words(name)
+        let tokens = Set(terms)
         switch bundle.lowercased() {
         case "com.apple.finder":
             return (tokens.contains("empty") && !tokens.isDisjoint(with: ["trash", "bin"])) ||
                 (!tokens.isDisjoint(with: ["delete", "deleting", "deleted", "erase"]) &&
                  !tokens.isDisjoint(with: ["immediately", "permanently", "permanent"]))
         case "com.apple.safari", "com.apple.safari.technologypreview":
-            return !tokens.isDisjoint(with: ["checkout", "pay", "payment", "purchase", "buy"]) ||
-                (tokens.contains("order") && !tokens.isDisjoint(with: ["place", "confirm", "submit"])) ||
-                (tokens.contains("check") && tokens.contains("out"))
+            if !tokens.isDisjoint(with: ["checkout", "pay", "payment", "purchase", "buy"]) ||
+                (tokens.contains("order") && !tokens.isDisjoint(with: ["place", "confirm", "submit"])) { return true }
+            guard tokens.contains("check"), tokens.contains("out") else { return false }
+            // A link can invite someone to “check out” an article. Its destination
+            // is checked independently, including paths such as /check-out/start.
+            guard let linkPath, terms.count >= 4, terms.starts(with: ["check", "out"]),
+                  ["our", "this", "the", "these"].contains(terms[2]),
+                  tokens.isDisjoint(with: ["cart", "basket", "order", "guest"]),
+                  let subject = terms.last, words(linkPath).contains(subject) else { return true }
+            return false
         default: return false
         }
     }
@@ -435,6 +443,11 @@ extension ActionRisk {
 
     static let unknownReturn = Self.refuse("I can’t verify what Return would confirm. Please do this step yourself.")
 
+    private static func nativeCancel(_ control: RiskControl) -> Bool {
+        control.surface == .dialog && control.role == "AXButton" && !control.web && !control.isDefault &&
+            cancels.contains(phrase(control.label)) && !([control.label] + control.hints).contains(where: disguised)
+    }
+
     static func handoff(_ control: RiskControl, returning: Bool = false) -> Self? {
         let bundle = control.bundle.lowercased()
         guard needsReturnBinding(bundle) else { return nil }
@@ -443,13 +456,16 @@ extension ActionRisk {
                                          : "Complete checkout yourself in Safari.")
         let names = [control.label, control.identifier] + control.hints
         let renaming = returning && finder && control.surface == .window && control.role == "AXTextField"
-        if !renaming && names.contains(where: { requiresUser($0, bundle: bundle) }) {
+        let linkPath = control.role == "AXLink" ? control.url.flatMap { URLComponents(string: $0)?.path } : nil
+        if !renaming && names.contains(where: { requiresUser($0, bundle: bundle, linkPath: linkPath) }) {
             return refusal
         }
         let label = phrase(control.label)
         let confirmation = ["ok", "delete", "confirm", "continue", "submit", "yes"].contains(label)
         let activates = returning || control.isDefault || confirmation
-        if control.userOnlyDialog && (activates || control.role == "AXButton") { return refusal }
+        if control.userOnlyDialog && (activates || (control.role == "AXButton" && !nativeCancel(control))) {
+            return refusal
+        }
         if control.surface == .dialog && control.role == "AXButton" && (label.isEmpty || confirmation) {
             return .refuse("I can’t verify what this dialog confirms. Please handle it yourself.")
         }
@@ -512,7 +528,7 @@ extension ActionRisk {
             return .run
         }
         if control.surface == .dialog, control.role == "AXButton" {
-            if cancels.contains(label), !control.web, !control.isDefault, !names.contains(where: disguised) { return .run }
+            if nativeCancel(control) { return .run }
             return .ask(names.lazy.compactMap(danger).first ?? "This button answers a dialog.")
         }
         guard control.label.count <= 512, !names.contains(where: disguised) else {

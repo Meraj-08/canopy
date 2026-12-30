@@ -141,6 +141,48 @@ struct ActionRiskTests {
         #expect(press("Back") { $0.hints = ["back-button", "Go to the last page"] } == .run)
     }
 
+    @Test func flaggedFinderSheetAllowsOnlyDirectNativeCancel() {
+        let finder = "com.apple.finder"
+        let cancel = RiskControl(role: "AXButton", label: "Cancel", bundle: finder, surface: .dialog,
+                                 userOnlyDialog: true)
+        let empty = RiskControl(role: "AXButton", label: "Empty Trash", bundle: finder, surface: .dialog,
+                                isDefault: true, userOnlyDialog: true)
+        let sheet = RiskControl(role: "AXSheet", bundle: finder, surface: .dialog, userOnlyDialog: true)
+        #expect(ActionRisk.drivePress(cancel) == .run)
+        #expect(outcome(.drivePress(empty)) == .refuse)
+        #expect(outcome(.shortcut("return", bundle: finder, field: nil, inDialog: true,
+                                  returnTarget: cancel, layer: sheet, defaultButton: empty)) == .refuse)
+        var ambiguous = cancel
+        ambiguous.isDefault = true
+        #expect(outcome(.drivePress(ambiguous)) == .refuse)
+        ambiguous = cancel
+        ambiguous.web = true
+        #expect(outcome(.drivePress(ambiguous)) == .refuse)
+        ambiguous = cancel
+        ambiguous.label = "Cancel Order"
+        #expect(outcome(.drivePress(ambiguous)) == .refuse)
+        ambiguous = cancel
+        ambiguous.hints = ["Can\u{200B}cel"]
+        #expect(outcome(.drivePress(ambiguous)) == .refuse)
+        ambiguous.hints = ["Empty Trash"]
+        #expect(outcome(.drivePress(ambiguous)) == .refuse)
+    }
+
+    @Test func safariBlogNavigationStillAsksWhileCheckoutIsRefused() {
+        var link = RiskControl(role: "AXLink", label: "Check out our blog", bundle: "com.apple.Safari",
+                               web: true, url: "https://shop.example/blog", page: "https://shop.example/")
+        #expect(outcome(.drivePress(link)) == .ask)
+        for path in ["/checkout", "/cart/check-out/start", "/#/checkout"] {
+            link.url = "https://shop.example" + path
+            #expect(outcome(.drivePress(link)) == .refuse)
+        }
+        link.url = "https://shop.example/cart"
+        for label in ["Checkout", "Check out", "Proceed to check out", "Check out now", "Check out today", "Check out as guest"] {
+            link.label = label
+            #expect(outcome(.drivePress(link)) == .refuse)
+        }
+    }
+
     @Test func dialogsAskExceptForAnExactNativeCancel() {
         for label in ["OK", "Don't Save", "Next", "Back", "Show Details", "Zoom In", "ठीक", "haan", "Cancel Order", ""] {
             #expect(press(label) { $0.surface = .dialog } == .ask, "\(label)")
