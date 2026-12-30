@@ -189,6 +189,38 @@ struct ActionRiskTests {
         #expect(outcome(.drivePress(radio)) == .refuse)
     }
 
+    @Test func safariSearchFocusAndReturnReviewBrandedHints() {
+        let safari = "com.apple.Safari"
+        let search = RiskControl(role: "AXTextField", subrole: "AXSearchField", label: "Search",
+                                 hints: ["Search Best Buy"], bundle: safari, web: true,
+                                 page: "https://www.bestbuy.com/search", focusOnly: true)
+        func check(_ field: RiskControl, _ expected: Outcome) {
+            #expect(outcome(.drivePress(field)) == expected)
+            #expect(outcome(.shortcut("return", bundle: safari, field: field)) == expected)
+        }
+        check(search, .ask)
+        var field = search
+        field.label = "Search Best Buy"
+        field.hints = []
+        check(field, .ask)
+        field = search
+        field.hints.append("Pay now")
+        check(field, .refuse)
+        field = search
+        field.surface = .dialog
+        check(field, .refuse)
+        field = search
+        field.focusOnly = false
+        #expect(outcome(.drivePress(field)) == .refuse)
+        field = search
+        field.page = nil
+        #expect(outcome(.shortcut("return", bundle: safari, field: field)) == .refuse)
+        for path in ["/checkout", "/pay", "/search#/checkout"] {
+            field.page = "https://shop.example" + path
+            check(field, .refuse)
+        }
+    }
+
     @Test func safariSearchReturnChecksThePageRoute() {
         let safari = "com.apple.Safari"
         for (role, subrole) in [("AXSearchField", ""), ("AXTextField", "AXSearchField"), ("AXComboBox", "AXSearchField")] {

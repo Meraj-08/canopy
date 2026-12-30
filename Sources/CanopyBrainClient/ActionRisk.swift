@@ -500,7 +500,13 @@ extension ActionRisk {
         // Selecting a proven native tab does not activate the page named by its title.
         let selectingTab = !finder && !returning && control.isNativeWindowTab
         let linkPath = !returning && control.role == "AXLink" ? control.url.flatMap { URLComponents(string: $0)?.path } : nil
-        if !renaming && !selectingTab && names.contains(where: { requiresUser($0, bundle: bundle, linkPath: linkPath) }) {
+        // A search placeholder can name a retailer. Check the field and its
+        // page for payment instructions on both focus and Return.
+        let search = !finder && (returning || control.focusOnly) && control.surface == .window &&
+            control.isSearchField && ["AXSearchField", "AXTextField", "AXComboBox"].contains(control.role)
+        if !renaming && !selectingTab && names.contains(where: {
+            requiresUser($0, bundle: bundle, linkPath: linkPath, navigationRoute: search)
+        }) {
             return refusal
         }
         let label = phrase(control.label)
@@ -518,10 +524,8 @@ extension ActionRisk {
                 return requiresUser(parts.path, bundle: bundle, navigationRoute: navigationRoute) ||
                     requiresUser(parts.fragment ?? "", bundle: bundle, navigationRoute: navigationRoute)
             }
-            let searchReturn = returning && control.surface == .window && control.isSearchField &&
-                ["AXSearchField", "AXTextField", "AXComboBox"].contains(control.role)
             if checkout(control.url, navigationRoute: linkPath != nil) ||
-                (activates && checkout(control.page, navigationRoute: searchReturn)) {
+                ((activates || search) && checkout(control.page, navigationRoute: search)) {
                 return refusal
             }
         }
