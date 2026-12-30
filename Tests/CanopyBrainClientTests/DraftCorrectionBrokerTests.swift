@@ -30,19 +30,55 @@ struct DraftCorrectionBrokerTests {
                       "other task", "late", "expired", "stopped task", "replayed request", "review", "post takeover",
                       "post stop", "post revoke", "post scope", "post field", "lost", "contradiction", "normalized"])
     func oneShot(_ issue: String) async throws {
+        try await exercise(issue)
+    }
+
+#if DEBUG
+    @Test(arguments: ["replacement", "synchronization"], ["success", "lost"])
+    func settlementFailure(_ fault: String, _ issue: String) async throws {
+        try await exercise(issue, fault: fault)
+    }
+#endif
+
+    private func exercise(_ issue: String, fault: String? = nil) async throws {
         let dir = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
+        let request = UUID()
+        let original = try await attempt(issue, fault: fault, dir: dir, request: request)
+        guard let original, fault != nil || issue == "success" || uncertainEffect(issue) else { return }
+        // Reacquire the same journal after releasing the original owner.
+        let recovered = try ExecutionBroker(directory: dir)
+        let blocked = uncertainEffect(issue) || fault == "replacement"
+        #expect(recovered.hasBlockingReceipts == blocked)
+        guard case .existing(let receipt) = try recovered.admit(caller: "draft-correction",
+            request: request.uuidString, body: original.uuidString) else {
+            Issue.record("Reissued a spent correction")
+            return
+        }
+        #expect(receipt.state == (blocked ? .unresolved : .finished))
+        if blocked {
+            #expect(throws: ExecutionBroker.Failure.self) { try recovered.local("another task") }
+        } else {
+            recovered.finish(try recovered.local("another task"))
+        }
+    }
+
+    private func uncertainEffect(_ issue: String) -> Bool {
+        issue.hasPrefix("post ") || ["lost", "contradiction", "normalized"].contains(issue)
+    }
+
+    private func attempt(_ issue: String, fault: String?, dir: URL, request: UUID) async throws -> UUID? {
         let broker = try ExecutionBroker(directory: dir)
         let gate = LiveExecutionAuthority(mode: .drive)
         try #require(gate.admit { { true } })
         let detector = HumanTakeoverDetector(revoking: gate)
         detector.arm()
-        let revision = UUID(), request = UUID()
+        let revision = UUID()
         if issue == "replayed request" {
             guard case .accepted(let prior) = try broker.admit(caller: "draft-correction", request: request.uuidString,
                                                                body: "prior") else {
                 Issue.record("Missing prior receipt")
-                return
+                return nil
             }
             broker.finish(prior)
         }
@@ -74,6 +110,11 @@ struct DraftCorrectionBrokerTests {
                 return (editor.window, editor.fields, editor.text)
             }, write: { text in
                 editor.writes += 1
+#if DEBUG
+                if let fault {
+                    broker.journalFault = fault == "replacement" ? .replacement : .synchronization
+                }
+#endif
                 editor.text = issue == "normalized" ? text.precomposedStringWithCanonicalMapping : text
                 return issue != "contradiction"
             }))
@@ -91,7 +132,7 @@ struct DraftCorrectionBrokerTests {
             let mismatch = try #require(comparison.takeMatch())
             #expect(target.take(mismatch, request: UUID(), revision: UUID(), replacement: literal, current: { true }) == nil)
             #expect(editor.writes == 0)
-            return
+            return nil
         }
         let comparison = DraftComparison(review: review, window: 11, field: 22) { (11, [22]) }
         try #require(comparison.consume(literal[...]))
@@ -99,7 +140,7 @@ struct DraftCorrectionBrokerTests {
         if issue == "stopped task" {
             #expect(target.take(match, request: request, revision: revision, replacement: literal, current: { true }) == nil)
             #expect(editor.writes == 0)
-            return
+            return nil
         }
         let pending = target.take(match, request: request, revision: revision, replacement: literal,
                                   current: { editor.current })
@@ -121,28 +162,21 @@ struct DraftCorrectionBrokerTests {
             request: issue == "wrong request" ? UUID() : request, revision: issue == "revision" ? UUID() : revision,
             replacement: issue == "literal" ? literal.precomposedStringWithCanonicalMapping : literal,
             approved: issue != "deny")
-        let uncertain = issue.hasPrefix("post ") || ["lost", "contradiction", "normalized"].contains(issue)
+        let uncertain = uncertainEffect(issue) || fault == "replacement"
         #expect(result == (uncertain ? .uncertain : issue == "success" ? .verified : .notSent))
         #expect(approval.answer(id: approval.id, request: request, revision: revision, replacement: literal, approved: true) == .notSent)
         #expect(editor.writes == (uncertain || issue == "success" ? 1 : 0))
         #expect(broker.hasBlockingReceipts == uncertain)
-        #expect(gate.hasUnresolvedWrite == uncertain)
+        #expect(gate.hasUnresolvedWrite == uncertainEffect(issue))
+        if fault != nil {
+            #expect(throws: ExecutionBroker.Failure.self) { try broker.local("unhealthy") }
+        }
         if issue == "success" {
             #expect(editor.reads == 2)
             #expect(editor.text.utf8.elementsEqual(literal.utf8))
         }
-        if uncertain {
-            let restored = dir.appending(path: "restored")
-            try FileManager.default.createDirectory(at: restored, withIntermediateDirectories: false,
-                                                    attributes: [.posixPermissions: 0o700])
-            for file in ["receipts.json", "comparison.key"] {
-                try FileManager.default.copyItem(at: dir.appending(path: file), to: restored.appending(path: file))
-            }
-            let recovered = try ExecutionBroker(directory: restored)
-            #expect(recovered.hasBlockingReceipts)
-            #expect(throws: ExecutionBroker.Failure.self) { try recovered.local("retry") }
-        }
         let journal = try Data(contentsOf: dir.appending(path: "receipts.json"))
         #expect(journal.range(of: Data("private-".utf8)) == nil)
+        return grant.id
     }
 }

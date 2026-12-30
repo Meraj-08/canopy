@@ -111,8 +111,13 @@ public final class ExecutionBroker {
         case .notSent: receipts[fresh.id]?.state = .stopped
         case .uncertain: receipts[fresh.id]?.state = .unresolved
         }
-        do { try persist() }
+        // A sync failure disables this writer even if the replacement
+        // already installed the known AX outcome. Recovery will see either
+        // that outcome or the earlier dispatching receipt, never a new grant.
+        var installed = false
+        do { try persist(onReplacement: { installed = true }) }
         catch {
+            if installed { return result }
             receipts[fresh.id]?.state = .unresolved
             return .uncertain
         }
@@ -160,11 +165,23 @@ public final class ExecutionBroker {
         Data(HMAC<SHA256>.authenticationCode(for: data, using: key))
     }
 
-    private func persist() throws {
+#if DEBUG
+    enum JournalFault { case replacement, synchronization }
+    var journalFault: JournalFault?
+#endif
+
+    private func persist(onReplacement: () -> Void = {}) throws {
         do {
+#if DEBUG
+            if journalFault == .replacement { throw Failure.unavailable }
+#endif
             try JSONEncoder().encode(receipts).write(to: journal, options: .atomic)
+            onReplacement()
             let file = try FileHandle(forWritingTo: journal)
             defer { try? file.close() }
+#if DEBUG
+            if journalFault == .synchronization { throw Failure.unavailable }
+#endif
             try file.synchronize()
             let directory = open(journal.deletingLastPathComponent().path,
                                  O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
