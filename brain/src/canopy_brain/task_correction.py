@@ -17,7 +17,41 @@ import json
 import re
 import unicodedata
 
+from .goal_check import task_steps
 from .task_plan import ConstraintKind, TaskPlan
+
+
+DAY = (r"(?:Day after tomorrow|Day before yesterday|Monday|Tuesday|Wednesday|"
+       r"Thursday|Friday|Saturday|Sunday|Today|Yesterday|Tomorrow)")
+_DAY_WORD = re.compile(rf"\b{DAY}\b", re.I)
+
+
+def revise_pending_date(goal: str, steps: list[dict], verified: int, day: str) -> str | None:
+    """Change one pending date without rebuilding the goal from lossy clauses."""
+    if not re.fullmatch(DAY, day, re.I) or not 0 <= verified < len(steps):
+        return None
+    if [s["request"] for s in task_steps(goal)] != [s["request"] for s in steps]:
+        return None
+    expected = []
+    changes = 0
+    for index, step in enumerate(steps):
+        if step["done"] != (index < verified):
+            return None
+        request = step["request"]
+        if index >= verified:
+            request, count = _DAY_WORD.subn(day, request)
+            changes += count
+        expected.append(request)
+    # A single pending date follows every date in the verified prefix.
+    # Re-parse to reject ambiguous mappings or a stale checklist.
+    matches = list(_DAY_WORD.finditer(goal))
+    if changes != 1 or not matches:
+        return None
+    match = matches[-1]
+    revised = goal[:match.start()] + day + goal[match.end():]
+    if [step["request"] for step in task_steps(revised)] != expected:
+        return None
+    return revised
 
 
 class Intent(StrEnum):

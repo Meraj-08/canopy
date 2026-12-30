@@ -4,7 +4,8 @@ import json
 import unittest
 
 from canopy_brain.commands import parse_command
-from canopy_brain.task_correction import Correction, Decision, Edit, Intent, Outstanding, reconcile
+from canopy_brain.goal_check import task_steps
+from canopy_brain.task_correction import Correction, Decision, Edit, Intent, Outstanding, reconcile, revise_pending_date
 from canopy_brain.task_plan import ConstraintKind as Kind, Obstacle, TaskPlan
 
 
@@ -31,6 +32,17 @@ class CorrectionTests(unittest.TestCase):
             receipt_count = 1 if plan is None else len(plan.results)
         return reconcile("task", plan or self.plan, request,
                          outstanding=outstanding, receipt_count=receipt_count)
+
+    def test_date_correction_only_changes_a_unique_pending_day(self):
+        goal = 'type "Friday" then type "Friday"'
+        steps = task_steps(goal)
+        self.assertIsNone(revise_pending_date(goal, steps, 0, "Sunday"))
+        steps[0].update(done=True, state="verified")
+        self.assertEqual(revise_pending_date(goal, steps, 1, "Sunday"),
+                         'type "Friday" then type "Sunday"')
+        self.assertIsNone(revise_pending_date(goal, steps, 0, "Sunday"))
+        steps[1]["request"] = 'type "Thursday"'
+        self.assertIsNone(revise_pending_date(goal, steps, 1, "Sunday"))
 
     def test_atomic_edits_preserve_unrelated_goal_proof_and_dependencies(self):
         advice = self.advise(self.change)

@@ -317,7 +317,12 @@ class DismissalReview(ReviewFixture):
         await self.read("task.updated")
 
     async def test_second_redirect_only_replans_unsent_work_with_new_review(self):
+        original = self.session
         await self.resume_second_edit('type "Saturday"')
+        previous = next(iter(original.tasks.values()))
+        current = self.session.tasks[previous.task_id]
+        self.assertNotEqual(previous.resume_id, current.resume_id)
+        self.assertEqual(previous.text, 'first type "Prefix" then type "Friday"')
         stale = (await self.read("action.execute")).data
         self.assertEqual(stale["args"]["review"], "required")
         self.post("task.pause")
@@ -332,7 +337,8 @@ class DismissalReview(ReviewFixture):
             ("local:fixture", ['type "Sunday"'], 1),
             ("local:fixture", ['ax_set #1 "Prefix"'], 1),
         ])
-        self.post("task.resume", resume_id=token, text="resume", correction="Instead, use Sunday")
+        self.post("task.resume", resume_id=token, text="resume", correction="Instead, use Sunday",
+                  spoken_takeover=True, confirmed=False)
         await self.read("task.started")
         inspect = (await self.read("action.execute")).data
         self.assertEqual(inspect["kind"], "inspect")
@@ -343,12 +349,19 @@ class DismissalReview(ReviewFixture):
         self.assertEqual([(s["request"], s["done"]) for s in progress["steps"]],
                          [('type "Prefix"', True), ('type "Sunday"', False)])
         edit = (await self.read("action.execute")).data
+        latest = self.session.tasks[previous.task_id]
+        self.assertEqual(latest.text, 'first type "Prefix" then type "Sunday"')
+        self.assertEqual(current.text, 'first type "Prefix" then type "Saturday"')
+        self.post("action.result", cmd_id=stale["cmd_id"], **verified("AX selection replacement matched"))
+        self.assertEqual((await self.read("error")).data["code"], "unexpected_result")
+        self.assertEqual([s["done"] for s in latest.steps], [True, False])
         self.assertEqual(edit["args"], {"text": "Sunday", "review": "required"})
         self.assertNotEqual(edit["permit"]["session_id"], stale["permit"]["session_id"])
         self.post("ax.elements", **self.target, cmd_id=edit["cmd_id"])
         self.post("action.result", cmd_id=edit["cmd_id"], **verified("AX selection replacement matched"))
         await self.read("task.progress")
         self.assertIn("already verified", (await self.read("task.updated")).data["task"]["summary"])
+        self.assertEqual((len(current.verified_prefix), len(latest.verified_prefix)), (1, 2))
         self.assertNotIn(token, self.server.paused)
 
     async def test_revised_plan_cannot_repeat_verified_edit_with_another_verb(self):
@@ -382,6 +395,40 @@ class DismissalReview(ReviewFixture):
         await self.close()
         self.assertNotIn(token, self.server.paused)
         self.assertIsNotNone(self.session.pending_effect)
+
+    async def test_spoken_resume_replaces_entire_directional_date(self):
+        token, _ = await self.pending_second_edit(pause_with_result=True)
+        task_id = next(iter(self.session.tasks))
+
+        async def pending(**kw):
+            await asyncio.Future()
+
+        for index, (cue, expected) in enumerate((
+            ("nahi, aane wale parso ka", "Day after tomorrow"),
+            ("nahi, beete parso wala", "Day before yesterday"),
+            ("actually, use Friday", "Friday"),
+        ), start=2):
+            if index > 2:
+                self.post("task.pause")
+                await self.read("task.pausing")
+            self.assertEqual((await self.read("task.paused")).data["resume_id"], token)
+            await self.reconnect(f"date-{index}")
+            self.session.router.stream_plan = pending
+            self.target["scope_id"] = f"{index:08d}-1111-1111-1111-111111111111"
+            self.post("ax.elements", **self.target)
+            self.post("task.resume", resume_id=token, text="resume", correction=cue,
+                      spoken_takeover=True, confirmed=False)
+            await self.read("task.started")
+            inspect = (await self.read("action.execute")).data
+            self.assertEqual(inspect["kind"], "inspect")
+            self.post("ax.elements", **self.target, cmd_id=inspect["cmd_id"])
+            self.post("action.result", cmd_id=inspect["cmd_id"], **verified("Inspected"))
+            progress = (await self.read("task.progress")).data
+            self.assertNotEqual(progress["id"], token)
+            token = progress["id"]
+            self.assertEqual(self.session.tasks[task_id].text, f'first type "Prefix" then type "{expected}"')
+            self.assertEqual([(s["request"], s["done"]) for s in progress["steps"]],
+                             [('type "Prefix"', True), (f'type "{expected}"', False)])
 
     async def test_live_pause_resumes_revised_goal_on_fresh_socket(self):
         self.observe_target()
