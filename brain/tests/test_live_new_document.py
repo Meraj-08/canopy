@@ -171,6 +171,78 @@ class DocumentFixture:
                     message="You did not approve this step.")
         await self.closed(3)
 
+    async def test_retry_hint_cannot_replan_unowned_draft(self):
+        edit = await self.reviewed_edit()
+        count = len(self.prompts)
+        self.result(edit, dict(self.draft, capture_generation=self.session.capture_generation + 1),
+                    "", ok=False, verified=False, retryable=True, dispatch_certainty="not_sent",
+                    message="You did not approve this step.")
+        self.assertNotEqual((await self.closed(3))["status"], "declined")
+        self.assertEqual(len(self.prompts), count)
+
+    async def test_stop_during_review(self):
+        await self.reviewed_edit()
+        self.submit("live.stop")
+        self.assertEqual((await self.closed(3))["status"], "stopped")
+        await self.read("live.state")
+
+    async def decline(self, **changes):
+        edit = await self.reviewed_edit()
+        refusal = dict(ok=False, verified=False, dispatch_certainty="not_sent", retryable=False,
+                       decision="draft_declined", message="Review ended.")
+        self.result(edit, dict(self.draft, capture_generation=self.session.capture_generation + 1),
+                    "", **dict(refusal, **changes))
+        return edit
+
+    async def test_explicit_decline_is_terminal(self):
+        self.literal = "AmBeR"
+        self.goal = f"open TextEdit, create a new document, type {self.literal}"
+        edit = await self.decline()
+        task = await self.closed(3)
+        self.assertEqual(task["status"], "declined", task)
+        self.assertEqual([step["done"] for step in task["steps"]], [True, True, False])
+        record = next(reversed(self.session.tasks.values()))
+        self.assertFalse(record.resumable)
+        self.assertIsNone(self.session.pending_effect)
+        self.assertIsNone(self.session._document_origin)
+        await self.read("budget.update")
+        self.result(edit, None, "AX selection replacement matched", approved=True)
+        await self.read("error")
+        self.assertEqual(record.status, "declined")
+        self.assertEqual(len(self.actions), 3)
+
+    async def test_decline_cannot_settle_creation(self):
+        creation = await self.start_creation()
+        self.result(creation, self.draft, "", ok=False, verified=False, dispatch_certainty="not_sent",
+                    retryable=False, decision="draft_declined", message="Review ended.")
+        self.assertNotEqual((await self.closed())["status"], "declined")
+        self.assertEqual(self.session.pending_effect.command_id, creation)
+
+    async def test_decline_does_not_bind_ambiguous_editor(self):
+        edit = await self.reviewed_edit()
+        scan = dict(self.draft, capture_generation=self.session.capture_generation + 1,
+                    elements=[FIELD, dict(FIELD, ref=3)])
+        self.result(edit, scan, "", ok=False, verified=False, dispatch_certainty="not_sent",
+                    retryable=False, decision="draft_declined", message="Review ended.")
+        await self.closed(3)
+        self.assertIsNone(self.session._document_origin)
+        self.assertFalse(next(reversed(self.session.tasks.values())).resumable)
+
+    async def test_decline_with_approval_is_uncertain(self):
+        edit = await self.decline(approved=True)
+        self.assertNotEqual((await self.closed(3))["status"], "declined")
+        self.assertEqual(self.session.pending_effect.command_id, edit)
+
+    async def test_decline_with_retry_is_uncertain(self):
+        edit = await self.decline(retryable=True)
+        self.assertNotEqual((await self.closed(3))["status"], "declined")
+        self.assertEqual(self.session.pending_effect.command_id, edit)
+
+    async def test_decline_after_possible_send(self):
+        edit = await self.decline(dispatch_certainty="possibly_sent")
+        self.assertNotEqual((await self.closed(3))["status"], "declined")
+        self.assertEqual(self.session.pending_effect.command_id, edit)
+
     async def test_lost_receipt(self):
         with patch.object(type(self.session.desktop), "gesture_timeout", new_callable=PropertyMock,
                           return_value=0.25):

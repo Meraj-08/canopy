@@ -187,7 +187,7 @@ public struct DesktopResult: Sendable, Equatable {
         return result
     }
 
-    func wire(id: String) -> [String: Any] {
+    func wire(id: String, declinedDraft: DesktopAction? = nil) -> [String: Any] {
         var data: [String: Any] = [
             "cmd_id": id, "ok": ok, "verified": verified, "message": message, "evidence": evidence,
             "retryable": retryable, "partial_change": partialChange, "dispatch_certainty": dispatchCertainty.rawValue
@@ -196,6 +196,11 @@ public struct DesktopResult: Sendable, Equatable {
         if verified, dispatchCertainty == .observedEffect, let editStamp {
             data["edit_stamp"] = editStamp
             if let appendedTo { data["appended_to"] = appendedTo }
+        }
+        // A card decision identifies a refusal only. It conveys no target or approval.
+        if let draft = declinedDraft, draft.id == id, ["type", "ax_set"].contains(draft.kind),
+           draft.args.expect == "new_document", draft.args.review == "required", isCleanUnsentResult {
+            data["decision"] = "draft_declined"
         }
         if approved { data["approved"] = true }
         if let appResponseMs { data["app_response_ms"] = (appResponseMs * 10).rounded() / 10 }

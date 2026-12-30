@@ -526,6 +526,14 @@ class DispatchCertainty(StrEnum):
 def contradictory_desktop_result(data: Mapping[str, Any]) -> bool:
     """Check native delivery claims before privacy or observation fallback can erase them."""
     certainty = data.get("dispatch_certainty")
+    if data.get("decision") == "draft_declined":
+        # Check before privacy and observation fallbacks can erase contradictory flags.
+        return not (data.keys() == {"cmd_id", "ok", "verified", "message", "evidence", "retryable",
+                                    "partial_change", "dispatch_certainty", "decision"}
+                    and certainty == DispatchCertainty.NOT_SENT and data["ok"] is False
+                    and data["verified"] is False and data["retryable"] is False
+                    and data["partial_change"] is False and data["evidence"] == ""
+                    and isinstance(data["message"], str))
     # Legacy clients omit certainty. An explicit null is never legacy proof.
     if "dispatch_certainty" in data and certainty is None:
         return True
@@ -998,7 +1006,15 @@ class DesktopDispatch:
             self.pending = None
             self.drawing_command = None
 
-        if contradictory_desktop_result(data):
+        inconsistent = contradictory_desktop_result(data)
+        if data.get("decision") == "draft_declined" and not inconsistent:
+            args = command.get("args", {})
+            if (general and command["kind"] in ("type", "ax_set")
+                    and args.get("expect") == "new_document" and args.get("review") == "required"):
+                return {"ok": False, "status": "declined", "reason": "You declined the edit. No text was sent.",
+                        "retryable": False, "dispatch_certainty": DispatchCertainty.NOT_SENT}
+            inconsistent = True
+        if inconsistent:
             return self._note_unresolved(cmd_id, command["kind"], {
                 "ok": False, "status": "unverified", "reason": "Inconsistent desktop result",
                 "retryable": False, "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT,

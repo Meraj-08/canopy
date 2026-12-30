@@ -72,6 +72,7 @@ final class EditReviewPanel {
     #if canImport(CanopyBrainClient)
     private func show(_ card: ApprovalCard, near mark: CGRect? = nil, deadline: ContinuousClock.Instant? = nil,
                       pointer makePointer: @MainActor (Int?) -> (any ApprovalWait)?, requiresRest: Bool,
+                      onDecline: @escaping @MainActor () -> Void = {},
                       reply: @escaping @MainActor (Bool) -> Void) {
         guard canPresentAction else { return reply(false) }
         if let deadline, .now >= deadline { return reply(false) }
@@ -88,12 +89,15 @@ final class EditReviewPanel {
         }) { [weak self, weak host] answer in
             guard let self, let host, self.cardPanel === host else { return }
             guard let deadline = host.deadline else { return complete(false) }
-            Self.resolve(answer, pointer: self.pointer, requiresRest: requiresRest, deadline: deadline, reply: complete)
+            Self.resolve(answer, pointer: self.pointer, requiresRest: requiresRest, deadline: deadline,
+                         onDecline: onDecline, reply: complete)
         }
     }
 
     static func resolve(_ answer: ApprovalAnswer, pointer: (any ApprovalWait)?, requiresRest: Bool,
-                        deadline: ContinuousClock.Instant, reply: @escaping @MainActor (Bool) -> Void) {
+                        deadline: ContinuousClock.Instant, onDecline: @MainActor () -> Void = {},
+                        reply: @escaping @MainActor (Bool) -> Void) {
+        if answer == .declined, .now < deadline { onDecline() }
         guard answer == .allowed, .now < deadline else { return reply(false) }
         guard let pointer else { return reply(!requiresRest) }
         pointer.allow(deadline: deadline) { ready in reply(ready && .now < deadline) }
@@ -178,7 +182,7 @@ final class EditReviewPanel {
     #endif
 
     func confirmAction(_ request: ActionConfirmation, notice: String? = nil,
-                       requiresRest: Bool = true,
+                       requiresRest: Bool = true, onDecline: @MainActor () -> Void = {},
                        pointer: @MainActor (Int?) -> (any ApprovalWait)?,
                        current: @MainActor () -> Bool) async -> Bool {
         #if DEBUG
@@ -192,13 +196,16 @@ final class EditReviewPanel {
         guard request.mark == nil || outline != nil else { return false }
         defer { outline?.orderOut(nil); outlineID = nil }
         var answer: Bool?
-        show(card, near: request.mark, pointer: pointer, requiresRest: requiresRest) { answer = $0 }
+        var declined = false
+        show(card, near: request.mark, pointer: pointer, requiresRest: requiresRest,
+             onDecline: { declined = true }) { answer = $0 }
         guard let original = cardPanel else { return false }
         defer { if cardPanel === original { dismiss() } }
         guard let deadline = original.deadline else { return false }
         while cardPanel === original, answer == nil, !Task.isCancelled, current(), .now < deadline {
             try? await Task.sleep(for: .milliseconds(40))
         }
+        if declined, answer == false, current(), !Task.isCancelled, .now < deadline { onDecline() }
         return answer == true && current() && !Task.isCancelled && .now < deadline
     }
 
