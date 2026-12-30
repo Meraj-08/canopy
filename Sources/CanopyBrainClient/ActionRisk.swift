@@ -419,7 +419,7 @@ extension ActionRisk {
         // Other commas, sentence stops and spaced dashes can start a new instruction.
         let boundaries = #"\s-\s|(?<!\d)[,.]|[,.](?!\d)"#
         let text = name.replacingOccurrences(of: boundaries, with: "—", options: .regularExpression)
-        return text.split(whereSeparator: { "/:;!?…，。！？|—–•·▪‣".contains($0) || $0.isNewline }).contains { part in
+        return text.split(whereSeparator: { "/:;!?…，。！？|—–•·▪‣&".contains($0) || $0.isNewline }).contains { part in
             let terms = words(String(part))
             let tokens = Set(terms)
             guard !tokens.isDisjoint(with: paymentWords) else { return false }
@@ -431,6 +431,10 @@ extension ActionRisk {
                 let after = terms.dropFirst(index + 1)
                 let previous = before.last ?? ""
                 let next = after.first ?? ""
+                // A conjunction can introduce the same imperative as a clause boundary.
+                if before.isEmpty || ["and", "or", "then"].contains(previous) {
+                    if terms[index] == "buy" || (terms[index] == "pay" && next != "gap") { return true }
+                }
                 // A number after the retailer name can describe a product specification.
                 let retailer = previous == "best" && terms[index] == "buy"
                 if !retailer { hasIndependentPaymentWord = true }
@@ -463,10 +467,8 @@ extension ActionRisk {
             }
             // Informational phrases can span either edge of a title or slug.
             // A separate /pay segment still stands on its own.
-            return terms.first == "buy" ||
-                (terms.first == "pay" && !terms.starts(with: ["pay", "gap"])) ||
-                (terms.last == "pay" && terms.suffix(2) != ["equal", "pay"] &&
-                    terms.suffix(3) != ["how", "to", "pay"])
+            return terms.last == "pay" && terms.suffix(2) != ["equal", "pay"] &&
+                terms.suffix(3) != ["how", "to", "pay"]
         }
     }
 
@@ -494,6 +496,11 @@ extension ActionRisk {
             return zip(remaining, remaining.dropFirst()).contains { $0 == "check" && $1 == "out" }
         default: return false
         }
+    }
+
+    static func bindsShortcutEditor(role: String?, bindReturn: Bool) -> Bool {
+        ["AXTextArea", "AXTextField", "AXComboBox"].contains(role ?? "") ||
+            (bindReturn && role == "AXSearchField")
     }
 
     static func needsReturnBinding(_ bundle: String) -> Bool {

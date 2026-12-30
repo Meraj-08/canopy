@@ -371,6 +371,14 @@ struct ActionRiskTests {
             #expect(link(festival + "Where to buy tickets", "/tickets") == .ask)
             #expect(link(festival + "Schedule", "/checkout") == .refuse)
         }
+        for conjunction in ["and", "or", "then", "and then", "&"] {
+            let prefix = "Select seats " + conjunction + " "
+            #expect(link(prefix + "buy tickets now", "/tickets") == .refuse)
+            #expect(link(prefix + "pay remaining balance", "/tickets") == .refuse)
+            #expect(link(prefix + "where to buy tickets", "/tickets") == .ask)
+            #expect(link(prefix + "pay gap report", "/articles") == .ask)
+            #expect(link(prefix + "where to buy tickets", "/checkout") == .refuse)
+        }
         #expect(link("Read more", "/where-to-buy-tickets") == .ask)
         #expect(link("Best Buy laptops under $1,500", "/laptops") == .ask)
         #expect(link("Summer festival, pay $1,500.00", "/tickets") == .refuse)

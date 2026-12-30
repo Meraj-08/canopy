@@ -917,7 +917,8 @@ extension GeneralActionTests {
                               url: "https://example.com/item?do=buy_now", page: "https://example.com/start")
         cases.append(("Purchase query", "ax_press", .drivePress(buy)))
         for title in ["Summer festival - Buy tickets now", "Summer festival • Pay remaining balance",
-                      "Summer festival, buy tickets now"] {
+                      "Summer festival, buy tickets now", "Select seats and buy tickets now",
+                      "Select seats then pay remaining balance"] {
             let tickets = RiskControl(role: "AXLink", label: title, bundle: safari, web: true,
                                       url: "https://example.com/tickets", page: "https://example.com/")
             cases.append((title, "ax_press", .drivePress(tickets)))
@@ -953,7 +954,7 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 31)
+        #expect(cases.count == 33)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()
@@ -969,11 +970,21 @@ extension GeneralActionTests {
         }
     }
 
-    @Test(arguments: ["search", "text", "selection", "destination", "missingEditor", "missingDestination",
-                      "lost", "focus", "owner", "default", "facts", "stop", "expired", "uncertain"])
+    @Test(arguments: ["AXSearchField", "AXTextField", "AXComboBox"],
+          ["search", "autocomplete", "text", "selection", "destination", "missingEditor", "missingDestination"])
+    func searchReturnAfterApproval(role: String, scenario: String) async throws {
+        try await exerciseReturn(role: role, scenario: scenario, search: true)
+    }
+
+    @Test(arguments: ["lost", "focus", "owner", "default", "facts", "stop", "expired", "uncertain"])
     func returnAfterFinalWindowRead(scenario: String) async throws {
+        try await exerciseReturn(role: "AXTextField", scenario: scenario, search: false)
+    }
+
+    private func exerciseReturn(role: String, scenario: String, search: Bool) async throws {
         typealias Binding = ActionRisk.ReturnBinding<Int>
-        let search = ["search", "text", "selection", "destination", "missingEditor", "missingDestination"].contains(scenario)
+        let editsText = ActionRisk.bindsShortcutEditor(role: role, bindReturn: true)
+        if role == "AXSearchField" { #expect(!ActionRisk.bindsShortcutEditor(role: role, bindReturn: false)) }
         let scope = UUID()
         func editor(_ text: String, caret: Int) -> AXEditorIdentity<Int> {
             .init(pid: 1, scope: scope, window: 2, field: 1, focus: 1,
@@ -984,12 +995,12 @@ extension GeneralActionTests {
         var liveEditor: AXEditorIdentity<Int>? = reviewedEditor
         var liveDestination: EditDestination<Int>? = destination
         func editorMatches() -> Bool {
-            liveDestination == destination && liveEditor == reviewedEditor
+            !editsText || (liveDestination == destination && liveEditor == reviewedEditor)
         }
         let bundle = search ? "com.apple.Safari" : "com.apple.finder"
         let layer = RiskControl(role: search ? "AXWindow" : "AXSheet", bundle: bundle,
                                 surface: search ? .window : .dialog)
-        let field = RiskControl(role: "AXTextField", subrole: search ? "AXSearchField" : "",
+        let field = RiskControl(role: role, subrole: search && role != "AXSearchField" ? "AXSearchField" : "",
                                 bundle: bundle, surface: layer.surface, web: search,
                                 page: search ? "https://search.example/" : nil, focusOnly: true)
         let button = RiskControl(role: "AXButton", label: "Rename", bundle: bundle, surface: .dialog, isDefault: true)
@@ -1040,7 +1051,11 @@ extension GeneralActionTests {
             return live
         }
         let result = await GeneralAction.perform(action, authority: authority, risk: risk(),
-            confirm: { _ in approvals += 1; return true }, current: editorMatches, recheck: risk,
+            confirm: { _ in
+                approvals += 1
+                if scenario == "autocomplete" { liveEditor = editor("cars", caret: 4) }
+                return true
+            }, current: editorMatches, recheck: risk,
             grounded: {
                 if covered { live = binding(scenario) }
                 return true
@@ -1054,7 +1069,8 @@ extension GeneralActionTests {
             effect: { effects += 1; return search ? .changed : .none },
             evidence: "Synthetic Return", timing: .init(settle: .zero))
         let ended = authority.endCommand(result)
-        #expect(approvals == 1 && covered)
+        #expect(approvals == 1)
+        if scenario != "autocomplete" { #expect(covered) }
         if scenario == "search" {
             #expect(ended.ok && writes == 1 && effects > 0)
         } else if scenario == "uncertain" {

@@ -5071,11 +5071,28 @@ public final class DesktopActionExecutor {
         }
         let editorKey = ActionRisk.editsWithKey(keys)
         let roleAtStart = editorKey ? field?.string(kAXRoleAttribute) : nil
-        let editsText = [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(roleAtStart ?? "")
+        let bindReturn = keys.split(separator: "+").last == "return" && ActionRisk.needsReturnBinding(context.bundle)
+        let editsText = ActionRisk.bindsShortcutEditor(role: roleAtStart, bindReturn: bindReturn)
+        let standaloneSearch = bindReturn && roleAtStart == "AXSearchField"
         func editorIdentity() -> AXEditorIdentity<AXUIElement>? {
-            guard editsText, let field, let text = field.editorText else { return nil }
+            guard editsText, let field else { return nil }
+            let text: String
+            if standaloneSearch {
+                // Read-only Return evidence. Do not make this role generally editable.
+                guard field.string(kAXRoleAttribute) == roleAtStart, !field.sensitive,
+                      field.bool(kAXEnabledAttribute) != false,
+                      let value = field.read(kAXValueAttribute) as? String else { return nil }
+                text = value
+            } else {
+                guard let value = field.editorText else { return nil }
+                text = value
+            }
+            let range = field.selectedRange
+            if standaloneSearch {
+                guard let range, AXPresentationPolicy.editorRange(range, in: text) != nil else { return nil }
+            }
             return AXEditorIdentity(pid: context.target.processIdentifier, scope: scopeID, window: window,
-                field: field, focus: focused, selection: field.selectedRange, text: text)
+                field: field, focus: focused, selection: range, text: text)
         }
         let original = editorIdentity()
         let destination = editsText ? editDestination : nil
@@ -5088,7 +5105,6 @@ public final class DesktopActionExecutor {
         let approvedDest = context.authority.activeRevision.map {
             isApprovedSave(revision: $0, bundle: context.bundle, window: window)
         } ?? false
-        let bindReturn = keys.split(separator: "+").last == "return" && ActionRisk.needsReturnBinding(context.bundle)
         func returnBinding() -> ActionRisk.ReturnBinding<AXUIElement>? {
             guard bindReturn, let field, context.owns(field) else { return nil }
             let owner = activeLayer ?? window
@@ -5119,10 +5135,11 @@ public final class DesktopActionExecutor {
                 return .refuse("Canopy does not type into secure fields.")
             }
             let editor = field.flatMap { field -> RiskControl? in
-                guard field.editable else { return nil }
+                guard standaloneSearch || field.editable else { return nil }
                 return freshReturn?.target ?? RiskControl(field, chain: path(field, through: owner) ?? [field],
                                                            window: window, bundle: context.bundle)
             }
+            if freshReturn?.target.isSearchField == true && original?.selection == nil { return .unknownReturn }
             if editsText && (editor?.role != roleAtStart || original == nil || destination == nil) {
                 return .refuse("Canopy cannot verify the document and selection.")
             }
