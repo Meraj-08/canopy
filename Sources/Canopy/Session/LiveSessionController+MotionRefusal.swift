@@ -182,13 +182,13 @@ extension LiveSessionController {
     private func reviewMotion(_ reference: MotionReference, pending: PendingMotion,
                               deadline: ContinuousClock.Instant, draftID: UUID) async {
         defer { pending.refusal.finishReview() }
-        @MainActor func ownsReview() -> Bool {
+        let ownsReview: @MainActor @Sendable () -> Bool = { [self] in
             pendingMotion?.refusal === pending.refusal && pending.refusal.reviewDeadline == deadline &&
                 draft.revision == draftID
         }
         guard ownsReview(), let stream = windowStream, let executor, let target = boundTarget,
               let detector = takeoverDetector else { return }
-        @MainActor func current() -> Bool {
+        let current: @MainActor @Sendable () -> Bool = { [self] in
             ownsReview() && composerFocused && !worksBehind && !taskStarted && !isRunning &&
                 grant == nil && currentTurn == nil && pendingApproval == nil && !nativeActionPending &&
                 draft.isTypedSubmission(draft.text) && pending.refusal.reviewCurrent(authorityCurrent: { pending.postConsentCurrent() }) {
