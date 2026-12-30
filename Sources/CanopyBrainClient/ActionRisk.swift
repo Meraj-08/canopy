@@ -447,7 +447,7 @@ extension ActionRisk {
         return starters.contains(starter)
     }
 
-    private static func paymentInstruction(_ name: String) -> Bool {
+    private static func paymentInstruction(_ name: String, context: RiskText) -> Bool {
         instructionClauses(name).lazy.flatMap { wordSequences(String($0)) }.contains { terms in
             let tokens = Set(terms)
             guard !tokens.isDisjoint(with: paymentWords) else { return false }
@@ -509,6 +509,7 @@ extension ActionRisk {
             for index in terms.indices where ["purchase", "payment", "order"].contains(terms[index]) {
                 if questionTerms.contains(index) { continue }
                 let next = terms.dropFirst(index + 1).first
+                if (context == .link || context == .route), next == "receipt" || next == "receipts" { continue }
                 if next == "history" || (terms[index] == "order" && next == "status") { continue }
                 if terms[index] == "order" {
                     let prefix = terms.prefix(index)
@@ -552,7 +553,7 @@ extension ActionRisk {
                  !tokens.isDisjoint(with: ["immediately", "permanently", "permanent"]))
         case "com.apple.safari", "com.apple.safari.technologypreview":
             if !tokens.isDisjoint(with: paymentWords),
-               context == .action || paymentInstruction(name) { return true }
+               context == .action || paymentInstruction(name, context: context) { return true }
             if tokens.contains("checkout") {
                 // The Git command qualifies only its adjacent token within one clause or slug.
                 guard context == .link || context == .route, tokens.contains("git") else { return true }
@@ -708,13 +709,17 @@ extension ActionRisk {
                 guard let address, let parts = URLComponents(string: address) else { return false }
                 if parts.host?.lowercased().split(separator: ".").contains("checkout") == true { return true }
                 func riskyRoute(_ route: String) -> Bool {
-                    // Treat purchase/history and payment/history like their hyphenated
-                    // slugs. Keep every other segment available for independent checks.
+                    // Join only adjacent record names like payment/receipt. Check
+                    // other segments independently for payment instructions.
                     var segments: [String] = []
                     for segment in route.components(separatedBy: "/") {
-                        switch segment.lowercased() {
-                        case "history" where ["purchase", "payment"].contains(segments.last?.lowercased() ?? ""):
-                            segments[segments.count - 1] += "-history"
+                        let part = segment.lowercased()
+                        if ["history", "receipt", "receipts"].contains(part),
+                           ["purchase", "payment"].contains(segments.last?.lowercased() ?? "") {
+                            segments[segments.count - 1] += "-" + part
+                            continue
+                        }
+                        switch part {
                         case "complete-order-history", "complete-payment-history", "complete-purchase-history":
                             segments.append(String(segment.dropFirst("complete-".count)))
                         default: segments.append(segment)

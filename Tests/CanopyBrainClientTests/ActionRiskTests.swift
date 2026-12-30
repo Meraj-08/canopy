@@ -376,12 +376,15 @@ struct ActionRiskTests {
 
     @Test func safariPurchaseHistoryFiltersKeepReview() {
         let base = "https://shop.example/"
-        let historyRoutes = ["purchase", "payment"].flatMap { subject in
-            ["-", "/"].map { separator in
-                (subject.capitalized + " history", "account/" + subject + separator + "history")
+        var recordRoutes: [(String, String)] = []
+        for subject in ["purchase", "payment"] {
+            for record in ["history", "receipt", "receipts"] {
+                for separator in ["-", "/"] {
+                    recordRoutes.append((subject.capitalized + " " + record, "account/" + subject + separator + record))
+                }
             }
         }
-        for (title, slug) in historyRoutes + [
+        for (title, slug) in recordRoutes + [
             ("View complete order history", "account/complete-order-history"),
             ("Check out our blog", "check-out-our-blog"),
             ("Check out this guide", "articles/check-out-this-guide"),
@@ -752,6 +755,23 @@ struct ActionRiskTests {
         }
         #expect(link("Where can I purchase tickets? Purchase tickets", "/help") == .refuse)
         #expect(link("Read more", "/help/how-to-purchase-tickets/purchase") == .refuse)
+        for subject in ["payment", "purchase", "order"] {
+            let title = "Download " + subject + " receipt"
+            let path = "/account/" + subject + "-receipt"
+            #expect(link(title, "/receipts/42") == .ask)
+            #expect(link("View receipt", path) == .ask)
+            #expect(link(title, path) == .ask)
+            #expect(link("Make a payment", path) == .refuse)
+            #expect(link("Pay now — " + title, path) == .refuse)
+            #expect(link(title + " and make a payment", path) == .refuse)
+            #expect(link(title, path + "/checkout") == .refuse)
+            #expect(link(title, path + "?action=pay") == .refuse)
+            let checkout = RiskControl(role: "AXLink", label: title, bundle: "com.apple.Safari",
+                                       web: true, url: "https://checkout.shop.example" + path)
+            #expect(outcome(.drivePress(checkout)) == .refuse)
+        }
+        #expect(link("Confirm payment receipt", "/receipts/42") == .refuse)
+        #expect(link("View receipt", "/payment/confirm/receipt") == .refuse)
         let receipts = "/account/receipts"
         for status in ["Your order is complete", "Order is complete", "Your order is now complete"] {
             let title = status + " — View receipt"
