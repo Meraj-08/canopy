@@ -220,7 +220,9 @@ struct ActionRiskTests {
         field = search
         field.page = nil
         #expect(outcome(.shortcut("return", bundle: safari, field: field)) == .refuse)
-        for path in ["/checkout", "/pay", "/search#/checkout"] {
+        field.page = "https://shop.example/search?q=checkout"
+        check(field, .ask)
+        for path in ["/checkout", "/pay", "/search#/checkout", "/?route=search&route=%2Fpay"] {
             field.page = "https://shop.example" + path
             check(field, .refuse)
         }
@@ -255,6 +257,26 @@ struct ActionRiskTests {
         for label in ["Checkout", "Check out", "Proceed to check out", "Check out now", "Check out today", "Check out as guest"] {
             link.label = label
             #expect(outcome(.drivePress(link)) == .refuse)
+        }
+    }
+
+    @Test func safariRoutesDistinguishCheckoutFromSearchTerms() {
+        let base = "https://shop.example/index.php?"
+        var link = RiskControl(role: "AXLink", label: "Next", bundle: "com.apple.Safari", web: true, page: base)
+        var button = RiskControl(role: "AXButton", label: "Next", bundle: "com.apple.Safari", web: true)
+        for (query, expected) in [
+            ("route=checkout/checkout", Outcome.refuse), ("route=cart&route=%2Fcheck%6Fut", .refuse),
+            ("Route=%2Fpay&route=cart", .refuse), ("page=checkout", .refuse), ("action=pay", .refuse),
+            ("route=cart&q=checkout", .ask), ("search=pay&query=checkout", .ask), ("page=2", .ask)
+        ] {
+            link.url = base + query
+            #expect(outcome(.drivePress(link)) == expected, "\(query)")
+            button.page = link.url
+            for form in [RiskControl.Form.inside, .unknown, .outside, .search] {
+                button.form = form
+                let result = form == .inside || form == .unknown ? expected : .ask
+                #expect(outcome(.drivePress(button)) == result, "\(query) / \(form)")
+            }
         }
     }
 

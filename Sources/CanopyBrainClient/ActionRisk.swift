@@ -532,11 +532,19 @@ extension ActionRisk {
         if !finder {
             func checkout(_ address: String?, navigationRoute: Bool = false) -> Bool {
                 guard let address, let parts = URLComponents(string: address) else { return false }
-                return requiresUser(parts.path, bundle: bundle, navigationRoute: navigationRoute) ||
-                    requiresUser(parts.fragment ?? "", bundle: bundle, navigationRoute: navigationRoute)
+                func riskyRoute(_ route: String) -> Bool {
+                    requiresUser(route, bundle: bundle, navigationRoute: navigationRoute)
+                }
+                if riskyRoute(parts.path) || riskyRoute(parts.fragment ?? "") { return true }
+                // URLComponents decodes each occurrence. Search terms are not routes.
+                return parts.queryItems?.contains { item in
+                    ["route", "path", "page", "action", "controller", "dispatch"].contains(item.name.lowercased()) &&
+                        riskyRoute(item.value ?? "")
+                } == true
             }
-            // A form button can submit without being the default or naming the action.
-            let formButton = control.role == "AXButton" && control.form == .inside
+            // An incomplete AX walk cannot rule out submission by a non-default web button.
+            let formButton = control.role == "AXButton" &&
+                (control.form == .inside || (control.web && control.form == .unknown))
             if checkout(control.url, navigationRoute: linkPath != nil) ||
                 ((activates || search || formButton) && checkout(control.page, navigationRoute: search)) {
                 return refusal

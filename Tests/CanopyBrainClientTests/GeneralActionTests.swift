@@ -904,6 +904,15 @@ extension GeneralActionTests {
             cases.append((label, "ax_press", QuietMenu.buttonRisk(button, appleSigned: true,
                 windowClear: true, windowTitle: "Checkout")))
         }
+        let route = "https://shop.example/index.php?route=checkout/checkout"
+        for page in [checkout, route] {
+            let next = RiskControl(role: "AXButton", label: "Next", bundle: safari, web: true,
+                                   page: page, form: .unknown)
+            cases.append(("Unknown form on " + page, "ax_press", .drivePress(next)))
+        }
+        let routed = RiskControl(role: "AXLink", label: "Next", bundle: safari, web: true,
+                                 url: route, page: "https://shop.example/cart")
+        cases.append(("Checkout route", "ax_press", .drivePress(routed)))
         let order = RiskControl(role: "AXButton", label: "Complete order", bundle: safari, web: true,
                                 page: "https://shop.example/cart", form: .unknown)
         cases.append(("Complete order outside checkout", "ax_press", .drivePress(order)))
@@ -931,7 +940,7 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 23)
+        #expect(cases.count == 26)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()
