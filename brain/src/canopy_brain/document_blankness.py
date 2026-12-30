@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import time
 from typing import TYPE_CHECKING
 from uuid import UUID
 
 from .commands import CommandKind
-from .dispatch import DispatchCertainty
-from .protocol import Envelope, ExecutionMode
+from .dispatch import DispatchCertainty, contradictory_desktop_result
+from .protocol import CaptureBinding, Envelope, ExecutionMode
 
 if TYPE_CHECKING:
     from .server import BrainSession, PendingEffect
@@ -27,6 +27,19 @@ def _uuid(value: object) -> UUID | None:
         except ValueError:
             pass
     return None
+
+
+def _blank_field(data: dict, ref: int) -> bool:
+    # The caller has checked unique integer refs and boolean flag types.
+    focused = [el for el in data["elements"] if el.get("focused")]
+    if len(focused) != 1:
+        return False
+    field = focused[0]
+    if (field["ref"] != ref or field["role"] != "AXTextArea" or field.get("enabled") is not True
+            or field.get("secure") is not False or field.get("ambiguous") or field.get("value") not in (None, "")
+            or field.get("value_preview") not in (None, "")):
+        return False
+    return True
 
 
 def _current(s: BrainSession, task_id: str) -> bool:
@@ -140,14 +153,7 @@ class BlanknessCheck:
                 or data.get("transient_layer") is not None or data.get("omission_reason") is not None
                 or data.get("capture_held", False) is not False or data.get("scope_revoked", False) is not False):
             return False
-        # The caller has checked unique integer refs and boolean flag types.
-        focused = [el for el in data["elements"] if el.get("focused")]
-        if len(focused) != 1:
-            return False
-        field = focused[0]
-        if (field["ref"] != ref or field["role"] != "AXTextArea" or field.get("enabled") is not True
-                or field.get("secure") is not False or field.get("ambiguous") or field.get("value") not in (None, "")
-                or field.get("value_preview") not in (None, "")):
+        if not _blank_field(data, ref):
             return False
         self.generation, self.field_ref = generation, ref
         return True
@@ -177,3 +183,75 @@ class BlanknessCheck:
                     and result.get("ok") is False and result.get("retryable") is True
                     and result.get("status") == "failed"
                     and result.get("dispatch_certainty") == DispatchCertainty.NOT_SENT)
+
+
+@dataclass(slots=True)
+class DraftDecline:
+    """One authenticated scan/result pair. Never an edit target or resume token."""
+    origin: CreatedDocument
+    command: str
+    task_identity: int
+    binding: CaptureBinding
+    expires: float
+    review: str | None = None
+    fresh: CreatedDocument | None = None
+    refused: bool = False
+    settled: bool = False
+
+    def current(self, s: BrainSession) -> bool:
+        scan = self.fresh or self.origin
+        return (time.monotonic() < self.expires and self.binding.is_actionable
+                and id(s.tasks.get(scan.task_id)) == self.task_identity
+                and next(reversed(s.tasks), None) == scan.task_id
+                and s.general_act and s.tracked_observations and scan.current(s, scan.task_id)
+                and s.current_capture_binding() == replace(self.binding, capture_generation=scan.generation))
+
+    def receive(self, s: BrainSession, env: Envelope) -> bool:
+        effect = s.pending_effect
+        o = self.origin
+        data = env.data
+        if (not effect or effect.command_id != self.command or effect.document_task != o.task_id
+                or effect.revision != o.revision or effect.scope != o.scope or effect.window != o.window
+                or effect.capture_generation != o.generation or not effect.editor or effect.editor.ref != o.editor
+                or not effect.document_edit or effect.interrupted or effect.timed_out or self.refused
+                or env.session != o.session_id or data.get("cmd_id") != self.command or not self.current(s)):
+            return False
+        if self.fresh:
+            self.refused = (env.type == "action.result" and data.get("decision") == "draft_declined"
+                            and not contradictory_desktop_result(data))
+            return self.refused
+
+        proof = data.get("draft_review")
+        if (env.type != "ax.elements" or "document_blankness" in data or type(proof) is not dict
+                or proof.keys() != {"review_id", "creation_cmd_id", "field_ref"}):
+            return False
+        key = _uuid(proof["review_id"])
+        if (not key or key.version != 4 or key in s._document_bindings or key == _uuid(o.scope)
+                or len(s._document_bindings) >= 1024):
+            return False
+        s._document_bindings.add(key)
+        ref = proof["field_ref"]
+        generation = data.get("capture_generation")
+        if (proof["creation_cmd_id"] != o.command_id or type(ref) is not int or not 0 < ref < 2**31
+                or type(generation) is not int or generation != o.generation + 1 or generation >= 2**64
+                or type(data.get("display_id")) is not int or data["display_id"] != self.binding.display_id
+                or data.get("scope_id") != o.scope or type(data.get("window_id")) is not int
+                or data["window_id"] != o.window or data.get("active_app") != "com.apple.TextEdit"
+                or data.get("scan_status") != "complete" or data.get("transient_layer") is not None
+                or data.get("omission_reason") is not None or data.get("capture_held", False) is not False
+                or data.get("scope_revoked", False) is not False):
+            return False
+        if not _blank_field(data, ref):
+            return False
+        self.review = proof["review_id"]
+        self.fresh = replace(o, generation=generation, editor=ref, revision=o.revision + 1)
+        self.expires = min(self.expires, time.monotonic() + 10)
+        return True
+
+    def receipt(self, s: BrainSession, task: dict) -> dict | None:
+        o = self.origin
+        if (self.settled and self.refused and self.review and not s.pending_effect and self.current(s)
+                and task.get("task_id") == o.task_id and task.get("status") == "declined"):
+            return dict(session_id=o.session_id, task_id=o.task_id, creation_cmd_id=o.command_id,
+                        review_id=self.review, declined_cmd_id=self.command)
+        return None

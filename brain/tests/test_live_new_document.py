@@ -1,5 +1,7 @@
 """Ordinary Drive through the session wire, with synthetic voice, planner and AX."""
 import asyncio
+from dataclasses import replace
+from uuid import UUID
 from unittest.mock import PropertyMock, patch
 
 if __package__:
@@ -12,6 +14,7 @@ from canopy_brain.protocol import Envelope, make_owner_proof
 OPEN = 'plan 1 [[],[["app","TextEdit",[]],["document","create a new document",[1]],["text","amber",[2]]]] :: open TextEdit'
 CREATE = 'node 2 :: new_document'
 TYPE = 'node 3 :: type amber'
+REVIEW = "12345678-ABCD-4ABC-8ABC-123456789012"
 PROOF = "AX verified a new focused blank unsaved TextEdit document"
 FIELD = dict(ref=2, label="Body", role="AXTextArea", focused=True, enabled=True, secure=False,
              frame=[20, 20, 500, 300])
@@ -211,6 +214,135 @@ class DocumentFixture:
         self.assertEqual(record.status, "declined")
         self.assertEqual(len(self.actions), 3)
 
+    async def draft_scan(self):
+        edit = await self.reviewed_edit()
+        review = dict(review_id=REVIEW, creation_cmd_id=self.actions[1]["cmd_id"], field_ref=7)
+        scan = dict(self.draft, capture_generation=self.session.capture_generation + 1,
+                    elements=[dict(FIELD, ref=7)], draft_review=review)
+        return edit, scan
+
+    def refuse_draft(self, edit, **changes):
+        refusal = dict(ok=False, verified=False, dispatch_certainty="not_sent", retryable=False,
+                       decision="draft_declined", message="Review ended.")
+        self.result(edit, None, "", **dict(refusal, **changes))
+
+    async def test_terminal_draft_receipt(self):
+        edit, scan = await self.draft_scan()
+        self.observation("ax.elements", scan, cmd_id=edit)
+        self.refuse_draft(edit)
+        data = (await self.read("task.updated")).data
+        self.assertEqual(data["task"]["status"], "declined")
+        self.assertEqual(data.get("draft_decline"), dict(
+            session_id=self.sid, task_id=data["task"]["task_id"], review_id=REVIEW,
+            creation_cmd_id=self.actions[1]["cmd_id"], declined_cmd_id=edit))
+        self.assertEqual(len(self.actions), 3)
+        self.assertIsNone(self.session._document_origin)
+        self.assertIsNone(self.session.pending_effect)
+        await self.read("budget.update")
+        self.refuse_draft(edit)
+        await self.read("error")
+        self.assertIsNone(self.session._draft_decline)
+
+    async def test_duplicate_draft_result(self):
+        edit, scan = await self.draft_scan()
+        self.observation("ax.elements", scan, cmd_id=edit)
+        self.refuse_draft(edit)
+        self.refuse_draft(edit)
+        await self.read("error")
+        self.assertNotIn("draft_decline", (await self.read("task.updated")).data)
+
+    async def test_result_before_draft_scan(self):
+        edit, scan = await self.draft_scan()
+        self.refuse_draft(edit)
+        self.observation("ax.elements", scan, cmd_id=edit)
+        await self.read("error")
+        self.assertNotIn("draft_decline", (await self.read("task.updated")).data)
+
+    async def test_stop_after_draft_scan(self):
+        edit, scan = await self.draft_scan()
+        self.observation("ax.elements", scan, cmd_id=edit)
+        self.submit("live.stop")
+        data = (await self.read("task.updated")).data
+        self.assertEqual(data["task"]["status"], "stopped")
+        self.assertNotIn("draft_decline", data)
+        await self.read("live.state")
+
+    async def test_wrong_command_before_draft_scan(self):
+        edit, scan = await self.draft_scan()
+        self.observation("ax.elements", scan, cmd_id=self.actions[1]["cmd_id"])
+        await self.read("error")
+        self.observation("ax.elements", scan, cmd_id=edit)
+        self.refuse_draft(edit)
+        self.assertNotIn("draft_decline", (await self.read("task.updated")).data)
+
+    async def test_wrong_session_before_draft_scan(self):
+        edit, scan = await self.draft_scan()
+        self.socket.inbox.put_nowait(Envelope("ax.elements", dict(scan, cmd_id=edit),
+                                             session="other").to_json())
+        await self.read("error")
+        self.observation("ax.elements", scan, cmd_id=edit)
+        self.refuse_draft(edit)
+        self.assertNotIn("draft_decline", (await self.read("task.updated")).data)
+
+    async def test_draft_scan_without_result(self):
+        with patch.object(type(self.session.desktop), "gesture_timeout", new_callable=PropertyMock,
+                          return_value=0.25):
+            edit, scan = await self.draft_scan()
+            self.observation("ax.elements", scan, cmd_id=edit)
+            self.assertNotIn("draft_decline", (await self.read("task.updated")).data)
+        self.assertEqual(self.session.pending_effect.command_id, edit)
+        self.assertIsNone(self.session._draft_decline)
+
+    async def test_disconnect_after_draft_scan(self):
+        edit, scan = await self.draft_scan()
+        self.observation("ax.elements", scan, cmd_id=edit)
+        await self.disconnect()
+        self.assertIsNone(self.session._draft_decline)
+
+    async def test_replayed_draft_uuid(self):
+        edit, scan = await self.draft_scan()
+        self.session._document_bindings.add(UUID(REVIEW.lower()))
+        self.observation("ax.elements", scan, cmd_id=edit)
+        self.refuse_draft(edit)
+        self.assertNotIn("draft_decline", (await self.read("task.updated")).data)
+
+    async def test_duplicate_draft_scan(self):
+        edit, scan = await self.draft_scan()
+        for _ in range(2):
+            self.observation("ax.elements", scan, cmd_id=edit)
+        self.refuse_draft(edit)
+        await self.read("error")
+        self.assertNotIn("draft_decline", (await self.read("task.updated")).data)
+
+    async def test_draft_journal_failure(self):
+        edit, scan = await self.draft_scan()
+        with patch.object(self.session, "_record_effect", return_value=False):
+            self.observation("ax.elements", scan, cmd_id=edit)
+            self.refuse_draft(edit)
+            self.assertNotIn("draft_decline", (await self.read("task.updated")).data)
+        self.assertEqual(self.session.pending_effect.command_id, edit)
+
+    async def test_draft_expired_before_terminal(self):
+        edit, scan = await self.draft_scan()
+        record = self.session._record_effect
+
+        def expire(*args, **kwargs):
+            self.session._draft_decline.expires = 0
+            return record(*args, **kwargs)
+
+        with patch.object(self.session, "_record_effect", expire):
+            self.observation("ax.elements", scan, cmd_id=edit)
+            self.refuse_draft(edit)
+            self.assertNotIn("draft_decline", (await self.read("task.updated")).data)
+
+    async def test_replaced_draft_task(self):
+        edit, scan = await self.draft_scan()
+        task = next(reversed(self.session.tasks.values()))
+        self.session.tasks[task.task_id] = replace(task, status="declined")
+        self.observation("ax.elements", scan, cmd_id=edit)
+        self.refuse_draft(edit)
+        self.assertNotIn("draft_decline", (await self.read("task.updated")).data)
+
     async def test_decline_cannot_settle_creation(self):
         creation = await self.start_creation()
         self.result(creation, self.draft, "", ok=False, verified=False, dispatch_certainty="not_sent",
@@ -347,6 +479,43 @@ for name, changes in {
     "disabled": dict(elements=[dict(FIELD, enabled=False)]),
 }.items():
     setattr(DocumentFixture, "test_" + name, invalid_creation(**changes))
+
+
+def invalid_decline(*, proof=None, scan=None, result=None):
+    async def check(self):
+        edit, observation = await self.draft_scan()
+        observation["draft_review"].update(proof or {})
+        observation.update(scan or {})
+        self.observation("ax.elements", observation, cmd_id=edit)
+        self.refuse_draft(edit, **(result or {}))
+        data = (await self.read("task.updated")).data
+        self.assertNotIn("draft_decline", data)
+        if not result and not {"window_id", "scope_id"}.intersection(scan or {}):
+            self.assertEqual(data["task"]["status"], "declined")
+        self.assertEqual(len(self.actions), 3)
+    return check
+
+
+for name, changes in {
+    "missing": dict(scan=dict(draft_review=None)),
+    "wrong_creation": dict(proof=dict(creation_cmd_id="other")),
+    "bad_review": dict(proof=dict(review_id="not-a-uuid")),
+    "extra": dict(proof=dict(extra=True)),
+    "prior_ref": dict(proof=dict(field_ref=2)),
+    "ambiguous": dict(scan=dict(elements=[dict(FIELD, ref=7), FIELD])),
+    "nonblank": dict(scan=dict(elements=[dict(FIELD, ref=7, value="changed")])),
+    "window_drift": dict(scan=dict(window_id=77)),
+    "scope_drift": dict(scan=dict(scope_id="55555555-5555-5555-5555-555555555555")),
+    "stale_display": dict(scan=dict(display_id=2)),
+    "truncated": dict(scan=dict(scan_status="truncated")),
+    "secure": dict(scan=dict(elements=[dict(FIELD, ref=7, secure=True)])),
+    "ambiguous_field": dict(scan=dict(elements=[dict(FIELD, ref=7, ambiguous=True)])),
+    "generation_gap": dict(scan=dict(capture_generation=99)),
+    "generic": dict(result=dict(decision=None)),
+    "approved": dict(result=dict(approved=True)),
+    "uncertain": dict(result=dict(dispatch_certainty="possibly_sent")),
+}.items():
+    setattr(DocumentFixture, "test_draft_receipt_" + name, invalid_decline(**changes))
 
 
 class TestTyped(DocumentFixture, PairedOpenFixture):
