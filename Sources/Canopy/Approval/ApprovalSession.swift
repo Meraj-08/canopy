@@ -43,6 +43,7 @@ final class ApprovalSession: ObservableObject {
     @Published private(set) var secondsLeft: Double
     @Published private(set) var gate = ApprovalReadGate()
     @Published private(set) var answer: ApprovalAnswer?
+    private var ownerDeadline: ContinuousClock.Instant?
     private let now: () -> ContinuousClock.Instant
     private let reply: (ApprovalAnswer) -> Void
     private var clock: Task<Void, Never>?
@@ -145,13 +146,11 @@ final class ApprovalSession: ObservableObject {
     init(_ card: ApprovalCard, deadline: ContinuousClock.Instant? = nil,
          now: @escaping () -> ContinuousClock.Instant = { .now }, reply: @escaping (ApprovalAnswer) -> Void) {
         review = nil
-        let latest = now() + card.limit
         self.card = card
-        let end = min(deadline ?? latest, latest)
-        self.deadline = end
+        ownerDeadline = deadline
         self.now = now
         self.reply = reply
-        secondsLeft = Self.seconds(end - now())
+        secondsLeft = Self.seconds(card.limit)
     }
 
     /// Contextual review holds no live dispatch permission, even before Wait.
@@ -179,7 +178,17 @@ final class ApprovalSession: ObservableObject {
 
     /// The panel calls start only after ordering the question on screen.
     func becameVisible() {
-        guard let review, !finished, pending == nil, responseID == nil else { return }
+        guard !finished else { return }
+        guard let review else {
+            // Fitting the view and installing takeover monitoring spend no
+            // reading time. An independent owner expiry still wins.
+            guard deadline == nil else { return }
+            let limit = now() + card.limit
+            deadline = min(ownerDeadline ?? limit, limit)
+            tick()
+            return
+        }
+        guard pending == nil, responseID == nil else { return }
         if review == .timed { deadline = now() + .seconds(10) }
         responseID = UUID()
         tick()
@@ -269,6 +278,10 @@ final class ApprovalSession: ObservableObject {
     @discardableResult
     func tick() -> ContinuousClock.Instant? {
         guard answer == nil else { return nil }
+        if review == nil, deadline == nil {
+            if let ownerDeadline, now() >= ownerDeadline { finish(.expired) }
+            return nil
+        }
         if let stillCurrent {
             guard responseID != nil || pending != nil else { return nil }
             guard stillCurrent(), !Task.isCancelled, !finished else {

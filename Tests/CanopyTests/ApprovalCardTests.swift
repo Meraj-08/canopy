@@ -356,10 +356,61 @@ struct ApprovalSessionTests {
     }
 
     private func session(_ card: ApprovalCard, _ clock: Clock, deadline: ContinuousClock.Instant? = nil) -> ApprovalSession {
-        ApprovalSession(card, deadline: deadline, now: { clock.time }, reply: { clock.answers.append($0) })
+        let session = ApprovalSession(card, deadline: deadline, now: { clock.time }) { clock.answers.append($0) }
+        session.becameVisible()
+        return session
     }
 
     private let paste = ApprovalCard(situation: .paste, app: "Notes", window: "Shopping")
+
+    @Test func ordinaryCardStartsOnlyAtFirstVisibility() {
+        let clock = Clock()
+        let session = ApprovalSession(paste, now: { clock.time }) { clock.answers.append($0) }
+        session.read(length: 100, seenTo: 100, visible: 100)
+        #expect(!session.canSayYes)
+        session.sayYes(.realClick)
+        clock.time += .seconds(45)
+        #expect(session.tick() == nil)
+        #expect(clock.answers.isEmpty)
+        session.becameVisible()
+        #expect(session.secondsLeft == 30)
+        #expect(session.canSayYes)
+        clock.time += .seconds(29)
+        session.becameVisible()
+        session.tick()
+        #expect(session.secondsLeft == 1)
+        clock.time += .seconds(1)
+        session.sayYes(.realClick)
+        #expect(clock.answers == [.expired])
+    }
+
+    @Test func replacementRespectsAnEarlierOwnerExpiry() {
+        let clock = Clock()
+        let card = ApprovalCard(situation: .replace(before: "draft", after: "outline"), app: "Notes")
+        let end = clock.time + .seconds(25)
+        let session = ApprovalSession(card, deadline: end, now: { clock.time }) { clock.answers.append($0) }
+        clock.time += .seconds(15)
+        session.becameVisible()
+        #expect(session.secondsLeft == 10)
+        session.read(length: 100, seenTo: 100, visible: 100)
+        #expect(session.canSayYes)
+        clock.time = end
+        session.sayYes(.realClick)
+        #expect(clock.answers == [.expired])
+    }
+
+    @Test func visibilityCannotRenewAuthorityOrUndoStop() {
+        let clock = Clock()
+        let end = clock.time + .seconds(10)
+        let session = ApprovalSession(paste, deadline: end, now: { clock.time }) { clock.answers.append($0) }
+        let stopped = ApprovalSession(paste, now: { clock.time }) { clock.answers.append($0) }
+        stopped.withdraw()
+        clock.time = end
+        stopped.becameVisible()
+        session.becameVisible()
+        session.sayYes(.realClick)
+        #expect(clock.answers == [.withdrawn, .expired])
+    }
 
     @Test func thirtySecondsOfSilenceMeansNo() {
         let clock = Clock(), session = session(paste, clock)
@@ -516,6 +567,7 @@ struct ApprovalRenderTests {
     /// A card in a window that is never shown, with its scroll view.
     private func hosted(_ card: ApprovalCard, _ body: (ApprovalSession, NSHostingView<ApprovalCardView>) throws -> Void) throws {
         let session = ApprovalSession(card) { _ in }
+        session.becameVisible()
         let host = NSHostingView(rootView: ApprovalCardView(session: session))
         let size = host.fittingSize
         host.sizingOptions = []
@@ -666,6 +718,7 @@ struct ApprovalRenderTests {
             let now = ContinuousClock.now
             for look in RenderSupport.Look.both {
                 let session = ApprovalSession(card, deadline: now + (card.limit * 4) / 5, now: { now }) { _ in }
+                session.becameVisible()
                 let view = ApprovalCardView(session: session).padding(20).background(.canopyCanvas)
                 let image = try RenderSupport.image(of: view, look: look, settle: 0.15)
                 try RenderSupport.save(image, "approval-\(name)-\(look.name)")

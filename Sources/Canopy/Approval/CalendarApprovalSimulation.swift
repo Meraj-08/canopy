@@ -80,6 +80,7 @@ final class CalendarApprovalSimulation {
         }
         guard question == token else { return nil }
         active = session
+        session.becameVisible()
         return session
     }
 

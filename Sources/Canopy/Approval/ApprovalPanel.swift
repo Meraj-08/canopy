@@ -7,6 +7,8 @@ import SwiftUI
 final class ApprovalPanel {
     private var panel: NSPanel?
     private var session: ApprovalSession?
+    // Pointer settling must finish within the same budget, even after close.
+    private(set) var deadline: ContinuousClock.Instant?
 
     /// For the takeover check, so a click on the card is not taken for one elsewhere.
     var windowNumber: Int? { panel?.windowNumber }
@@ -19,6 +21,7 @@ final class ApprovalPanel {
                  beforeShowing: @MainActor (Int) -> Bool,
                  reply: @escaping @MainActor (ApprovalAnswer) -> Void) {
         withdraw()
+        self.deadline = nil
         let session = ApprovalSession(card, deadline: deadline) { [weak self] answer in
             self?.close()
             reply(answer)
@@ -43,7 +46,13 @@ final class ApprovalPanel {
             return
         }
         panel.orderFrontRegardless()
+        guard panel.isVisible, self.session === session else {
+            session.withdraw()
+            return
+        }
         session.start()
+        guard self.session === session else { return }
+        self.deadline = session.deadline
         let words = ([card.title, card.place].compactMap { $0 } + card.warnings).joined(separator: ". ")
         NSAccessibility.post(element: panel, notification: .announcementRequested,
                              userInfo: [.announcement: words, .priority: NSAccessibilityPriorityLevel.high.rawValue])

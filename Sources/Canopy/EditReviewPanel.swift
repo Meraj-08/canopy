@@ -70,22 +70,24 @@ final class EditReviewPanel {
     }
 
     #if canImport(CanopyBrainClient)
-    private func show(_ card: ApprovalCard, near mark: CGRect? = nil, deadline: ContinuousClock.Instant,
+    private func show(_ card: ApprovalCard, near mark: CGRect? = nil, deadline: ContinuousClock.Instant? = nil,
                       pointer makePointer: @MainActor (Int?) -> (any ApprovalWait)?, requiresRest: Bool,
                       reply: @escaping @MainActor (Bool) -> Void) {
-        guard canPresentAction, .now < deadline else { return reply(false) }
+        guard canPresentAction else { return reply(false) }
+        if let deadline, .now >= deadline { return reply(false) }
         let host = ApprovalPanel()
         cardPanel = host
         let complete: @MainActor (Bool) -> Void = { [weak self, weak host] allowed in
             guard let self, let host, self.cardPanel === host else { return }
             self.dismiss()
-            reply(allowed && .now < deadline)
+            reply(allowed && host.deadline.map { .now < $0 } == true)
         }
         host.present(card, near: mark, deadline: deadline, beforeShowing: { number in
             self.pointer = makePointer(number)
             return !requiresRest || self.pointer != nil
         }) { [weak self, weak host] answer in
             guard let self, let host, self.cardPanel === host else { return }
+            guard let deadline = host.deadline else { return complete(false) }
             Self.resolve(answer, pointer: self.pointer, requiresRest: requiresRest, deadline: deadline, reply: complete)
         }
     }
@@ -190,11 +192,11 @@ final class EditReviewPanel {
         guard request.mark == nil || outline != nil else { return false }
         defer { outline?.orderOut(nil); outlineID = nil }
         var answer: Bool?
-        let deadline = ContinuousClock.now + .seconds(30)
-        show(card, near: request.mark, deadline: deadline, pointer: pointer, requiresRest: requiresRest) { answer = $0 }
-        let original = cardPanel
-        defer { if let original, cardPanel === original { dismiss() } }
-        while let original, cardPanel === original, answer == nil, !Task.isCancelled, current(), .now < deadline {
+        show(card, near: request.mark, pointer: pointer, requiresRest: requiresRest) { answer = $0 }
+        guard let original = cardPanel else { return false }
+        defer { if cardPanel === original { dismiss() } }
+        guard let deadline = original.deadline else { return false }
+        while cardPanel === original, answer == nil, !Task.isCancelled, current(), .now < deadline {
             try? await Task.sleep(for: .milliseconds(40))
         }
         return answer == true && current() && !Task.isCancelled && .now < deadline
