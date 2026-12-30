@@ -646,6 +646,12 @@ class TestDeferredDraft(DocumentSession, PairedOpenFixture):
         reply = await self.read("draft.correction.checked")
         self.assertEqual(reply.data, dict(request_id=changes.get("request_id", REQUEST), matched=matched))
 
+    async def test_check_before_task_spends_request_id(self):
+        await self.check({})
+        receipt = await self.terminal_receipt()
+        await self.check(receipt)
+        await self.check(receipt, request_id="BBBBBBBB-1111-4222-8333-444444444444")
+
     async def test_one_match_never_dispatches(self):
         receipt = await self.terminal_receipt()
         calls = len(self.prompts)

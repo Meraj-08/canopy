@@ -265,10 +265,12 @@ def correction_check(s: BrainSession, data: dict, *, idle: bool) -> dict:
     if not key or key.version != 4:
         return {"matched": False}
     reply = {"request_id": request, "matched": False}
-    if (not draft or key == _uuid(draft.origin.scope) or key in s._document_bindings
-            or len(s._document_bindings) >= 1024):
+    if key in s._document_bindings or len(s._document_bindings) >= 1024:
         return reply
+    # A rejected check cannot supply a fresh ID for a later decline.
     s._document_bindings.add(key)
+    if not draft or key == _uuid(draft.origin.scope):
+        return reply
     task = s.tasks.get(draft.origin.task_id)
     if (idle and data.keys() == {"request_id", "draft_decline"} and task and not task.resumable
             and key != _uuid(task.resume_id) and s._resume_history_clear()
