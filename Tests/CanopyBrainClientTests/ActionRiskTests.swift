@@ -650,6 +650,26 @@ struct ActionRiskTests {
                                       web: true, url: "https://www.bestbuy.com" + path, page: "https://example.org/")
             return outcome(.drivePress(control))
         }
+        let receipts = "/account/receipts"
+        for status in ["Your order is complete", "Order is complete", "Your order is now complete"] {
+            let title = status + " — View receipt"
+            let slug = "/account/" + status.lowercased().replacingOccurrences(of: " ", with: "-")
+            #expect(link(title, receipts) == .ask)
+            #expect(link("View receipt", slug) == .ask)
+            #expect(link(status, slug) == .ask)
+            #expect(link("Complete your order", slug) == .refuse)
+            #expect(link(title + " — Complete your order", receipts) == .refuse)
+            #expect(link(status + " and order now", receipts) == .refuse)
+            #expect(link(title, slug + "/complete-your-order") == .refuse)
+            #expect(link(title, "/checkout") == .refuse)
+            #expect(link(title, receipts + "?action=place_order") == .refuse)
+            let button = RiskControl(role: "AXButton", label: title, bundle: "com.apple.Safari",
+                                     web: true, page: "https://shop.example/cart", form: .inside)
+            #expect(outcome(.drivePress(button)) == .refuse)
+        }
+        #expect(link("Complete your order", receipts) == .refuse)
+        #expect(link("Your order is — Complete your order", receipts) == .refuse)
+        #expect(link("View receipt", "/order-is/complete-your-order") == .refuse)
         for command in ["Order now", "Order yours now", "Order it today", "Order：now"] {
             #expect(link(command, "/cart") == .refuse)
         }

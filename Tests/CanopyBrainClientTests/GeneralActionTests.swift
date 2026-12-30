@@ -935,6 +935,9 @@ extension GeneralActionTests {
         let order = RiskControl(role: "AXButton", label: "Complete order", bundle: safari, web: true,
                                 page: "https://shop.example/cart", form: .unknown)
         cases.append(("Complete order outside checkout", "ax_press", .drivePress(order)))
+        let complete = RiskControl(role: "AXLink", label: "Complete your order", bundle: safari, web: true,
+                                   url: "https://shop.example/account/receipts", page: "https://shop.example/")
+        cases.append(("Complete your order", "ax_press", .drivePress(complete)))
         let link = RiskControl(role: "AXLink", label: "Checkout", bundle: safari, web: true,
                                url: checkout, page: "https://shop.example/cart")
         cases.append(("Checkout link", "ax_press", .drivePress(link)))
@@ -987,6 +990,7 @@ extension GeneralActionTests {
         let field = RiskControl(role: "AXSearchField", label: "Search", bundle: "com.apple.Safari",
                                 web: true, page: completeHistory.url, focusOnly: true)
         let navigationLinks = [
+            ("Your order is complete — View receipt", "/account/receipts"),
             ("How to pay for your order", "/help"),
             ("Read more", "/help/how-to-pay-for-your-order"),
             ("How to place an order", "/help/how-to-place-an-order"),
@@ -1037,7 +1041,7 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 38)
+        #expect(cases.count == 39)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()

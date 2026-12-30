@@ -555,14 +555,20 @@ extension ActionRisk {
                 let verbs: Set<String> = ["place", "confirm", "submit", "complete"]
                 if !tokens.isDisjoint(with: verbs) {
                     if context == .action { return true }
-                    // A question can qualify only its own verb and order object.
+                    // Status and help phrases qualify only their own verb within one clause.
                     for terms in instructionClauses(name).lazy.flatMap({ wordSequences(String($0)) }) {
                         for index in terms.indices where verbs.contains(terms[index]) {
                             if terms[index] == "complete" && viewingHistory(terms, completeAt: index) { continue }
+                            guard context == .link || context == .route else { return true }
+                            let before = terms.prefix(index)
                             let after = terms.dropFirst(index + 1)
                             let article = ["an", "the", "my", "your", "this"].contains(after.first ?? "")
-                            guard context == .link || context == .route, helpQuestion(terms.prefix(index)),
-                                  after.dropFirst(article ? 1 : 0).first == "order" else { return true }
+                            let orderObject = after.dropFirst(article ? 1 : 0).first == "order"
+                            if terms[index] == "complete", !orderObject,
+                               before.suffix(2) == ["order", "is"] || before.suffix(3) == ["order", "is", "now"] {
+                                continue
+                            }
+                            guard helpQuestion(before), orderObject else { return true }
                         }
                     }
                 }
