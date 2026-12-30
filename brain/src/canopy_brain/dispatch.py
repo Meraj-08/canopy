@@ -1499,7 +1499,7 @@ async def execute_capability_plan(
         # fields. A missing dispatch counter cannot overrule delivery evidence.
         if (not was_dispatched and not verified and "dispatch_certainty" not in result
                 and not result.get("_delivery_unknown") and not result.get("partial_change")
-                and status in ("blocked", "denied", "declined", "confirm_required", "rejected",
+                and status in ("blocked", "denied", "declined", "expired", "confirm_required", "rejected",
                                "stale", "stopped", "suppressed", "unavailable", "undo_empty",
                                "handoff", "preview", "message")):
             certainty = DispatchCertainty.NOT_SENT

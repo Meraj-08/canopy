@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import websockets
 from websockets.exceptions import ConnectionClosedError
@@ -1044,6 +1045,16 @@ class BrainSessionCapabilityIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(denied.status, "declined")
         self.assertEqual(denied.dispatch_certainty, DispatchCertainty.NOT_SENT)
         self.assertEqual(denied.dispatched_count, 0)
+        self.assertEqual(self.sent, [])
+
+        # Expiry before permit issuance must not fence a later, freshly approved edit.
+        with patch.object(self.session, "review_timeout", 0):
+            expired = await self.session.execute_capability_plan(plan, task=task, reviewed_edit_lease=True)
+        self.assertEqual(expired.status, "expired")
+        self.assertEqual(expired.dispatch_certainty, DispatchCertainty.NOT_SENT)
+        self.assertEqual(expired.dispatched_count, 0)
+        self.assertIsNone(expired.unresolved_effect)
+        self.assertIsNone(self.session.desktop.unresolved_command)
         self.assertEqual(self.sent, [])
 
         # Approved review -> native review-... cmd_id + observed_effect succeeds.
