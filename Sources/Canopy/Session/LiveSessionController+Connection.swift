@@ -198,6 +198,10 @@ extension LiveSessionController {
     }
 
     func ensureConnected(mode: BrainExecutionMode) async throws {
+        if claudeSDKSelected && (preferredPlannerModel?.providerSpec != "anthropic:claude-sonnet-5-6"
+            || plannerFallback != nil || external || plannerLocalOnly) {
+            throw BrainProtocolError.invalidEnvelope("Disconnect Claude Code in Models before switching routes.")
+        }
         if connection?.isHistoryOnly == true { closeSessionSocket() }
         if let refusal = localPlannerRefusal(for: mode) {
             if connection != nil || connectionAttempt != nil { plannerPrivacyChanged() }
@@ -299,6 +303,10 @@ extension LiveSessionController {
         let fallback = preferred.flatMap(effectiveFallback(for:))
         let requested = routes.route(pairedRequest: external, useFallback: fallback != nil).joined(separator: ",")
         let providerChain = permittedChain(requested)
+        let sdk = claudeSDKSelected
+        if sdk && (external || providerChain != "anthropic:claude-sonnet-5-6" || localOnly) {
+            throw BrainProtocolError.invalidEnvelope("Disconnect Claude Code in Models before switching routes.")
+        }
         // The running helper holds a paused task's checkpoint. Turning live view on must not replace it.
         var resumingWithout = false
         if drivePause.isResuming, let held = await processManager.requestedPlan { resumingWithout = !held.usesLiveView }
@@ -374,7 +382,8 @@ extension LiveSessionController {
             let runningPlan = await processManager.requestedPlan
             if needsManagedLaunch(running: brainAlreadyRunning, active: runningPlan, requested: plan) {
                 try Task.checkCancellation()
-                try await processManager.start(plan: plan, secrets: keychain)
+                try await processManager.start(plan: plan, secrets: keychain, claudeSDK: sdk)
+                guard sdk == claudeSDKSelected else { throw CancellationError() }
                 try Task.checkCancellation()
                 requiresFreshSetupPlan = false
             }

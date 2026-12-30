@@ -147,6 +147,7 @@ struct CanopyFootprint: Equatable, Sendable {
         "canopy.pointerTolerance",
         "canopy.permissionSignatures",
         "canopy.claudeExternalAgentEnabled",
+        "canopy.claudeSDKSelected",
         "canopy.pip.watchHints"
     ]
 

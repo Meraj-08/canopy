@@ -47,6 +47,7 @@ PROVIDER_DIR_NAMES: dict[str, str] = {
     "codex-acp": "Codex",
     "antigravity-acp": "Antigravity",
     "grok-acp": "Grok",
+    "claude-sdk": "ClaudeSDK",
 }
 
 _FORBIDDEN_SBPL_CHARS = ('"', "\\", "\n", "\r", "\0")
