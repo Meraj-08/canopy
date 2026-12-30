@@ -49,6 +49,16 @@ struct RiskControl: Equatable, Sendable {
     var form = Form.unknown
     /// Native structure shows that a press only selects a tab or opens a section.
     var proven = false
+
+    var isSearchField: Bool {
+        role == "AXSearchField" || subrole == "AXSearchField"
+    }
+
+    var isNativeWindowTab: Bool {
+        proven && !web && surface == .window &&
+            (role == "AXTab" || (role == "AXRadioButton" && subrole == "AXTabButton"))
+    }
+
     /// An editable field: the executor only gives it the keyboard focus.
     var focusOnly = false
     /// The pop-up button a choice belongs to.
@@ -401,7 +411,7 @@ extension ActionRisk {
 
     private static let paymentWords: Set<String> = ["pay", "payment", "purchase", "buy"]
 
-    // For direct links, distinguish an instruction from a retailer name or a
+    // For navigation, distinguish an instruction from a retailer name or a
     // history page. Each route segment stands alone, even after a benign title.
     private static func paymentInstruction(_ name: String) -> Bool {
         name.split(separator: "/").contains { part in
@@ -424,7 +434,7 @@ extension ActionRisk {
 
     // AX names can require a handoff, never grant permission. Do not infer a
     // destructive action from a generic key or a file name in the Finder window.
-    static func requiresUser(_ name: String, bundle: String, linkPath: String? = nil, linkDestination: Bool = false) -> Bool {
+    static func requiresUser(_ name: String, bundle: String, linkPath: String? = nil, navigationRoute: Bool = false) -> Bool {
         let terms = words(name)
         let tokens = Set(terms)
         switch bundle.lowercased() {
@@ -434,7 +444,7 @@ extension ActionRisk {
                  !tokens.isDisjoint(with: ["immediately", "permanently", "permanent"]))
         case "com.apple.safari", "com.apple.safari.technologypreview":
             if !tokens.isDisjoint(with: paymentWords),
-               (linkPath == nil && !linkDestination) || paymentInstruction(name) { return true }
+               (linkPath == nil && !navigationRoute) || paymentInstruction(name) { return true }
             if tokens.contains("checkout") ||
                 (tokens.contains("order") && !tokens.isDisjoint(with: ["place", "confirm", "submit"])) { return true }
             guard tokens.contains("check"), tokens.contains("out") else { return false }
@@ -482,8 +492,10 @@ extension ActionRisk {
         let names = [control.label, control.identifier] + control.hints
         let renaming = finder && control.surface == .window && control.role == "AXTextField" &&
             (returning || control.focusOnly)
+        // Selecting a proven native tab does not activate the page named by its title.
+        let selectingTab = !finder && !returning && control.isNativeWindowTab
         let linkPath = !returning && control.role == "AXLink" ? control.url.flatMap { URLComponents(string: $0)?.path } : nil
-        if !renaming && names.contains(where: { requiresUser($0, bundle: bundle, linkPath: linkPath) }) {
+        if !renaming && !selectingTab && names.contains(where: { requiresUser($0, bundle: bundle, linkPath: linkPath) }) {
             return refusal
         }
         let label = phrase(control.label)
@@ -496,12 +508,15 @@ extension ActionRisk {
             return .refuse("I can’t verify what this dialog confirms. Please handle it yourself.")
         }
         if !finder {
-            func checkout(_ address: String?, linkDestination: Bool = false) -> Bool {
+            func checkout(_ address: String?, navigationRoute: Bool = false) -> Bool {
                 guard let address, let parts = URLComponents(string: address) else { return false }
-                return requiresUser(parts.path, bundle: bundle, linkDestination: linkDestination) ||
-                    requiresUser(parts.fragment ?? "", bundle: bundle, linkDestination: linkDestination)
+                return requiresUser(parts.path, bundle: bundle, navigationRoute: navigationRoute) ||
+                    requiresUser(parts.fragment ?? "", bundle: bundle, navigationRoute: navigationRoute)
             }
-            if checkout(control.url, linkDestination: linkPath != nil) || (activates && checkout(control.page)) {
+            let searchReturn = returning && control.surface == .window && control.isSearchField &&
+                ["AXSearchField", "AXTextField", "AXComboBox"].contains(control.role)
+            if checkout(control.url, navigationRoute: linkPath != nil) ||
+                (activates && checkout(control.page, navigationRoute: searchReturn)) {
                 return refusal
             }
         }
@@ -900,7 +915,7 @@ extension ActionRisk {
             if target.web || target.page != nil {
                 guard let page = target.page, let url = URLComponents(string: page),
                       ["https", "http"].contains(url.scheme?.lowercased() ?? ""), url.host?.isEmpty == false,
-                      target.subrole == "AXSearchField" || target.role == "AXSearchField" else { return unknownReturn }
+                      target.isSearchField else { return unknownReturn }
             }
             if inDialog || layer?.surface == .dialog || target.surface == .dialog {
                 guard target.surface == .dialog, let layer, layer.bundle == bundle, layer.surface == .dialog,

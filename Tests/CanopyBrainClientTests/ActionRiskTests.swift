@@ -168,6 +168,44 @@ struct ActionRiskTests {
         #expect(outcome(.drivePress(ambiguous)) == .refuse)
     }
 
+    @Test func safariTabTitlesDoNotActivateCheckout() {
+        for (role, subrole) in [("AXTab", ""), ("AXRadioButton", "AXTabButton")] {
+            var tab = RiskControl(role: role, subrole: subrole, label: "Best Buy", bundle: "com.apple.Safari",
+                                  proven: true)
+            #expect(outcome(.drivePress(tab)) == .ask)
+            tab.label = "Layout"
+            #expect(outcome(.drivePress(tab)) == .run)
+            tab.label = "Best Buy"
+            tab.proven = false
+            #expect(outcome(.drivePress(tab)) == .refuse)
+            tab.proven = true
+            tab.web = true
+            #expect(outcome(.drivePress(tab)) == .refuse)
+            tab.web = false
+            tab.surface = .dialog
+            #expect(outcome(.drivePress(tab)) == .refuse)
+        }
+        let radio = RiskControl(role: "AXRadioButton", label: "Buy now", bundle: "com.apple.Safari", proven: true)
+        #expect(outcome(.drivePress(radio)) == .refuse)
+    }
+
+    @Test func safariSearchReturnChecksThePageRoute() {
+        let safari = "com.apple.Safari"
+        for (role, subrole) in [("AXSearchField", ""), ("AXTextField", "AXSearchField"), ("AXComboBox", "AXSearchField")] {
+            var field = RiskControl(role: role, subrole: subrole, label: "Search", bundle: safari, web: true)
+            #expect(outcome(.shortcut("return", bundle: safari, field: field)) == .refuse)
+            field.page = "https://shop.example/account/purchase-history"
+            #expect(outcome(.shortcut("return", bundle: safari, field: field)) == .ask)
+            field.label = "Pay now"
+            #expect(outcome(.shortcut("return", bundle: safari, field: field)) == .refuse)
+            field.label = "Search"
+            for path in ["/checkout", "/pay", "/account/payment/start", "/account/purchase-history#/checkout"] {
+                field.page = "https://shop.example" + path
+                #expect(outcome(.shortcut("return", bundle: safari, field: field)) == .refuse, "\(path)")
+            }
+        }
+    }
+
     @Test func safariBlogNavigationStillAsksWhileCheckoutIsRefused() {
         var link = RiskControl(role: "AXLink", label: "Check out our blog", bundle: "com.apple.Safari",
                                web: true, url: "https://shop.example/blog", page: "https://shop.example/")
