@@ -465,6 +465,21 @@ struct ActionRiskTests {
         var button = RiskControl(role: "AXButton", label: "Next", bundle: "com.apple.Safari", web: true,
                                  page: "https://shop.example/cart", form: .inside)
         #expect(outcome(.drivePress(button)) == .ask)
+        for (host, expected) in [
+            ("checkout.shop.example", Outcome.refuse), ("shop.CHECKOUT.example", .refuse),
+            ("mycheckout.shop.example", .ask), ("checkout-help.example", .ask), ("shop.example", .ask)
+        ] {
+            let address = "https://" + host + "/session/123"
+            let link = RiskControl(role: "AXLink", label: "Next", bundle: "com.apple.Safari",
+                                   web: true, url: address, page: "https://shop.example/")
+            #expect(outcome(.drivePress(link)) == expected)
+            button.page = address
+            #expect(outcome(.drivePress(button)) == expected)
+            let field = RiskControl(role: "AXSearchField", label: "Search", bundle: "com.apple.Safari",
+                                    web: true, page: address, focusOnly: true)
+            #expect(outcome(.shortcut("return", bundle: "com.apple.Safari", field: field)) == expected)
+        }
+        button.page = "https://shop.example/cart"
         for label in ["Order now", "ORDER NOW!", "OrderNow", "Review cart — Order now",
                       "Order now", "Order：now", "Ｏｒｄｅｒ　Ｎｏｗ", "Order yours now", "Order it now",
                       "Order today", "Order yours today", "Track your order now and order now"] {

@@ -904,6 +904,13 @@ extension GeneralActionTests {
             cases.append((label, "ax_press", QuietMenu.buttonRisk(button, appleSigned: true,
                 windowClear: true, windowTitle: "Checkout")))
         }
+        let host = "https://checkout.shop.example/session/123"
+        let nextLink = RiskControl(role: "AXLink", label: "Next", bundle: safari, web: true,
+                                   url: host, page: "https://shop.example/")
+        let nextButton = RiskControl(role: "AXButton", label: "Next", bundle: safari, web: true,
+                                     page: host, form: .inside)
+        cases.append(("Checkout host link", "ax_press", .drivePress(nextLink)))
+        cases.append(("Checkout host form", "ax_press", .drivePress(nextButton)))
         let route = "https://shop.example/index.php?route=checkout/checkout"
         for page in [checkout, route] {
             let next = RiskControl(role: "AXButton", label: "Next", bundle: safari, web: true,
@@ -1056,7 +1063,7 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 40)
+        #expect(cases.count == 42)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()
@@ -1073,12 +1080,14 @@ extension GeneralActionTests {
     }
 
     @Test(arguments: ["AXSearchField", "AXTextField", "AXComboBox"],
-          ["search", "autocomplete", "text", "selection", "destination", "missingEditor", "missingDestination"])
+          ["search", "autocomplete", "text", "selection", "destination", "missingEditor", "missingDestination",
+           "focusDuringDestination", "focusDuringIdentity", "missingFinalFocus", "stopDuringFocus"])
     func searchReturnAfterApproval(role: String, scenario: String) async throws {
         try await exerciseReturn(role: role, scenario: scenario, search: true)
     }
 
-    @Test(arguments: ["lost", "focus", "owner", "default", "facts", "stop", "expired", "uncertain"])
+    @Test(arguments: ["lost", "focus", "owner", "default", "facts", "stop", "expired", "uncertain",
+                      "focusDuringDestination", "focusDuringIdentity", "missingFinalFocus", "stopDuringFocus"])
     func returnAfterFinalWindowRead(scenario: String) async throws {
         try await exerciseReturn(role: "AXTextField", scenario: scenario, search: false)
     }
@@ -1144,12 +1153,30 @@ extension GeneralActionTests {
             if scenario == "missingDestination" { liveDestination = nil }
             return true
         }
+        var liveFocus: Int? = 1
+        var finalReads: [String] = []
+        func finalEditorMatches() -> Bool {
+            // The old field still reports the reviewed destination, text and selection.
+            finalReads.append("destination")
+            if scenario == "focusDuringDestination" { liveFocus = 4 }
+            guard liveDestination == destination else { return false }
+            finalReads.append("identity")
+            if scenario == "focusDuringIdentity" { liveFocus = 4 }
+            if scenario == "missingFinalFocus" { liveFocus = nil }
+            return liveEditor == reviewedEditor
+        }
+        func readFocus() -> Int? {
+            finalReads.append("focus")
+            if scenario == "stopDuringFocus" { authority.revoke() }
+            return liveFocus
+        }
         func returnBinding() -> Binding? {
             if scenario == "selection" { liveEditor = editor("cats", caret: 2) }
             if scenario == "missingEditor" { liveEditor = nil }
             if scenario == "destination" {
                 liveDestination = EditDestination(pid: 1, window: 2, title: "Search", document: "different")
             }
+            guard liveFocus == 1 else { return nil }
             return live
         }
         let result = await GeneralAction.perform(action, authority: authority, risk: risk(),
@@ -1165,7 +1192,7 @@ extension GeneralActionTests {
             finalTargetMatches: {
                 if scenario == "stop" { authority.revoke() }
                 return original?.matchesForDispatch(stillCurrent: stillCurrent, readBinding: returnBinding,
-                                                    editorMatches: editorMatches) == true
+                                                    editorMatches: finalEditorMatches, readFocus: readFocus) == true
             },
             write: { writes += 1; return .delivered },
             effect: { effects += 1; return search ? .changed : .none },
@@ -1173,6 +1200,12 @@ extension GeneralActionTests {
         let ended = authority.endCommand(result)
         #expect(approvals == 1)
         if scenario != "autocomplete" { #expect(covered) }
+        if ["focusDuringDestination", "focusDuringIdentity", "missingFinalFocus"].contains(scenario) {
+            #expect(liveFocus != original?.focus)
+        }
+        if ["search", "focusDuringDestination", "focusDuringIdentity", "missingFinalFocus", "stopDuringFocus"].contains(scenario) {
+            #expect(finalReads == ["destination", "identity", "focus"])
+        }
         if scenario == "search" {
             #expect(ended.ok && writes == 1 && effects > 0)
         } else if scenario == "uncertain" {

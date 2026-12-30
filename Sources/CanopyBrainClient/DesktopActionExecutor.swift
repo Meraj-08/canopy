@@ -5255,7 +5255,8 @@ public final class DesktopActionExecutor {
             },
             finalTargetMatches: {
                 !bindReturn || originalReturn?.matchesForDispatch(stillCurrent: context.stillCurrent,
-                    readBinding: returnBinding, editorMatches: editorMatches) == true
+                    readBinding: returnBinding, editorMatches: editorMatches,
+                    readFocus: { context.root.element(kAXFocusedUIElementAttribute) }) == true
             },
             write: {
                 guard matchesEdit() else { return .unknown }

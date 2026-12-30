@@ -647,11 +647,11 @@ extension ActionRisk {
 
         func matches(_ current: Self?) -> Bool { current == self }
 
-        // Both AX reads can block while autocomplete changes the same field.
-        // Compare its destination, selection and text only after those reads.
+        // Destination and editor reads can block while focus moves. The old
+        // field may still match, so read the live Return recipient last.
         func matchesForDispatch(stillCurrent: () -> Bool, readBinding: () -> Self?,
-                                editorMatches: () -> Bool) -> Bool {
-            stillCurrent() && matches(readBinding()) && editorMatches()
+                                editorMatches: () -> Bool, readFocus: () -> Element?) -> Bool {
+            stillCurrent() && matches(readBinding()) && editorMatches() && readFocus() == focus
         }
     }
 
@@ -706,6 +706,7 @@ extension ActionRisk {
         if !finder {
             func checkout(_ address: String?) -> Bool {
                 guard let address, let parts = URLComponents(string: address) else { return false }
+                if parts.host?.lowercased().split(separator: ".").contains("checkout") == true { return true }
                 func riskyRoute(_ route: String) -> Bool {
                     // Treat purchase/history and payment/history like their hyphenated
                     // slugs. Keep every other segment available for independent checks.
