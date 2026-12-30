@@ -565,7 +565,7 @@ struct InterruptRedirectTests {
         #expect(speech.consume(4...4, now: now) == nil)
     }
 
-    @Test(arguments: ["spoken", "editing", "stale", "wrongRecording", "wrongTarget", "orderedStop",
+    @Test(arguments: ["spoken", "editing", "stale", "delayedClick", "beforeConfirmation", "wrongRecording", "wrongTarget", "orderedStop",
                       "orderedMicOff", "spokenChanged", "spokenStopDuringObservation", "staged", "canvas", "typedCanvas", "reviewCanvas"])
     func spokenTakeoverRequiresFreshIntent(_ scenario: String) async throws {
         try await exerciseComposerResume(scenario)
@@ -806,7 +806,23 @@ struct InterruptRedirectTests {
                 var editing = scenario == "editing"
                 session.takeoverHandsOff = { _ in !editing }
                 session.takeoverSpeech = TakeoverSpeech(recording: recording, checkpoint: id, target: target)
-                session.takeoverSpeech?.observe(1, captured: .now - .seconds(scenario == "stale" ? 3 : 0))
+                let delivered = ContinuousClock.now
+                let queued = scenario == "delayedClick" || scenario == "beforeConfirmation"
+                let start = delivered - .seconds(scenario == "stale" ? 3 : queued ? 1 : 0)
+                session.acceptAudioAfter = scenario == "beforeConfirmation" ? start + .milliseconds(10) : start - .seconds(1)
+                let chunk = AudioCaptureChunk(seq: 1, generation: 1, pcm16: Data(repeating: 0, count: 4_800),
+                                              rms: 0.2, captureStart: start)
+                let destination = session.audioDestination(for: chunk)
+                #expect((destination == nil) == (scenario == "beforeConfirmation"))
+                var checked: [ContinuousClock.Instant] = []
+                if queued {
+                    // A click 50 ms into this packet looks quiet at delivery one second later.
+                    let click = start + .milliseconds(50)
+                    session.takeoverHandsOff = { captured in
+                        checked.append(captured)
+                        return captured - click >= .milliseconds(400)
+                    }
+                }
                 try #require(session.canSpeakContinue == (scenario != "canvas") && !controls.commitWrite())
                 if scenario == "wrongTarget" { focused = nil }
                 if scenario == "orderedStop" { controls.received(.spokenTaskStop) }
@@ -821,6 +837,8 @@ struct InterruptRedirectTests {
                     editing = false
                     await session.handleServerEvent(event)
                 }
+                if scenario == "delayedClick" { #expect(checked == [start]) }
+                if scenario == "beforeConfirmation" { #expect(checked.isEmpty) }
                 if !["spoken", "spokenChanged", "spokenStopDuringObservation"].contains(scenario) {
                     #expect(session.pausedTask == id && !session.isRunning && observations == 0)
                     #expect(session.submissionFixture?.task == nil && !controls.commitWrite())

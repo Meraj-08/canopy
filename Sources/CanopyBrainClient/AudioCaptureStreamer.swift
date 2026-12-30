@@ -57,6 +57,8 @@ public struct AudioCaptureChunk: Sendable, Equatable {
     public let pcm16: Data
     public let rms: Double
     public let timestamp: Double
+    /// First input frame, before resampling or either main-actor hop.
+    public let captureStart: ContinuousClock.Instant?
     public let isInputOnly: Bool
 
     public init(
@@ -64,13 +66,15 @@ public struct AudioCaptureChunk: Sendable, Equatable {
         generation: UInt64,
         pcm16: Data,
         rms: Double,
-        timestamp: Double = Date().timeIntervalSince1970
+        timestamp: Double = Date().timeIntervalSince1970,
+        captureStart: ContinuousClock.Instant? = nil
     ) {
         self.seq = seq
         self.generation = generation
         self.pcm16 = pcm16
         self.rms = rms
         self.timestamp = timestamp
+        self.captureStart = captureStart
         self.isInputOnly = true
     }
 }
@@ -105,7 +109,8 @@ public struct BoundedAudioChunkBuffer: Sendable {
         pcm16: Data,
         rms: Double,
         timestamp: Double = Date().timeIntervalSince1970,
-        generation explicitGeneration: UInt64? = nil
+        generation explicitGeneration: UInt64? = nil,
+        captureStart: ContinuousClock.Instant? = nil
     ) -> AudioCaptureChunk? {
         guard !isRevoked else { return nil }
         if let explicitGeneration, explicitGeneration != generation {
@@ -131,7 +136,8 @@ public struct BoundedAudioChunkBuffer: Sendable {
             generation: generation,
             pcm16: pcm16,
             rms: rms,
-            timestamp: timestamp
+            timestamp: timestamp,
+            captureStart: captureStart
         )
         chunks.append(chunk)
         bufferedBytes += pcm16.count
@@ -221,6 +227,19 @@ public final class AudioCaptureStreamer {
         self.inputBuffer = BoundedAudioChunkBuffer(maxChunks: maxBufferedChunks, maxBytes: maxBufferedBytes)
     }
 
+    // Anchor host ticks to ContinuousClock at the tap. A late callback must
+    // never make the first frame newer, nor can it start later than one full
+    // input buffer before the tap. Do not subtract the duration twice.
+    nonisolated static func captureStart(at tap: ContinuousClock.Instant, hostNow: UInt64,
+                                         firstFrame: UInt64?, frames: Int, sampleRate: Double) -> ContinuousClock.Instant? {
+        guard let firstFrame, firstFrame > 0, firstFrame <= hostNow,
+              frames > 0, sampleRate.isFinite, sampleRate > 0 else { return nil }
+        let age = AVAudioTime.seconds(forHostTime: hostNow - firstFrame)
+        let duration = Double(frames) / sampleRate
+        guard duration.isFinite else { return nil }
+        return tap - .seconds(max(age, duration))
+    }
+
     public func startMicrophone(
         preferredDeviceID: AudioDeviceID? = nil,
         onChunk: @escaping @Sendable (Data, UInt32, Double) -> Void
@@ -271,9 +290,14 @@ public final class AudioCaptureStreamer {
 
         let sessionGeneration = inputBuffer.resetForNewSession()
         let sourceRate = inputFormat.sampleRate
-        input.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] buffer, _ in
-            guard let channelData = buffer.floatChannelData?[0] else { return }
+        input.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] buffer, time in
+            let tap = ContinuousClock.now
+            let hostNow = mach_absolute_time()
             let frameCount = Int(buffer.frameLength)
+            guard let start = Self.captureStart(at: tap, hostNow: hostNow,
+                firstFrame: time.isHostTimeValid ? time.hostTime : nil,
+                frames: frameCount, sampleRate: sourceRate),
+                let channelData = buffer.floatChannelData?[0] else { return }
             let mono = Array(UnsafeBufferPointer(start: channelData, count: frameCount))
             let resampled = PCM16Resampler.resampleMono(mono, from: sourceRate)
             let (pcm, rms) = PCM16Resampler.encodeFloat32ToPCM16(resampled)
@@ -284,7 +308,8 @@ public final class AudioCaptureStreamer {
                 guard let chunk = self.inputBuffer.push(
                     pcm16: pcm,
                     rms: rms,
-                    generation: sessionGeneration
+                    generation: sessionGeneration,
+                    captureStart: start
                 ) else { return }
                 self.seq = chunk.seq
                 onTaggedChunk(chunk)

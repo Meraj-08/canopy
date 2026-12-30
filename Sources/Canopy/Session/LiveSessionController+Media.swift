@@ -294,6 +294,12 @@ extension LiveSessionController {
         return connection
     }
 
+    func audioDestination(for chunk: AudioCaptureChunk) -> BrainConnection? {
+        guard let start = chunk.captureStart, let destination = audioDestination(captured: start) else { return nil }
+        takeoverSpeech?.observe(chunk.seq, captured: start)
+        return destination
+    }
+
     func activeVoiceGeneration(on conn: BrainConnection) -> Int? {
         connection === conn && isLiveStreaming && voiceHandoff == nil ? mediaGeneration : nil
     }
@@ -423,8 +429,8 @@ extension LiveSessionController {
             overlayController.show()
             overlayController.update(annotations: [], companion: companion)
             try overlayController.startWhileListening {
-                try audio.startMicrophone(preferredDeviceID: selectedDeviceID) { [weak self] pcm, seq, rms in
-                    let captured = ContinuousClock.now
+                try audio.startMicrophone(preferredDeviceID: selectedDeviceID) { [weak self] (chunk: AudioCaptureChunk) in
+                    let (pcm, seq, rms) = (chunk.pcm16, chunk.seq, chunk.rms)
                     Task { @MainActor [weak self] in
                         guard let self, self.captureID == deviceSession, self.isLiveStreaming else { return }
                         guard self.captureDeviceCurrent() else {
@@ -439,12 +445,8 @@ extension LiveSessionController {
                         }
                         let now = ContinuousClock.now
                         self.lastAudio = now
-                        guard let conn = self.audioDestination(captured: captured) else { return }
+                        guard let conn = self.audioDestination(for: chunk) else { return }
                         let current = self.mediaGeneration
-                        // Timestamp the beginning of the 16 kHz mono PCM16 packet.
-                        // A buffer straddling the user's click is not a fresh response.
-                        let packetStart = captured - .seconds(Double(pcm.count) / 32_000)
-                        self.takeoverSpeech?.observe(seq, captured: packetStart)
                         self.observeVoiceLevel(rms, samples: pcm.count / 2, seq: seq, now: now)
                         guard self.connection === conn, current == self.mediaGeneration else { return }
                         if self.correctionPhase == .idle,
