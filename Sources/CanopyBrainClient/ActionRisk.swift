@@ -399,9 +399,23 @@ extension ActionRisk {
             MailRequest.archiveUndoCount(item.label) != nil
     }
 
+    // Only direct links can use the ordinary navigation review. Check each path
+    // segment separately so /account/pay/start cannot look like an article slug.
+    private static func paymentInstruction(_ name: String) -> Bool {
+        name.split(separator: "/").contains { part in
+            let terms = words(String(part))
+            guard terms.contains("pay") else { return false }
+            return terms.first == "pay" || terms.last == "pay" ||
+                !Set(terms).isDisjoint(with: ["to", "now", "with", "via", "securely", "confirm", "submit",
+                                              "button", "invoice", "bill", "order", "balance", "total",
+                                              "tap", "click", "here", "express", "apple", "google"]) ||
+                part.contains(where: { $0.isNumber || $0.isCurrencySymbol })
+        }
+    }
+
     // AX names can require a handoff, never grant permission. Do not infer a
     // destructive action from a generic key or a file name in the Finder window.
-    static func requiresUser(_ name: String, bundle: String, linkPath: String? = nil) -> Bool {
+    static func requiresUser(_ name: String, bundle: String, linkPath: String? = nil, linkDestination: Bool = false) -> Bool {
         let terms = words(name)
         let tokens = Set(terms)
         switch bundle.lowercased() {
@@ -410,7 +424,8 @@ extension ActionRisk {
                 (!tokens.isDisjoint(with: ["delete", "deleting", "deleted", "erase"]) &&
                  !tokens.isDisjoint(with: ["immediately", "permanently", "permanent"]))
         case "com.apple.safari", "com.apple.safari.technologypreview":
-            if !tokens.isDisjoint(with: ["checkout", "pay", "payment", "purchase", "buy"]) ||
+            if tokens.contains("pay"), (linkPath == nil && !linkDestination) || paymentInstruction(name) { return true }
+            if !tokens.isDisjoint(with: ["checkout", "payment", "purchase", "buy"]) ||
                 (tokens.contains("order") && !tokens.isDisjoint(with: ["place", "confirm", "submit"])) { return true }
             guard tokens.contains("check"), tokens.contains("out") else { return false }
             // A link can invite someone to “check out” an article. Its destination
@@ -456,7 +471,7 @@ extension ActionRisk {
                                          : "Complete checkout yourself in Safari.")
         let names = [control.label, control.identifier] + control.hints
         let renaming = returning && finder && control.surface == .window && control.role == "AXTextField"
-        let linkPath = control.role == "AXLink" ? control.url.flatMap { URLComponents(string: $0)?.path } : nil
+        let linkPath = !returning && control.role == "AXLink" ? control.url.flatMap { URLComponents(string: $0)?.path } : nil
         if !renaming && names.contains(where: { requiresUser($0, bundle: bundle, linkPath: linkPath) }) {
             return refusal
         }
@@ -470,11 +485,14 @@ extension ActionRisk {
             return .refuse("I can’t verify what this dialog confirms. Please handle it yourself.")
         }
         if !finder {
-            func checkout(_ address: String?) -> Bool {
+            func checkout(_ address: String?, linkDestination: Bool = false) -> Bool {
                 guard let address, let parts = URLComponents(string: address) else { return false }
-                return requiresUser(parts.path, bundle: bundle) || requiresUser(parts.fragment ?? "", bundle: bundle)
+                return requiresUser(parts.path, bundle: bundle, linkDestination: linkDestination) ||
+                    requiresUser(parts.fragment ?? "", bundle: bundle, linkDestination: linkDestination)
             }
-            if checkout(control.url) || (activates && checkout(control.page)) { return refusal }
+            if checkout(control.url, linkDestination: linkPath != nil) || (activates && checkout(control.page)) {
+                return refusal
+            }
         }
         return nil
     }

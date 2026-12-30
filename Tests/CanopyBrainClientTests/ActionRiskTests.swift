@@ -183,6 +183,26 @@ struct ActionRiskTests {
         }
     }
 
+    @Test func safariInformationalLinksAskButPaymentActionsAndRoutesRefuse() {
+        func link(_ label: String, _ path: String) -> Outcome {
+            let control = RiskControl(role: "AXLink", label: label, bundle: "com.apple.Safari",
+                                      web: true, url: "https://example.org" + path, page: "https://example.org/")
+            return outcome(.drivePress(control))
+        }
+        let article = "/articles/gender-pay-gap"
+        #expect(link("The gender pay gap", article) == .ask)
+        #expect(link("The gender pay gap", "/articles/42") == .ask)
+        #expect(link("Read more", article) == .ask)
+        for label in ["Pay", "Pay now", "Pay ₹500", "Click to pay now", "Make a payment", "Buy now",
+                      "Apple Pay Express", "Tap Pay here"] {
+            #expect(link(label, article) == .refuse, "\(label)")
+        }
+        for path in ["/pay", "/pay-now", "/account/payment/start", "/account/pay/start", "/checkout",
+                     "/#/pay", "/orders/confirm-payment", "/apple-pay-express"] {
+            #expect(link("Read more", path) == .refuse, "\(path)")
+        }
+    }
+
     @Test func dialogsAskExceptForAnExactNativeCancel() {
         for label in ["OK", "Don't Save", "Next", "Back", "Show Details", "Zoom In", "ठीक", "haan", "Cancel Order", ""] {
             #expect(press(label) { $0.surface = .dialog } == .ask, "\(label)")
