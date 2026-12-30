@@ -50,6 +50,7 @@ final class EditReviewPanel {
     }
 
     func present(_ request: EditReview, document: String? = nil, deadline: ContinuousClock.Instant,
+                 editCurrent: (() -> Bool)? = nil,
                  pointer: @MainActor (Int?) -> (any ApprovalWait)? = { _ in nil },
                  reply: @escaping @MainActor (Bool) -> Void) {
         #if canImport(CanopyBrainClient)
@@ -60,7 +61,7 @@ final class EditReviewPanel {
             window: document, control: .init(name: request.editorLabel, row: nil, isOutlined: false),
             reasons: [replacement ? "This replaces the entire field." : "This inserts text at the selection.",
                       ApprovalCard.othersMaySee])
-        show(card, deadline: deadline, pointer: pointer, requiresRest: request.mode == .drive, reply: reply)
+        show(card, deadline: deadline, editCurrent: editCurrent, pointer: pointer, requiresRest: request.mode == .drive, reply: reply)
         #else
         // The standalone smoke harness compiles without the app's UI module.
         present(title: "Canopy · Review an edit", deadline: deadline, pointer: pointer, reply: reply) { finish in
@@ -71,6 +72,7 @@ final class EditReviewPanel {
 
     #if canImport(CanopyBrainClient)
     private func show(_ card: ApprovalCard, near mark: CGRect? = nil, deadline: ContinuousClock.Instant? = nil,
+                      editCurrent: (() -> Bool)? = nil,
                       pointer makePointer: @MainActor (Int?) -> (any ApprovalWait)?, requiresRest: Bool,
                       onDecline: @escaping @MainActor () -> Void = {},
                       reply: @escaping @MainActor (Bool) -> Void) {
@@ -83,7 +85,7 @@ final class EditReviewPanel {
             self.dismiss()
             reply(allowed && host.deadline.map { .now < $0 } == true)
         }
-        host.present(card, near: mark, deadline: deadline, beforeShowing: { number in
+        host.present(card, near: mark, deadline: deadline, editCurrent: editCurrent, beforeShowing: { number in
             self.pointer = makePointer(number)
             return !requiresRest || self.pointer != nil
         }) { [weak self, weak host] answer in

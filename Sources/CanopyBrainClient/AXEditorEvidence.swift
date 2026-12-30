@@ -101,6 +101,22 @@ struct AXEditLease<Handle: Equatable> {
     let expires: ContinuousClock.Instant
     private(set) var approved = false
 
+    func canWaitForLiteral(_ literal: String, current: AXEditorIdentity<Handle>?,
+                           now: ContinuousClock.Instant = .now) -> Bool {
+        let action = review.command
+        let args = action.args
+        return !approved && now < expires && current == identity && identity.focus == identity.field &&
+            identity.selection?.length == 0 && review.valid && review.mode == .background &&
+            review.targetApp == "com.apple.TextEdit" && review.editorRole == kAXTextAreaRole &&
+            action.kind == "type" && action.referenceOwner == nil &&
+            args.text?.utf8.elementsEqual(literal.utf8) == true &&
+            args.keys == nil && args.target == nil && args.app == nil && args.position == nil &&
+            args.button == nil && args.expect == nil && args.review == nil && args.save_stamp == nil &&
+            !args.hasRepeat && !args.hasExtendedManipulation && args.everydayFields.allSatisfy { $0 == nil } &&
+            [args.x, args.y, args.dx, args.dy, args.count, args.ms].allSatisfy { $0 == nil } &&
+            WindowCaptureScope.allowsText(literal)
+    }
+
     mutating func approve(_ request: EditReview, current: AXEditorIdentity<Handle>?,
                           now: ContinuousClock.Instant = .now) -> Bool {
         guard !approved, request == review, request.valid, now < expires, current == identity else { return false }

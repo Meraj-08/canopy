@@ -75,6 +75,7 @@ extension LiveSessionController {
         let conversation = currentTurn
         overlayController.clearGuidance()
         conversation?.pending(id: review.command.id, review: true)
+        var editCurrent: (() -> Bool)?
         let reply: @MainActor (Bool) -> Void = { [weak self] approved in
             guard let self, self.connection === conn, self.currentTurn === conversation, self.taskStarted,
                   let decision = self.editReviews.resolve(ticket, allow: approved, generation: self.generation,
@@ -92,7 +93,7 @@ extension LiveSessionController {
             let enabled = self.preferences.effective.confirmations
             let safe = self.windowStream?.consentIsCurrent ?? true
             let driveAllowed = self.activeMode != .drive || self.preferences.effective.driveConsent
-            let fresh = decision == .approve && enabled && safe && driveAllowed
+            let fresh = decision == .approve && enabled && safe && driveAllowed && editCurrent?() != false
                 ? executor.approveReview(review, mode: self.activeMode) : nil
             decision.record(in: conversation, commandID: review.command.id, revalidated: fresh != nil)
             if fresh == nil {
@@ -132,6 +133,20 @@ extension LiveSessionController {
             executor.clearReview()
             return
         }
+        if let target = boundTarget, let step = backgroundSchedule.waitableStep(for: review, in: target),
+           let literal = step.literal, let grant,
+           executor.canWaitForEdit(review, literal: literal, target: target) {
+            editCurrent = { [weak self] in
+                guard let self, self.connection === conn, self.currentTurn === conversation,
+                      self.taskStarted, self.generation == ticket.generation, self.executor === executor,
+                      self.authority === gate, self.grant == grant, gate.activeRevision == turn,
+                      !gate.hasUnresolvedWrite, self.boundTarget == target, self.backgroundStepIsCurrent(target),
+                      self.backgroundSchedule.waitableStep(for: review, in: target)?.id == step.id,
+                      !self.preferences.unreadable, self.preferences.effective.confirmations,
+                      self.windowStream?.consentIsCurrent != false else { return false }
+                return executor.canWaitForEdit(review, literal: literal, target: target)
+            }
+        }
         // The review already holds the server. Do not send observation.held.
         frameProbe = nil
         observationGeneration &+= 1
@@ -140,7 +155,7 @@ extension LiveSessionController {
         pendingApproval = statusLine
         companion.transition(to: .confirming, text: statusLine)
         isRunning = true
-        reviewPanel.present(review, document: destination, deadline: ticket.deadline, pointer: { window in
+        reviewPanel.present(review, document: destination, deadline: ticket.deadline, editCurrent: editCurrent, pointer: { window in
             detector.map { self.approvalPointer($0, window: window) }
         }, reply: reply)
     }
