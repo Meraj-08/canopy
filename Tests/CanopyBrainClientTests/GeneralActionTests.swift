@@ -994,6 +994,8 @@ extension GeneralActionTests {
         let navigationLinks = [
             ("Where can I purchase tickets?", "/help"),
             ("Read more", "/help/how-to-purchase-tickets"),
+            ("A complete guide to order tracking", "/help"),
+            ("Read more", "/help/complete-guide-to-order-tracking"),
             ("Order history — A complete guide", "/help"),
             ("Read more", "/order-history/complete-guide"),
             ("How do I pay my bill?", "/help"),

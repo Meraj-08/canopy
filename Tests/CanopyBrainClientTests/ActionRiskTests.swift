@@ -698,6 +698,11 @@ struct ActionRiskTests {
             return outcome(.drivePress(control))
         }
         for (title, path) in [
+            ("A complete guide to order tracking", "/help/complete-guide-to-order-tracking"),
+            ("A complete overview of order history", "/complete-overview-of-order-history"),
+            ("Complete instructions for order lookup", "/complete-instructions-for-order-lookup"),
+            ("Order tracking complete reference", "/order-tracking-complete-reference"),
+            ("Complete tutorial on order status", "/complete-tutorial-on-order-status"),
             ("Order history — A complete guide", "/order-history/complete-guide"),
             ("Order tracking: Complete instructions", "/order-tracking/complete-instructions"),
             ("A complete overview • Order history", "/complete-overview/order-history")
@@ -706,6 +711,10 @@ struct ActionRiskTests {
             #expect(link("Read more", path) == .ask)
             #expect(link(title, path) == .ask)
             #expect(link(title + " — Complete your order", path) == .refuse)
+            #expect(link(title + " and complete your order", path) == .refuse)
+            #expect(link("Place order then read " + title, path) == .refuse)
+            #expect(link("Read more", path + "-and-complete-order") == .refuse)
+            #expect(link(title, path + "/checkout") == .refuse)
             #expect(link(title, path + "/order/complete") == .refuse)
             #expect(link(title, path + "?action=complete_order") == .refuse)
             #expect(link(title, "/checkout") == .refuse)

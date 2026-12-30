@@ -577,10 +577,10 @@ extension ActionRisk {
                             guard context == .link || context == .route else { return true }
                             let before = terms.prefix(index)
                             let after = terms.dropFirst(index + 1)
-                            // “Complete” can modify a document in a separate clause.
+                            // “Complete” modifies the next document noun, even when the topic is an order.
                             // A bare verb in /order/complete still requires handoff.
-                            if terms[index] == "complete", !terms.contains("order"),
-                               let noun = after.first, ["guide", "overview", "instructions", "reference", "tutorial"].contains(noun) {
+                            if terms[index] == "complete", let noun = after.first,
+                               ["guide", "overview", "instructions", "reference", "tutorial"].contains(noun) {
                                 continue
                             }
                             let article = ["an", "the", "my", "your", "this"].contains(after.first ?? "")
