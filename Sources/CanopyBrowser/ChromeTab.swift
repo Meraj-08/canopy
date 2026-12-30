@@ -3,7 +3,7 @@ import Foundation
 /// Narrow grammar for a user-authored request. No model, page text or action
 /// fallback participates in this route.
 struct ChromeRequest: Codable, Equatable {
-    enum Action: String, Codable { case read, scroll, follow }
+    enum Action: String, Codable { case read, scroll, follow, chart }
     let action: Action
     let label: String?
 
@@ -16,12 +16,16 @@ struct ChromeRequest: Codable, Equatable {
             label = nil
             return
         }
-        guard let match = text.wholeMatch(of: /(?i)(?:please )?(scroll to|follow(?: the)? link|open(?: the)? link) "([^"]+)"(?: in chrome)?/),
+        guard let match = text.wholeMatch(of: /(?i)(?:please )?(identify static chart|scroll to|follow(?: the)? link|open(?: the)? link) "([^"]+)"(?: in chrome)?/),
               match.2.count <= 100 else { return nil }
         let name = String(match.2)
         guard name == name.split(whereSeparator: \.isWhitespace).joined(separator: " "),
               !name.isEmpty, Self.safeTarget(name) else { return nil }
-        action = match.1.lowercased() == "scroll to" ? .scroll : .follow
+        switch match.1.lowercased() {
+        case "identify static chart": action = .chart
+        case "scroll to": action = .scroll
+        default: action = .follow
+        }
         label = name
     }
 
@@ -47,6 +51,19 @@ struct ChromeRequest: Codable, Equatable {
     }
 }
 
+/// A one-review reference in viewport CSS pixels. No image bytes or resource URL.
+struct ChromeChartRegion: Codable, Equatable {
+    let id: UUID
+    let x, y, width, height, viewportWidth, viewportHeight: Double
+
+    var valid: Bool {
+        id != UUID(uuidString: "00000000-0000-0000-0000-000000000000") &&
+        x >= 0 && y >= 0 && width > 0 && height > 0 &&
+        viewportWidth.isFinite && viewportHeight.isFinite &&
+        x + width <= viewportWidth && y + height <= viewportHeight
+    }
+}
+
 /// The browser supplies profile isolation through a single popup's native
 /// port. IDs are scoped to that connection, never looked up in another profile.
 struct ChromeBinding: Codable, Equatable {
@@ -55,6 +72,8 @@ struct ChromeBinding: Codable, Equatable {
     let document: String?
     let url: String
     let destination: String?
+
+    var chart: ChromeChartRegion?
 
     // Treat the browser's document token as opaque, including casing.
     private var validDocument: Bool {
@@ -65,6 +84,11 @@ struct ChromeBinding: Codable, Equatable {
     func permits(_ request: ChromeRequest) -> Bool {
         guard window > 0, tab > 0, validDocument,
               let source = ChromeRequest.address(url) else { return false }
+        if request.action == .chart {
+            return destination == nil && chart?.valid == true &&
+                document?.contains(where: { $0 != "0" && $0 != "-" }) == true
+        }
+        guard chart == nil else { return false }
         if request.action != .follow { return destination == nil }
         guard let destination, destination != url,
               let target = ChromeRequest.address(destination, destination: true) else { return false }
@@ -73,6 +97,7 @@ struct ChromeBinding: Codable, Equatable {
 
     func verifies(_ result: Self) -> Bool {
         guard let destination else { return self == result }
+        guard result.chart == nil else { return false }
         return result.window == window && result.tab == tab && result.url == destination &&
             result.destination == nil && result.validDocument && result.document != document
     }
@@ -124,7 +149,7 @@ final class ChromeExchange {
         switch (previous, message.phase) {
         case (.pairing, "pair") where message.code == code:
             guard let initial = message.binding, initial.window > 0, initial.tab > 0,
-                  initial.document == nil, initial.destination == nil,
+                  initial.chart == nil, initial.document == nil, initial.destination == nil,
                   ChromeRequest.address(initial.url) != nil else { return nil }
             state = .inspecting(initial)
             return Reply(phase: "inspect", request: request)
@@ -144,6 +169,10 @@ final class ChromeExchange {
             guard let result = message.binding, binding.verifies(result) else { return nil }
             let source = "Chrome · Window \(result.window) · Tab \(result.tab)\n\(result.url)"
             switch request.action {
+            case .chart:
+                guard let region = result.chart, let label = request.label, message.excerpt == nil else { return nil }
+                outcome = source + "\nStatic chart identified · \(label)\n" +
+                    "\(region.width) × \(region.height) CSS px at (\(region.x), \(region.y)). No image copied."
             case .read:
                 guard let excerpt = message.excerpt, !excerpt.isEmpty,
                       BrowserControlPolicy.safeUserText(excerpt),

@@ -40,7 +40,37 @@ export async function inspect(request, source, phase, key, expected, deadline) {
   let excerpt = null;
   let digest = null;
   const elements = [];
-  if (request.action === "read") {
+  const slot = "__canopyTabReview";
+  const before = globalThis[slot];
+  let chart;
+  if (request.action === "chart") {
+    const matches = Array.from(document.querySelectorAll("img"))
+      .filter(el => clean(el.alt) === request.label);
+    if (!request.label || matches.length !== 1 || matches[0].alt !== request.label) refuse();
+    target = matches[0];
+    if (!(target instanceof HTMLImageElement) || !target.isConnected || !target.complete ||
+        !(target.naturalWidth > 0 && target.naturalHeight > 0) || !visible(target, true) ||
+        target.closest("picture, a, button, [role], [onclick], [srcset], [usemap], [ismap], [aria-label], [aria-labelledby]") ||
+        target.currentSrc !== target.src || document.getAnimations().length) refuse();
+    const resource = new URL(target.currentSrc);
+    if (resource.origin !== location.origin || resource.href !== resource.origin + resource.pathname ||
+        !/^\/[a-zA-Z0-9/_-]+\.jpe?g$/i.test(resource.pathname)) refuse();
+
+    const {left: x, top: y, width, height} = target.getBoundingClientRect();
+    const geometry = [x, y, width, height, innerWidth, innerHeight, window.scrollX, window.scrollY,
+      window.screenX, window.screenY, window.outerWidth, window.outerHeight, window.devicePixelRatio,
+      window.visualViewport?.scale, window.visualViewport?.offsetLeft, window.visualViewport?.offsetTop];
+    if (!geometry.every(Number.isFinite) || window.visualViewport.scale !== 1 ||
+        x < 0 || y < 0 || x + width > innerWidth || y + height > innerHeight) refuse();
+    for (const dx of [0.01, 0.99]) for (const dy of [0.01, 0.99]) {
+      if (document.elementFromPoint(x + width * dx, y + height * dy) !== target) refuse();
+    }
+    // Keep resource identity inside this isolated world. The popup and local
+    // exchange receive only the random review ID and viewport rectangle.
+    digest = JSON.stringify([resource.href, target.naturalWidth, target.naturalHeight, geometry]);
+    chart = {id: phase === "prepare" ? crypto.randomUUID() : before?.chart?.id,
+      x, y, width, height, viewportWidth: innerWidth, viewportHeight: innerHeight};
+  } else if (request.action === "read") {
     const lines = [];
     for (const el of document.querySelectorAll(heading + ",p,li")) {
       if (!visible(el, true) || el.childElementCount) continue;
@@ -89,25 +119,40 @@ export async function inspect(request, source, phase, key, expected, deadline) {
   // A fresh document with the same URL, or an identical replacement node,
   // cannot satisfy this identity check. Keep only weak references and a
   // digest of the read text in the isolated world while awaiting approval.
-  const slot = "__canopyTabReview";
-  const before = globalThis[slot];
   current();
   if (phase === "prepare") {
     const binding = {
-      key, target: new WeakRef(target), destination, digest,
+      key, chart, target: new WeakRef(target), destination, digest,
       elements: elements.map(el => new WeakRef(el))
     };
+    before?.disconnect?.();
+    if (chart) {
+      const invalidate = () => {
+        if (globalThis[slot] === binding) delete globalThis[slot];
+        binding.disconnect();
+      };
+      const observer = new MutationObserver(invalidate);
+      observer.observe(document, {subtree: true, childList: true, characterData: true, attributes: true});
+      const events = ["pagehide", "resize", "scroll", "visibilitychange", "load"];
+      for (const event of events) window.addEventListener(event, invalidate, true);
+      binding.disconnect = () => {
+        observer.disconnect();
+        for (const event of events) window.removeEventListener(event, invalidate, true);
+      };
+      setTimeout(invalidate, 90000);
+    }
     globalThis[slot] = binding;
-    setTimeout(() => { if (globalThis[slot] === binding) delete globalThis[slot]; }, 90000);
-    return {destination};
+    if (!chart) setTimeout(() => { if (globalThis[slot] === binding) delete globalThis[slot]; }, 90000);
+    return {destination, chart};
   }
   if (!before || before.key !== key || before.target.deref() !== target || before.digest !== digest ||
       before.elements.length !== elements.length ||
       elements.some((el, i) => before.elements[i].deref() !== el) ||
       before.destination !== destination || destination !== expected) refuse();
-  if (phase === "approve") return {destination};
+  if (phase === "approve") return {destination, chart};
   if (phase !== "dispatch") refuse();
   delete globalThis[slot];
+  before.disconnect?.();
   current();
   if (destination) location.assign(destination);
   if (request.action === "scroll") {
@@ -115,5 +160,5 @@ export async function inspect(request, source, phase, key, expected, deadline) {
     current();
     if (!target.isConnected || !visible(target, true) || clean(target.innerText) !== request.label) refuse();
   }
-  return {excerpt};
+  return {excerpt, chart};
 }

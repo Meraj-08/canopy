@@ -59,10 +59,11 @@ async function run() {
   const binding = await probe(chrome, request, initial, "prepare", key, live);
   const review = await exchange({phase: "prepare", binding}, "review");
   if (!open) return;
-  const summary = {read: "Read a visible excerpt", scroll: "Scroll to heading", follow: "Navigate via link"};
+  const summary = {chart: "Identify static chart only · No image copied", read: "Read a visible excerpt", scroll: "Scroll to heading", follow: "Navigate via link"};
   get("review").textContent = [
     "Window " + binding.window + " · Tab " + binding.tab,
-    binding.url, summary[request.action], request.label, binding.destination
+    binding.url, summary[request.action], request.label, binding.destination,
+    binding.chart && `${binding.chart.width} × ${binding.chart.height} CSS px at (${binding.chart.x}, ${binding.chart.y})`
   ].filter(Boolean).join("\n");
   get("status").textContent = "Check this exact tab and action. Sites can react to scrolling or redirect navigation.";
   get("approve").hidden = false;
@@ -70,8 +71,9 @@ async function run() {
   const fresh = await probe(chrome, request, binding, "approve", key, live);
   const deadline = Date.now() + 1500;
   await exchange({phase: "approve", binding: fresh, ticket: review.ticket}, "dispatch");
-  const excerpt = await probe(chrome, request, binding, "dispatch", key, live, deadline);
-  let result = binding;
+  const checked = await probe(chrome, request, binding, "dispatch", key, live, deadline);
+  const excerpt = binding.chart ? null : checked;
+  let result = binding.chart ? checked : binding;
   if (binding.destination) {
     // Wait for the specific tab to finish. Never repeat navigation.
     const end = Date.now() + 8000;

@@ -44,8 +44,11 @@ struct BrowserTaskView: View {
                 Text("Browser actions require an idle, non-private Act session with pointer control enabled.").padding()
             } else if selection.pane == .chrome {
                 let generation = session.generation
+                let scope = session.sharingScope
+                let choices = session.sharingChoices
                 ChromeTabView(draft: session.draft.reviewingVoice
-                    ? .reviewedTranscript(session.draft.text) : .text(session.draft.text)) {
+                    ? .reviewedTranscript(session.draft.text) : .text(session.draft.text),
+                    chartAllowed: { session.sharingScope == scope && session.sharingChoices == choices }) {
                     session.generation == generation && canUseBrowser && selection.pane == .chrome
                 }.id(generation)
             } else if selection.pane == .navigation {
