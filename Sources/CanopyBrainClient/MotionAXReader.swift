@@ -1,6 +1,33 @@
 import ApplicationServices
 import Foundation
 
+/// Live consent is also reached indirectly through the session's current-state
+/// checks. Scope the deadline to this synchronous request, including those calls.
+package enum MotionComparison {
+    @TaskLocal static var deadline: ContinuousClock.Instant?
+
+    package static func bounded<T>(until expiry: ContinuousClock.Instant, _ body: () -> T) -> T {
+        bounded(start: .now, until: expiry, body)
+    }
+
+    static func bounded<T>(start: ContinuousClock.Instant, until expiry: ContinuousClock.Instant, _ body: () -> T) -> T {
+        let end = min(expiry, start + .milliseconds(700))
+        return $deadline.withValue(min(deadline ?? end, end), operation: body)
+    }
+
+    static func privacyDeadline(at start: ContinuousClock.Instant) -> ContinuousClock.Instant {
+        let local = start + .milliseconds(450)
+        return min(deadline ?? local, local)
+    }
+
+    static func read<T>(_ node: AXUIElement, until limit: ContinuousClock.Instant? = nil,
+                        _ body: () -> T) -> T? {
+        guard let deadline else { return body() }
+        return AXReadBudget(deadline: min(deadline, limit ?? deadline)).motionRead(of: node,
+            configure: { AXUIElementSetMessagingTimeout($0, $1) == .success }, read: { _ in body() })
+    }
+}
+
 /// One deadline and a latched failure for both scope checks and the intervening tree walk.
 @MainActor
 final class MotionAXReader {
@@ -76,9 +103,19 @@ final class MotionAXReader {
     }
 
     func children(_ node: AXUIElement, _ limit: Int) -> (nodes: [AXUIElement], status: AXScanStatus) {
+        children(node, limit, count: { element, count in
+            AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &count)
+        }, copy: { element, length, values in
+            AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, length, &values)
+        })
+    }
+
+    func children(_ node: AXUIElement, _ limit: Int,
+                  count readCount: (AXUIElement, inout CFIndex) -> AXError,
+                  copy: (AXUIElement, CFIndex, inout CFArray?) -> AXError)
+        -> (nodes: [AXUIElement], status: AXScanStatus) {
         var count: CFIndex = 0
-        let key = kAXChildrenAttribute as CFString
-        let status = call(node) { AXUIElementGetAttributeValueCount($0, key, &count) }
+        let status = call(node) { readCount($0, &count) }
         if status == .noValue || status == .attributeUnsupported {
             let role = text(node, kAXRoleAttribute)
             let container = ["AXWindow", "AXSheet", "AXDialog", "AXMenu", "AXPopover", "AXWebArea",
@@ -87,10 +124,17 @@ final class MotionAXReader {
         }
         guard status == .success, count >= 0 else { return ([], .unavailable) }
         guard count <= limit else { return ([], .truncated) }
-        guard count > 0 else { return ([], .complete) }
-        var values: CFArray?
-        guard call(node, { AXUIElementCopyAttributeValues($0, key, 0, count, &values) }) == .success,
-              let nodes = values as? [AXUIElement], nodes.count == count else { return ([], .unavailable) }
+        var nodes: [AXUIElement] = []
+        if count > 0 {
+            var values: CFArray?
+            guard call(node, { copy($0, count, &values) }) == .success,
+                  let page = values as? [AXUIElement], page.count == count else { return ([], .unavailable) }
+            nodes = page
+        }
+        // Copying exactly count values can hide an appended twin. Check even
+        // empty containers and those already at the remaining traversal limit.
+        var after: CFIndex = 0
+        guard call(node, { readCount($0, &after) }) == .success, after == count else { return ([], .unavailable) }
         return (nodes, .complete)
     }
 

@@ -123,6 +123,12 @@ extension LiveSessionController {
         let edited = pending.map { takeoverDetector?.endComposer(.motion($0.grantID)) == true } == true
         pendingMotion = nil
         guard MotionRefusal.matches(text) else { return false }
+        return MotionComparison.bounded(until: pending?.refusal.editorDeadline ?? .now) {
+            comparePendingMotion(pending, edited: edited, text: text, typed: typed)
+        }
+    }
+
+    private func comparePendingMotion(_ pending: PendingMotion?, edited: Bool, text: String, typed: Bool) -> Bool {
         guard edited, composerFocused, !taskStarted, !isRunning, currentTurn == nil, grant == nil, !nativeActionPending,
               pendingApproval == nil, let pending, pending.current(),
               typed, draft.isTypedSubmission(text), pending.refusal.editorDeadline != nil else {

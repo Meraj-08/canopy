@@ -416,8 +416,12 @@ public final class AXTreeCrawler: Sendable {
     static func frameAttribute(_ element: AXUIElement) -> CGRect? {
         var posRef: CFTypeRef?
         var sizeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
-              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+        guard MotionComparison.read(element, {
+                  AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef)
+              }) == .success,
+              MotionComparison.read(element, {
+                  AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef)
+              }) == .success,
               let posVal = posRef, let sizeVal = sizeRef,
               CFGetTypeID(posVal) == AXValueGetTypeID(),
               CFGetTypeID(sizeVal) == AXValueGetTypeID()

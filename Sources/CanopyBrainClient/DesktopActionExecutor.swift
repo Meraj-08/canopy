@@ -135,7 +135,13 @@ public struct DesktopTarget: Equatable {
     }
 
     @MainActor public static func foreground() -> Self? {
-        foreground { $0.element(kAXFocusedWindowAttribute) ?? $0.element(kAXMainWindowAttribute) }
+        foreground { root in
+            if let deadline = MotionComparison.deadline {
+                let reader = MotionAXReader(budget: .init(deadline: deadline))
+                return reader.element(root, kAXFocusedWindowAttribute) ?? reader.element(root, kAXMainWindowAttribute)
+            }
+            return root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute)
+        }
     }
 
     /// Read exactly the requested window attribute, without substituting the main window.
@@ -4131,7 +4137,8 @@ public final class DesktopActionExecutor {
     package func compareMotion(_ reference: MotionReference, in target: DesktopTarget,
                                readAllowed: @MainActor () -> Bool) -> Bool {
         let revision = binding
-        let budget = AXReadBudget(deadline: .now + .milliseconds(700))
+        guard let deadline = MotionComparison.deadline else { return false }
+        let budget = AXReadBudget(deadline: deadline)
         guard let window = target.window, observedTarget == target,
               !ActionRisk.protected(target.bundle) else { return false }
         func current() -> Bool {

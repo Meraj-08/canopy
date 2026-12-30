@@ -48,8 +48,12 @@ struct MotionIntentTests {
         let scope = WindowCaptureScope(pid: pid, bundle: target.bundle, windowID: 15,
             bounds: CGRect(x: 0, y: 0, width: 400, height: 300),
             display: DisplayGeometry(id: 3, widthPt: 1440, heightPt: 900, scale: 2))
+        var consentDeadlines: [ContinuousClock.Instant?] = []
         let stream = session.makeWindowStream(for: target, windows: WindowFacts(
-            permitted: { true }, focused: { _, _ in scope },
+            permitted: { true }, focused: { _, _ in
+                consentDeadlines.append(MotionComparison.deadline)
+                return scope
+            },
             listed: { [[kCGWindowIsOnscreen as String: true, kCGWindowOwnerPID as String: pid,
                         kCGWindowNumber as String: $0, kCGWindowName as String: "Canvas"]] },
             find: { _ in Issue.record("Unexpected window lookup"); return nil }))
@@ -68,6 +72,8 @@ struct MotionIntentTests {
             frame: { _ in nil }, parent: { _ in window }, children: { node, _ in
                 guard node == window else { return ([], .complete) }
                 scans += 1
+                #expect(MotionComparison.deadline != nil)
+                #expect(consentDeadlines.last == .some(MotionComparison.deadline))
                 if scenario == "duringScan" { gate.recordStopRequested() }
                 return ([scenario == "replacement" ? replacement : element], .complete)
             }, acceptsText: { _ in false })
@@ -97,7 +103,13 @@ struct MotionIntentTests {
         session.draft.editorText.wrappedValue = "Move the pointer to that same target"
         if scenario == "revoked" { _ = executor.revokeCaptureScope() }
         if scenario == "superseded" { session.activeEntryID = UUID() }
+        consentDeadlines.removeAll()
         #expect(!session.submitDraft())
+        #expect(MotionComparison.deadline == nil)
+        if scenario == "original" {
+            #expect(consentDeadlines.count >= 2)
+            #expect(!consentDeadlines.contains(nil) && Set(consentDeadlines).count == 1)
+        }
         #expect(session.draft.notice.contains("same accessible element was found") == (scenario == "original"))
         let expected = ["original", "replacement", "duringScan"].contains(scenario) ? 1 : 0
         #expect(scans == expected)

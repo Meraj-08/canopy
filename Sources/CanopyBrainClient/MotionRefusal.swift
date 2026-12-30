@@ -34,6 +34,7 @@ package final class MotionRefusal {
     private var phase = Phase.awaiting
     private var reference: MotionReference?
     private var pinCurrent: (@MainActor () -> Bool)?
+    private let comparisonNow: () -> ContinuousClock.Instant
     private let sourceCurrent: @MainActor () -> Bool
     package let frameDeadline: ContinuousClock.Instant
     private let session, command: String
@@ -62,10 +63,12 @@ package final class MotionRefusal {
 
     init(target: ManipulationBoundary.MotionIdentity, session: String, command: String,
          expiry: Double, frameDeadline: ContinuousClock.Instant,
+         comparisonNow: @escaping () -> ContinuousClock.Instant = { .now },
          sourceCurrent: @escaping @MainActor () -> Bool = { true },
          pinCurrent: @escaping @MainActor () -> Bool) {
         reference = MotionReference(target)
         self.pinCurrent = pinCurrent
+        self.comparisonNow = comparisonNow
         self.sourceCurrent = sourceCurrent
         self.session = session
         self.command = command
@@ -108,10 +111,14 @@ package final class MotionRefusal {
         pinCurrent = nil
         guard case .acknowledged(let old, let deadline) = previous, old != draft, typed,
               Self.matches(text), let original else { return false }
-        func valid() -> Bool {
-            !Task.isCancelled && .now < deadline && sourceCurrent() && !Task.isCancelled && .now < deadline
+        return MotionComparison.bounded(start: comparisonNow(), until: deadline) {
+            guard let limit = MotionComparison.deadline else { return false }
+            @MainActor func available() -> Bool { !Task.isCancelled && comparisonNow() < limit }
+            @MainActor func valid() -> Bool {
+                available() && sourceCurrent() && available()
+            }
+            return valid() && compare(original) && valid()
         }
-        return valid() && compare(original) && valid()
     }
 
     package static func matches(_ text: String) -> Bool {

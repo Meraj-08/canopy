@@ -226,12 +226,14 @@ public struct WindowCaptureScope: Sendable, Equatable {
         guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier,
               let owner = NSRunningApplication(processIdentifier: pid),
               !owner.isTerminated, !owner.isHidden, owner.bundleIdentifier == bundle,
-              observedWindow.bool(kAXMinimizedAttribute) == false,
+              MotionComparison.read(observedWindow, { observedWindow.bool(kAXMinimizedAttribute) == false }) == true,
               CapturePrivacyFilter().allowsWindow(bundleID: bundle), AXIsProcessTrusted() else { return nil }
         let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.15)
+        if MotionComparison.deadline == nil { AXUIElementSetMessagingTimeout(app, 0.15) }
         var focused: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focused) == .success,
+        guard MotionComparison.read(app, {
+            AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focused)
+        }) == .success,
               let focused, CFEqual(focused, observedWindow),
               let bounds = AXTreeCrawler.frameAttribute(observedWindow), !bounds.isEmpty,
               inspect(observedWindow) else { return nil }
@@ -354,13 +356,15 @@ public struct WindowCaptureScope: Sendable, Equatable {
         var visited = 0
         // Paired descriptions have a separate, smaller observation contract.
         let nodeLimit = withheld == nil ? 2_048 : 192
-        let deadline = ContinuousClock.now + .milliseconds(450)
+        let deadline = MotionComparison.privacyDeadline(at: .now)
         while let element = remaining.popLast() {
             visited += 1
             guard !Task.isCancelled, visited <= nodeLimit, ContinuousClock.now < deadline else { return false }
             func read(_ key: String) throws -> CFTypeRef? {
                 var value: CFTypeRef?
-                switch AXUIElementCopyAttributeValue(element, key as CFString, &value) {
+                switch MotionComparison.read(element, until: deadline, {
+                    AXUIElementCopyAttributeValue(element, key as CFString, &value)
+                }) {
                 case .success: return value
                 case .attributeUnsupported, .noValue: return nil
                 default: throw BrainProtocolError.invalidEnvelope("Unable to review AX content")
@@ -391,7 +395,9 @@ public struct WindowCaptureScope: Sendable, Equatable {
                 }
                 observe?(element, role, fields)
                 var count = 0
-                switch AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &count) {
+                switch MotionComparison.read(element, until: deadline, {
+                    AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &count)
+                }) {
                 case .success: break
                 case .attributeUnsupported, .noValue: break
                 default: return false
@@ -402,8 +408,9 @@ public struct WindowCaptureScope: Sendable, Equatable {
                     guard !Task.isCancelled, ContinuousClock.now < deadline else { return false }
                     let length = min(16, count - offset)
                     var children: CFArray?
-                    guard AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString,
-                            offset, length, &children) == .success,
+                    guard MotionComparison.read(element, until: deadline, {
+                        AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, offset, length, &children)
+                    }) == .success,
                           let page = children as? [AXUIElement], page.count == length else { return false }
                     remaining.append(contentsOf: page)
                 }
