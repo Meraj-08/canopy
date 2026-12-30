@@ -338,14 +338,19 @@ private func checkCompactWarning(_ session: LiveSessionController, warning: Stri
         checkHit(mic)
         checkHit(stop)
         #expect(disclosure.rect.contains(mic) && disclosure.rect.contains(stop))
+        #expect(!mic.intersects(stop))
+        for control in [mic, stop, message.rect] {
+            #expect(!control.intersects(cloud.rect) && !control.intersects(hide.rect))
+        }
+        #expect(!message.rect.intersects(disclosure.rect))
         if width == 208 && zoom == 8 {
             let fallback = try #require(editor.hitRegions.first {
                 $0.size == CGSize(width: 36, height: 36) && $0.midX > host.bounds.midX
             })
             checkHit(fallback)
             #expect(message.rect.size == CGSize(width: 36, height: 36))
-            #expect(!message.rect.intersects(cloud.rect) && !message.rect.intersects(fallback))
-            #expect(!message.rect.intersects(disclosure.rect) && !fallback.intersects(disclosure.rect))
+            #expect(!fallback.intersects(cloud.rect) && !fallback.intersects(hide.rect))
+            #expect(!fallback.intersects(message.rect) && !fallback.intersects(disclosure.rect))
             // The hidden panel cannot receive physical clicks. Exercise the configured
             // status action separately, then check the scrollable panel it opens.
             defer { probe.trigger = nil }
@@ -367,6 +372,11 @@ private func checkCompactWarning(_ session: LiveSessionController, warning: Stri
             #expect(probe.lines.contains(warning))
         } else {
             #expect(message.rect.minY >= disclosure.rect.maxY)
+            let reply = try #require(editor.hitRegions.first {
+                $0.width == size.width && $0.minY >= message.rect.maxY
+            })
+            #expect(reply.height >= ConversationBubblePlacement.minimumBubbleHeight)
+            checkHit(reply)
         }
     }
 }

@@ -268,6 +268,9 @@ struct CanopyHUD: View {
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
                                     .frame(maxWidth: .infinity, alignment: .leading)
+                                    // Open Command Panel enables Tab navigation without
+                                    // making the passive compact window take focus.
+                                    .focusable(liveSession.hasGuidePanelReply && liveSession.streamingReply == nil)
                             }
                         }
                         .frame(maxWidth: expandedColumnWidth, alignment: .leading)
@@ -770,6 +773,7 @@ struct PipStatusButton: View {
         }
         .accessibilityLabel("Open status details")
         .accessibilityValue(Text(verbatim: message))
+        .accessibilityHint("Read the full message in the command panel.")
         .help(Text(verbatim: message))
         .pipRegion()
         #if DEBUG
