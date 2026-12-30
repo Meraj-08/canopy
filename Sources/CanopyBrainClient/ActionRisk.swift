@@ -412,31 +412,33 @@ extension ActionRisk {
     private static let paymentWords: Set<String> = ["pay", "payment", "purchase", "buy"]
 
     // For navigation, distinguish an instruction from a retailer name or a
-    // history page. Each route segment stands alone, even after a benign title.
+    // history page. A new clause or route segment can start an independent
+    // instruction, even when the preceding text is informational.
     private static func paymentInstruction(_ name: String) -> Bool {
-        name.split(separator: "/").contains { part in
+        name.split(whereSeparator: { "/:;|—–".contains($0) || $0.isNewline }).contains { part in
             let terms = words(String(part))
             let tokens = Set(terms)
             guard !tokens.isDisjoint(with: paymentWords) else { return false }
-            if !tokens.isDisjoint(with: ["now", "with", "via", "securely", "confirm", "submit",
-                                         "button", "invoice", "bill", "balance", "total",
-                                         "tap", "click", "here", "express",
-                                         "complete", "proceed", "quick", "instant", "please", "start"]) ||
-                part.contains(where: \.isCurrencySymbol) { return true }
-            // “To” also occurs in informational titles. Match an action
-            // leading into the payment verb, in either a title or a slug.
-            for index in terms.indices where index >= 2 && terms[index - 1] == "to" {
-                if paymentWords.contains(terms[index]),
-                   ["continue", "press", "select", "swipe", "slide", "go", "ready"].contains(terms[index - 2]) {
-                    return true
-                }
+            // Match each instruction locally. A qualifier or price elsewhere in
+            // the title may describe a product or an unrelated article.
+            for index in terms.indices where paymentWords.contains(terms[index]) {
+                let before = terms.prefix(index)
+                let after = terms.dropFirst(index + 1)
+                let previous = before.last ?? ""
+                let next = after.first ?? ""
+                if next.first?.isNumber == true ||
+                    ["now", "with", "via", "securely", "button", "here", "express"].contains(next) ||
+                    ["confirm", "submit", "tap", "click", "complete", "proceed", "quick", "instant",
+                     "please", "start", "express", "securely", "continue"].contains(previous) ||
+                    (terms[index] == "pay" && ["apple", "google"].contains(previous)) { return true }
+
+                // Allow a determiner between the verb and its object, as in “pay your bill”.
+                let object = ["a", "the", "my", "your", "this"].contains(next) ? after.dropFirst().first : next
+                if let object, ["invoice", "bill", "balance", "total"].contains(object) { return true }
+                if previous == "to", let action = before.dropLast().last,
+                   ["continue", "press", "select", "swipe", "slide", "go", "ready", "click", "tap",
+                    "proceed", "start"].contains(action) { return true }
             }
-            // Match wallet names and amounts as adjacent words. A product brand
-            // or a date elsewhere in the title does not identify a payment.
-            if zip(terms, terms.dropFirst()).contains(where: { word, next in
-                (["apple", "google"].contains(word) && next == "pay") ||
-                    (paymentWords.contains(word) && next.first?.isNumber == true)
-            }) { return true }
             // Skip only the informational phrase. Another cue in the same
             // title or slug can still be a payment instruction.
             for index in terms.indices where ["purchase", "payment", "order"].contains(terms[index]) {

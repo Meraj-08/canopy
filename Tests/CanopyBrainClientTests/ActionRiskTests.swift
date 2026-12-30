@@ -378,6 +378,21 @@ struct ActionRiskTests {
         #expect(link("Read more", "/articles/guide-to-the-gender-pay-gap") == .ask)
         #expect(link("Where to buy", "/checkout") == .refuse)
         #expect(link("Guide to the gender pay gap", "/pay") == .refuse)
+        for (title, path) in [
+            ("Best Buy laptops under $500", "/laptops"),
+            ("Interview with researchers about the gender pay gap", "/articles/42"),
+            ("Quick guide to the gender pay gap", "/articles/42"),
+            ("Best Buy laptops with discounts", "/laptops")
+        ] {
+            let slug = title.lowercased().replacingOccurrences(of: " ", with: "-")
+            #expect(link(title, path) == .ask, "\(title)")
+            #expect(link("Read more", "/" + slug) == .ask, "\(slug)")
+            #expect(link(title, "/checkout") == .refuse)
+            #expect(link(title, "/pay") == .refuse)
+            #expect(link(title + " — Pay $500", path) == .refuse)
+            #expect(link(title + " — Buy tickets now", path) == .refuse)
+            #expect(link(title + ": Pay remaining balance", path) == .refuse)
+        }
         let article = "/articles/gender-pay-gap"
         #expect(link("The gender pay gap", article) == .ask)
         #expect(link("The gender pay gap", "/articles/42") == .ask)
@@ -391,7 +406,8 @@ struct ActionRiskTests {
         #expect(link("Read more", "/articles/17-equal-pay-studies") == .ask)
         for label in ["Pay", "Pay now", "Pay ₹500", "Continue: pay 500", "Continue: pay ₹500",
                       "Click to pay", "Click to pay now", "Continue to buy", "Tap to buy", "Make a payment", "Buy now",
-                      "Apple Pay Express", "Tap Pay here"] {
+                      "Apple Pay Express", "Tap Pay here", "Continue: pay with card", "Continue: pay via bank",
+                      "Continue: buy now", "Click to buy tickets", "Continue: pay your bill", "Continue: pay $500"] {
             #expect(link(label, article) == .refuse, "\(label)")
         }
         for path in ["/pay", "/pay-now", "/continue-pay-500", "/account/payment/start", "/account/pay/start", "/checkout",
