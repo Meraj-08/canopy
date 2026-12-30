@@ -661,7 +661,9 @@ final class LiveSessionController: ObservableObject {
 
     func confirmPausedTask() {
         guard showsPausedTaskReview, activeMode == .drive else { return }
-        _ = submitCommand("Resume", mode: .drive, notes: nil, confirmedResume: true)
+        // A click on an older prompt can present the revised placement, never approve it.
+        let current = drivePause.placementReview == pendingPlacementReview
+        _ = submitCommand("Resume", mode: .drive, notes: nil, confirmedResume: current)
     }
 
     @Published var pendingCorrectionDraft: LiveCorrectionDraft?
@@ -690,6 +692,10 @@ final class LiveSessionController: ObservableObject {
     var progressInCurrentConversation: Bool {
         progressConversation == conversations.selectedID && progressPrivate == conversations.isPrivate
     }
+    var pendingPlacementReview: DrivePause.PlacementReview? {
+        DrivePause.PlacementReview(checkpoint: pausedTask, steps: taskSteps, correction: pendingCorrection)
+    }
+
     var showsPausedTaskReview: Bool {
         drivePause.reviewing && pausedTask != nil && progressInCurrentConversation
     }

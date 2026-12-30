@@ -41,6 +41,12 @@ public enum BrainConnectionState: String, Sendable, Equatable {
 }
 
 public struct TaskStep: Decodable, Equatable, Sendable {
+    public struct Placement: Decodable, Equatable, Sendable {
+        public let app: String
+        public let window: UInt32
+        public let redirected: Bool
+    }
+    public let placement: Placement?
     public let request: String
     public let condition: String
     public let state: String?

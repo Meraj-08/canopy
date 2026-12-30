@@ -363,26 +363,36 @@ struct PauseReview: View {
         if session.showsPausedTaskReview {
             VStack(alignment: .leading, spacing: 4) {
                 let remaining = session.taskSteps.indices.filter { !session.taskSteps[$0].done }
-                if includesSteps && !remaining.isEmpty {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(remaining, id: \.self) { index in
-                                Text(verbatim: session.taskSteps[index].request)
-                                    .font(.caption)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let placement = session.drivePause.placementReview {
+                    if placement == session.pendingPlacementReview {
+                        Text(verbatim: "\(placement.target.app) · Window \(placement.target.window)")
+                        Text(verbatim: placement.request).font(.caption.bold())
+                        Text("Continue with this window placement?").font(.caption)
+                    } else {
+                        Text("The change was revised. Select Continue to review it.").font(.caption)
+                    }
+                } else {
+                    if includesSteps && !remaining.isEmpty {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(remaining, id: \.self) { index in
+                                    Text(verbatim: session.taskSteps[index].request)
+                                        .font(.caption)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
                         }
+                        .frame(maxHeight: 140)
                     }
-                    .frame(maxHeight: 140)
+                    if let correction = session.pendingCorrection {
+                        Text(verbatim: correction).font(.caption.bold())
+                    }
+                    Text(remaining.isEmpty
+                         ? "You paused at least five minutes ago. Continue the paused task?"
+                         : "You paused at least five minutes ago. Continue with the remaining steps above?")
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                if let correction = session.pendingCorrection {
-                    Text(verbatim: correction).font(.caption.bold())
-                }
-                Text(remaining.isEmpty
-                     ? "You paused at least five minutes ago. Continue the paused task?"
-                     : "You paused at least five minutes ago. Continue with the remaining steps above?")
-                    .font(.caption)
-                    .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(Theme.Space.l)

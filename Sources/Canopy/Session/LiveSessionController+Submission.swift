@@ -186,7 +186,8 @@ extension LiveSessionController {
                 return true
             }
             guard !reviewUnresolvedDriveIntent() else { return false }
-            guard drivePause.allowsResume(confirmed: confirmedResume) else {
+            let placement = pendingPlacementReview
+            guard drivePause.allowsResume(confirmed: confirmedResume, placement: placement) else {
                 if pausedTask == nil {
                     discardPausedTask()
                     statusLine = "The paused task expired."

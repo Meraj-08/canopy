@@ -92,7 +92,7 @@ from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, Provi
                         validate_subscription_chain)
 from .deferred import DeferredStep, TestOwner
 from .recovery import requested_by_user, observed_directives, screen_directives, SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary, user_handoff
-from .recovery import local_question, planner_answer, reconcile_readback
+from .recovery import local_question, opened_window_scope, planner_answer, reconcile_readback
 from .instant_shortcuts import browser_request
 from .sharing import BASIC_ROLES, COMPANIES, THIS_MAC, SharingChoices, is_local, text_needed, vendor_of
 from .storage.journal import ActionJournal, JournalStatus, UnresolvedWrite
@@ -2671,6 +2671,13 @@ class BrainSession:
                 if revised is None:
                     return blocked()
                 goal = revised
+            # A correction to a pending placement cannot switch windows,
+            # add another action or silently drop the placement guard.
+            placement = opened_window_scope(task.text, task.steps)
+            if len(done) == 1:
+                revised_scope = opened_window_scope(goal, task_steps(goal))
+                if revised_scope != placement or (placement and len(task.verified_prefix) != 1):
+                    return blocked()
         if mail_negation_refusal(goal, refusal_cue, active_app=app, parked_archive=parked_archive):
             return blocked()
         screened, redactions = self.privacy.scrub_request(goal)
@@ -3240,11 +3247,20 @@ class CanopyBrainServer:
         # The callback may still be queued when a suspended event loop wakes.
         return saved if asyncio.get_running_loop().time() < expiry.when() else None
 
-    def _resume_checkpoint(self, token: str, confirmed: bool) -> tuple | None:
+    def _resume_checkpoint(self, token: str, confirmed: bool, *, correcting: bool = False) -> tuple | None:
+        # Leave the original grant and expiry intact until explicit Continue.
+        # A second pause of a redirected move needs a new decision too.
+        def needs_review(text: str, prefix: list, redirected: bool) -> bool:
+            return bool((correcting or redirected) and len(prefix) == 1 and opened_window_scope(text, task_steps(text)))
+
+        def durable_review(data: dict) -> bool:
+            task = data["task"]
+            return needs_review(task["text"], task["verified_prefix"], task.get("redirected", False))
+
         if self.checkpoints:
             if token in self._failed_revocations:
                 return None
-            data = self.checkpoints.take(token, confirmed)
+            data = self.checkpoints.take(token, confirmed, requires_confirmation=durable_review)
             if not data or data.get("task", {}).get("mode") != ExecutionMode.DRIVE.value:
                 return None
             # Legacy checkpoints do not establish whether a canvas command ran.
@@ -3262,7 +3278,9 @@ class CanopyBrainServer:
         entry = self.paused.get(token)
         if entry and not confirmed:
             remaining = entry[0].when() - asyncio.get_running_loop().time()
-            if 0 < remaining <= PAUSE_SECONDS - REVIEW_AFTER_SECONDS:
+            task = entry[1][0]
+            if (0 < remaining <= PAUSE_SECONDS - REVIEW_AFTER_SECONDS
+                    or needs_review(task.text, task.verified_prefix, task.redirected)):
                 return None  # Keep the checkpoint for explicit confirmation.
         saved = self._take_checkpoint(token)
         if saved is None:
@@ -3742,7 +3760,13 @@ class CanopyBrainServer:
                 last_active_model = provider
 
         async def progress(task):
-            await emit("task.progress", dict(id=task.resume_id, steps=task.steps))
+            steps = task.steps
+            if (len(task.verified_prefix) == 1 and task.checkpoint_target
+                    and (placement := opened_window_scope(task.text, steps)) and task.checkpoint_target[1]):
+                # Presentation only. Never put window metadata into the saved checklist.
+                review = dict(app=placement[0], window=task.checkpoint_target[1], redirected=task.redirected)
+                steps = [steps[0], dict(steps[1], placement=review)]
+            await emit("task.progress", dict(id=task.resume_id, steps=steps))
 
         async def notes_bypassed():
             await emit("task.app_notes.bypassed", {})
@@ -5409,7 +5433,8 @@ class CanopyBrainServer:
                             await emit("task.updated", session.private_request_stop())
                         else:
                             try:
-                                saved = (self._resume_checkpoint(token, env.data.get("confirmed") is True)
+                                saved = (self._resume_checkpoint(token, env.data.get("confirmed") is True,
+                                                                 correcting=bool(correction))
                                          if revocations_processed else None)
                             except (OSError, sqlite3.Error):
                                 # The grant may still exist. Disconnect before task.updated
