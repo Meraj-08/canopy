@@ -772,6 +772,24 @@ struct ActionRiskTests {
         }
         #expect(link("Confirm payment receipt", "/receipts/42") == .refuse)
         #expect(link("View receipt", "/payment/confirm/receipt") == .refuse)
+        for record in ["payment history", "purchase history", "payment receipt", "purchase receipts"] {
+            for title in ["View order details and " + record, "View " + record + " and order details"] {
+                let slug = "/account/" + title.lowercased().replacingOccurrences(of: " ", with: "-")
+                #expect(link(title, "/account/orders") == .ask)
+                #expect(link("View records", slug) == .ask)
+                #expect(link(title + " and pay now", slug) == .refuse)
+                #expect(link(title + " and confirm payment", slug) == .refuse)
+                #expect(link(title, slug + "-and-pay-now") == .refuse)
+                #expect(link(title, slug + "/checkout") == .refuse)
+                #expect(link(title, slug + "?action=pay") == .refuse)
+                var control = RiskControl(role: "AXLink", label: title, bundle: "com.apple.Safari",
+                                          web: true, url: "https://checkout.shop.example" + slug)
+                #expect(outcome(.drivePress(control)) == .refuse)
+                control.role = "AXButton"
+                control.url = nil
+                #expect(outcome(.drivePress(control)) == .refuse)
+            }
+        }
         let receipts = "/account/receipts"
         for status in ["Your order is complete", "Order is complete", "Your order is now complete"] {
             let title = status + " — View receipt"

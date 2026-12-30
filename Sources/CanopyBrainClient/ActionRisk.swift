@@ -453,6 +453,15 @@ extension ActionRisk {
             guard !tokens.isDisjoint(with: paymentWords) else { return false }
             // Match each instruction locally. A qualifier or price elsewhere in
             // the title may describe a product or an unrelated article.
+            func isRecord(at index: Int) -> Bool {
+                let next = terms.dropFirst(index + 1).first
+                switch terms[index] {
+                case "payment", "purchase", "order":
+                    if next == "history" { return true }
+                    return (context == .link || context == .route) && (next == "receipt" || next == "receipts")
+                default: return false
+                }
+            }
             var hasIndependentPaymentWord = false
             var questionTerms = Set<Int>()
             for index in terms.indices where paymentWords.contains(terms[index]) {
@@ -469,7 +478,7 @@ extension ActionRisk {
                 }
                 // A number after the retailer name can describe a product specification.
                 let retailer = previous == "best" && terms[index] == "buy"
-                if !retailer { hasIndependentPaymentWord = true }
+                if !retailer && !isRecord(at: index) { hasIndependentPaymentWord = true }
                 // A product number or payment method can qualify a question.
                 // Scope that reading to this verb so later instructions still count.
                 let question = helpQuestion(before)
@@ -507,11 +516,10 @@ extension ActionRisk {
             // Skip only the informational phrase. Another cue in the same
             // title or slug can still be a payment instruction.
             for index in terms.indices where ["purchase", "payment", "order"].contains(terms[index]) {
-                if questionTerms.contains(index) { continue }
-                let next = terms.dropFirst(index + 1).first
-                if (context == .link || context == .route), next == "receipt" || next == "receipts" { continue }
-                if next == "history" || (terms[index] == "order" && next == "status") { continue }
+                if questionTerms.contains(index) || isRecord(at: index) { continue }
                 if terms[index] == "order" {
+                    let next = terms.dropFirst(index + 1).first
+                    if next == "status" { continue }
                     let prefix = terms.prefix(index)
                     let lookup = prefix.contains(where: ["track", "view", "find", "check"].contains) ||
                         next == "tracking" || next == "details" || next == "lookup"
