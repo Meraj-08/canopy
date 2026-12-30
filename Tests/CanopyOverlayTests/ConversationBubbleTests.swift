@@ -58,7 +58,7 @@ struct ConversationBubbleTests {
     }
 
     @MainActor
-    @Test func centeredCardsUseWindowFallbackInsteadOfTheirSmallAnchor() throws {
+    @Test func annotationsWithUnmeasuredTextUseWindowFallback() throws {
         let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
         let display = OverlayDisplay(id: 1, frame: bounds, visibleFrame: bounds, safeTop: 0)
         let state = OverlayRenderState()
@@ -67,20 +67,32 @@ struct ConversationBubbleTests {
         state.refresh(on: [display], primaryTop: bounds.maxY, axWindow: bounds,
                       identity: UUID(), now: now, show: true, invalidateGuidance: {})
         let revision = try #require(state.beginGuidance(now: now))
-        let anchor = CGRect(x: 370, y: 280, width: 60, height: 40)
-        for kind in [AnnotationKind.circle, .card, .answer, .label] {
-            state.publish([ScreenAnnotation(kind: kind, rect: anchor, targetRevision: revision)])
+        let note = "Choose the account you want to use"
+        func check(_ kind: AnnotationKind, label: String? = nil, contextual: Bool, width: CGFloat = 40) {
+            let anchor = CGRect(x: bounds.midX - width / 2, y: 280, width: width, height: 40)
+            state.publish([ScreenAnnotation(kind: kind, rect: anchor, label: label, targetRevision: revision)])
             state.bindReference(entry: entry, rect: anchor)
             let reference = state.conversationReference(for: entry, now: now)
             let layout = ConversationBubblePlacement.reply(display: bounds, visible: bounds,
                                                            safeTopInset: 0, window: bounds, reference: reference)
-            if kind == .circle {
+            if contextual {
                 #expect(reference == anchor && layout != nil)
             } else {
                 #expect(reference == nil, "Unexpected contextual anchor for \(kind)")
                 #expect(layout == nil)
             }
         }
+        for kind in [AnnotationKind.card, .answer, .label] {
+            check(kind, contextual: false, width: 60)
+        }
+        check(.callout, contextual: false)
+        check(.callout, label: note, contextual: false)
+        for kind in [AnnotationKind.step, .box, .ellipse, .stroke, .spotlight, .fieldOutline] {
+            check(kind, contextual: true)
+            check(kind, label: note, contextual: false)
+        }
+        check(.circle, label: note, contextual: true)
+        check(.pen, label: note, contextual: true)
     }
 
     @Test func growingPanelKeepsItsAnchorClearOfTargetOnOffsetDisplay() throws {

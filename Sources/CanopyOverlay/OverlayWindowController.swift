@@ -830,10 +830,25 @@ final class OverlayRenderState: ObservableObject {
     // Reuse only the current overlay's validated geometry. No screen or AX read.
     private var replyMarker: (entry: UUID, revision: UUID, rect: CGRect)?
 
+    // AnnotationOverlayView can draw cards, notes and badges outside the supplied rect.
+    // Without measured text bounds, leave placement to the window fallback.
+    private func hasBoundedReference(_ marker: ScreenAnnotation) -> Bool {
+        switch marker.kind {
+        case .card, .answer, .label, .callout:
+            return false
+        case .step, .box, .ellipse:
+            return marker.label == nil
+        case .spotlight, .fieldOutline:
+            return marker.stepNumber == nil && marker.label?.isEmpty != false
+        case .stroke:
+            return !marker.strokes.isEmpty || marker.label?.isEmpty != false
+        case .circle, .line, .arrow, .pen, .marker:
+            return true
+        }
+    }
+
     func bindReference(entry: UUID, rect: CGRect) {
-        // AnnotationOverlayView centers these cards on the anchor. Their rendered bounds are unknown.
-        guard annotations.count == 1, let marker = annotations.first,
-              marker.kind != .card, marker.kind != .answer, marker.kind != .label,
+        guard annotations.count == 1, let marker = annotations.first, hasBoundedReference(marker),
               let revision = marker.targetRevision, revision == guidance?.revision else {
             replyMarker = nil
             return
