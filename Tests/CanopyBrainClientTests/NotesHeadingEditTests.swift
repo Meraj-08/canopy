@@ -16,7 +16,8 @@ struct NotesHeadingEditTests {
     }
 
     @Test(arguments: ["success", "selection", "row", "editor", "style", "body", "locked", "shared",
-                      "replacement", "revoked", "expired", "stop", "lost", "wrongNote", "collateral"])
+                      "replacement", "revoked", "expired", "stop", "lost", "wrongNote", "collateral",
+                      "disabled", "unreadableActions", "disabledWrongNote", "unreadableActionsWrongNote"])
     func approvedReplacement(_ change: String) async throws {
         let now = Date().timeIntervalSince1970
         let wire: [String: Any] = [
@@ -31,6 +32,9 @@ struct NotesHeadingEditTests {
         let revision = try #require(authority.activeRevision)
         try #require(authority.beginCommand(revision: revision, expiresAt: now + 60))
         let original = note(prior)
+        let item = MenuNode(mark: "✓", enabled: !change.hasPrefix("disabled"),
+                            actions: change.hasPrefix("unreadableActions") ? nil : ["AXPress"])
+        try #require(detectsHeading(item))
         var live: Edit.Observation? = original
         var writes = 0, asks = 0
         let edit = try #require(Edit(original: original, prior: prior, selection: original.state.range,
@@ -52,13 +56,13 @@ struct NotesHeadingEditTests {
             }
             live = .init(folder: 1, list: 2, row: change == "row" ? 9 : 3,
                          editor: change == "editor" ? 9 : 4, state: state)
-            if change == "revoked" { live = nil }
+            if ["revoked", "disabled", "unreadableActions"].contains(change) { live = nil }
             return edit.precommit(change == "replacement" ? "Sunday" : "Saturday")
         }, write: {
             writes += 1
             let text = (prior as NSString).replacingCharacters(in: original.state.range, with: "Saturday")
             live = note(text)
-            if change == "wrongNote" { live = note(text, row: 9) }
+            if change == "wrongNote" || change.hasSuffix("WrongNote") { live = note(text, row: 9) }
             if change == "lost" { live = nil }
             if change == "collateral" { live = note(text + "!") }
             return .delivered
@@ -70,7 +74,7 @@ struct NotesHeadingEditTests {
         case "success":
             #expect(result.verified && writes == 1 && live?.state.text == expected)
             #expect(edit.precommit("Saturday") != nil)
-        case "wrongNote", "lost", "collateral":
+        case "wrongNote", "lost", "collateral", "disabledWrongNote", "unreadableActionsWrongNote":
             #expect(!result.verified && result.dispatchCertainty == .possiblySent && writes == 1)
             #expect(authority.hasUnresolvedWrite)
             live = note(expected)
@@ -81,14 +85,29 @@ struct NotesHeadingEditTests {
         }
     }
 
+    private struct MenuNode: Equatable {
+        var mark = ""
+        var enabled = true
+        var actions: [String]? = ["AXPress"]
+    }
+
+    private func detectsHeading(_ item: MenuNode, bundle: String = "com.apple.Notes",
+                                role: String = "AXTextArea", range: NSRange? = nil,
+                                expectMenu: Bool = true) -> Bool {
+        NotesHeadingEdit<MenuNode>.applies(bundle: bundle, role: role, selection: range ?? note(prior).state.range,
+            formatMenu: {
+                #expect(expectMenu)
+                return MenuNode()
+            }, menuItem: { _, title in title == "Heading" ? item : nil }, mark: { $0.mark })
+    }
+
     @Test func ordinaryEditsKeepTheirExistingRoute() {
-        let range = note(prior).state.range
-        func unexpected() -> Bool { Issue.record("Read heading format for an unrelated edit"); return true }
-        #expect(!Edit.applies(bundle: "com.apple.TextEdit", role: "AXTextArea", selection: range, marked: unexpected))
-        #expect(!Edit.applies(bundle: "com.apple.Notes", role: "AXTextField", selection: range, marked: unexpected))
-        #expect(!Edit.applies(bundle: "com.apple.Notes", role: "AXTextArea", selection: NSRange(), marked: unexpected))
-        #expect(!Edit.applies(bundle: "com.apple.Notes", role: "AXTextArea", selection: range, marked: { false }))
-        #expect(Edit.applies(bundle: "com.apple.Notes", role: "AXTextArea", selection: range, marked: { true }))
+        let heading = MenuNode(mark: "✓")
+        #expect(!detectsHeading(heading, bundle: "com.apple.TextEdit", expectMenu: false))
+        #expect(!detectsHeading(heading, role: "AXTextField", expectMenu: false))
+        #expect(!detectsHeading(heading, range: NSRange(), expectMenu: false))
+        #expect(!detectsHeading(MenuNode()))
+        #expect(detectsHeading(heading))
     }
 
     @Test func mixedFontRunsCannotBeBoundWithoutRanges() throws {

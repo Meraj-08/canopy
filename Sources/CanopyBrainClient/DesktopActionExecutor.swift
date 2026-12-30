@@ -4516,10 +4516,9 @@ public final class DesktopActionExecutor {
         var heading: NotesHeadingEdit<AXUIElement>?
         if context.mode == .drive, !context.behind, action.kind == "type", line == nil, let selection,
            NotesHeadingEdit<AXUIElement>.applies(bundle: context.bundle, role: snapshot.role, selection: selection,
-               marked: {
-                   guard let command = everydayAccessibility(context).format(.heading) else { return false }
-                   return !command.string(kAXMenuItemMarkCharAttribute).isEmpty
-               }) {
+               formatMenu: { everydayAccessibility(context).formatMenu() },
+               menuItem: { AXPresentationControls.child($0, role: kAXMenuItemRole, title: $1) },
+               mark: { $0.string(kAXMenuItemMarkCharAttribute) }) {
             let adapter = everydayAccessibility(context)
             guard !context.repeated, readsText, !hasSensitiveContent, context.target.isActive,
                   isAppleSigned(context.target, bundle: context.bundle),

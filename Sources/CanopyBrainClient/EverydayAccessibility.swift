@@ -189,10 +189,15 @@ struct EverydayAccessibility {
         let rows: [AXUIElement]
     }
 
-    func format(_ intent: EverydayIntent) -> AXUIElement? {
+    func formatMenu() -> AXUIElement? {
         guard let bar = root.element(kAXMenuBarAttribute),
               let heading = AXPresentationControls.child(bar, role: kAXMenuBarItemRole, title: "Format"),
               let menu = AXPresentationControls.child(heading, role: kAXMenuRole) else { return nil }
+        return menu
+    }
+
+    func format(_ intent: EverydayIntent) -> AXUIElement? {
+        guard let menu = formatMenu() else { return nil }
         let item: AXUIElement?
         switch intent {
         case .heading: item = AXPresentationControls.child(menu, role: kAXMenuItemRole, title: "Heading")

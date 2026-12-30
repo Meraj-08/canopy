@@ -4,8 +4,14 @@ import Foundation
 /// keeps the existing app/window, capture, authority and permit checks.
 @MainActor
 final class NotesHeadingEdit<Handle: Equatable> {
-    static func applies(bundle: String, role: String, selection: NSRange, marked: () -> Bool) -> Bool {
-        bundle == "com.apple.Notes" && role == "AXTextArea" && selection.length > 0 && marked()
+    // A readable checkmark still identifies a heading when the command is
+    // disabled or AX cannot enumerate its actions. Only activation needs Press.
+    static func applies(bundle: String, role: String, selection: NSRange,
+                        formatMenu: () -> Handle?, menuItem: (Handle, String) -> Handle?,
+                        mark: (Handle) -> String) -> Bool {
+        guard bundle == "com.apple.Notes", role == "AXTextArea", selection.length > 0,
+              let menu = formatMenu(), let heading = menuItem(menu, "Heading") else { return false }
+        return !mark(heading).isEmpty
     }
 
     struct Observation {
