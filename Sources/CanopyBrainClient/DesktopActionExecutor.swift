@@ -4478,6 +4478,12 @@ public final class DesktopActionExecutor {
                 }
                 return now.utf8.elementsEqual(prior.utf8) ? .none : .changed
             }, evidence: "Typed in the field once.")
+        if let paragraph {
+            result = paragraph.reconcile(result, expected: expected, observe: ParagraphDocuments.observe) {
+                context.grounded() && context.root.element(kAXFocusedUIElementAttribute) == field &&
+                    !field.protectedParagraphField && field.editorText?.utf8.elementsEqual(expected.utf8) == true
+            }
+        }
         if result.verified, let editStamp,
            textEditStamp(action, in: context, field: field, text: expected) == editStamp {
             result.editStamp = editStamp
