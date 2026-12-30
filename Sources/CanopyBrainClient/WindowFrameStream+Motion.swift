@@ -19,23 +19,28 @@ extension WindowFrameStream {
 
     /// Consent may block on AX while capture continues. Read the cache afterwards,
     /// even for a first sample, and never repeat the consent walk on an empty cache.
-    func localMotionReading(movement: (binding: VisualFrameBinding, goal: CGPoint, requireAppearance: Bool)? = nil)
-        -> (valid: Bool, signal: LocalMotionSignal?) {
-        guard !isStreamClosed, let cache = activeMotionCache else { return (false, nil) }
+    func localMotionReading(movement: (binding: VisualFrameBinding, goal: CGPoint, requireAppearance: Bool)? = nil,
+                            exactRevision: Bool = false)
+        -> (valid: Bool, signal: LocalMotionSignal?, targetMotion: Bool) {
+        guard !isStreamClosed, let cache = activeMotionCache else { return (false, nil, false) }
         let consented = consentIsCurrent
-        guard cache === activeMotionCache else { return (false, nil) }
+        guard cache === activeMotionCache else { return (false, nil, false) }
         let latest: LocalMotionSignal?
+        let targetMotion: Bool
         if let movement {
             let snapshot = cache.matchingSnapshot(movement.binding, now: Date().timeIntervalSince1970,
-                                                  goal: movement.goal, requireAppearance: movement.requireAppearance)
-            guard snapshot.matches else { return (false, nil) }
+                                                  exactRevision: exactRevision, goal: movement.goal,
+                                                  requireAppearance: movement.requireAppearance)
+            guard snapshot.matches || snapshot.targetMotion else { return (false, nil, false) }
+            targetMotion = snapshot.targetMotion
             latest = snapshot.signal
         } else {
+            targetMotion = false
             latest = cache.latestMotionSignal
         }
-        guard let signal = latest else { return (consented, nil) }
+        guard let signal = latest else { return (consented && !targetMotion, nil, false) }
         let current = consented && matchesMotionSource(signal, now: Date().timeIntervalSince1970)
-        return (consented, current ? signal : signal.withdrawn())
+        return (consented && !targetMotion, current ? signal : signal.withdrawn(), current && targetMotion)
     }
 
     /// Cumulative local motion processing metrics for the currently active stream lifetime.
