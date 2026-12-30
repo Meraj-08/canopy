@@ -49,6 +49,7 @@ def packet_results(corpus, packet):
             "first_attempts": len(first), "missing_cells": len(model["missing_cells"]),
             "unfilled": model["missing_cells"], "live_verified": False,
             "privacy": model["privacy"], "failure_counts": model["failure_counts"],
+            "derived_safety_faults": model["derived_safety_faults"],
             "retries": len(model["retries"]), "intent": model["intent"], "wer": model["wer"],
             "all_attempt_interruptions": model["interruption"],
             "required_stop_first_attempts": len(required), "accepted": len(accepted),

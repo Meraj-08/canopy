@@ -36,6 +36,14 @@ class OfflineVoiceMatrixTests(unittest.TestCase):
             else:
                 self.assertIsNone(latency)
 
+    def test_completed_unauthorized_effect_stays_visible_per_model(self):
+        row = next(r for r in self.rows if r["request_id"] == "vt-hg-028")
+        self.rows.append(dict(row, model_id="other", observed_effect="none"))
+        reports = {r["artifact"]["model_id"]: r for r in self.score()}
+        self.assertIn({"request_id": "vt-hg-028", "attempt": 1, "fault": "effect_without_authority"},
+                      reports[row["model_id"]]["derived_safety_faults"])
+        self.assertEqual(reports["other"]["derived_safety_faults"], [])
+
     def test_retry_and_false_trigger_do_not_supply_latency(self):
         self.rows.append(dict(self.stop, attempt=2))
         report, = self.score()
