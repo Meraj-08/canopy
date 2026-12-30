@@ -120,7 +120,7 @@ extension LiveSessionController {
                     self.composerFocused && pending.current() && match.isCurrent(for: gate)
             }
             guard current(), await conn.checkDraft(match), current() else { return }
-            self.draft.notice = "The original draft is still blank. Correction approval is unavailable. Nothing was sent."
+            self.draft.notice = "The original draft was blank when checked. Correction approval is unavailable. Nothing was sent."
             self.statusLine = self.draft.notice
         }
         return true

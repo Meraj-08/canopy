@@ -98,6 +98,7 @@ struct DraftDeclineLoopbackTests {
         let checking = scenario.hasPrefix("check-")
         var settlements = 0
         var scopeCurrent = true
+        var originalFieldValue = ""
         var reads = 0
         var accepted = 0
         await client.onDraftDecline { review in
@@ -107,6 +108,7 @@ struct DraftDeclineLoopbackTests {
             original.confirmDraftDecline()
             let comparison = DraftComparison(review: review, window: 11, field: 22) {
                 reads += 1
+                guard originalFieldValue.isEmpty else { return nil }
                 return (scenario == "check-window" ? 12 : 11, scenario == "check-field" ? [22, 23] : [22])
             }
             session.stageDraftComparison(comparison, turn: original, current: { scopeCurrent })
@@ -240,7 +242,10 @@ struct DraftDeclineLoopbackTests {
                     }
                     try #require(FileManager.default.fileExists(atPath: received.path))
                     switch scenario {
-                    case "check-panel": break
+                    case "check-panel":
+                        // The same editor can change after the one AX read, before Brain confirms the receipt.
+                        try #require(reads == 1)
+                        originalFieldValue = "Changed by another process"
                     case "check-edit": session.draft.editorText.wrappedValue = request + " sky"
                     case "check-replacement": session.draft.load(request)
                     case "check-session-change": session.generation += 1
@@ -257,9 +262,16 @@ struct DraftDeclineLoopbackTests {
                 if ["check-late", "check-supersede", "check-outbound"].contains(scenario) {
                     try await Task.sleep(for: .milliseconds(400))
                 }
-                #expect(session.statusLine.contains("still blank") == ["check-ok", "check-panel"].contains(scenario))
-                #expect(!session.submitDraft())
+                let observed = "The original draft was blank when checked. Correction approval is unavailable. Nothing was sent."
+                #expect((session.statusLine == observed) == ["check-ok", "check-panel"].contains(scenario))
                 #expect(!session.statusLine.contains("still blank"))
+                if scenario == "check-panel" {
+                    #expect(session.draft.notice == observed && !originalFieldValue.isEmpty)
+                    #expect(reads == 1 && gate.lastWriteTimestamp == nil)
+                    #expect(session.grant == nil && session.pendingApproval == nil && !session.nativeActionPending)
+                }
+                #expect(!session.submitDraft())
+                #expect(session.statusLine != observed)
                 let expected = scenario == "check-edit" ? request + " sky" : request
                 #expect(session.draft.text == expected && reads == 1)
                 #expect(session.currentTurn == nil && session.pendingApproval == nil && session.grant == nil)
