@@ -3156,6 +3156,16 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     gesture_frame=(frame_seq, frame) if cmd.kind in REVIEWED_GESTURES | MANIPULATION_IMAGE_STEPS else None,
                     repeated=repeated and not benign_next_round,
                 )
+                # Settlement has released pending_effect. A disconnect during producer
+                # cleanup must not checkpoint this refusal for Resume or replanning.
+                unsent_move = (
+                    cmd.kind == K.VISUAL_ACT and cmd.args.get("operation") == "move"
+                    and result.get("dispatched") and not result["ok"]
+                    and result.get("dispatch_certainty") == DispatchCertainty.NOT_SENT
+                    and not result.get("superseded")
+                )
+                if unsent_move:
+                    task.resumable = False
                 if step and step.phase == "accepted":
                     # Stay on this worker and validated head. Neither a paused task
                     # nor the planner can resume or retry a deferred approval.
@@ -3299,7 +3309,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             archive.prepared = False
                         if cmd.args.get("operation") == "archive":
                             mail_review_invalidated = True
-                    if live_mail or not (cmd.kind not in REVIEWED_GESTURES and fresh and result.get("status") not in ("timeout", "stopped")
+                    if unsent_move or live_mail or not (cmd.kind not in REVIEWED_GESTURES and fresh and result.get("status") not in ("timeout", "stopped")
                             and result.get("dispatch_certainty") == DispatchCertainty.NOT_SENT
                             and result.get("retryable") and rejected < 2 and
                             (session.active_app, session.mode, session.scope_id) == (app, mode, scope)):

@@ -355,6 +355,7 @@ extension LiveSessionController {
             if generation == actionGeneration { nativeExecution = nil }
 
         case .taskStarted(let mode, let target):
+            pendingMotion = nil
             executor?.dropTaskReference()
             guard hudVisible != false, isRunning, !taskStarted, mode == activeMode,
                   target == observedBundle, targetIsCurrent else {
@@ -392,6 +393,12 @@ extension LiveSessionController {
             taskSteps = steps
             taskView.steps = Self.visibleSteps(steps, running: true)
         case .taskUpdated(let reportedStatus, let reportedSummary):
+            if case .plannerResult(_, _, let motion?) = event, currentTurn?.lastResultID != motion.command {
+                // A duplicate receipt cannot finish a replacement turn.
+                pendingMotion = nil
+                return
+            }
+            acknowledgeMotionRefusal(event)
             // A short task can finish before live.start is acknowledged. Keep
             // the old veto until the new recording is confirmed or cancelled.
             if let old = retiringVoice {
@@ -505,6 +512,8 @@ extension LiveSessionController {
             if !guided { overlayController.clearGuidance() }
             statusLine = unresolved ? "A desktop change may have occurred. Check the target before trying again." : message
             isRunning = false
+            if unresolved { pendingMotion = nil }
+            else { openMotionComposerIfFocused() }
             taskView.canUndo = canRequestUndo
             if atLimit { return }
             // Only answer text uses the reply filter. Preserve verification,

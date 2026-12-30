@@ -79,6 +79,9 @@ struct NativeGateTests {
     }
 
     @Test(arguments: [
+        "move_read_ack_session", "move_read_ack_newer",
+        "move_read_ack", "move_read_ack_click", "move_read_ack_old", "move_read_ack_generated",
+        "move_read_ack_duplicate", "move_read_ack_early", "move_read_ack_wrong", "move_read_ack_revoked",
         "move_read_relocated", "move_read_closed", "move_read_late_stop", "move_read_late_consent",
         "move_read_wrong_session", "move_read_duplicate", "move_read_rebound", "move_read_newer",
         "move_read_cancel", "move_read_takeover", "move_read_same", "move_read_changed", "move_read_ambiguous", "move_read_stop",
@@ -494,7 +497,9 @@ struct NativeGateTests {
             default: break
             }
         }
-        let command = try signed(kind, args: args, bundle: bundle, bound: true)
+        let receiptCase = primitive.hasPrefix("move_read_ack")
+        let command = try signed(kind, args: args, bundle: bundle, bound: true,
+                                 id: receiptCase ? "move-task_12345678-c" : "c")
         execution = Task { await executor.execute(command, sessionID: "ss", mode: .drive, grant: grant) }
         let result = try #require(await execution?.value)
         // Everything is up before the call returns, which P0.5 waits for.
@@ -512,7 +517,7 @@ struct NativeGateTests {
             #expect(result.message.contains("Movement cancelled") == cancelled)
             let scanned = !cancelled && !["move_read_stale", "move_read_pixels"].contains(primitive)
             #expect(freshHits == (scanned ? 1 : 0))
-            let same = ["move_read_same", "move_read_closed", "move_read_late_stop", "move_read_late_consent",
+            let same = receiptCase || ["move_read_same", "move_read_closed", "move_read_late_stop", "move_read_late_consent",
                         "move_read_wrong_session", "move_read_duplicate", "move_read_rebound", "move_read_newer"].contains(primitive)
             #expect(result.message.contains("same accessible element") == same)
             if primitive == "move_read_closed" { broker.finish(grant) }
@@ -528,6 +533,48 @@ struct NativeGateTests {
             if primitive == "move_read_duplicate" {
                 let duplicate = await executor.execute(command, sessionID: "ss", mode: .drive, grant: grant)
                 #expect(!duplicate.ok && duplicate.dispatchCertainty == .notSent)
+            }
+            if receiptCase {
+                let refusal = try #require(MotionRefusal(executor: executor, action: command, result: result,
+                                                         session: "ss", grant: grant))
+                #expect(executor.takeMotionVeto(command, sessionID: "ss", grant: grant) == nil)
+                let raw = MotionReceiptTests.raw
+                let event = try #require(BrainServerEvent.parse(jsonString: raw, expectedSession: "ss"))
+                let old = UUID(), next = UUID()
+                let text = "Move the pointer to that same target"
+                if primitive == "move_read_ack_early" {
+                    #expect(refusal.request(text, typed: true, draft: next) == nil)
+                }
+                let wrong = try #require(BrainServerEvent.parse(jsonString: raw.replacingOccurrences(
+                    of: "12345678-c", with: "12345678-d"), expectedSession: "ss"))
+                let other = try #require(BrainServerEvent.parse(jsonString: raw.replacingOccurrences(
+                    of: #""session":"ss""#, with: #""session":"other""#), expectedSession: "other"))
+                let callback = primitive == "move_read_ack_wrong" ? wrong : primitive == "move_read_ack_session" ? other : event
+                let acknowledged = refusal.acknowledge(callback, draft: old)
+                #expect(acknowledged == !["move_read_ack_wrong", "move_read_ack_early", "move_read_ack_session"].contains(primitive))
+                broker.finish(grant)
+                if primitive == "move_read_ack_duplicate" {
+                    #expect(!refusal.acknowledge(event, draft: old))
+                }
+                if primitive == "move_read_ack_revoked" { consent = false }
+                if primitive == "move_read_ack_newer" {
+                    let newer = CapturedObservationFrame(seq: 3, jpeg: frame.jpeg,
+                        captureGeneration: frame.captureGeneration, scope: scope, sample: pixels,
+                        timestamp: Date().timeIntervalSince1970, imageSizePx: frame.imageSizePx)
+                    #expect(stream?.activeMotionCache?.publishStill(newer) == true)
+                }
+                let intent = refusal.request(primitive == "move_read_ack_click" ? "Click that same target" : text,
+                                             typed: primitive != "move_read_ack_generated",
+                                             draft: primitive == "move_read_ack_old" ? old : next)
+                if primitive == "move_read_ack" {
+                    let move = try #require(intent)
+                    #expect(move.id == next && move.target.element == AnyHashable(1))
+                    #expect(move.target.frame == bounds && move.goal == goal)
+                } else { #expect(intent == nil) }
+                #expect(!refusal.acknowledge(event, draft: next))
+                #expect(refusal.request(text, typed: true, draft: UUID()) == nil)
+                #expect(transport.events.isEmpty && approved == 1)
+                return
             }
             let session = primitive == "move_read_wrong_session" ? "other" : "ss"
             let pin = executor.takeMotionVeto(command, sessionID: session, grant: grant)

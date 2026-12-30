@@ -104,6 +104,8 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             return hypot(movement.dx, movement.dy)
         }
 
+        var composerDeadline: ContinuousClock.Instant?
+        var composerEdited = false
         var scope = TakeoverScope.everything
         var lastInputMs: UInt64?
         // A press that began outside the target. It can only touch it by being dropped there.
@@ -273,6 +275,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
     /// Arms takeover detection (typically when Drive mode starts executing).
     public func arm(initialCursor: CGPoint? = nil) {
         lock.withLock { state in
+            state.composerDeadline = nil
             state.armed = true
             state.lastCursorPoint = initialCursor
             state.resetMotion()
@@ -326,6 +329,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
     /// Disarms takeover detection (when Canopy is idle or in Guide/Preview mode).
     public func disarm() {
         lock.withLock { state in
+            state.composerDeadline = nil
             state.armed = false
             state.lastCursorPoint = nil
             state.resetMotion()
@@ -460,6 +464,35 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         return triggered
     }
 
+    /// Only while the old writer is retired and the HUD request field has focus.
+    /// Leave scope, pointer handling, quiet time and the global kill switch intact.
+    package func beginMotionComposer(until deadline: ContinuousClock.Instant) {
+        lock.withLock { state in
+            guard state.armed, state.scope == .everything, !state.reviewing else { return }
+            state.composerDeadline = deadline
+            state.composerEdited = false
+        }
+    }
+
+    @discardableResult
+    package func endMotionComposer() -> Bool {
+        lock.withLock { state in
+            defer { state.composerDeadline = nil }
+            guard let deadline = state.composerDeadline else { return false }
+            return state.armed && state.composerEdited && ContinuousClock.now < deadline
+        }
+    }
+
+    /// Physical letter keys, space, deletion, Return and Command-V. No app shortcuts.
+    private static func composerKey(_ code: UInt16, flags: CGEventFlags) -> Bool {
+        guard flags.isDisjoint(with: [.maskControl, .maskAlternate, .maskSecondaryFn]) else { return false }
+        if flags.contains(.maskCommand) { return code == 9 && !flags.contains(.maskShift) }
+        switch code {
+        case 0...9, 11...17, 31, 32, 34, 35, 37, 38, 40, 45, 46, 49, 51: return true
+        default: return false
+        }
+    }
+
     /// Evaluates a key-down event (macOS virtual keycode; Escape = 53).
     /// Double-Escape always fires even if disarmed so it serves as a global kill switch.
     @discardableResult
@@ -479,7 +512,8 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         flags: CGEventFlags,
         userDataTag: Int64,
         eventMs: UInt64,
-        deliveredMs: UInt64
+        deliveredMs: UInt64,
+        destination: Int64 = 0
     ) -> TakeoverEvent? {
         let spared = harmless(tag: userDataTag) { probe.key(keyCode, flags: flags, reachesAny: $0) }
         let triggered: TakeoverEvent? = lock.withLock { state in
@@ -509,6 +543,15 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             }
             guard state.observesInput else { return nil }
             if let spared, state.scope == spared { return nil }
+            if let deadline = state.composerDeadline, ContinuousClock.now < deadline,
+               state.scope == .everything, !state.reviewing, destination == Int64(getpid()) {
+                if Self.composerKey(keyCode, flags: flags) {
+                    state.composerEdited = true
+                    return nil
+                }
+                if keyCode == 36, state.composerEdited,
+                   flags.isDisjoint(with: [.maskCommand, .maskAlternate, .maskControl, .maskShift]) { return nil }
+            }
             var event = TakeoverEvent(
                 kind: .keyPress,
                 timestampMs: eventMs,
@@ -635,7 +678,8 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             observeKeyDown(keyCode: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)),
                            flags: event.flags, userDataTag: tag,
                            eventMs: Self.eventUptimeMs(event, deliveredMs: deliveredMs),
-                           deliveredMs: deliveredMs)
+                           deliveredMs: deliveredMs,
+                           destination: event.getIntegerValueField(.eventTargetUnixProcessID))
         default:
             break
         }

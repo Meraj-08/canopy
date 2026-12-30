@@ -140,6 +140,7 @@ extension LiveSessionController {
     }
 
     func executeServerAction(_ action: DesktopAction) async {
+        pendingMotion = nil
         let actionScope = sharingScope
         guard let executor, let conn = connection, let sid = await conn.sessionID else { return }
         let allowHints = appExperience.hints.enabled ? await conn.allowsAppHints : false
@@ -529,6 +530,10 @@ extension LiveSessionController {
             let target = executor.targetAfter(action, result: result)
             let crossDragHandoff = result.verified && action.kind == "cross_drag" && foreground() != target
             if openHandoff || crossDragHandoff {
+                try await conn.sendActionResult(id: action.id, result: result)
+                return
+            }
+            if stageMotionRefusal(action, result: result, session: sid) {
                 try await conn.sendActionResult(id: action.id, result: result)
                 return
             }
