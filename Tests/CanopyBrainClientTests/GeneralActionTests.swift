@@ -892,3 +892,124 @@ struct GeneralActionTests {
         #expect(KeyDelivery.matchesLayout("return", produced: nil, ascii: nil))
     }
 }
+
+extension GeneralActionTests {
+    private func userOnlyCases() -> [(String, String, ActionRisk)] {
+        let safari = "com.apple.Safari", finder = "com.apple.finder"
+        let checkout = "https://shop.example/checkout"
+        var cases: [(String, String, ActionRisk)] = []
+        for label in ["Checkout", "Place order", "Pay ₹500", "Buy now"] {
+            let button = RiskControl(role: "AXButton", label: label, bundle: safari, web: true,
+                                     page: checkout, form: .inside)
+            cases.append((label, "ax_press", QuietMenu.buttonRisk(button, appleSigned: true,
+                windowClear: true, windowTitle: "Checkout")))
+        }
+        let link = RiskControl(role: "AXLink", label: "Checkout", bundle: safari, web: true,
+                               url: checkout, page: "https://shop.example/cart")
+        cases.append(("Checkout link", "ax_press", .drivePress(link)))
+        let quantity = RiskControl(role: "AXTextField", label: "Quantity", bundle: safari, web: true, page: checkout)
+        cases.append(("Checkout Return", "press", .shortcut("return", bundle: safari, field: quantity)))
+        for label in ["Empty Trash…", "Delete Immediately…", "Delete Permanently", "Permanently Delete"] {
+            let item = RiskControl(role: "AXMenuItem", label: label, bundle: finder, surface: .menu, menuBar: "File")
+            cases.append((label, "menu", QuietMenu.risk(item, appleSigned: true, windowClear: true, privateFolder: false)))
+        }
+        for label in ["Delete", "OK", "Delete Permanently", "Empty Trash", "Permanently Delete"] {
+            let button = RiskControl(role: "AXButton", label: label, hints: ["Permanently delete this item?"],
+                                     bundle: finder, surface: .dialog, isDefault: true)
+            cases.append((label, "ax_press", QuietMenu.buttonRisk(button, appleSigned: true,
+                windowClear: false, windowTitle: "Delete Immediately")))
+        }
+        for key in ["cmd+shift+delete", "cmd+alt+delete", "cmd+shift+backspace"] {
+            cases.append((key, "press", .shortcut(key, bundle: finder, field: nil)))
+        }
+        cases.append(("Delete Return", "press", .shortcut("return", bundle: finder, field: nil, inDialog: true)))
+        return cases
+    }
+
+    @Test func userOnlyActionsNeverAskOrWrite() async throws {
+        let cases = userOnlyCases()
+        #expect(cases.count == 19)
+        for (name, kind, risk) in cases {
+            guard case .refuse = risk else { Issue.record("Expected handoff for \(name)"); continue }
+            for answer in [true, false] {
+                let app = App()
+                app.answer = answer
+                app.risk = risk
+                var effects = 0
+                app.onEffect = { effects += 1 }
+                let result = try await run(app, kind: kind, review: "required")
+                #expect(app.asked.isEmpty && app.writes == 0 && effects == 0)
+                #expect(!result.ok && result.dispatchCertainty == .notSent)
+            }
+        }
+    }
+
+    @Test(arguments: ["search", "lost", "focus", "owner", "default", "facts", "stop", "expired", "uncertain"])
+    func returnAfterFinalWindowRead(scenario: String) async throws {
+        typealias Binding = ActionRisk.ReturnBinding<Int>
+        let search = scenario == "search"
+        let bundle = search ? "com.apple.Safari" : "com.apple.finder"
+        let layer = RiskControl(role: search ? "AXWindow" : "AXSheet", bundle: bundle,
+                                surface: search ? .window : .dialog)
+        let field = RiskControl(role: "AXTextField", subrole: search ? "AXSearchField" : "",
+                                bundle: bundle, surface: layer.surface, web: search,
+                                page: search ? "https://search.example/" : nil, focusOnly: true)
+        let button = RiskControl(role: "AXButton", label: "Rename", bundle: bundle, surface: .dialog, isDefault: true)
+        func binding(_ change: String) -> Binding? {
+            if change == "lost" { return nil }
+            var facts = button
+            if change == "facts" { facts.label = "Delete Immediately" }
+            return Binding(focus: change == "focus" ? 4 : 1, target: field, owner: change == "owner" ? 5 : 2,
+                           layer: layer, button: search ? nil : (change == "default" ? 6 : 3),
+                           buttonFacts: search ? nil : facts)
+        }
+        let original = binding("")
+        var live = original
+        let gate = ReadContentGate()
+        gate.beginTask(alreadyRead: true)
+        func risk() -> ActionRisk {
+            guard original?.matches(live) == true else { return .unknownReturn }
+            let decision = ActionRisk.shortcut("return", bundle: bundle, field: field,
+                inDialog: !search, layer: layer, defaultButton: live?.buttonFacts)
+            return gate.check(decision, .keys("return"), on: field, place: search ? .page : .unknown)
+        }
+        let now = Date().timeIntervalSince1970
+        let wire: [String: Any] = ["cmd_id": "c", "kind": "press", "args": ["keys": "return"], "permit": [
+            "permit_id": "p", "session_id": "s", "cmd_id": "c", "target_app": bundle,
+            "issued_at": now - 2, "expires_at": now + (scenario == "expired" ? -1 : 60),
+            "frame_seq": 0, "signature": String(repeating: "0", count: 64)
+        ]]
+        let action = try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: wire))
+        try #require(ActionRisk.route(action, bundle: bundle, general: true) == .shortcut)
+        let authority = LiveExecutionAuthority(mode: .drive)
+        let admitted = authority.admit(startMonitor: { { true } })
+        try #require(admitted)
+        let revision = try #require(authority.activeRevision)
+        try #require(authority.beginCommand(revision: revision, expiresAt: now + 60))
+        var approvals = 0, writes = 0, effects = 0
+        var covered = false
+        let result = await GeneralAction.perform(action, authority: authority, risk: risk(),
+            confirm: { _ in approvals += 1; return true }, current: { true }, recheck: risk,
+            grounded: {
+                if covered { live = binding(scenario) }
+                return true
+            }, precommit: { covered = true; return nil },
+            finalTargetMatches: {
+                if scenario == "stop" { authority.revoke() }
+                return original?.matches(live) == true
+            },
+            write: { writes += 1; return .delivered },
+            effect: { effects += 1; return search ? .changed : .none },
+            evidence: "Synthetic Return", timing: .init(settle: .zero))
+        let ended = authority.endCommand(result)
+        #expect(approvals == 1 && covered)
+        if search {
+            #expect(ended.ok && writes == 1 && effects > 0)
+        } else if scenario == "uncertain" {
+            #expect(ended.dispatchCertainty == .possiblySent && writes == 1)
+            #expect(!authority.beginCommand(revision: revision, expiresAt: now + 60))
+        } else {
+            #expect(ended.dispatchCertainty == .notSent && writes == 0 && effects == 0)
+        }
+    }
+}

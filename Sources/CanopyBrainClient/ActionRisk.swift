@@ -38,6 +38,7 @@ struct RiskControl: Equatable, Sendable {
     var surface = Surface.window
     var web = false
     var isDefault = false
+    var userOnlyDialog = false
     var secure = false
     /// A credential or privacy word on a control that takes no text.
     var sensitiveWord = false
@@ -398,6 +399,70 @@ extension ActionRisk {
             MailRequest.archiveUndoCount(item.label) != nil
     }
 
+    // AX names can require a handoff, never grant permission. Do not infer a
+    // destructive action from a generic key or a file name in the Finder window.
+    static func requiresUser(_ name: String, bundle: String) -> Bool {
+        let tokens = Set(words(name))
+        switch bundle.lowercased() {
+        case "com.apple.finder":
+            return (tokens.contains("empty") && !tokens.isDisjoint(with: ["trash", "bin"])) ||
+                (!tokens.isDisjoint(with: ["delete", "deleting", "deleted", "erase"]) &&
+                 !tokens.isDisjoint(with: ["immediately", "permanently", "permanent"]))
+        case "com.apple.safari", "com.apple.safari.technologypreview":
+            return !tokens.isDisjoint(with: ["checkout", "pay", "payment", "purchase", "buy"]) ||
+                (tokens.contains("order") && !tokens.isDisjoint(with: ["place", "confirm", "submit"])) ||
+                (tokens.contains("check") && tokens.contains("out"))
+        default: return false
+        }
+    }
+
+    static func needsReturnBinding(_ bundle: String) -> Bool {
+        ["com.apple.finder", "com.apple.safari", "com.apple.safari.technologypreview"].contains(bundle.lowercased())
+    }
+
+    // Compare element identity as well as readable facts. A replacement button
+    // can have the same name and the same general approval reason.
+    struct ReturnBinding<Element: Equatable>: Equatable {
+        let focus: Element
+        let target: RiskControl
+        let owner: Element
+        let layer: RiskControl
+        let button: Element?
+        let buttonFacts: RiskControl?
+
+        func matches(_ current: Self?) -> Bool { current == self }
+    }
+
+    static let unknownReturn = Self.refuse("I can’t verify what Return would confirm. Please do this step yourself.")
+
+    static func handoff(_ control: RiskControl, returning: Bool = false) -> Self? {
+        let bundle = control.bundle.lowercased()
+        guard needsReturnBinding(bundle) else { return nil }
+        let finder = bundle == "com.apple.finder"
+        let refusal = Self.refuse(finder ? "Only you can permanently delete items in Finder."
+                                         : "Complete checkout yourself in Safari.")
+        let names = [control.label, control.identifier] + control.hints
+        let renaming = returning && finder && control.surface == .window && control.role == "AXTextField"
+        if !renaming && names.contains(where: { requiresUser($0, bundle: bundle) }) {
+            return refusal
+        }
+        let label = phrase(control.label)
+        let confirmation = ["ok", "delete", "confirm", "continue", "submit", "yes"].contains(label)
+        let activates = returning || control.isDefault || confirmation
+        if control.userOnlyDialog && (activates || control.role == "AXButton") { return refusal }
+        if control.surface == .dialog && control.role == "AXButton" && (label.isEmpty || confirmation) {
+            return .refuse("I can’t verify what this dialog confirms. Please handle it yourself.")
+        }
+        if !finder {
+            func checkout(_ address: String?) -> Bool {
+                guard let address, let parts = URLComponents(string: address) else { return false }
+                return requiresUser(parts.path, bundle: bundle) || requiresUser(parts.fragment ?? "", bundle: bundle)
+            }
+            if checkout(control.url) || (activates && checkout(control.page)) { return refusal }
+        }
+        return nil
+    }
+
     static func press(_ control: RiskControl) -> Self {
         let decision = control.frameSite.review(known(control))
         if control.bundle.lowercased() == "com.apple.mail", namesArchive(control) {
@@ -424,10 +489,7 @@ extension ActionRisk {
             return .refuse("Complete human verification yourself.")
         }
         let label = phrase(control.label)
-        if control.bundle == "com.apple.finder",
-           ["empty trash", "empty bin", "delete immediately", "delete permanently"].contains(label) {
-            return .refuse("Canopy cannot permanently delete items.")
-        }
+        if let refusal = handoff(control) { return refusal }
         if control.bundle == "com.apple.Notes", names.contains(where: { words($0).contains("locked") }) {
             return .refuse("This note is locked.")
         }
@@ -761,7 +823,8 @@ extension ActionRisk {
     static func shortcut(_ keys: String, bundle: String, field: RiskControl?, inMenu: Bool = false,
                          inDialog: Bool = false, menuItem: RiskControl? = nil,
                          selection: NSRange? = nil, nativeFocusRole: String? = nil,
-                         approvedDestination: Bool = false) -> Self {
+                         approvedDestination: Bool = false, returnTarget: RiskControl? = nil,
+                         layer: RiskControl? = nil, defaultButton: RiskControl? = nil) -> Self {
         guard let keys = canonicalKeys(keys) else { return .refuse("Unknown shortcut.") }
         guard !protected(bundle) else { return .refuse("Canopy does not operate this app.") }
         guard field?.secure != true else { return .refuse("Canopy does not type into secure fields.") }
@@ -778,6 +841,29 @@ extension ActionRisk {
         if id == "com.apple.finder", key == "backspace", keys.contains("cmd+"),
            keys.contains("shift+") || keys.contains("alt+") {
             return .refuse("Canopy cannot permanently delete items.")
+        }
+        if key == "return", needsReturnBinding(bundle) {
+            guard let target = returnTarget ?? field, target.bundle == bundle, !target.secure,
+                  field == nil || field == target,
+                  ["AXButton", "AXMenuButton", "AXLink", "AXTextField", "AXTextArea", "AXComboBox",
+                   "AXMenuItem", "AXSearchField"].contains(target.role) else { return unknownReturn }
+            if ["AXButton", "AXLink", "AXMenuButton", "AXMenuItem"].contains(target.role),
+               phrase(target.label).isEmpty { return unknownReturn }
+            if let refusal = handoff(target, returning: true) { return refusal }
+            // An ordinary URL doesn't identify the implicit submit action of a web form.
+            // Keep a grounded search eligible for the existing review, never auto-submit.
+            if target.web || target.page != nil {
+                guard let page = target.page, let url = URLComponents(string: page),
+                      ["https", "http"].contains(url.scheme?.lowercased() ?? ""), url.host?.isEmpty == false,
+                      target.subrole == "AXSearchField" || target.role == "AXSearchField" else { return unknownReturn }
+            }
+            if inDialog || layer?.surface == .dialog || target.surface == .dialog {
+                guard target.surface == .dialog, let layer, layer.bundle == bundle, layer.surface == .dialog,
+                      let button = defaultButton, button.bundle == bundle, button.isDefault,
+                      button.role == "AXButton", button.surface == .dialog, !button.secure,
+                      !phrase(button.label).isEmpty else { return unknownReturn }
+                if let refusal = handoff(layer, returning: true) ?? handoff(button, returning: true) { return refusal }
+            }
         }
         if key == "return" || (key == "tab" && editsWithKey(keys)) {
             if ["tab", "shift+tab"].contains(keys), field == nil, tabMovesFocus(nativeFocusRole),

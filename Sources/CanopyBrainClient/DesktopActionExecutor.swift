@@ -4404,6 +4404,7 @@ public final class DesktopActionExecutor {
                 return self.coverHold(control, role: role, observed: snapshot.frame, kind: action.kind,
                                mode: context.mode, window: window)
             },
+            finalTargetMatches: { !ActionRisk.needsReturnBinding(context.bundle) || facts() == seen },
             write: {
                 guard field else { return control.pressOnce() }
                 return AXUIElementSetAttributeValue(control, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
@@ -5082,9 +5083,31 @@ public final class DesktopActionExecutor {
         let approvedDest = context.authority.activeRevision.map {
             isApprovedSave(revision: $0, bundle: context.bundle, window: window)
         } ?? false
+        let bindReturn = keys.split(separator: "+").last == "return" && ActionRisk.needsReturnBinding(context.bundle)
+        func returnBinding() -> ActionRisk.ReturnBinding<AXUIElement>? {
+            guard bindReturn, let field, context.owns(field) else { return nil }
+            let owner = activeLayer ?? window
+            guard let chain = path(field, through: owner) else { return nil }
+            let target = RiskControl(field, chain: chain, window: window, bundle: context.bundle)
+            let layer = RiskControl(owner, chain: [owner], window: window, bundle: context.bundle)
+            var button: AXUIElement?
+            var facts: RiskControl?
+            if layer.surface == .dialog || target.surface == .dialog {
+                guard let item = owner.element(kAXDefaultButtonAttribute), context.owns(item),
+                      let pathToOwner = path(item, through: owner) else { return nil }
+                button = item
+                facts = RiskControl(item, chain: pathToOwner, window: window, bundle: context.bundle)
+            }
+            guard context.root.element(kAXFocusedUIElementAttribute) == field,
+                  button == nil || owner.element(kAXDefaultButtonAttribute) == button else { return nil }
+            return .init(focus: field, target: target, owner: owner, layer: layer, button: button, buttonFacts: facts)
+        }
+        let originalReturn = returnBinding()
         func risk() -> ActionRisk {
             let owner = activeLayer ?? window
-            let layer = RiskControl(owner, chain: [owner], window: window, bundle: context.bundle)
+            let freshReturn = returnBinding()
+            if bindReturn && originalReturn?.matches(freshReturn) != true { return .unknownReturn }
+            let layer = freshReturn?.layer ?? RiskControl(owner, chain: [owner], window: window, bundle: context.bundle)
             let role = activeLayer?.string(kAXRoleAttribute)
             // Secure input belongs to whichever app is in front. It matters only when keys are sent.
             guard field.map({ !$0.sensitive }) ?? true, command != nil || !IsSecureEventInputEnabled() else {
@@ -5092,13 +5115,15 @@ public final class DesktopActionExecutor {
             }
             let editor = field.flatMap { field -> RiskControl? in
                 guard field.editable else { return nil }
-                return RiskControl(field, chain: path(field, through: owner) ?? [field], window: window, bundle: context.bundle)
+                return freshReturn?.target ?? RiskControl(field, chain: path(field, through: owner) ?? [field],
+                                                           window: window, bundle: context.bundle)
             }
             if editsText && (editor?.role != roleAtStart || original == nil || destination == nil) {
                 return .refuse("Canopy cannot verify the document and selection.")
             }
-            if keys == "return", returnNamesFolder(in: context) { return .run }
-            if let menuItem, command != nil {
+            if keys == "return", layer.surface == .window, editor?.surface == .window,
+               returnNamesFolder(in: context) { return .run }
+            if !bindReturn, let menuItem, command != nil {
                 let quiet = QuietMenu.risk(menuItem, parents: menuItem.menuParents,
                                            appleSigned: isAppleSigned(context.target, bundle: context.bundle),
                                            windowClear: windowIsClear(window),
@@ -5112,7 +5137,8 @@ public final class DesktopActionExecutor {
                 inMenu: role == kAXMenuRole || role == "AXPopover",
                 inDialog: layer.surface == .dialog || editor?.surface == .dialog, menuItem: menuItem,
                 selection: selection, nativeFocusRole: nativeFocus ? roleAtStart : nil,
-                approvedDestination: approvedDest)
+                approvedDestination: approvedDest, returnTarget: freshReturn?.target, layer: layer,
+                defaultButton: freshReturn?.buttonFacts)
             return gated(decision, .keys(keys), on: editor, chain: field.flatMap { path($0, through: owner) } ?? [])
         }
         let naming = keys == "return" && returnNamesFolder(in: context)
@@ -5204,6 +5230,9 @@ public final class DesktopActionExecutor {
                                           kind: action.kind, mode: context.mode, window: window)
                 }
                 return self.applyPinnedStale() ? .refused("Observed layout changed", refresh: true) : nil
+            },
+            finalTargetMatches: {
+                !bindReturn || (context.stillCurrent() && originalReturn?.matches(returnBinding()) == true)
             },
             write: {
                 guard matchesEdit() else { return .unknown }

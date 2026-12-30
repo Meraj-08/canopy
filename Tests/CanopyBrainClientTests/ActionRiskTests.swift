@@ -398,7 +398,9 @@ struct ActionRiskTests {
             }
             for action in ["Submit", "Post", "Buy now", "Log in", "Sign in"] {
                 let button = RiskControl(role: "AXButton", label: action, bundle: bundle, web: true, form: .inside)
-                #expect(ActionRisk.press(button).asks, "\(bundle) \(action)")
+                let safari = ["com.apple.Safari", "com.apple.Safari.TechnologyPreview"].contains(bundle)
+                let expected: Outcome = safari && action == "Buy now" ? .refuse : .ask
+                #expect(outcome(.press(button)) == expected, "\(bundle) \(action)")
             }
         }
     }
@@ -599,6 +601,39 @@ struct ActionRiskTests {
         }
     }
 
+    @Test func returnRequiresGroundedFocusAndDefault() {
+        let safari = "com.apple.Safari", finder = "com.apple.finder"
+        var field = RiskControl(role: "AXTextField", label: "Quantity", bundle: safari, web: true)
+        #expect(outcome(.shortcut("return", bundle: safari, field: field)) == .refuse)
+        field.page = "https://shop.example/cart"
+        #expect(outcome(.shortcut("enter", bundle: safari, field: field)) == .refuse)
+        field.subrole = "AXSearchField"
+        #expect(outcome(.shortcut("return", bundle: finder, field: field)) == .refuse)
+        field.page = "https://shop.example/checkout"
+        #expect(outcome(.shortcut("cmd+return", bundle: safari, field: field)) == .refuse)
+        let unnamed = RiskControl(role: "AXButton", bundle: safari)
+        #expect(outcome(.shortcut("return", bundle: safari, field: nil, returnTarget: unnamed)) == .refuse)
+        let link = RiskControl(role: "AXLink", label: "Permanently Delete", bundle: finder)
+        #expect(outcome(.shortcut("return", bundle: finder, field: nil, returnTarget: link)) == .refuse)
+        let rename = RiskControl(role: "AXTextField", label: "Delete Immediately", bundle: finder, focusOnly: true)
+        #expect(ActionRisk.shortcut("return", bundle: finder, field: rename) == .run)
+        let layer = RiskControl(role: "AXSheet", bundle: finder, surface: .dialog)
+        var button = RiskControl(role: "AXButton", label: "Rename", bundle: finder, surface: .dialog, isDefault: true)
+        let target = RiskControl(role: "AXTextField", bundle: finder, surface: .dialog)
+        func check(_ item: RiskControl?) -> Outcome {
+            outcome(.shortcut("return", bundle: finder, field: target, inDialog: true, layer: layer, defaultButton: item))
+        }
+        #expect(check(nil) == .refuse)
+        button.bundle = safari
+        #expect(check(button) == .refuse)
+        button.bundle = finder
+        button.label = "OK"
+        #expect(check(button) == .refuse)
+        button.label = "Empty Trash"
+        #expect(check(button) == .refuse)
+        #expect(outcome(.press(RiskControl(role: "AXMenuItem", label: "Move to Trash", bundle: finder))) == .ask)
+    }
+
     @Test func modifiedReturnChordsAlwaysAsk() {
         let targets: [(String, String, String)] = [
             ("com.apple.TextEdit", "AXTextArea", ""),
@@ -651,7 +686,9 @@ struct ActionRiskTests {
         #expect(keys("return", "com.example.chat", note) == .ask)
         var search = RiskControl(role: "AXTextField", subrole: "AXSearchField", bundle: "com.apple.finder")
         #expect(keys("return", "com.apple.finder", search) == .ask)
+        search.bundle = "com.apple.Safari"
         search.web = true
+        search.page = "https://search.example/"
         #expect(keys("return", "com.apple.Safari", search) == .ask)
         search.secure = true
         #expect(keys("tab", "com.apple.Safari", search) == .refuse)
