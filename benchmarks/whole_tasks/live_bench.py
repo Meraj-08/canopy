@@ -510,6 +510,15 @@ def normalize_paired_report(report: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
+def _scheduled_runs(report: dict[str, Any]) -> Sequence[dict[str, Any]]:
+    runs = report.get("runs", [])
+    if "eligible_tasks" in report:
+        scheduled = count(report["eligible_tasks"])
+        if any(count(entry["metrics"].get("eligible")) != scheduled for entry in runs):
+            raise ValueError("Simulated provider count differs from report schedule")
+    return runs
+
+
 def _metrics_to_scorecard_row(entry: dict[str, Any]) -> dict[str, Any]:
     metrics = entry["metrics"]
     results = entry["results"]
@@ -551,7 +560,7 @@ def build_matched_scorecard(
 ) -> dict[str, Any]:
     """Keep independent sources separate. Only pair trials inside their original campaign."""
     rows: list[dict[str, Any]] = [
-        _metrics_to_scorecard_row(entry) for entry in bench_report.get("runs", [])
+        _metrics_to_scorecard_row(entry) for entry in _scheduled_runs(bench_report)
     ]
     rows.extend(normalize_everyday_report(rep) for rep in live_trial_reports)
     for rep in paired_reports:
@@ -608,7 +617,7 @@ def render_markdown_report(
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
 
-    for entry in bench_report.get("runs", []):
+    for entry in _scheduled_runs(bench_report):
         m = entry["metrics"]
         tok = m["tokens"]
         cost = m["cost"]

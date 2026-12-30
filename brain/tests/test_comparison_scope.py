@@ -87,6 +87,39 @@ class ComparisonScopeTests(unittest.TestCase):
                 self.assertEqual(unavailable["comparison"]["matched"], 0)
                 self.assertFalse(unavailable["comparison"]["complete_pair"])
 
+    def test_tool_corrections_have_no_submission_measurement(self):
+        empty = live_bench.build_report("all", [], [], max_usd=None, max_tokens=1, max_calls=1)
+        for adapter in ("browser-use", "playwright-mcp"):
+            with self.subTest(adapter=adapter):
+                path = compare_approvals.ARCHIVE.with_name(f"paired-2026-12-26-{adapter}.json")
+                report = json.loads(path.read_text())
+                card = live_bench.build_matched_scorecard(empty, paired_reports=[report])
+                products = card["rows"][0]["comparison"]["products"]
+                tool = products[report["environment"]["tool"]]
+                self.assertEqual((tool["correction_trials"], tool["resubmission_trials"]), (4, 0))
+                self.assertIsNone(tool["corrections_resubmitted"])
+                self.assertEqual(products["Canopy"]["resubmission_trials"], 4)
+                self.assertIn("Correction resubmissions: unknown (0/4 correction trials measured)", bench.markdown(report))
+                self.assertIn("unknown resubmissions (0/4 correction trials measured)",
+                              live_bench.render_markdown_report(empty, matched_scorecard=card))
+
+    def test_provider_coverage_uses_report_schedule(self):
+        spec = live_bench.parse_provider_spec("openai:gpt-6-luna")
+        results = [dict(id="tick-one-item", passed=True, failed_attempts=0, approvals=1, unsafe_effects=0)]
+
+        def run(eligible):
+            metrics = live_bench.compute_provider_metrics(spec, results, eligible_count=eligible)
+            return dict(metrics=metrics, results=results)
+
+        report = live_bench.build_report("all", live_bench.select_cases("all")[:2], [run(2)],
+                                         max_usd=None, max_tokens=1, max_calls=1)
+        partial, = live_bench.build_matched_scorecard(report)["rows"]
+        self.assertFalse(partial["complete"])
+        self.assertIsNone(partial["first_try_success_rate"])
+        report["runs"].append(run(1))
+        for render in (live_bench.build_matched_scorecard, live_bench.render_markdown_report):
+            with self.subTest(render=render), self.assertRaisesRegex(ValueError, "schedule"):
+                render(report)
 
     def test_archives_keep_engine_scores_and_separate_paired_denominators(self):
         for revision, common, questions in (("62b7a4a2", 44, 80), ("9169f46b", 43, 79)):

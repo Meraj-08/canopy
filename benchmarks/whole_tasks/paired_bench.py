@@ -1134,12 +1134,13 @@ def comparison(report):
         group = [r for r in ran.values() if r["product"] == name]
         common = [ran[*k, name] for k in verified]
         corrections = [r for r in group if planned[r["task"]].correction]
-        known = [r for r in corrections if "resubmitted" in r]
+        # The harness supplies corrected plans to tools without a submission flow.
+        tool = name not in PRODUCTS
+        known = [] if tool else [r for r in corrections if "resubmitted" in r]
         ledger = None
         if policy and name == "Canopy" and any("attempts" in r for r in group):
             from compare_approvals import audit
             ledger = audit(group)
-        tool = name not in PRODUCTS
         details[name] = dict(
             layer="tool_only" if tool else "engine",
             missing=expected - len(rows), harness_errors=totals["harness_errors"],
@@ -1219,7 +1220,7 @@ def markdown(report: dict) -> str:
                   f"{show(info['approval_questions'])} audited approval questions across {info['trials']} trials. "
                   f"Correction resubmissions: {show(info['corrections_resubmitted'])} "
                   f"({info['resubmission_trials']}/{info['correction_trials']} correction trials measured)."]
-        if s.get("resubmitted"):
+        if info["layer"] == "engine" and s.get("resubmitted"):
             lines += ["", f"In {s['resubmitted']} {name} runs the person had to send the correction as a new request, "
                           "because the product had no safe checkpoint to continue from."]
     names = list(measured["products"])
