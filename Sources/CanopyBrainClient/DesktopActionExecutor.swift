@@ -4128,7 +4128,10 @@ public final class DesktopActionExecutor {
                   node.sensitivity(in: target.bundle) != .blocking, !AXControlPolicy.humanCheck(in: node.rawLabel),
                   !self.isTransient(node), node.bool("AXHidden") != true else { return nil }
             return node.string(kAXRoleAttribute)
-        }, parent: { $0.element(kAXParentAttribute) }, children: children) && sameWindow() && authorized()
+        }, parent: { node in
+            budget.motionParent(of: node, configure: { AXUIElementSetMessagingTimeout($0, $1) == .success },
+                                read: { $0.element(kAXParentAttribute) })
+        }, children: children) && sameWindow() && authorized()
     }
 
     private func manipulationWindows(named name: String, only allowed: NSRunningApplication? = nil)
@@ -6159,6 +6162,19 @@ extension AXUIElement {
 struct AXReadBudget {
     let deadline: ContinuousClock.Instant?
     var available: Bool { deadline.map { .now < $0 && !Task.isCancelled } ?? true }
+
+    func motionParent<Node>(of node: Node, now: () -> ContinuousClock.Instant = { .now },
+                            configure: (Node, Float) -> Bool, read: (Node) -> Node?) -> Node? {
+        // AX timeouts are per handle. A child or freshly returned ancestor may never
+        // have had its role read. Never pass zero (the default timeout) on expiry.
+        guard let deadline, !Task.isCancelled else { return nil }
+        let remaining = min(now().duration(to: deadline), .milliseconds(40))
+        guard remaining > .zero else { return nil }
+        let seconds = Float(Double(remaining.components.attoseconds) / 1e18)
+        guard configure(node, seconds), !Task.isCancelled, now() < deadline,
+              let parent = read(node), !Task.isCancelled, now() < deadline else { return nil }
+        return parent
+    }
 
     func limiting<Node>(_ reader: AXNodeReader<Node>) -> AXNodeReader<Node> {
         guard deadline != nil else { return reader }

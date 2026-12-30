@@ -46,6 +46,52 @@ struct MotionReferenceTests {
         #expect(result == (tree == .original))
     }
 
+    @Test(arguments: ["original", "childTimeout", "ancestorTimeout", "lateSetup", "lateRead", "missing"])
+    func boundedParentReads(_ scenario: String) throws {
+        // Distinct AX proxies can represent the same element. Configure the actual proxy
+        // returned by each read, including the one received during the final ascent.
+        struct Handle: Hashable {
+            let id: Int
+            var fresh = false
+            static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+            func hash(into hasher: inout Hasher) { hasher.combine(id) }
+        }
+        let window = Handle(id: 3), group = Handle(id: 2), target = Handle(id: 1)
+        let reference = try #require(MotionReference(.init(element: AnyHashable(target), role: "AXCanvas",
+            frame: .zero, parents: [AnyHashable(group), AnyHashable(window)])))
+        let deadline = ContinuousClock.now + .milliseconds(700)
+        let budget = AXReadBudget(deadline: deadline)
+        var time = deadline - .milliseconds(700)
+        var trace: [String] = []
+        let matched = reference.matches(window: window, limit: 3, current: { true },
+            readRole: { $0 == target ? "AXCanvas" : "AXGroup" }, parent: { handle in
+                budget.motionParent(of: handle, now: { time }, configure: { node, seconds in
+                    trace.append(node.fresh ? "set fresh" : "set \(node.id)")
+                    #expect(seconds > 0 && seconds <= 0.04)
+                    if node.fresh { #expect(seconds <= 0.005) }
+                    if scenario == "lateSetup" { time = deadline }
+                    return scenario != "childTimeout" && !(scenario == "ancestorTimeout" && node.fresh)
+                }, read: { node in
+                    trace.append(node.fresh ? "read fresh" : "read \(node.id)")
+                    if scenario == "lateRead" { time = deadline }
+                    if scenario == "missing" { return nil }
+                    if node == target && scenario != "lateRead" { time = deadline - .milliseconds(5) }
+                    return node == target ? Handle(id: 2, fresh: true) : window
+                })
+            }, children: { node, _ in
+                (node == window ? [group] : node == group ? [target] : [], .complete)
+            })
+        #expect(matched == (scenario == "original"))
+        let steps = ["set 2", "read 2", "set 1", "read 1", "set 1", "read 1", "set fresh", "read fresh"]
+        let count = switch scenario {
+        case "childTimeout", "lateSetup": 1
+        case "missing", "lateRead": 2
+        case "ancestorTimeout": 7
+        default: 8
+        }
+        #expect(trace == Array(steps.prefix(count)))
+    }
+
     @Test func rejectsIncompleteOriginal() {
         for parents: [AnyHashable] in [[], [1], Array(2...66).map(AnyHashable.init)] {
             #expect(MotionReference(.init(element: 1, role: "AXCanvas", frame: .zero, parents: parents)) == nil)
