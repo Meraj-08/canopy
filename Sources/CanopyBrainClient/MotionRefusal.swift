@@ -36,6 +36,7 @@ package final class MotionRefusal {
     private var pinCurrent: (@MainActor () -> Bool)?
     private let comparisonNow: () -> ContinuousClock.Instant
     private let sourceCurrent: @MainActor () -> Bool
+    private let cacheCurrent: @MainActor () -> Bool
     package let frameDeadline: ContinuousClock.Instant
     private let session, command: String
     private let expiry: Double
@@ -53,8 +54,9 @@ package final class MotionRefusal {
         let generation = executor.captureGeneration
         self.init(target: pin.target, session: session, command: action.id, expiry: permit.expiresAt,
                   frameDeadline: pin.frame.boundAt + .seconds(WindowFrameCache.maxAge),
-                  sourceCurrent: { [weak stream, weak cache, weak executor] in
-            guard executor?.captureGeneration == generation, let stream, let cache, stream.isStreaming, stream.consentIsCurrent,
+                  sourceCurrent: { [weak stream] in stream?.consentIsCurrent == true },
+                  cacheCurrent: { [weak stream, weak cache, weak executor] in
+            guard executor?.captureGeneration == generation, let stream, let cache, stream.isStreaming,
                   !stream.hasPendingLocalNotice, stream.consentRevision == consent,
                   stream.activeMotionCache === cache else { return false }
             return cache.comparisonRevision == revision
@@ -65,11 +67,13 @@ package final class MotionRefusal {
          expiry: Double, frameDeadline: ContinuousClock.Instant,
          comparisonNow: @escaping () -> ContinuousClock.Instant = { .now },
          sourceCurrent: @escaping @MainActor () -> Bool = { true },
+         cacheCurrent: @escaping @MainActor () -> Bool = { true },
          pinCurrent: @escaping @MainActor () -> Bool) {
         reference = MotionReference(target)
         self.pinCurrent = pinCurrent
         self.comparisonNow = comparisonNow
         self.sourceCurrent = sourceCurrent
+        self.cacheCurrent = cacheCurrent
         self.session = session
         self.command = command
         self.expiry = expiry
@@ -115,8 +119,9 @@ package final class MotionRefusal {
             guard let limit = MotionComparison.deadline else { return false }
             @MainActor func available() -> Bool { !Task.isCancelled && comparisonNow() < limit }
             @MainActor func valid() -> Bool {
-                // The final foreground and gate checks also consume this deadline.
-                available() && sourceCurrent() && available() && authorityCurrent() && available()
+                // The output queue can advance during either consent or foreground AX reads.
+                available() && cacheCurrent() && sourceCurrent() && available() && cacheCurrent()
+                    && authorityCurrent() && cacheCurrent() && available()
             }
             return valid() && compare(original) && valid()
         }

@@ -81,6 +81,8 @@ struct NativeGateTests {
     @Test(arguments: [
         "move_read_ack_static", "move_read_ack_rebound", "move_read_ack_motion", "move_read_ack_during",
         "move_read_ack_session", "move_read_ack_newer", "move_read_ack_expired",
+        "move_read_ack_focus_drift", "move_read_ack_focus_return", "move_read_ack_focus_stopped",
+        "move_read_ack_focus_closed", "move_read_ack_focus_static",
         "move_read_ack", "move_read_ack_click", "move_read_ack_old", "move_read_ack_generated",
         "move_read_ack_duplicate", "move_read_ack_early", "move_read_ack_wrong", "move_read_ack_revoked",
         "move_read_relocated", "move_read_closed", "move_read_late_stop", "move_read_late_consent",
@@ -581,19 +583,50 @@ struct NativeGateTests {
                     #expect(stream?.activeMotionCache?.publishStill(newer) == true)
                 }
                 var scans = 0
+                let duringFocus = primitive.hasPrefix("move_read_ack_focus_")
+                var finalReads = 0
                 let matched = refusal.request(primitive == "move_read_ack_click" ? "Click that same target" : text,
                                               typed: primitive != "move_read_ack_generated",
                                               draft: primitive == "move_read_ack_old" ? old : next,
-                                              authorityCurrent: { authority.isActive }) { reference in
+                                              authorityCurrent: {
+                    // The foreground lookup can block while the output queue admits
+                    // samples. Keep the original focused window and gate unchanged.
+                    if duringFocus && scans == 1 {
+                        finalReads += 1
+                        guard let cache = stream?.activeMotionCache, let before = cache.comparisonRevision else {
+                            Issue.record("Missing comparison cache"); return false
+                        }
+                        switch primitive {
+                        case "move_read_ack_focus_stopped": cache.stop()
+                        case "move_read_ack_focus_closed": stream?.close()
+                        default:
+                            let time = max(stamp + 0.01, Date().timeIntervalSince1970)
+                            var observed = pixels
+                            if primitive != "move_read_ack_focus_static" { observed[0] += 1 }
+                            let grid = [UInt8](repeating: 80, count: 1024)
+                            _ = cache.admit(timestamp: time, sample: observed, motionGrid: grid,
+                                            gridWidth: 32, gridHeight: 32, now: time)
+                            if primitive == "move_read_ack_focus_return" {
+                                _ = cache.admit(timestamp: time + 0.01, sample: pixels, motionGrid: grid,
+                                                gridWidth: 32, gridHeight: 32, now: time + 0.01)
+                            }
+                        }
+                        #expect((cache.comparisonRevision == before) == (primitive == "move_read_ack_focus_static"))
+                        #expect(authority.isActive)
+                    }
+                    return authority.isActive
+                }) { reference in
                     scans += 1
                     if primitive == "move_read_ack_during" { consent = false }
                     return reference.matches(window: 51, limit: 2, current: { true },
                         readRole: { $0 == 51 ? "AXWindow" : "AXCanvas" }, parent: { _ in 51 },
                         children: { node, _ in (node == 51 ? [1] : [], .complete) })
                 }
-                let expected = ["move_read_ack", "move_read_ack_expired", "move_read_ack_static"].contains(primitive)
+                let expected = ["move_read_ack", "move_read_ack_expired", "move_read_ack_static",
+                                "move_read_ack_focus_static"].contains(primitive)
                 #expect(matched == expected)
-                #expect(scans == (expected || primitive == "move_read_ack_during" ? 1 : 0))
+                #expect(finalReads == (duringFocus ? 1 : 0))
+                #expect(scans == (expected || duringFocus || primitive == "move_read_ack_during" ? 1 : 0))
                 #expect(!refusal.acknowledge(event, draft: next))
                 let reused = refusal.request(text, typed: true, draft: UUID(), authorityCurrent: { true }, compare: { _ in true })
                 #expect(!reused)
