@@ -379,6 +379,10 @@ struct ActionRiskTests {
         #expect(link("Where to buy", "/checkout") == .refuse)
         #expect(link("Guide to the gender pay gap", "/pay") == .refuse)
         for (title, path) in [
+            ("Best Buy 4K TVs", "/tvs"),
+            ("Best Buy 65 inch TVs", "/tvs"),
+            ("Check if an item is out of stock", "/availability"),
+            ("Out of stock check", "/availability"),
             ("Best Buy laptops under $500", "/laptops"),
             ("Interview with researchers about the gender pay gap", "/articles/42"),
             ("Quick guide to the gender pay gap", "/articles/42"),
@@ -389,6 +393,10 @@ struct ActionRiskTests {
             #expect(link("Read more", "/" + slug) == .ask, "\(slug)")
             #expect(link(title, "/checkout") == .refuse)
             #expect(link(title, "/pay") == .refuse)
+            #expect(link(title, "/check-out/start") == .refuse)
+            #expect(link(title + " and check out", path) == .refuse)
+            #expect(link(title + " and buy 2 tickets", path) == .refuse)
+            #expect(link(title + " and pay 500", path) == .refuse)
             #expect(link(title + " — Pay $500", path) == .refuse)
             #expect(link(title + " — Buy tickets now", path) == .refuse)
             #expect(link(title + ": Pay remaining balance", path) == .refuse)

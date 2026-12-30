@@ -426,7 +426,9 @@ extension ActionRisk {
                 let after = terms.dropFirst(index + 1)
                 let previous = before.last ?? ""
                 let next = after.first ?? ""
-                if next.first?.isNumber == true ||
+                // A number after the retailer name can describe a product specification.
+                let retailer = previous == "best" && terms[index] == "buy"
+                if (!retailer && next.first?.isNumber == true) ||
                     ["now", "with", "via", "securely", "button", "here", "express"].contains(next) ||
                     ["confirm", "submit", "tap", "click", "complete", "proceed", "quick", "instant",
                      "please", "start", "express", "securely", "continue"].contains(previous) ||
@@ -477,7 +479,9 @@ extension ActionRisk {
                (linkPath == nil && !navigationRoute) || paymentInstruction(name) { return true }
             if tokens.contains("checkout") ||
                 (tokens.contains("order") && !tokens.isDisjoint(with: ["place", "confirm", "submit", "complete"])) { return true }
-            guard tokens.contains("check"), tokens.contains("out") else { return false }
+            guard zip(terms, terms.dropFirst()).contains(where: { $0 == "check" && $1 == "out" }) else {
+                return false
+            }
             // A link can invite someone to “check out” an article. Its destination
             // is checked independently, including paths such as /check-out/start.
             guard let linkPath, terms.count >= 4, terms.starts(with: ["check", "out"]),
