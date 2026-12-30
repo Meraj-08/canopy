@@ -25,7 +25,7 @@ def frame(message, size=None):
     return struct.pack("<I", len(data)) + data
 
 
-class RelayTests(unittest.TestCase):
+class RelayFixture(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(directory.cleanup)
@@ -46,7 +46,9 @@ class RelayTests(unittest.TestCase):
         self.reader = self.peer.makefile("rb")
         self.addCleanup(self.reader.close)
         self.assertEqual(self.reader.read(len(pair)), pair)
-        self.reply(dict(phase="inspect", request=dict(action="chart", label="Sales")))
+        self.reply(dict(phase="inspect", request=self.request))
+
+    request = dict(action="chart", label="Sales")
 
     def cleanup_host(self):
         if self.proc.poll() is None:
@@ -63,17 +65,33 @@ class RelayTests(unittest.TestCase):
         self.peer.sendall(data)
         self.assertEqual(self.proc.stdout.read(len(data)), data)
 
+    def exchange(self, message, response, size=None):
+        data = frame(message, size)
+        self.send(data[:2])
+        self.send(data[2:])
+        self.assertEqual(self.reader.read(len(data)), data)
+        self.reply(response)
+
+
+class ReadTests(RelayFixture):
+    request = dict(action="read")
+
+    def test_read_excerpt(self):
+        binding = dict(TAB, document="a" * 32)
+        self.exchange(dict(phase="prepare", binding=binding), dict(phase="review", ticket="ticket"))
+        self.exchange(dict(phase="approve", binding=binding, ticket="ticket"), dict(phase="dispatch"))
+        self.exchange(dict(phase="result", binding=binding, excerpt="Maps"), dict(phase="done"))
+        self.assertEqual(self.proc.wait(timeout=2), 0)
+
+
+class RelayTests(RelayFixture):
     def test_chart_metadata_and_terminal_done(self):
         for message, response in [
             (dict(phase="prepare", binding=BOUND), dict(phase="review", ticket="ticket")),
             (dict(phase="approve", binding=BOUND, ticket="ticket"), dict(phase="dispatch")),
             (dict(phase="result", binding=BOUND, excerpt=None), dict(phase="done")),
         ]:
-            data = frame(message, 16384)
-            self.send(data[:2])
-            self.send(data[2:])
-            self.assertEqual(self.reader.read(len(data)), data)
-            self.reply(response)
+            self.exchange(message, response, 16384)
         self.assertEqual(self.proc.wait(timeout=2), 0)
         self.assertEqual(self.reader.read(), b"")
 
@@ -108,14 +126,28 @@ class RelayTests(unittest.TestCase):
         self.proc.wait(timeout=2)
         self.assertEqual(self.proc.stdout.read(), b"")
 
-    def test_chart_result_cannot_carry_excerpt(self):
+    def assert_chart_excerpt_refused(self, binding):
         self.review()
         data = frame(dict(phase="approve", binding=BOUND, ticket="ticket"))
         self.send(data)
         self.assertEqual(self.reader.read(len(data)), data)
         self.reply(dict(phase="dispatch"))
-        self.send(frame(dict(phase="result", binding=BOUND, excerpt="fixture")))
+        self.send(frame(dict(phase="result", binding=binding, excerpt="fixture")))
         self.assertEqual(self.reader.read(1), b"")
+
+    def test_chart_result_cannot_carry_excerpt(self):
+        self.assert_chart_excerpt_refused(BOUND)
+
+    def test_missing_chart_cannot_enable_excerpt(self):
+        binding = BOUND.copy()
+        del binding["chart"]
+        self.assert_chart_excerpt_refused(binding)
+
+    def test_null_chart_cannot_enable_excerpt(self):
+        self.assert_chart_excerpt_refused(dict(BOUND, chart=None))
+
+    def test_changed_tab_cannot_enable_excerpt(self):
+        self.assert_chart_excerpt_refused(dict(TAB, tab=9, document="b" * 32))
 
     def test_missing_ticket(self):
         self.review()

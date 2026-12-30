@@ -68,14 +68,13 @@ def read_frame(fd, other, phase, fields):
     check_fields(message, {"phase": str, **fields})
     if message["phase"] != phase:
         raise ValueError
-    if phase == "result" and message["binding"].get("chart") is not None and message.get("excerpt") is not None:
-        raise ValueError
     return header + data, message
 
 
 def main():
     if not re.fullmatch(r"chrome-extension://[a-p]{32}/", sys.argv[1]):
         return
+    action = None
     with socket.socket(socket.AF_UNIX) as channel:
         for phase, fields, reply, response in STEPS:
             frame, message = read_frame(0, None if phase == "pair" else channel.fileno(), phase, fields)
@@ -85,8 +84,13 @@ def main():
                     return
                 identifier = hashlib.sha256(code.encode("ascii")).hexdigest()[:32]
                 channel.connect(os.path.expanduser("~/.canopy-tab-" + identifier))
+            elif phase == "result" and message.get("excerpt") is not None:
+                if action != "read" or message["binding"].get("chart") is not None:
+                    raise ValueError
             channel.sendall(frame)
-            answer, _ = read_frame(channel.fileno(), 0, reply, response)
+            answer, response_message = read_frame(channel.fileno(), 0, reply, response)
+            if reply == "inspect":
+                action = response_message["request"]["action"]
             sys.stdout.buffer.write(answer)
             sys.stdout.buffer.flush()
 
