@@ -7,8 +7,8 @@ import Testing
 @MainActor
 struct LiveConversationTests {
     // Supply the state after a verified handshake. The connection is never opened.
-    private func withRecording(isPrivate: Bool = false,
-                               _ test: (LiveSessionController, BrainConnection) async throws -> Void) async throws {
+    func withRecording(isPrivate: Bool = false,
+                       _ test: (LiveSessionController, BrainConnection) async throws -> Void) async throws {
         let domain = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))
         defer { defaults.removePersistentDomain(forName: domain) }

@@ -130,7 +130,13 @@ final class LiveSessionController: ObservableObject {
     @Published var textEditFirstFailure: String?
     var tracingTextEdit = false
     static let textEditLog = Logger(subsystem: "dev.canopy.Canopy", category: "TextEditEntry")
-    @Published var activeEntryID: UUID?
+    @Published var activeEntryID: UUID? {
+        didSet {
+            if activeEntryID != oldValue { instantReplyEntryID = nil }
+        }
+    }
+    /// Instant commands retain a checked outcome, but their text is also a written reply.
+    var instantReplyEntryID: UUID?
     @Published var taskView = TaskView()
     var productionE2EObserver: ((ProductionE2ERuntimeEvent) -> Void)?
     var productionE2ETargetDocument: URL?

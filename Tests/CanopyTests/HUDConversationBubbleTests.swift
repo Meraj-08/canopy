@@ -119,10 +119,140 @@ struct HUDConversationBubbleTests {
         try await finishPreview("A plan-only reply.", on: session)
 
         #expect(session.activeMode == .guide)
+        #expect(!session.hasGuidePanelReply)
         #expect(session.overlayController.conversationTargetFrame == nil)
         #expect(session.compactConversationBubble(dismissed: nil) != nil)
         #expect(session.conversationBubbleTargetSource == .passive)
     }
+
+    #if DEBUG
+    @Test(arguments: ["preview", "completed", "instant"])
+    func planOnlyReplyReadyShowsOneFilteredAnswerAndKeepsDistinctWarnings(result: String) async throws {
+        _ = NSApplication.shared
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let choice = VoiceChoice(defaults: defaults, environment: [:], helper: nil, listMicrophones: { [] })
+        let session = LiveSessionController(defaults: defaults, foreground: { nil },
+                                            conversations: ConversationStore(inMemory: true), voiceChoice: choice)
+        session.activeMode = .guide
+        session.overlayController.showsCompanion = false
+        let prefix = String(repeating: "Return route. ", count: 160)
+        let expected = prefix + "Example key: [REDACTED:AWS_KEY]"
+        let raw = prefix + "Example key: AKIAIOSFODNN7EXAMPLE"
+        if result == "preview" {
+            session.enterPlanOnly()
+            try await finishPreview(raw, on: session)
+        } else {
+            try #require(session.beginTurn(goal: "Explain the example", target: nil, mode: .guide))
+            session.isRunning = true
+            // Instant commands normally return localized copy. Exercise display parity with synthetic text.
+            let event: BrainServerEvent = result == "instant" ? .instantReply(raw)
+                : .plannerResult(status: "completed", summary: raw)
+            await session.handleServerEvent(event)
+        }
+        let original: TaskState = result == "instant" ? .ended(.checked(raw)) : .ended(.reply(raw))
+        #expect(session.taskState == original)
+        #expect(session.statusLine == raw)
+        let caption = session.overlayController.currentCaption
+        #expect(!session.overlayController.showsCompanion)
+        #expect(caption.caption == expected)
+        #expect(caption.accessibilityLabel == "\(caption.headline): \(expected)")
+        try #require(session.activeMode == .guide && session.hasGuidePanelReply == (result != "preview"))
+        let reply = try #require(session.compactConversationBubble(dismissed: nil))
+        #expect(reply.fullText == expected && reply.text != expected)
+
+        let probe = GuideReplyProbe()
+        let editor = HUDEditor()
+        let panel = AssistantPanel.makeHUDPanel()
+        let host = AssistantHostingView(rootView: AnyView(EmptyView()))
+        host.editor = editor
+        panel.editor = editor
+        panel.contentView = host
+        defer {
+            probe.trigger = nil
+            panel.contentView = nil
+        }
+        @MainActor func mount() throws -> CanopyHUD {
+            var hud = CanopyHUD(liveSession: session, expanded: probe.binding, openWorkspace: {},
+                                openSettings: {}, editor: editor, hideAssistant: {}, maximumCompactBubbleSize: nil)
+            hud.activeAppBundle = { nil }
+            host.rootView = AnyView(hud.defaultAppStorage(defaults)
+                .onPreferenceChange(RenderedPanelLines.self) { lines in
+                    MainActor.assumeIsolated { probe.lines = lines }
+                })
+            panel.setContentSize(host.fittingSize)
+            host.layoutSubtreeIfNeeded()
+            let image = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: image)
+            return hud
+        }
+
+        let compact = try mount()
+        host.rootView = AnyView(compact.replyReadyPill.buttonStyle(GuideReplyStyle(probe: probe)))
+        host.layoutSubtreeIfNeeded()
+        let trigger = try #require(probe.trigger)
+        trigger()
+        try #require(probe.expanded && probe.expansions == 1)
+        _ = try mount()
+        let line = result == "instant" ? expected + " Done on this Mac, no model used." : expected
+        #expect(probe.lines == [line])
+        let warning = "The window changed. Check the target."
+        session.statusLine = warning
+        _ = try mount()
+        #expect(probe.lines == [line, warning])
+        try checkCompactMenuReply(session, expected: line)
+        #expect(session.statusLine == warning)
+        #expect(session.taskState == original)
+
+        if result == "instant" {
+            let previous = try #require(session.activeEntryID)
+            #expect(session.instantReplyEntryID == previous)
+            let receipt = "The window position was verified."
+            try #require(session.beginTurn(goal: "Check position", target: nil, mode: .guide))
+            #expect(session.activeEntryID != previous)
+            #expect(session.instantReplyEntryID == nil)
+            session.isRunning = true
+            await session.handleServerEvent(.plannerResult(status: "verified", summary: receipt))
+            // A late terminal event cannot turn the verified receipt back into a reply.
+            await session.handleServerEvent(.instantReply(raw))
+            #expect(session.instantReplyEntryID == nil)
+            #expect(session.statusLine == receipt)
+            #expect(session.taskState == .ended(.checked(receipt)))
+            #expect(session.panelReplyText == nil)
+            #expect(session.overlayController.currentCaption.caption == receipt)
+            try checkCompactMenuReply(session, expected: receipt)
+        }
+    }
+
+    @Test func newConversationForgetsTheInstantReplyBeforeTheNextVerification() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let choice = VoiceChoice(defaults: defaults, environment: [:], helper: nil, listMicrophones: { [] })
+        let store = ConversationStore(inMemory: true)
+        let session = LiveSessionController(defaults: defaults, foreground: { nil },
+                                            conversations: store, voiceChoice: choice)
+        session.overlayController.showsCompanion = false
+        session.activeMode = .guide
+        try #require(session.beginTurn(goal: "Explain the example", target: nil, mode: .guide))
+        session.isRunning = true
+        await session.handleServerEvent(.instantReply("First reply"))
+        try #require(session.instantReplyEntryID != nil)
+
+        _ = store.newConversation()
+        #expect(session.activeEntryID == nil)
+        #expect(session.instantReplyEntryID == nil)
+        #expect(session.panelReplyText == nil)
+        try #require(session.beginTurn(goal: "Check position", target: nil, mode: .guide))
+        session.isRunning = true
+        let receipt = "The position was verified."
+        await session.handleServerEvent(.taskUpdated(status: "verified", summary: receipt))
+        #expect(session.taskState == .ended(.checked(receipt)))
+        #expect(session.panelReplyText == nil)
+        #expect(session.overlayController.currentCaption.caption == receipt)
+    }
+    #endif
 
     @Test func transcriptReviewHidesThePreviousPreviewAndItsCompletionCue() async throws {
         let session = LiveSessionController(foreground: { nil })
@@ -289,3 +419,28 @@ private final class ReplyPanel: OverlayPanel {
     func hide() { visible = false }
     func close() { hide() }
 }
+
+#if DEBUG
+/// Host the actual menu content offscreen without opening a system menu.
+@MainActor
+func checkCompactMenuReply(_ session: LiveSessionController, expected: String) throws {
+    let original = session.taskState
+    let probe = GuideReplyProbe()
+    let menu = ConnectedMenuBar(session: session, openPip: {}, openHistory: {}, openSettings: {})
+        .defaultAppStorage(session.defaults)
+        .onPreferenceChange(RenderedPanelLines.self) { lines in
+            MainActor.assumeIsolated { probe.lines = lines }
+        }
+    let panel = AssistantPanel.makeHUDPanel()
+    let host = AssistantHostingView(rootView: menu)
+    panel.contentView = host
+    defer { panel.contentView = nil }
+    panel.setContentSize(host.fittingSize)
+    host.layoutSubtreeIfNeeded()
+    let image = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+    host.cacheDisplay(in: host.bounds, to: image)
+    #expect(probe.lines == [expected])
+    #expect(session.taskState == original)
+    #expect(!panel.isKeyWindow && !panel.isVisible)
+}
+#endif

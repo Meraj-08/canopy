@@ -9,6 +9,7 @@ final class HUDEditor: ObservableObject {
     var artwork: ((PipArtwork) -> Void)?
     var cloudPress = PipPress()
     var hitRegions: [CGRect] = []
+    @Published var textZoom = PipTextZoom()
     @Published var voiceOpen = false
     @Published var showsRunDetails = false
     @Published var hovering = false
@@ -113,13 +114,19 @@ struct CanopyHUD: View {
     private var compactActivity: Bool { !expanded && canStop }
     private var voiceAvailable: Bool { liveSession.hudLocalVoiceAvailable }
     private var sessionStatus: String? {
-        if let reply = liveSession.streamingReply { return reply }
+        if let reply = liveSession.streamingReply {
+            guard liveSession.hasGuidePanelReply else { return reply }
+            return expanded ? liveSession.guidePanelText(reply, streaming: true) : nil
+        }
         if liveSession.companion.state == .stopped && phase == .reviewing {
             return liveSession.statusLine
         }
         guard !phase.hidesSessionDetails else { return nil }
         if voice.activity.hidesHUDSessionDetails(localVoiceAvailable: voiceAvailable) { return nil }
         let status = liveSession.statusLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The expanded panel already presents this outcome in its scrollable reply row.
+        if let text = liveSession.panelReplyText,
+           status == text.trimmingCharacters(in: .whitespacesAndNewlines) { return nil }
         if phase == .waiting && status == "Waiting for your review" { return nil }
         guard !status.isEmpty, status != "Ready",
               status.trimmingCharacters(in: CharacterSet(charactersIn: ".…")) != activity?.title else { return nil }
@@ -147,6 +154,7 @@ struct CanopyHUD: View {
     var body: some View {
         FittedPanel(maxSize: maximumExpandedSize) { hudLayout }
         .pipInput(editor)
+        .environment(\.pipTextZoom, editor.textZoom)
         .environment(\.pipHideStopsWork, canStop)
         .environment(\.pipComposerFocus, $fieldFocused)
         .task(id: ComposerMotionRequest(expanded: expanded, reduceMotion: reduceMotion)) {
@@ -199,56 +207,81 @@ struct CanopyHUD: View {
         let replyID = reply?.id
         let trackedReplyID = tracksPassiveReplyTarget ? replyID : nil
         let bubbleSize = reply == nil ? nil : maximumCompactBubbleSize
+        // An exiting composer is decorative. Give the compact reply the space
+        // immediately so its fallback control stays inside the panel on collapse.
+        let showingComposerExit = reply == nil && showsComposerExit
         return VStack(spacing: expanded ? 5 : 2) {
             cloudButton
-                .contextMenu { Button("Settings…", action: openSettings) }
+                .contextMenu {
+                    Button("Larger Text (⌘+)") { editor.textZoom.apply(.larger) }
+                        .disabled(editor.textZoom.extraPoints == 8)
+                    Button("Smaller Text (⌘−)") { editor.textZoom.apply(.smaller) }
+                        .disabled(editor.textZoom.extraPoints == 0)
+                    Button("Actual Size (⌘0)") { editor.textZoom.apply(.reset) }
+                    Divider()
+                    Button("Settings…", action: openSettings)
+                }
                 .zIndex(compactActivity ? 1 : 0)
             if expanded {
                 if approvalPending {
                     VStack(spacing: 4) {
-                        if let activity { Text(activity.title).font(.callout) }
+                        if let activity { Text(activity.title).font(editor.textZoom.font(.callout, size: 12)) }
                         HStack {
                             Button("Show the question", action: liveSession.bringPendingReviewForward)
                                 .buttonStyle(.canopySecondary)
                             Button("Stop", role: .destructive, action: stop)
                         }
-                    }.pipRegion()
-                } else if canStop && (!panelHasStop || liveSession.liveEnabled) {
+                    }
+                    .frame(maxWidth: expandedColumnWidth)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .pipRegion()
+                } else if canStop && (!panelHasStop || liveSession.liveEnabled || editor.textZoom.extraPoints > 0) {
                     HStack {
-                        if let activity { Text(activity.title).font(.callout) }
-                        if !panelHasStop {
+                        if let activity { Text(activity.title).font(editor.textZoom.font(.callout, size: 12)) }
+                        // Keep Stop above scrolling text when zoom can push the task header offscreen.
+                        if !panelHasStop || editor.textZoom.extraPoints > 0 {
                             expandedStopButton
                         }
-                    }.pipRegion()
+                    }
+                    .frame(maxWidth: expandedColumnWidth)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .pipRegion()
                 }
                 HUDConnectionIndicator(health: liveSession.connectionHealth)
-                FittedPanel(maxSize: maximumExpandedSize) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        if let title = liveSession.hudTaskTitle { HUDTaskTitleView(title: title) }
-                        WrittenHintPanel(session: liveSession, hints: liveSession.writtenHints)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        if let transcript = draft.pendingTranscript { transcriptReview(transcript) }
-                        composer
-                        watchPanel.frame(maxWidth: .infinity, alignment: .leading)
-                        if let sessionStatus {
-                            Text(verbatim: sessionStatus)
-                                .lineLimit(liveSession.streamingReply == nil ? nil : 5)
-                                .truncationMode(liveSession.streamingReply == nil ? .tail : .head)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                FittedPanel(maxSize: maximumExpandedSize, fitsRemainingHeight: true) {
+                    ScrollView(.vertical) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            if let title = liveSession.hudTaskTitle { HUDTaskTitleView(title: title) }
+                            WrittenHintPanel(session: liveSession, hints: liveSession.writtenHints)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                            if let transcript = draft.pendingTranscript { transcriptReview(transcript) }
+                            composer
+                            watchPanel.frame(maxWidth: .infinity, alignment: .leading)
+                            if let sessionStatus {
+                                Text(verbatim: sessionStatus)
+                                    #if DEBUG
+                                    .preference(key: RenderedPanelLines.self, value: [sessionStatus])
+                                    #endif
+                                    .lineLimit(liveSession.streamingReply == nil ? nil : 5)
+                                    .truncationMode(liveSession.streamingReply == nil ? .tail : .head)
+                                    .font(editor.textZoom.font(.caption, size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         }
+                        .frame(maxWidth: expandedColumnWidth, alignment: .leading)
                     }
-                    .frame(maxWidth: expandedColumnWidth, alignment: .leading)
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(width: expandedColumnWidth)
                 }
                 .onGeometryChange(for: CGSize.self, of: { $0.size }) { composerSize = $0 }
                 .pipRegion()
                 .modifier(ComposerPresentation(pose: reduceMotion ? .rest : composerPose,
                                                height: composerSize.height))
-            } else if (bubbleSize == nil && showsComposerExit) || showsCompactDetails {
+            } else if showingComposerExit || showsCompactDetails {
                 ZStack(alignment: .top) {
-                    if bubbleSize == nil && showsComposerExit {
+                    if showingComposerExit {
                         // Only the surface departs. Draft, review and voice controls
                         // leave the layout and accessibility tree on collapse.
                         let shape = RoundedRectangle(cornerRadius: 21)
@@ -264,7 +297,7 @@ struct CanopyHUD: View {
                             .padding(.top, 3)
                     }
                     if showsCompactDetails {
-                        compactDetails.frame(maxWidth: bubbleSize?.width).pipRegion()
+                        compactDetails.pipStatusFrame(bubbleSize).pipRegion()
                     }
                 }
             }
@@ -277,7 +310,9 @@ struct CanopyHUD: View {
                                        readingFullAnswer: readingFullAnswer,
                                        open: { editor.toggleReply(reply.id) },
                                        dismiss: { editor.dismissedReply = reply.id })
-                        .id(reply.id).pipRegion()
+                        .font(editor.textZoom.font(.callout, size: 12))
+                        .pipReadableReply().id(reply.id)
+                        .onChange(of: editor.textZoom) { _, _ in compactReplyGeometryChanged() }
                 } else if let reply, !reply.isStreaming {
                     replyReadyPill.buttonStyle(.plain)
                 }
@@ -286,7 +321,9 @@ struct CanopyHUD: View {
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
             }
         }
-        .fixedSize()
+        .pipReplyBudget(bubbleSize)
+        .pipReplyFallback { overflowReplyButton.buttonStyle(.plain) }
+        .fixedSize(horizontal: true, vertical: !expanded)
         .onChange(of: reply, initial: true) { _, _ in compactReplyGeometryChanged() }
         .onChange(of: editor.expandedReply) { _, _ in compactReplyGeometryChanged() }
         .task(id: trackedReplyID) {
@@ -324,34 +361,37 @@ struct CanopyHUD: View {
         return sessionStatus
     }
 
+    var expandedStopButton: some View {
+        let label = Text(verbatim: liveSession.pipStopLabel)
+        return Button(role: .destructive, action: stop) { label }
+            .help(liveSession.pipStopLabel)
+            #if DEBUG
+            .reportStopControl(label)
+            #endif
+    }
+
+    var compactStopButton: some View {
+        capturePill(title: compactStatusTitle ?? "").stopButton
+    }
+
+    func capturePill(title: String) -> PipCapturePill {
+        PipCapturePill(title: title, zoom: editor.textZoom,
+                       stopLabel: liveSession.pipStopLabel, stop: stop,
+                       endVoice: liveSession.pipNeedsTaskStop && liveSession.micEnabled
+                           ? { liveSession.setMicrophoneEnabled(false) } : nil)
+    }
+
     private var compactDetails: some View {
         VStack(spacing: 2) {
             if let compactStatusTitle, canStop {
-                HStack(spacing: 1) {
-                    Text(compactStatusTitle).font(.callout.weight(.medium))
-                    if liveSession.pipNeedsTaskStop && liveSession.micEnabled {
-                        Button {
-                            liveSession.setMicrophoneEnabled(false)
-                        } label: {
-                            Image(systemName: "mic.slash")
-                                .frame(width: 26, height: 27)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Turn off microphone")
-                    }
-                    compactStopButton
-                        .buttonStyle(.plain)
-                }
-                .padding(.leading, 10)
-                .padding(.trailing, 1)
-                .padding(.vertical, 1)
-                .background(.regularMaterial, in: Capsule())
-                .overlay { Capsule().strokeBorder(.primary.opacity(0.12)).allowsHitTesting(false) }
-                // Pip's 60×45 canvas extends a little beyond the neutral 56×42 body.
-                .padding(.top, phase.expression == .neutral ? -11 : -9)
+                capturePill(title: compactStatusTitle)
+                    .buttonStyle(.plain)
+                    // Pip's 60×45 canvas extends a little beyond the neutral 56×42 body.
+                    .padding(.top, phase.expression == .neutral ? -11 : -9)
             } else if let activity {
                 pill {
                     Label(activity.title, systemImage: activity.icon)
+                        .font(editor.textZoom.font(.caption.weight(.medium), size: 11, weight: .medium))
                 }
             }
             if liveSession.showsLiveRequestHint && (phase == .listening || phase == .microphone) {
@@ -389,9 +429,15 @@ struct CanopyHUD: View {
         }
     }
 
-    private func updateAppNotesTarget() {
+    var overflowReplyButton: some View { PipOverflowReplyButton(expanded: $expanded) }
+
+    var activeAppBundle: @MainActor () -> String? = {
         let app = NSWorkspace.shared.frontmostApplication
-        appNotesEditor.updateActiveBundle(app?.isActive == true ? app?.bundleIdentifier : nil)
+        return app?.isActive == true ? app?.bundleIdentifier : nil
+    }
+
+    private func updateAppNotesTarget() {
+        appNotesEditor.updateActiveBundle(activeAppBundle())
     }
 
     private var cloudButton: some View {
@@ -426,7 +472,7 @@ struct CanopyHUD: View {
             }
             if !draft.notice.isEmpty {
                 Text(verbatim: draft.notice)
-                    .font(.caption)
+                    .font(editor.textZoom.font(.caption, size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -447,7 +493,7 @@ struct CanopyHUD: View {
             }
             if liveSession.voiceDraftReview.stage == .editing {
                 Text("Review before sending. This suggestion expires and clears if the target or access changes.")
-                    .font(.caption)
+                    .font(editor.textZoom.font(.caption, size: 11))
                     .foregroundStyle(Color.commandDetail(scheme))
                 Button("Discard", action: liveSession.discardVoiceDraft)
                     .buttonStyle(.link)
@@ -480,7 +526,7 @@ struct CanopyHUD: View {
         VStack(alignment: .leading, spacing: 5) {
             Text("Transcript").font(.caption.weight(.semibold))
             Text(text)
-                .font(.callout)
+                .font(editor.textZoom.font(.callout, size: 12))
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
             HStack {
@@ -506,37 +552,23 @@ struct CanopyHUD: View {
     // Unlike the status pills, this button sits outside compactDetails' input region.
     var replyReadyPill: some View {
         detailPill("Reply ready", icon: "text.bubble").pipRegion()
+            // Keep fractional SwiftUI alignment inside the integral AppKit frame.
+            .padding(.horizontal, 1)
     }
 
     private func detailPill(_ text: String, icon: String?) -> some View {
         Button { expanded = true } label: {
             pill {
                 if let icon { Image(systemName: icon).accessibilityHidden(true) }
-                Text(text).lineLimit(1).frame(maxWidth: 290)
+                Text(text)
+                    .font(editor.textZoom.font(.caption.weight(.medium), size: 11, weight: .medium))
+                    .lineLimit(editor.textZoom.extraPoints == 0 ? 1 : 2)
+                    .frame(maxWidth: 290)
             }
             .contentShape(Capsule())
         }
         .help("Open Canopy to read the full message")
         .accessibilityHint("Open Canopy to read the full message")
-    }
-
-    var expandedStopButton: some View {
-        Button(liveSession.pipStopLabel, role: .destructive, action: stop)
-            .help(liveSession.pipStopLabel)
-    }
-
-    var compactStopButton: some View {
-        Button(role: .destructive, action: stop) {
-            RoundedRectangle(cornerRadius: 1.2)
-                .fill(.black)
-                .frame(width: 6, height: 6)
-                .frame(width: 16, height: 16)
-                .background(.white, in: Circle())
-                .frame(width: 27, height: 27)
-                .contentShape(Circle())
-        }
-        .accessibilityLabel(liveSession.pipStopLabel)
-        .help(liveSession.pipStopLabel)
     }
 
     private func stop() {
@@ -558,11 +590,14 @@ private struct ComposerMotionRequest: Equatable {
 /// Reports at most the space the assistant window has, so a long reply cannot grow past it.
 private struct FittedPanel: Layout {
     var maxSize: CGSize
+    var fitsRemainingHeight = false
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         guard let view = subviews.first else { return .zero }
         let fitted = view.sizeThatFits(ProposedViewSize(width: maxSize.width, height: nil))
-        return CGSize(width: min(fitted.width, maxSize.width), height: min(fitted.height, maxSize.height))
+        let available = fitsRemainingHeight ? (proposal.height ?? maxSize.height) : maxSize.height
+        let height = min(fitted.height, maxSize.height, available)
+        return CGSize(width: min(fitted.width, maxSize.width), height: height)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
@@ -586,12 +621,155 @@ private struct ComposerPresentation: ViewModifier {
     }
 }
 
+/// Register the controls themselves because the top of this row overlaps the cloud.
+struct PipCapturePill: View {
+    let title: String
+    let zoom: PipTextZoom
+    let stopLabel: String
+    let stop: () -> Void
+    let endVoice: (() -> Void)?
+
+    var stopButton: some View {
+        Button(role: .destructive, action: stop) {
+            RoundedRectangle(cornerRadius: 1.2)
+                .fill(.black)
+                .frame(width: 6, height: 6)
+                .frame(width: 16, height: 16)
+                .background(.white, in: Circle())
+                .frame(width: 27, height: 27)
+                .contentShape(Circle())
+        }
+        .accessibilityLabel(stopLabel)
+        .help(stopLabel)
+        .pipRegion()
+        #if DEBUG
+        .reportStopControl(nil)
+        #endif
+    }
+
+    var body: some View {
+        HStack(spacing: 1) {
+            DisclosureLayout {
+                Text(title).font(zoom.font(.callout.weight(.medium), size: 12, weight: .medium))
+            }
+            .frame(maxWidth: DisclosureLayout.maximumWidth)
+            .layoutPriority(-1)
+            if let endVoice {
+                Button(action: endVoice) {
+                    Image(systemName: "mic.slash")
+                        .frame(width: 26, height: 27)
+                }
+                .accessibilityLabel("Turn off microphone and stop session")
+                .help("Turn off microphone and stop session")
+                .pipRegion()
+            }
+            stopButton
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 1)
+        .padding(.vertical, 1)
+        .background(.regularMaterial, in: Capsule())
+        .overlay { Capsule().strokeBorder(.primary.opacity(0.12)).allowsHitTesting(false) }
+    }
+
+    // AppKit asks for the ideal size without a width. Measure wrapping at
+    // the same cap used for display so the host includes every line.
+    private struct DisclosureLayout: Layout {
+        static let maximumWidth: CGFloat = 260
+
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+            let width = min(proposal.width ?? Self.maximumWidth, Self.maximumWidth)
+            return subviews[0].sizeThatFits(.init(width: width, height: nil))
+        }
+
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+            subviews[0].place(at: bounds.origin, proposal: .init(width: bounds.width, height: nil))
+        }
+    }
+}
+
+struct PipOverflowReplyButton: View {
+    @Binding var expanded: Bool
+
+    var body: some View {
+        Button { expanded = true } label: {
+            Image(systemName: "text.bubble")
+                .frame(width: 36, height: 36)
+                .background(.regularMaterial, in: Circle())
+        }
+        .accessibilityLabel("Reply ready")
+        .help("Open Canopy to read the full message")
+        .pipRegion()
+    }
+}
+
+private struct PipReplyOverflow: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
+}
+
+extension View {
+    func pipReadableReply() -> some View {
+        let minimum = ConversationBubblePlacement.minimumBubbleHeight
+        // Prefer the natural reply, then a scrolling reply that can shrink to
+        // the placement minimum. Never leave clipped buttons beneath a disclosure.
+        return ViewThatFits(in: .vertical) {
+            self.frame(minHeight: minimum).pipRegion()
+            self.frame(minHeight: minimum, idealHeight: minimum).pipRegion()
+            Color.clear.frame(height: 0).allowsHitTesting(false).preference(key: PipReplyOverflow.self, value: true)
+        }
+    }
+
+    func pipReplyFallback<ButtonView: View>(@ViewBuilder button: @escaping () -> ButtonView) -> some View {
+        overlayPreferenceValue(PipReplyOverflow.self, alignment: .topTrailing) { overflow in
+            if overflow {
+                button().padding(6)
+            }
+        }
+    }
+}
+
+#if DEBUG
+/// Hidden hosts have no AX children. Report the laid-out button in the same
+/// coordinates as the input regions, including its visible Text when expanded.
+struct RenderedStopControl: PreferenceKey {
+    struct Control: Equatable {
+        let label: Text?
+        let frame: CGRect
+    }
+    static let defaultValue: [Control] = []
+    static func reduce(value: inout [Control], nextValue: () -> [Control]) { value += nextValue() }
+}
+
+private extension View {
+    func reportStopControl(_ label: Text?) -> some View {
+        background(GeometryReader { proxy in
+            Color.clear.preference(key: RenderedStopControl.self, value: [
+                .init(label: label, frame: proxy.frame(in: .named("assistant")))
+            ])
+        })
+    }
+}
+#endif
+
 private struct PipRegions: PreferenceKey {
     static let defaultValue: [CGRect] = []
     static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) { value += nextValue() }
 }
 
 extension View {
+    // Measure wrapped disclosures at the same width used for display. A flexible
+    // maximum lets AppKit underestimate their height when it asks for fittingSize.
+    func pipStatusFrame(_ bubble: CGSize?) -> some View {
+        frame(width: bubble?.width).fixedSize(horizontal: false, vertical: bubble != nil)
+    }
+
+    // Keep controls at their natural height. The reply can scroll when a
+    // multiline disclosure needs more than the space reserved by placement.
+    func pipReplyBudget(_ bubble: CGSize?) -> some View {
+        frame(maxHeight: bubble.map { $0.height + ConversationBubblePlacement.chromeHeight })
+    }
+
     @MainActor func pipInput(_ editor: HUDEditor) -> some View {
         self
             .coordinateSpace(name: "assistant")
@@ -641,6 +819,18 @@ struct PipButton: View {
     }
 
     var body: some View {
+        cloudButton
+            .accessibilityAction(named: Text("Larger text")) { editor.textZoom.apply(.larger) }
+            .accessibilityAction(named: Text("Smaller text")) { editor.textZoom.apply(.smaller) }
+            .overlay(alignment: .topLeading) {
+                if editor.showsHideButton(expanded: expanded) {
+                    hideButton
+                }
+            }
+            .onHover { editor.hovering = $0 }
+    }
+
+    private var cloudButton: some View {
         Button(action: clickCloud) {
             Group {
                 if editor.artwork != nil {
@@ -662,12 +852,6 @@ struct PipButton: View {
         .help(expanded ? "Collapse Canopy" : "Open Canopy")
         .accessibilityAction(named: "Settings") { openSettings() }
         .accessibilityAction(named: Text(hideLabel), hide)
-        .overlay(alignment: .topLeading) {
-            if editor.showsHideButton(expanded: expanded) {
-                hideButton
-            }
-        }
-        .onHover { editor.hovering = $0 }
     }
 
     private var hideButton: some View {

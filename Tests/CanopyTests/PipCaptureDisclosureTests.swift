@@ -58,9 +58,11 @@ struct PipCaptureDisclosureTests {
             session.hudPresentation().accessibilityValue
         }
         #expect(disclosure() == "Window capture requested")
+        #expect(session.pipStopLabel == "Stop sharing")
         #expect(session.hudPresentation().screen == .requested)
         let frame = try await publish(first, level: 64)
         #expect(disclosure() == "Window capture active")
+        #expect(session.pipStopLabel == "Stop sharing")
         #expect(session.hudPresentation().screen == .live)
         session.isRunning = true
         session.frameProbe = WindowPlanProbe(frame)

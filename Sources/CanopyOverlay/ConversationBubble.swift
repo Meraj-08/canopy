@@ -13,6 +13,7 @@ package struct ConversationBubble: View {
     package let dismiss: () -> Void
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.font) private var replyFont
     @Environment(\.colorSchemeContrast) private var contrast
 
     package init(text: String, maximumSize: CGSize, isStreaming: Bool = false, previewLines: Int? = nil,
@@ -77,7 +78,7 @@ package struct ConversationBubble: View {
 
     private var reply: some View {
         Text(verbatim: text)
-            .font(.callout)
+            .font(replyFont ?? .callout)
             .lineLimit(previewLines)
             .foregroundStyle(.primary)
     }
@@ -93,7 +94,7 @@ private struct ConversationBubbleLayout: Layout {
         let idealWidth = max(112, body.sizeThatFits(.unspecified).width)
         let width = min(idealWidth, proposal.width ?? maximumSize.width, maximumSize.width)
         let size = body.sizeThatFits(ProposedViewSize(width: width, height: nil))
-        return CGSize(width: width, height: min(size.height, maximumSize.height))
+        return CGSize(width: width, height: min(size.height, maximumSize.height, proposal.height ?? maximumSize.height))
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {

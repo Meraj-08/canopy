@@ -6,6 +6,39 @@ import Testing
 
 @MainActor
 struct PipInteractionTests {
+    @Test func zoomKeysAreBoundedAndLeaveOtherCommandsAlone() {
+        #expect(PipTextZoom.shortcut("=", modifiers: .command) == .larger)
+        #expect(PipTextZoom.shortcut("+", modifiers: [.command, .shift]) == .larger)
+        #expect(PipTextZoom.shortcut("-", modifiers: .command) == .smaller)
+        #expect(PipTextZoom.shortcut("0", modifiers: .command) == .reset)
+        #expect(PipTextZoom.shortcut("=", modifiers: []) == nil)
+        #expect(PipTextZoom.shortcut("+", modifiers: [.control, .option, .command]) == nil)
+        #expect(PipTextZoom.shortcut(".", modifiers: .command) == nil)
+        var zoom = PipTextZoom()
+        for _ in 0..<10 { zoom.apply(.larger) }
+        #expect(zoom.extraPoints == 8)
+        zoom.apply(.smaller)
+        #expect(zoom.extraPoints == 6)
+        zoom.apply(.reset)
+        zoom.apply(.smaller)
+        #expect(zoom.extraPoints == 0)
+    }
+
+    @Test func screenOnlyStopRevokesCaptureWithoutDiscardingTypedDraft() throws {
+        let defaults = try #require(UserDefaults(suiteName: UUID().uuidString))
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.draft.load("Synthetic draft")
+        session.screenCaptureEnabled = true
+        let generation = session.screenGeneration
+        #expect(session.pipScreenOnly && session.pipHideStopsWork)
+        #expect(session.pipStopLabel == "Stop sharing")
+        session.stopPipMedia()
+        session.stopPipMedia()
+        #expect(session.screenGeneration == generation + 1)
+        #expect(!session.liveEnabled)
+        #expect(session.draft.text == "Synthetic draft")
+    }
+
     @Test func passiveLayoutAndDismissedApprovalsNeverReplayFocus() {
         var request = PipFocusRequest()
         let passive = request.consume(reviewPending: false)
@@ -62,6 +95,9 @@ struct PipInteractionTests {
         #expect(status.accessibilityValue == (status.compactLabel?.title ?? "Ready"))
         if mic && screen {
             #expect(status.accessibilityValue == "Mic requested · Window capture requested")
+            #expect(status.startupAwareTitle == "Connecting… · Mic off · Window capture requested")
+            let sharing = HUDPresentation.resolve(companion: CompanionModel(), sharing: true, requesting: true)
+            #expect(sharing.startupAwareTitle == "Connecting… · Mic off · Window capture active")
         } else if screen {
             #expect(status.accessibilityValue == "Window capture requested")
         } else if mic {
@@ -74,6 +110,32 @@ struct PipInteractionTests {
 
 @MainActor
 struct PipCollapseTests {
+    @Test func returnedDragCannotHideAndExplicitHidePreservesTypedDraft() throws {
+        let defaults = try #require(UserDefaults(suiteName: UUID().uuidString))
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.setHUDVisible(true)
+        session.draft.load("Keep this typed request")
+        let editor = HUDEditor()
+        editor.textZoom.apply(.larger)
+        let button = PipButton(editor: editor, expanded: true, compactActivity: false,
+                               artwork: .init(phase: .idle, level: nil, enlarged: false),
+                               status: nil, toggle: {}, openSettings: {}, hide: {
+            session.setHUDVisible(false)
+            editor.panelDidHide()
+        })
+        editor.cloudPress.begin(.zero)
+        editor.cloudPress.move(CGPoint(x: 0, y: 8))
+        editor.cloudPress.move(.zero)
+        button.clickHide()
+        #expect(session.hudVisible == true)
+        editor.cloudPress.begin(.zero)
+        button.clickHide()
+        #expect(session.hudVisible == false)
+        session.setHUDVisible(true)
+        #expect(session.draft.text == "Keep this typed request")
+        #expect(editor.textZoom.extraPoints == 2)
+    }
+
     @Test func typedDraftSurvivesCollapseAndReopen() throws {
         let defaults = try #require(UserDefaults(suiteName: UUID().uuidString))
         let session = LiveSessionController(defaults: defaults, foreground: { nil })

@@ -3,6 +3,7 @@ import SwiftUI
 
 /// Live requests use the menu's opt-in path. The composer's mic only makes drafts.
 struct PipLiveVoiceControl: View {
+    @Environment(\.pipTextZoom) private var zoom
     @ObservedObject private var session: LiveSessionController
     @ObservedObject private var choice: VoiceChoice
     // These publish independently of the session and both affect voiceStartIssue.
@@ -84,7 +85,7 @@ struct PipLiveVoiceControl: View {
             }
             .controlSize(.small)
             Text(hint)
-                .font(.caption)
+                .font(zoom.font(.caption, size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }

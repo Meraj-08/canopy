@@ -464,7 +464,7 @@ final class AssistantHostingView<Content: View>: NSHostingView<Content> {
 }
 
 @MainActor
-final class AssistantPanel: NSPanel {
+class AssistantPanel: NSPanel {
     static func makeHUDPanel() -> AssistantPanel {
         let panel = AssistantPanel(
             contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
@@ -528,6 +528,15 @@ final class AssistantPanel: NSPanel {
     var dismiss: (() -> Void)?
     override var canBecomeKey: Bool { allowsKey }
     override var canBecomeMain: Bool { false }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if isKeyWindow, allowsKey, event.type == .keyDown, let editor,
+           let action = PipTextZoom.shortcut(event.charactersIgnoringModifiers, modifiers: event.modifierFlags) {
+            editor.textZoom.apply(action)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 
     override func sendEvent(_ event: NSEvent) {
         if isKeyWindow, event.type == .keyDown, event.keyCode == 53,

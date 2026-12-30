@@ -29,7 +29,7 @@ extension LiveSessionController {
         // Only the overlay copy carries the draft. Keep durable status and
         // conversation events untouched until the authoritative task result.
         var preview = companion
-        preview.transition(to: .thinking, text: partial.text)
+        preview.transition(to: .thinking, text: replyDisplayText(partial.text, streaming: true))
         overlayController.update(annotations: annotationStore.items, companion: preview)
     }
 

@@ -214,8 +214,9 @@ extension LiveSessionController {
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             answerProvenance = AnswerProvenance()
             currentTurn?.receiveReply(text)
-            statusLine = text
-            companion.displayReply(text, listening: isLiveStreaming)
+            let display = replyDisplayText(text, streaming: true)
+            statusLine = display
+            companion.displayReply(display, listening: isLiveStreaming)
             overlayController.update(annotations: annotationStore.items, companion: companion)
 
         case .statusUpdate(let msg):
@@ -479,8 +480,18 @@ extension LiveSessionController {
             isRunning = false
             taskView.canUndo = canRequestUndo
             if atLimit { return }
+            // Only answer text uses the reply filter. Preserve verification,
+            // interruption and recovery messages verbatim.
+            let display: String
+            if !unresolved, case .instantReply = event {
+                display = replyDisplayText(summary, streaming: false)
+            } else if !unresolved, status == "preview" || status == "response" || panelReplyText != nil {
+                display = replyDisplayText(statusLine, streaming: false)
+            } else {
+                display = statusLine
+            }
             if closeRecording {
-                return emergencyStop(reason: statusLine, interrupted: true)
+                return emergencyStop(reason: display, interrupted: true)
             }
             if isLiveStreaming {
                 livePartialTranscript = ""
@@ -490,9 +501,9 @@ extension LiveSessionController {
             if unresolved {
                 companion.finishTask(status: "unverified", text: statusLine, listening: isLiveStreaming)
             } else if case .instantReply = event {
-                companion.displayReply(summary, listening: isLiveStreaming)
+                companion.displayReply(display, listening: isLiveStreaming)
             } else if guided {
-                companion.transition(to: .guiding, text: statusLine)
+                companion.transition(to: .guiding, text: display)
             } else {
                 let companionStatus: String = switch taskView.state {
                 case .ended(.mayHaveChanged), .ended(.sentNotChecked), .ended(.partly):
@@ -506,7 +517,7 @@ extension LiveSessionController {
                 default:
                     status
                 }
-                companion.finishTask(status: companionStatus, text: statusLine, listening: isLiveStreaming)
+                companion.finishTask(status: companionStatus, text: display, listening: isLiveStreaming)
             }
             overlayController.update(annotations: annotationStore.items, companion: companion)
 

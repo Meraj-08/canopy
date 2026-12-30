@@ -5,8 +5,8 @@ import CoreGraphics
 package struct ConversationBubblePlacement: Equatable {
     private static let preferredWidth: CGFloat = 328
     private static let minimumWidth: CGFloat = 208
-    private static let chromeHeight: CGFloat = 144
-    private static let minimumBubbleHeight: CGFloat = 54
+    package static let chromeHeight: CGFloat = 144
+    package static let minimumBubbleHeight: CGFloat = 54
     private static let preferredBubbleHeight: CGFloat = 146
 
     private let region: CGRect
