@@ -253,6 +253,19 @@ struct ActionRiskTests {
         }
     }
 
+    @Test func safariFormButtonsUseCheckoutPageEvidence() {
+        var button = RiskControl(role: "AXButton", label: "Next", bundle: "com.apple.Safari", web: true,
+                                 page: "https://shop.example/cart", form: .inside)
+        #expect(outcome(.drivePress(button)) == .ask)
+        button.page = "https://shop.example/#/checkout"
+        #expect(outcome(.drivePress(button)) == .refuse)
+        button.form = .outside
+        #expect(outcome(.drivePress(button)) == .ask)
+        button.form = .search
+        button.label = "Search"
+        #expect(outcome(.drivePress(button)) == .ask)
+    }
+
     @Test func safariInformationalLinksAskButPaymentActionsAndRoutesRefuse() {
         func link(_ label: String, _ path: String) -> Outcome {
             let control = RiskControl(role: "AXLink", label: label, bundle: "com.apple.Safari",
@@ -261,6 +274,12 @@ struct ActionRiskTests {
         }
         #expect(link("Where to buy", "/stores") == .ask)
         #expect(link("How to buy", "/help/how-to-buy") == .ask)
+        #expect(link("How to pay", "/help") == .ask)
+        #expect(link("Read more", "/help/how-to-pay") == .ask)
+        #expect(link("How to pay", "/help/how-to-pay") == .ask)
+        #expect(link("How to pay", "/help/how-to-pay/pay") == .refuse)
+        #expect(link("How to pay", "/checkout") == .refuse)
+        #expect(link("Click to pay", "/help/how-to-pay") == .refuse)
         #expect(link("Press to buy", "/stores") == .refuse)
         #expect(link("Read more", "/press-to-buy") == .refuse)
         #expect(link("Guide to the gender pay gap", "/articles/42") == .ask)

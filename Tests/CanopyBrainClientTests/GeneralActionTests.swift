@@ -898,12 +898,15 @@ extension GeneralActionTests {
         let safari = "com.apple.Safari", finder = "com.apple.finder"
         let checkout = "https://shop.example/checkout"
         var cases: [(String, String, ActionRisk)] = []
-        for label in ["Checkout", "Place order", "Pay ₹500", "Buy now"] {
+        for label in ["Checkout", "Place order", "Pay ₹500", "Buy now", "Complete order", "Next", "How to pay"] {
             let button = RiskControl(role: "AXButton", label: label, bundle: safari, web: true,
                                      page: checkout, form: .inside)
             cases.append((label, "ax_press", QuietMenu.buttonRisk(button, appleSigned: true,
                 windowClear: true, windowTitle: "Checkout")))
         }
+        let order = RiskControl(role: "AXButton", label: "Complete order", bundle: safari, web: true,
+                                page: "https://shop.example/cart", form: .unknown)
+        cases.append(("Complete order outside checkout", "ax_press", .drivePress(order)))
         let link = RiskControl(role: "AXLink", label: "Checkout", bundle: safari, web: true,
                                url: checkout, page: "https://shop.example/cart")
         cases.append(("Checkout link", "ax_press", .drivePress(link)))
@@ -928,9 +931,8 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 19)
+        #expect(cases.count == 23)
         for (name, kind, risk) in cases {
-            guard case .refuse = risk else { Issue.record("Expected handoff for \(name)"); continue }
             for answer in [true, false] {
                 let app = App()
                 app.answer = answer
@@ -938,9 +940,10 @@ extension GeneralActionTests {
                 var effects = 0
                 app.onEffect = { effects += 1 }
                 let result = try await run(app, kind: kind, review: "required")
-                #expect(app.asked.isEmpty && app.writes == 0 && effects == 0)
+                #expect(app.asked.isEmpty && app.writes == 0 && effects == 0, "\(name), answer \(answer)")
                 #expect(!result.ok && result.dispatchCertainty == .notSent)
             }
+            guard case .refuse = risk else { Issue.record("Expected handoff for \(name)"); continue }
         }
     }
 

@@ -441,7 +441,10 @@ extension ActionRisk {
             for index in terms.indices where ["purchase", "payment"].contains(terms[index]) {
                 if terms.dropFirst(index + 1).first != "history" { return true }
             }
-            return terms.first == "buy" || terms.first == "pay" || terms.last == "pay"
+            // A help title or slug can end in “how to pay”. A separate /pay
+            // segment is still checked on its own, as are explicit instructions above.
+            return terms.first == "buy" || terms.first == "pay" ||
+                (terms.last == "pay" && terms.suffix(3) != ["how", "to", "pay"])
         }
     }
 
@@ -459,7 +462,7 @@ extension ActionRisk {
             if !tokens.isDisjoint(with: paymentWords),
                (linkPath == nil && !navigationRoute) || paymentInstruction(name) { return true }
             if tokens.contains("checkout") ||
-                (tokens.contains("order") && !tokens.isDisjoint(with: ["place", "confirm", "submit"])) { return true }
+                (tokens.contains("order") && !tokens.isDisjoint(with: ["place", "confirm", "submit", "complete"])) { return true }
             guard tokens.contains("check"), tokens.contains("out") else { return false }
             // A link can invite someone to “check out” an article. Its destination
             // is checked independently, including paths such as /check-out/start.
@@ -532,8 +535,10 @@ extension ActionRisk {
                 return requiresUser(parts.path, bundle: bundle, navigationRoute: navigationRoute) ||
                     requiresUser(parts.fragment ?? "", bundle: bundle, navigationRoute: navigationRoute)
             }
+            // A form button can submit without being the default or naming the action.
+            let formButton = control.role == "AXButton" && control.form == .inside
             if checkout(control.url, navigationRoute: linkPath != nil) ||
-                ((activates || search) && checkout(control.page, navigationRoute: search)) {
+                ((activates || search || formButton) && checkout(control.page, navigationRoute: search)) {
                 return refusal
             }
         }
