@@ -46,9 +46,13 @@ struct BrowserTaskView: View {
                 let generation = session.generation
                 let scope = session.sharingScope
                 let choices = session.sharingChoices
+                let choiceRevision = session.sharingGate.choiceRevision
                 ChromeTabView(draft: session.draft.reviewingVoice
                     ? .reviewedTranscript(session.draft.text) : .text(session.draft.text),
-                    chartAllowed: { session.sharingScope == scope && session.sharingChoices == choices }) {
+                    chartAllowed: {
+                        session.sharingGate.choiceRevision == choiceRevision &&
+                            session.sharingScope == scope && session.sharingChoices == choices
+                    }) {
                     session.generation == generation && canUseBrowser && selection.pane == .chrome
                 }.id(generation)
             } else if selection.pane == .navigation {
