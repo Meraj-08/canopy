@@ -877,6 +877,7 @@ public final class DesktopActionExecutor {
         var observation: DesktopObservation
         var sensitive = false
         var readScope: (@MainActor () -> WindowCaptureScope)?
+        var motionReader: AXNodeReader<AXUIElement>?
         var hitTest: (@MainActor (Int, CGPoint) -> Bool)?
         var openApp: (@MainActor (String) -> DesktopResult)?
         var reviewPress: (@MainActor (DesktopAction) async -> Bool)?
@@ -4091,23 +4092,35 @@ public final class DesktopActionExecutor {
     }
 
     /// A fresh, read-only comparison in the still-bound Drive window. Never reacquire by point.
-    package func compareMotion(_ reference: MotionReference, in target: DesktopTarget) -> Bool {
+    package func compareMotion(_ reference: MotionReference, in target: DesktopTarget,
+                               readAllowed: @MainActor () -> Bool) -> Bool {
         let revision = binding
         let budget = AXReadBudget(deadline: .now + .milliseconds(700))
-        guard let window = target.window, observedTarget == target, let app, app.isActive,
-              AXIsProcessTrusted(), !ActionRisk.protected(target.bundle) else { return false }
-        let root = AXUIElementCreateApplication(target.pid)
+        guard let window = target.window, observedTarget == target,
+              !ActionRisk.protected(target.bundle) else { return false }
         func current() -> Bool {
             budget.available && observationCurrent(revision) && authority?.isActive == true &&
                 authority?.takeoverVetoed == false && authority?.stopTimingSnapshot().stopRequestedAt == nil
         }
         func authorized() -> Bool {
-            current() && generalActions && generalConsent?() == true && activeLayer == nil &&
-                !hasSensitiveContent && app.isActive && observedTarget == target &&
-                root.element(kAXFocusedWindowAttribute) == window && scopeMatches(root: root, window: window) &&
-                current()
+            current() && generalActions && readAllowed() && activeLayer == nil &&
+                !hasSensitiveContent && observedTarget == target && current()
         }
-        guard AXUIElementSetMessagingTimeout(root, 0.04) == .success, authorized() else { return false }
+        guard authorized() else { return false }
+        #if DEBUG
+        if let syntheticWindow {
+            guard let reader = syntheticWindow.motionReader else { return false }
+            return reference.matches(window: window, limit: Self.generalScanLimit, current: current,
+                                     readRole: reader.role, parent: reader.parent, children: reader.children) && authorized()
+        }
+        #endif
+        guard let app, app.isActive, AXIsProcessTrusted() else { return false }
+        let root = AXUIElementCreateApplication(target.pid)
+        func sameWindow() -> Bool {
+            app.isActive && root.element(kAXFocusedWindowAttribute) == window &&
+                scopeMatches(root: root, window: window) && current()
+        }
+        guard AXUIElementSetMessagingTimeout(root, 0.04) == .success, sameWindow() else { return false }
         return reference.matches(window: window, limit: Self.generalScanLimit, current: current, readRole: { node in
             var owner: pid_t = 0
             guard AXUIElementGetPid(node, &owner) == .success, owner == target.pid,
@@ -4115,7 +4128,7 @@ public final class DesktopActionExecutor {
                   node.sensitivity(in: target.bundle) != .blocking, !AXControlPolicy.humanCheck(in: node.rawLabel),
                   !self.isTransient(node), node.bool("AXHidden") != true else { return nil }
             return node.string(kAXRoleAttribute)
-        }, parent: { $0.element(kAXParentAttribute) }, children: children) && authorized()
+        }, parent: { $0.element(kAXParentAttribute) }, children: children) && sameWindow() && authorized()
     }
 
     private func manipulationWindows(named name: String, only allowed: NSRunningApplication? = nil)

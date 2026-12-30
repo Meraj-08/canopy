@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import Foundation
 import Testing
@@ -17,6 +18,94 @@ struct MotionIntentTests {
         let raw = #"{"type":"task.updated","session":"ss","data":{"route":"planner","provider":"local:fixture","task":{"task_id":"task_12345678","mode":"drive","commands_dispatched":1,"commands_verified":0,"status":"failed","summary":"Stopped"},"results":[{"cmd_id":"move-task_12345678-c","status":"failed","ok":false,"dispatch_certainty":"not_sent","dispatched":true,"retryable":false,"reason":"Stopped"}]}}"#
         return try #require(BrainServerEvent.parse(jsonString: raw, expectedSession: "ss"))
     }
+
+    #if DEBUG
+    @Test(arguments: ["original", "replacement", "revoked", "expired", "superseded", "duringScan"])
+    func compareAfterNativeCleanup(_ scenario: String) async throws {
+        let home = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let broker = try ExecutionBroker(directory: home)
+        let pid = pid_t.max
+        let window = AXUIElementCreateApplication(pid)
+        let element = AXUIElementCreateApplication(pid - 1)
+        let replacement = AXUIElementCreateApplication(pid - 2)
+        let target = try #require(DesktopTarget(pid: pid, bundle: "com.example.canvas", window: window))
+        let session = LiveSessionController(foreground: { target }, conversations: ConversationStore(inMemory: true),
+                                            isolatedWriter: broker)
+        session.activeMode = .drive
+        try #require(session.preferences.update { $0.driveConsent = true; $0.confirmations = true })
+        let gate = LiveExecutionAuthority(mode: .drive)
+        try #require(gate.admit { { true } })
+        let transport = RecordingEventTransport()
+        gate.inputDriver = LiveCGEventDriver(transport: transport, stepSleepMs: 0, approachTarget: false)
+        let detector = HumanTakeoverDetector(revoking: gate, probe: .init(frontmostPID: { pid }, windows: { [] }))
+        detector.arm()
+        session.takeoverDetector = detector
+        session.authority = gate
+        session.connection = BrainConnection(authority: gate)
+        session.connectionState = .connected
+        session.boundTarget = target
+        let scope = WindowCaptureScope(pid: pid, bundle: target.bundle, windowID: 15,
+            bounds: CGRect(x: 0, y: 0, width: 400, height: 300),
+            display: DisplayGeometry(id: 3, widthPt: 1440, heightPt: 900, scale: 2))
+        let stream = session.makeWindowStream(for: target, windows: WindowFacts(
+            permitted: { true }, focused: { _, _ in scope },
+            listed: { [[kCGWindowIsOnscreen as String: true, kCGWindowOwnerPID as String: pid,
+                        kCGWindowNumber as String: $0, kCGWindowName as String: "Canvas"]] },
+            find: { _ in Issue.record("Unexpected window lookup"); return nil }))
+        session.windowStream = stream
+        session.screenCaptureEnabled = true
+        let pinned = try #require(stream.pin(scope))
+        stream.deliver(from: stream.makeOutput(for: pinned), scope: pinned)
+        defer { stream.close() }
+        let executor = DesktopActionExecutor(ownerToken: "fixture", authority: gate)
+        session.executor = executor
+        executor.generalActions = true
+        executor.syntheticWindow = .init(target: target, scope: scope,
+            observation: DesktopObservation(bundleID: target.bundle, elements: [], scopeID: UUID()))
+        var scans = 0
+        executor.syntheticWindow?.motionReader = .init(text: { node, _ in node == window ? "AXWindow" : "AXCanvas" },
+            frame: { _ in nil }, parent: { _ in window }, children: { node, _ in
+                guard node == window else { return ([], .complete) }
+                scans += 1
+                if scenario == "duringScan" { gate.recordStopRequested() }
+                return ([scenario == "replacement" ? replacement : element], .complete)
+            }, acceptsText: { _ in false })
+        let grant = try broker.local("Move the pointer")
+        session.grant = grant
+        try #require(session.beginTurn(goal: "Move the pointer", target: target, mode: .drive))
+        session.isRunning = true
+        session.taskStarted = true
+        let action = try JSONDecoder().decode(DesktopAction.self, from: Data(
+            #"{"cmd_id":"move-task_12345678-c","kind":"visual_act","args":{"operation":"move"}}"#.utf8))
+        gate.received(.execute(action))
+        session.currentTurn?.record(id: action.id, kind: action.kind, verified: false, certainty: .notSent)
+        session.nativeActionPending = true
+        executor.generalConsent = { [weak session] in session?.grant == grant && session?.currentTurn != nil }
+        let refusal = MotionRefusal(target: .init(element: AnyHashable(element), role: "AXCanvas", frame: .zero,
+                                                   parents: [AnyHashable(window)]),
+            session: "ss", command: action.id, expiry: Date.distantFuture.timeIntervalSince1970,
+            frameDeadline: scenario == "expired" ? .now : .now + .milliseconds(500)) { true }
+        try #require(session.stageMotionRefusal(refusal, command: action.id))
+        session.finishNativeAction(executor)
+        session.motionComposerFocusChanged(true)
+        await session.handleServerEvent(try receipt())
+        try #require(!session.nativeActionPending && executor.generalConsent == nil && session.currentTurn == nil)
+        try #require(session.grant == nil && !session.taskStarted && !session.isRunning)
+        if scenario == "original" { try await Task.sleep(until: refusal.frameDeadline + .milliseconds(30)) }
+        if scenario != "expired" { try key(detector, code: 46, pid: getpid()) }
+        session.draft.editorText.wrappedValue = "Move the pointer to that same target"
+        if scenario == "revoked" { _ = executor.revokeCaptureScope() }
+        if scenario == "superseded" { session.activeEntryID = UUID() }
+        #expect(!session.submitDraft())
+        #expect(session.draft.notice.contains("same accessible element was found") == (scenario == "original"))
+        let expected = ["original", "replacement", "duringScan"].contains(scenario) ? 1 : 0
+        #expect(scans == expected)
+        #expect(!session.sendCommand(session.draft.text, mode: .drive))
+        #expect(scans == expected && session.pendingMotion == nil && session.pendingApproval == nil)
+        #expect(session.grant == nil && gate.lastWriteTimestamp == nil && transport.events.isEmpty)
+    }
+    #endif
 
     enum Input: CaseIterable {
         case delayed, delayedFocus, lostScope, lateReceipt, superseded, cleared, drift, revokedDuringScan

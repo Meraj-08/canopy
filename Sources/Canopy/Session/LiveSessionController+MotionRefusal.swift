@@ -14,12 +14,17 @@ extension LiveSessionController {
     /// Obtain the pin before ordinary post-action observation replaces the binding.
     /// This path needs no new capture and delivers only the existing unsent result.
     func stageMotionRefusal(_ action: DesktopAction, result: DesktopResult, session: String) -> Bool {
+        guard let executor, let grant,
+              let refusal = MotionRefusal(executor: executor, action: action, result: result,
+                                          session: session, grant: grant) else { return false }
+        return stageMotionRefusal(refusal, command: action.id)
+    }
+
+    func stageMotionRefusal(_ refusal: MotionRefusal, command: String) -> Bool {
         guard let executor, let conn = connection, let stream = windowStream, let target = boundTarget,
               target.window != nil, stream.target == target, let gate = authority, let revision = gate.activeRevision,
               let turn = currentTurn, !turn.uncertain, !turn.hasVerifiedAction, !turn.usedAppNotes,
-              let grant, let refusal = MotionRefusal(executor: executor, action: action, result: result,
-                                                     session: session, grant: grant) else { return false }
-        let command = action.id
+              let grant else { return false }
         let entry = turn.entryID
         let scope = sharingScope
         let observation = observationGeneration
@@ -27,9 +32,9 @@ extension LiveSessionController {
         let capture = stream.currentGeneration
         let layout = stream.currentLayoutRevision
         let window = stream.currentScope
-        let pending = PendingMotion(refusal: refusal, grantID: grant.id, compare: { [weak executor] reference in
-            executor?.compareMotion(reference, in: target) == true
-        }) {
+        // The command's write consent ends with executeServerAction. This check belongs
+        // to the local comparison and must remain valid through the entire AX read.
+        let current: @MainActor () -> Bool = {
             [weak self, weak conn, weak stream, weak executor, weak gate] in
             guard let self, let conn, let stream, let gate, let executor else { return false }
             return self.connection === conn && self.connectionState == .connected &&
@@ -42,12 +47,17 @@ extension LiveSessionController {
                 stream.currentLayoutRevision == layout && stream.currentScope == window &&
                 self.boundTarget == target && self.targetIsCurrent &&
                 self.screenCaptureEnabled && self.picturesAllowed && self.actionScopeIsCurrent(scope) &&
-                self.preferences.effective.driveConsent && self.authority === gate && !gate.takeoverVetoed &&
+                !self.preferences.unreadable && self.preferences.effective.driveConsent &&
+                self.preferences.effective.confirmations && self.groundedGuideStillValid &&
+                self.takeoverDetector?.isArmed == true && self.authority === gate && !gate.takeoverVetoed &&
                 gate.awaitingFirstWrite(of: command) && !gate.hasUnresolvedWrite &&
                 gate.stopTimingSnapshot().stopRequestedAt == nil &&
                 gate.activeRevision == revision && self.correctionPhase == .idle && !Task.isCancelled
         }
-        guard pending.current() else { return false }
+        guard current() else { return false }
+        let pending = PendingMotion(refusal: refusal, grantID: grant.id, compare: { [weak executor] reference in
+            executor?.compareMotion(reference, in: target, readAllowed: current) == true
+        }, current: current)
         retainMotion(pending, until: refusal.frameDeadline)
         return true
     }

@@ -139,6 +139,20 @@ extension LiveSessionController {
             sharingGate.withdrawnSinceGiven(saved: preferences.effective.sharing ?? SharingChoices()).companies.isEmpty
     }
 
+    func finishNativeAction(_ executor: DesktopActionExecutor) {
+        nativeActionPending = false
+        executor.interruptedEdit = nil
+        executor.generalConsent = nil
+        executor.confirmAction = nil
+        executor.reviewMailUpdate = nil
+        executor.takeTurn = nil
+        executor.reviewGesture = nil
+        executor.passiveOverlayID = nil
+        executor.strokePoint = nil
+        executor.strokePanelID = nil
+        executor.gestureConsent = nil
+    }
+
     func executeServerAction(_ action: DesktopAction) async {
         pendingMotion = nil
         let actionScope = sharingScope
@@ -234,21 +248,7 @@ extension LiveSessionController {
         var declinedReview: UUID?
         defer { comparison?.invalidate() }
         nativeActionPending = true
-        defer {
-            executor.generalConsent = nil
-            executor.confirmAction = nil
-            executor.reviewMailUpdate = nil
-            executor.takeTurn = nil
-            executor.reviewGesture = nil
-            executor.passiveOverlayID = nil
-            executor.strokePoint = nil
-            executor.strokePanelID = nil
-            executor.gestureConsent = nil
-        }
-        defer {
-            nativeActionPending = false
-            executor.interruptedEdit = nil
-        }
+        defer { finishNativeAction(executor) }
         let actionProbe = frameProbe
         let hadPicture = continuousVision && frameProbe != nil
         frameProbe = nil
