@@ -42,6 +42,7 @@ struct ManipulationBoundary {
         let matchingTimestamp: () -> Double?
         let refresh: () async -> Bool
         var motionStream: WindowFrameStream?
+        var now: () -> Double = { Date().timeIntervalSince1970 }
         var captureCanvas: @MainActor (CGRect) async -> CanvasPixels? = { _ in nil }
         var cachedCanvas: @MainActor (CGRect, Double) async -> (CanvasPixels, CanvasPixels)? = { _, _ in nil }
     }
@@ -299,7 +300,7 @@ enum ManipulationDispatch {
                 outcome = await os.driver.performVisualCoordinate(request, authority: authority, displays: displays,
                     sampleSnapshot: {
                         guard ready() else { return nil }
-                        let scanStart = Date().timeIntervalSince1970
+                        let scanStart = image.now()
                         guard !moving || source.motionScan(), let hit = source.hit(start) else { return nil }
                         if moving {
                             guard let identity = hit.motionIdentity, identity.frame.contains(start),
@@ -313,13 +314,15 @@ enum ManipulationDispatch {
                             named = named || last.namedControl
                         }
                         let timestamp = authority.hasUnresolvedWrite && !moving ? nil : image.matchingTimestamp()
-                        let now = Date().timeIntervalSince1970
+                        // The motion lookup can walk AX and list windows to check consent.
+                        // Include that time in both evidence ages and the validator snapshot.
+                        guard !moving || movement?.allowsRevalidation() == true else { return nil }
+                        let now = image.now()
                         if moving {
                             guard let timestamp, timestamp >= cutoff,
                                   (0...BoundedMotionPolicy.maxAllowedAXAgeSeconds).contains(now - scanStart),
                                   (0...BoundedMotionPolicy.maxAllowedFrameAgeSeconds).contains(now - timestamp),
-                                  abs(scanStart - timestamp) <= BoundedMotionPolicy.maxAllowedCrossModalSkewSeconds,
-                                  movement?.allowsRevalidation() == true
+                                  abs(scanStart - timestamp) <= BoundedMotionPolicy.maxAllowedCrossModalSkewSeconds
                             else { return nil }
                         }
                         return VisualTargetVerificationSnapshot(currentScope: image.binding.scope,
@@ -329,7 +332,7 @@ enum ManipulationDispatch {
                     }, confirm: ask, displaySelector: a.display, displaysProvider: { os.displays() },
                     allowAppearanceChangeAfterWrite: !moving, refreshMovement: {
                         guard current(), os.canPost(), source.current(), image.current() else { return false }
-                        cutoff = Date().timeIntervalSince1970
+                        cutoff = image.now()
                         return await refresh()
                     })
             } else {

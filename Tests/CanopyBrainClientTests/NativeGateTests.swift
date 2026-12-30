@@ -79,6 +79,7 @@ struct NativeGateTests {
     }
 
     @Test(arguments: [
+        "move_lookup_fresh", "move_lookup_step", "move_lookup_arrival",
         "move_static", "move_noise", "move_unrelated", "move_preflight", "move_motion", "move_arrival",
         "move_consent", "move_expired", "move_pause", "move_during_scan", "move_takeover", "move_refresh",
         "move_budget", "move_stale", "move_scan", "move_wait_stop", "move_no_identity",
@@ -120,8 +121,19 @@ struct NativeGateTests {
         let generation = executor.bindObservationScope(scope, mediaRequirement: .imageRequired)
         let trajectory = primitive.hasPrefix("move_")
         var consent = true
+        var simulatedTime: Double?
+        var lookupPending = false
+        var lookupRan = false
+        func consentCheck() -> Bool {
+            if lookupPending {
+                lookupPending = false
+                lookupRan = true
+                simulatedTime? += primitive == "move_lookup_fresh" ? 0.05 : 0.2
+            }
+            return consent
+        }
         let stream = trajectory || primitive == "move"
-            ? try LocalMotionDetectorTests().makeStream(scope: scope, authorized: { consent }) : nil
+            ? try LocalMotionDetectorTests().makeStream(scope: scope, authorized: consentCheck) : nil
         defer { stream?.close() }
         let frame = CapturedObservationFrame(seq: 1, jpeg: Data([1]), captureGeneration: stream?.currentGeneration ?? generation,
             scope: scope, imageSizePx: CGSize(width: 600, height: 500))
@@ -260,10 +272,22 @@ struct NativeGateTests {
         var reads = 0
         executor.isolatedManipulation = ManipulationBoundary(source: source,
             image: .init(binding: image, preview: frame, current: { true }, matchingTimestamp: {
-                             primitive == "move_stale" && !distances.isEmpty ? frame.timestamp : Date().timeIntervalSince1970
+                             if let now = simulatedTime, !lookupRan {
+                                 // Scan begins 0.5s after capture and takes 0.9s. Only the
+                                 // frame crosses 1.5s during the final consent lookup.
+                                 simulatedTime = now + 0.9
+                                 lookupPending = true
+                                 return now - 0.5
+                             }
+                             return primitive == "move_stale" && !distances.isEmpty
+                                 ? frame.timestamp : (simulatedTime ?? Date().timeIntervalSince1970)
                          },
                          refresh: {
                              refreshed += 1
+                             if primitive.hasPrefix("move_lookup_"), !lookupRan,
+                                distances.count == (primitive == "move_lookup_arrival" ? 5 : 1) {
+                                 simulatedTime = Date().timeIntervalSince1970 + 0.5
+                             }
                              if primitive == "move_refresh", !distances.isEmpty, !injected {
                                  injected = true
                                  targetChange()
@@ -277,7 +301,7 @@ struct NativeGateTests {
                              }
                              return primitive != "image_drift" || refreshed == 1
                          },
-                         motionStream: stream,
+                         motionStream: stream, now: { simulatedTime ?? Date().timeIntervalSince1970 },
                          captureCanvas: { _ in
                              reads += 1
                              if reads == 1 { return blank }
@@ -412,7 +436,12 @@ struct NativeGateTests {
                     && authority.hasUnresolvedWrite && broker.hasBlockingReceipts && approved == 1 && penDowns == 1, "\(result)")
             let drawn = transport.events.count { if case .mouseDragged = $0 { true } else { false } }
             #expect(drawn == 3)
-        case "move_static", "move_noise", "move_unrelated":
+        case "move_lookup_step", "move_lookup_arrival":
+            #expect(lookupRan && !result.ok && !result.verified && !result.retryable)
+            #expect(result.dispatchCertainty == .possiblySent && authority.hasUnresolvedWrite)
+            #expect(distances.count == (primitive == "move_lookup_arrival" ? 5 : 1))
+        case "move_static", "move_noise", "move_unrelated", "move_lookup_fresh":
+            if primitive == "move_lookup_fresh" { #expect(lookupRan) }
             #expect(result.dispatchCertainty == .dispatched && approved == 1 && transport.cursorLocation == goal)
             #expect(distances.count == 5 && transport.events.count == distances.count)
         case "move_preflight", "move_expired":
