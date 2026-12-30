@@ -18,11 +18,11 @@ final class ApprovalPanel {
     ///   - deadline: may be sooner than the card's own limit, never later.
     ///   - reply: called exactly once. Only `.allowed` allows the step.
     func present(_ card: ApprovalCard, near mark: CGRect? = nil, deadline: ContinuousClock.Instant? = nil,
-                 beforeShowing: @MainActor (Int) -> Bool,
+                 editCurrent: (() -> Bool)? = nil, beforeShowing: @MainActor (Int) -> Bool,
                  reply: @escaping @MainActor (ApprovalAnswer) -> Void) {
         withdraw()
         self.deadline = nil
-        let session = ApprovalSession(card, deadline: deadline) { [weak self] answer in
+        let session = ApprovalSession(card, deadline: deadline, editCurrent: editCurrent) { [weak self] answer in
             self?.close()
             reply(answer)
         }

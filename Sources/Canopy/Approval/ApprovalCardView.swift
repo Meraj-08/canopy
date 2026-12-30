@@ -31,14 +31,15 @@ struct ApprovalCardView: View {
     /// The button draws itself and answers assistive tools. Clicks go to the
     /// surface over it, which can tell where they come from.
     private var yesButton: some View {
-        Button(card.yes) { session.sayYes() }
+        let phase = session.editPhase
+        return Button(card.yes) { session.sayYes(phase: phase) }
             .disabled(!session.canSayYes)
             .accessibilityHint(session.mustScroll ? "Read to the end first."
                                : card.yesAnswer == .allowed ? "Needs a mouse or trackpad click." : "")
             .opacity(pressing ? 0.7 : 1)
             .overlay {
                 ApprovalClickSurface(isEnabled: session.canSayYes, pressing: { pressing = $0 },
-                                     click: { session.sayYes(.realClick) })
+                                     click: { session.sayYes(.realClick, phase: phase) })
             }
     }
 
@@ -85,6 +86,17 @@ struct ApprovalCardView: View {
                     .padding(.horizontal, Theme.Space.l)
                     .padding(.vertical, Theme.Space.m)
             }
+            if let phase = session.editPhase {
+                HStack {
+                    Text(session.isWaiting ? "Waiting. The timer is still running." : "Wait keeps the timer running.")
+                        .font(.canopyCallout)
+                    Spacer()
+                    Button(session.isWaiting ? "Continue" : "Wait") { session.toggleEditWait(for: phase) }
+                        .buttonStyle(.canopySecondary)
+                }
+                .padding(.horizontal, Theme.Space.l)
+                .padding(.bottom, Theme.Space.s)
+            }
             CountdownBar(secondsLeft: session.secondsLeft, total: card.limit / .seconds(1))
             HStack(spacing: Theme.Space.s) {
                 Button(card.no) { session.sayNo() }
@@ -103,7 +115,7 @@ struct ApprovalCardView: View {
                 .fixedSize()
                 .frame(height: 34)
                 Spacer(minLength: Theme.Space.s)
-                yesButton
+                yesButton.id(session.editPhase)
             }
             .buttonStyle(.canopySecondary)
             .controlSize(.large)

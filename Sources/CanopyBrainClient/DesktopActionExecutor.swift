@@ -2412,6 +2412,18 @@ public final class DesktopActionExecutor {
         return true
     }
 
+    package func canWaitForEdit(_ request: EditReview, literal: String, target: DesktopTarget) -> Bool {
+        guard let lease = editLease, lease.review == request, captureHeld, !generalActions,
+              !hasSensitiveContent, activeLayer == nil, scanStatus == .complete,
+              let app, !app.isActive, observedTarget == target,
+              isAppleSigned(app, bundle: "com.apple.TextEdit"),
+              let field = handles[request.editorRef], isObservedEditor(field), !field.sensitive else { return false }
+        let root = AXUIElementCreateApplication(target.pid)
+        guard AXUIElementSetMessagingTimeout(root, 0.04) == .success,
+              root.element(kAXFocusedUIElementAttribute) == field else { return false }
+        return lease.canWaitForLiteral(literal, current: editorIdentity(request))
+    }
+
     private func editorIdentity(_ request: EditReview) -> AXEditorIdentity<AXUIElement>? {
         guard authority?.isActive == true, !invalidated, !visualHold, !scopeRevoked,
               !requiresHuman, !hasSecureControl, let app, !app.isTerminated,
@@ -4591,6 +4603,7 @@ public final class DesktopActionExecutor {
                 let fresh = reviewed()
                 return listCovered && fresh == stepRisk ? .run : fresh
             }, ready: ready, requireVerification: true,
+            requestDeadline: context.mode == .background && context.bundle == "com.apple.TextEdit" ? lease?.expires : nil,
             grounded: { context.owns(field) && context.grounded() },
             precommit: {
                 self.coverHold(field, role: snapshot.role, observed: snapshot.frame, kind: action.kind,
