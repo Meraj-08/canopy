@@ -253,6 +253,19 @@ struct ActionRiskTests {
         var link = RiskControl(role: "AXLink", label: "Check out our blog", bundle: "com.apple.Safari",
                                web: true, url: "https://shop.example/blog", page: "https://shop.example/")
         #expect(outcome(.drivePress(link)) == .ask)
+        for title in ["Check out our MacBook guide", "Check out this iPhone guide", "Check out the SwiftUI docs"] {
+            link.label = title
+            link.url = "https://shop.example/blog"
+            #expect(outcome(.drivePress(link)) == .ask)
+            for command in [" and check out", " (CheckOut now)", " (Buy tickets now)"] {
+                link.label = title + command
+                #expect(outcome(.drivePress(link)) == .refuse)
+            }
+            link.label = title
+            link.url = "https://shop.example/pay"
+            #expect(outcome(.drivePress(link)) == .refuse)
+        }
+        link.label = "Check out our blog"
         for url in ["https://shop.example/news", "https://blog.example/"] {
             link.url = url
             #expect(outcome(.drivePress(link)) == .ask)
@@ -394,6 +407,13 @@ struct ActionRiskTests {
             #expect(link(festival + "Pay remaining balance", "/tickets") == .refuse)
             #expect(link(festival + "Where to buy tickets", "/tickets") == .ask)
             #expect(link(festival + "Schedule", "/checkout") == .refuse)
+        }
+        for (open, close) in [("(", ")"), ("[", "]"), ("{", "}"), ("（", "）"), ("【", "】")] {
+            func festival(_ clause: String) -> String { "Summer festival " + open + clause + close }
+            #expect(link(festival("Buy tickets now"), "/tickets") == .refuse)
+            #expect(link(festival("Pay remaining balance"), "/tickets") == .refuse)
+            #expect(link(festival("Where to buy tickets"), "/tickets") == .ask)
+            #expect(link(festival("Schedule"), "/checkout") == .refuse)
         }
         for conjunction in ["and", "or", "then", "and then", "&"] {
             let prefix = "Select seats " + conjunction + " "

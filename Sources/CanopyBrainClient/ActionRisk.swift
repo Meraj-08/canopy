@@ -113,6 +113,11 @@ extension ActionRisk {
 
     /// Words of a label. "deleteButton" yields delete and button as well.
     static func words(_ text: String) -> [String] {
+        wordSequences(text).flatMap { $0 }
+    }
+
+    // Phrase checks must not join the end of one spelling to the start of another.
+    private static func wordSequences(_ text: String) -> [[String]] {
         var spaced = ""
         var previous: Character?
         for character in text {
@@ -124,7 +129,7 @@ extension ActionRisk {
             normalized(value).unicodeScalars.split { !isWord($0) }.map { String(String.UnicodeScalarView($0)) }
         }
         let plain = split(text), camel = split(spaced)
-        return plain == camel ? plain : plain + camel
+        return plain == camel ? [plain] : [plain, camel]
     }
 
     /// Lookalike letters, hidden characters and spaced-out words can disguise
@@ -417,10 +422,10 @@ extension ActionRisk {
     private static func paymentInstruction(_ name: String) -> Bool {
         // Keep hyphenated slugs and punctuation between digits (1,500.00) intact.
         // Other commas, sentence stops and spaced dashes can start a new instruction.
-        let boundaries = #"\s-\s|(?<!\d)[,.]|[,.](?!\d)"#
+        let boundaries = #"\s-\s|(?<!\d)[,.]|[,.](?!\d)|[\p{Ps}\p{Pe}]"#
         let text = name.replacingOccurrences(of: boundaries, with: "—", options: .regularExpression)
-        return text.split(whereSeparator: { "/:;!?…，。！？|—–•·▪‣&".contains($0) || $0.isNewline }).contains { part in
-            let terms = words(String(part))
+        let clauses = text.split(whereSeparator: { "/:;!?…，。！？|—–•·▪‣&".contains($0) || $0.isNewline })
+        return clauses.lazy.flatMap { wordSequences(String($0)) }.contains { terms in
             let tokens = Set(terms)
             guard !tokens.isDisjoint(with: paymentWords) else { return false }
             // Match each instruction locally. A qualifier or price elsewhere in
@@ -475,8 +480,8 @@ extension ActionRisk {
     // AX names can require a handoff, never grant permission. Do not infer a
     // destructive action from a generic key or a file name in the Finder window.
     static func requiresUser(_ name: String, bundle: String, link: Bool = false, navigationRoute: Bool = false) -> Bool {
-        let terms = words(name)
-        let tokens = Set(terms)
+        let sequences = wordSequences(name)
+        let tokens = Set(sequences.joined())
         switch bundle.lowercased() {
         case "com.apple.finder":
             return (tokens.contains("empty") && !tokens.isDisjoint(with: ["trash", "bin"])) ||
@@ -486,24 +491,26 @@ extension ActionRisk {
             if !tokens.isDisjoint(with: paymentWords),
                (!link && !navigationRoute) || paymentInstruction(name) { return true }
             if tokens.contains("checkout") { return true }
-            if tokens.contains("order") {
-                if !tokens.isDisjoint(with: ["place", "confirm", "submit"]) { return true }
-                // “Complete” can describe the history being viewed. Check every
-                // occurrence so a separate command still requires handoff.
-                for index in terms.indices where terms[index] == "complete" {
-                    let before = terms.prefix(index)
-                    let verb = ["my", "your", "the"].contains(before.last ?? "") ? before.dropLast().last : before.last
-                    guard link || navigationRoute, let verb, ["view", "show"].contains(verb),
-                          terms.dropFirst(index + 1).starts(with: ["order", "history"]) else { return true }
+            return sequences.contains { terms in
+                if tokens.contains("order") {
+                    if !tokens.isDisjoint(with: ["place", "confirm", "submit"]) { return true }
+                    // “Complete” can describe the history being viewed. Check every
+                    // occurrence so a separate command still requires handoff.
+                    for index in terms.indices where terms[index] == "complete" {
+                        let before = terms.prefix(index)
+                        let verb = ["my", "your", "the"].contains(before.last ?? "") ? before.dropLast().last : before.last
+                        guard link || navigationRoute, let verb, ["view", "show"].contains(verb),
+                              terms.dropFirst(index + 1).starts(with: ["order", "history"]) else { return true }
+                    }
                 }
+                // An invitation need not repeat its subject in the URL. Check the
+                // destination independently and never exempt a second instruction.
+                let invitation = link && terms.count >= 4 && terms.starts(with: ["check", "out"]) &&
+                    ["our", "this", "the", "these"].contains(terms[2]) &&
+                    tokens.isDisjoint(with: ["cart", "basket", "order", "guest"])
+                let remaining = terms.dropFirst(invitation ? 2 : 0)
+                return zip(remaining, remaining.dropFirst()).contains { $0 == "check" && $1 == "out" }
             }
-            // An invitation need not repeat its subject in the URL. Check the
-            // destination independently and never exempt a second instruction.
-            let invitation = link && terms.count >= 4 && terms.starts(with: ["check", "out"]) &&
-                ["our", "this", "the", "these"].contains(terms[2]) &&
-                tokens.isDisjoint(with: ["cart", "basket", "order", "guest"])
-            let remaining = terms.dropFirst(invitation ? 2 : 0)
-            return zip(remaining, remaining.dropFirst()).contains { $0 == "check" && $1 == "out" }
         default: return false
         }
     }

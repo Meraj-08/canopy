@@ -918,7 +918,7 @@ extension GeneralActionTests {
         cases.append(("Purchase query", "ax_press", .drivePress(buy)))
         for title in ["Summer festival - Buy tickets now", "Summer festival • Pay remaining balance",
                       "Summer festival, buy tickets now", "Select seats and buy tickets now",
-                      "Select seats then pay remaining balance"] {
+                      "Select seats then pay remaining balance", "Summer festival (Buy tickets now)"] {
             let tickets = RiskControl(role: "AXLink", label: title, bundle: safari, web: true,
                                       url: "https://example.com/tickets", page: "https://example.com/")
             cases.append((title, "ax_press", .drivePress(tickets)))
@@ -958,7 +958,9 @@ extension GeneralActionTests {
                                   web: true, url: base + "/account/orders", page: base)
         let search = RiskControl(role: "AXButton", label: "Search", hints: ["Search Best Buy"],
                                  bundle: "com.apple.Safari", web: true, page: base + "/search", form: .search)
-        for control in [history, search] {
+        let guide = RiskControl(role: "AXLink", label: "Check out our MacBook guide", bundle: "com.apple.Safari",
+                                web: true, url: base + "/blog", page: base)
+        for control in [history, search, guide] {
             for checkout in [false, true] {
                 var target = control
                 if checkout { target.url = base + "/checkout" }
@@ -983,7 +985,7 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 33)
+        #expect(cases.count == 34)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()
