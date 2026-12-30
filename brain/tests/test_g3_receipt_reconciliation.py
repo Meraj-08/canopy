@@ -1186,6 +1186,9 @@ class TestOverdueMailReceipts(_OfflineHarness):
         self.assertEqual((await c.next_event()).data["code"], "unexpected_observation")
         receipt = dict(cmd_id=cmd, ok=True, verified=True, approved=True,
                        dispatch_certainty="observed_effect", evidence="Mail archive verified 3, kept 5")
+        c.send("action.result", dict(receipt, retryable=True))
+        self.assertEqual((await c.next_event()).data["code"], "unexpected_result")
+        self.assertEqual(self.server.journal.unresolved_count(), 1)
         c.send("action.result", receipt)
         c.send("action.result", receipt)
         self.assertEqual((await c.read("history.withdrawn")).data, {"token": offer.token})

@@ -320,6 +320,19 @@ class GeneralPlanTests(GeneralActFixture):
         task = await self.run_goal(["ax_press #1"], [(sent(changed=False), [button(7)], APP, 11)])
         self.assertEqual(task["status"], "stale")
 
+    async def test_contradictory_refusal_stops_planner_before_replay(self):
+        for claim in (dict(verified=True), dict(change_observed=True), dict(evidence="AX tab selected"),
+                      dict(edit_stamp="stale"), dict(app_response_ms=5)):
+            with self.subTest(claim=claim):
+                self.setUp()
+                reply = dict(refused("Control changed", retryable=True), **claim)
+                task = await self.run_goal(["ax_press #1", "ax_press #1", 'done "ok"'],
+                                           [(reply, [button()]), (sent(), [button()])])
+                self.assertEqual(len(self.commands), 1)
+                self.assertEqual(task["commands_verified"], 0)
+                self.assertEqual(task["status"], "unverified")
+                self.assertEqual(self.s.desktop.unresolved_command, self.commands[0]["cmd_id"])
+
     async def test_unsent_refusal_lets_the_planner_choose_again(self):
         task = await self.run_goal(["ax_press #1", "ax_press #1", 'done "ok"'],
                                    [(refused("Control changed before the action", retryable=True), [button()]),

@@ -40,6 +40,7 @@ from .dispatch import (
     CapabilityRejection,
     DesktopDispatch,
     DispatchCertainty,
+    contradictory_desktop_result,
     execute_capability_plan,
     step_to_command,
 )
@@ -4991,6 +4992,14 @@ class CanopyBrainServer:
                     # Capture pre-mutation fields so fallback/privacy rewrites cannot turn
                     # a contradictory NOT_SENT payload into a clean fence release.
                     raw_result = env.data.copy()
+                    if (raw_result.get("dispatch_certainty") in (DispatchCertainty.NOT_SENT,
+                                                                  DispatchCertainty.OBSERVED_EFFECT)
+                            and contradictory_desktop_result(raw_result)):
+                        # Scrubbing evidence or dropping an uncorrelated partial must
+                        # never manufacture a clean refusal or a late confirmation.
+                        env.data.update(ok=False, verified=False, retryable=False, partial_change=False,
+                                        dispatch_certainty=DispatchCertainty.POSSIBLY_SENT,
+                                        evidence="", message="Inconsistent desktop result")
                     step = session._deferred_step
                     deferred = step is not None and step.matches(raw_result)
                     if step and ((raw_result.get("decision") == "deferred" and not deferred)

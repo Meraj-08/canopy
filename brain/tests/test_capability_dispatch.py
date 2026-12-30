@@ -36,6 +36,7 @@ from canopy_brain.dispatch import (
     CapabilityRejection,
     DesktopDispatch,
     DispatchCertainty,
+    execute_capability_plan,
     validate_registered_command,
 )
 from canopy_brain.goal_check import APP_NAMES
@@ -676,6 +677,28 @@ class RejectedUnknownStaleAndAuthorityTests(unittest.IsolatedAsyncioTestCase):
 
 
 class VerificationAndUnresolvedEffectsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_dispatch_flag_does_not_override_delivery_evidence(self):
+        for reply, expected in (
+            (dict(status="blocked"), "not_sent"),
+            (dict(status="failed", retryable=True, dispatch_certainty="not_sent"), "not_sent"),
+            (dict(status="failed"), "possibly_sent"),
+            (dict(status="timeout", _delivery_unknown=True), "possibly_sent"),
+            (dict(status="failed", dispatch_certainty="possibly_sent"), "possibly_sent"),
+        ):
+            with self.subTest(reply=reply):
+                rig = _OfflineDesktopRig()
+
+                async def dispatch(*args):
+                    return dict(reply, ok=False)
+
+                outcome = await execute_capability_plan(
+                    [step("p1", "open", target="TextEdit")],
+                    context_provider=rig.context, dispatch_step=dispatch,
+                )
+                self.assertEqual(outcome.dispatch_certainty, expected)
+                self.assertEqual(outcome.steps[0].unresolved_effect, expected == "possibly_sent")
+                self.assertEqual(outcome.steps[0].retryable, reply.get("retryable", False))
+
     async def test_dispatched_without_verification_halts_plan_without_advancing_facts(self):
         # 1. General-step capability (`display_focus`) returning `dispatched` halts without advancing.
         rig = _OfflineDesktopRig()
@@ -1019,6 +1042,7 @@ class BrainSessionCapabilityIntegrationTests(unittest.IsolatedAsyncioTestCase):
         denied = await self.session.execute_capability_plan(plan, task=task, reviewed_edit_lease=True)
         self.assertFalse(denied.ok)
         self.assertEqual(denied.status, "declined")
+        self.assertEqual(denied.dispatch_certainty, DispatchCertainty.NOT_SENT)
         self.assertEqual(denied.dispatched_count, 0)
         self.assertEqual(self.sent, [])
 
@@ -1265,6 +1289,37 @@ class CanopyServerEntryPointTests(unittest.IsolatedAsyncioTestCase):
                  "enabled": True, "focused": focused, "secure": False},
             ],
         }, session=sid).to_json())
+
+    async def test_private_contradictory_refusal_keeps_write_fenced(self):
+        _, session, ws, sid, scope, journal = await self._connect()
+        plan = [step("p1", "focus", element_ref=1), step("p2", "type", "p1", text="Fixture")]
+        request = Envelope("capability.plan.execute", {"steps": plan}, session=sid).to_json()
+        await ws.send(request)
+        await self._recv(ws, "task.started")
+        for kind, reply in (
+            ("focus", dict(ok=True, verified=True, dispatch_certainty="observed_effect",
+                           evidence="AX focus matched")),
+            ("type", dict(ok=False, verified=False, retryable=True, partial_change=False,
+                          dispatch_certainty="not_sent", evidence="PIN 4821")),
+        ):
+            action = await self._recv(ws, "action.execute")
+            self.assertEqual(action.data["kind"], kind)
+            cmd_id = action.data["cmd_id"]
+            await self._ax_snapshot(ws, sid, scope, cmd_id=cmd_id, focused=True)
+            await ws.send(Envelope("action.result", dict(reply, cmd_id=cmd_id), session=sid).to_json())
+        updated = await self._recv(ws, "task.updated")
+        await self._recv(ws, "budget.update")
+        self.assertNotIn("4821", str(updated.data))
+        outcome = updated.data["capability_plan"]
+        self.assertEqual(outcome["dispatch_certainty"], "possibly_sent")
+        self.assertFalse(outcome["steps"][-1]["retryable"])
+        self.assertEqual(outcome["unresolved_effect"], cmd_id)
+        self.assertEqual(journal.unresolved_count(), 1)
+        self.assertEqual(session.pending_effect.command_id, cmd_id)
+        await ws.send(request)
+        await self._recv(ws, "task.started")
+        replay = await self._recv(ws, "task.updated")
+        self.assertEqual(replay.data["task"]["commands_dispatched"], 0)
 
     async def test_server_entry_point_multi_step_success_and_ordinary_command_preserved(self):
         _, session, ws, sid, scope, journal = await self._connect()

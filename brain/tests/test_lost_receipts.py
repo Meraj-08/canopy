@@ -152,6 +152,48 @@ class LostReceipts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.attempt())["status"], "handoff")
         self.assertEqual(len(self.writes), 1)
 
+    async def assert_uncertain_write(self, reply):
+        result = await self.attempt(reply=reply)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["dispatch_certainty"], "possibly_sent")
+        self.assertFalse(result.get("retryable"))
+        self.restart()
+        self.assertEqual(self.brain.journal.recent()[0].status, JournalStatus.UNCERTAIN)
+        self.assertEqual((await self.attempt(reply=VERIFIED))["status"], "handoff")
+        self.assertEqual(len(self.writes), 1)
+
+    async def test_contradictory_refusal_cannot_authorize_retry(self):
+        await self.assert_uncertain_write(dict(ok=False, verified=True, retryable=True,
+                                               dispatch_certainty="not_sent"))
+
+    async def test_change_signal_overrides_retryable_refusal(self):
+        await self.assert_uncertain_write(dict(ok=False, verified=False, retryable=True,
+                                               change_observed=True, dispatch_certainty="not_sent"))
+
+    async def test_null_certainty_is_not_legacy_success(self):
+        await self.assert_uncertain_write(dict(VERIFIED, dispatch_certainty=None))
+
+    async def test_retryable_success_is_not_verified(self):
+        await self.assert_uncertain_write(dict(VERIFIED, retryable=True))
+
+    async def test_timeout_then_late_success_does_not_reopen_write(self):
+        session = connect(self.brain, TEXT, self.writes)
+        session.desktop.general = False
+        session.desktop.timeout = .02
+
+        async def lose_reply(raw):
+            self.writes.append(Envelope.from_json(raw).data["cmd_id"])
+
+        session.desktop.send = lose_reply
+        result = await session.process_command(parse_command(TYPE))
+        self.assertEqual(result["status"], "timeout")
+        self.assertEqual(result["dispatch_certainty"], "possibly_sent")
+        self.assertFalse(session.desktop.receive(Envelope(
+            "action.result", dict(VERIFIED, cmd_id=self.writes[0]), session=session.session_id)))
+        self.restart()
+        self.assertEqual((await self.attempt(reply=VERIFIED))["status"], "handoff")
+        self.assertEqual(len(self.writes), 1)
+
     async def test_unique_ids_and_definitive_outcomes(self):
         await self.attempt(reply=dict(ok=False, verified=False, dispatch_certainty="not_sent"))
         self.restart()
