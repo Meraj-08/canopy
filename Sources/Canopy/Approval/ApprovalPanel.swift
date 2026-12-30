@@ -35,6 +35,7 @@ final class ApprovalPanel {
             self.session = session
             guard beforeShowing(syntheticHost(session)) else { return session.withdraw() }
             session.start()
+            if self.session === session { self.deadline = session.deadline }
             return
         }
         #endif

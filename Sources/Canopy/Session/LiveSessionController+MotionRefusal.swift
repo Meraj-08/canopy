@@ -7,6 +7,11 @@ extension LiveSessionController {
         let refusal: MotionRefusal
         let grantID: UUID
         var visibility = MotionVisibility { nil }
+        #if DEBUG
+        var pointer = MotionPointer()
+        #else
+        var pointer: MotionPointer { MotionPointer() }
+        #endif
         let validate: @MainActor () async -> Bool
         let authorityCurrent: @MainActor () -> Bool
         let foregroundCurrent: @MainActor () -> Bool
@@ -254,7 +259,7 @@ extension LiveSessionController {
                 }, compare: {
                     executor.compareMotion(reference, in: target, capturedBounds: stream.currentScope?.bounds,
                                            readAllowed: current)
-                }, pointer: MotionPointer())
+                }, pointer: pending.pointer)
             switch outcome {
             case .verified: result = "Verified the pointer moved to the rechecked target. No click."
             case .uncertain: result = "The pointer may have moved. Check its position before continuing."
