@@ -52,6 +52,19 @@ export async function inspect(request, source, phase, key, expected, deadline) {
         !(target.naturalWidth > 0 && target.naturalHeight > 0) || !visible(target, true) ||
         target.closest("picture, a, button, [role], [onclick], [srcset], [usemap], [ismap], [aria-label], [aria-labelledby]") ||
         target.currentSrc !== target.src || document.getAnimations().length) refuse();
+    // The review shows a viewport border box. Reject layouts where that box
+    // can describe a different region even when every coordinate is unchanged.
+    const image = window.getComputedStyle(target);
+    if (image.objectFit !== "fill" || image.content !== "normal" ||
+        ![image.paddingTop, image.paddingRight, image.paddingBottom, image.paddingLeft,
+          image.borderTopWidth, image.borderRightWidth, image.borderBottomWidth, image.borderLeftWidth,
+          image.borderTopLeftRadius, image.borderTopRightRadius,
+          image.borderBottomLeftRadius, image.borderBottomRightRadius].every(value => value === "0px")) refuse();
+    for (let el = target; el; el = el.parentElement) {
+      const style = el === target ? image : window.getComputedStyle(el);
+      if (![style.transform, style.rotate, style.translate, style.scale, style.clipPath]
+          .every(value => value === "none")) refuse();
+    }
     const resource = new URL(target.currentSrc);
     if (resource.origin !== location.origin || resource.href !== resource.origin + resource.pathname ||
         !/^\/[a-zA-Z0-9/_-]+\.jpe?g$/i.test(resource.pathname)) refuse();
