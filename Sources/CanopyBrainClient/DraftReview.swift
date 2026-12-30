@@ -122,3 +122,25 @@ enum DraftExchange {
         return review
     }
 }
+
+/// A single read after terminal cleanup. No identity or replacement leaves this process.
+@MainActor
+package final class DraftComparison {
+    package let expires: ContinuousClock.Instant
+    private var check: (() -> Bool)?
+
+    init<Handle: Equatable>(review: DraftReview, window: Handle, field: Handle,
+                            read: @escaping () -> (Handle, [Handle])?) {
+        expires = review.expires
+        check = {
+            guard review.current, let (freshWindow, fields) = read() else { return false }
+            return freshWindow == window && fields == [field] && review.current
+        }
+    }
+
+    package func consume() -> Bool {
+        let once = check
+        check = nil
+        return once?() == true
+    }
+}

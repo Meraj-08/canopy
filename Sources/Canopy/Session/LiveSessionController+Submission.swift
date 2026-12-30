@@ -25,10 +25,14 @@ extension LiveSessionController {
                              routedTarget: DesktopTarget? = nil, typed: Bool = false,
                              spokenPoints: [SpokenPoint]? = nil,
                              spokenTakeover: (TakeoverSpeech, ContinuousClock.Instant)? = nil) -> Bool {
-        let explicitMove = typed && mode == .drive && notes == nil && resuming == nil &&
+        let explicitTypedRequest = typed && mode == .drive && notes == nil && resuming == nil &&
             requiredReviewTarget == nil && !confirmedResume && routedTarget == nil &&
             spokenPoints == nil && spokenTakeover == nil
-        if handleMotionRequest(text, typed: explicitMove) { return false }
+        if MotionRefusal.matches(text) {
+            pendingDraftCorrection = nil
+            currentTurn?.draftComparison = nil
+        }
+        if handleMotionRequest(text, typed: explicitTypedRequest) { return false }
         if let routedTarget {
             guard mode == .background, notes == nil, requiredReviewTarget == nil, resuming == nil,
                   backgroundDestinations.contains(where: { $0.target == routedTarget }) else { return false }
@@ -36,6 +40,7 @@ extension LiveSessionController {
         let arrived = typed ? (ResponseTiming.currentUserInputEventMs() ?? ResponseTiming.uptimeMs()) : ResponseTiming.uptimeMs()
         let typedStopInputMs = typed ? ResponseTiming.currentUserInputEventMs() : nil
         guard admitRequest(text) else { return false }
+        if handleDraftCorrection(text, typed: explicitTypedRequest) { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if discardedContinuation, pausedTask == nil, mode == .drive, !isRunning,
            heldParagraph == nil, progressInCurrentConversation, !interruptedCanvas,

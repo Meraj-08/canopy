@@ -28,6 +28,11 @@ extension LiveSessionController {
     }
 
     func handleServerEvent(_ incoming: BrainServerEvent) async {
+        // A duplicate terminal or a conflicting task retires the comparison.
+        switch incoming {
+        case .budgetUpdate: break
+        default: pendingDraftCorrection = nil
+        }
         if listeningWhileTakenOver {
             switch incoming {
             case .spokenTaskStop, .spokenMicOff, .voiceReady, .takeoverReady, .sessionCreated,
