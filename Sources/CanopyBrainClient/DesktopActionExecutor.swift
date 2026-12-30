@@ -344,26 +344,21 @@ public final class DesktopActionExecutor {
         )
     }
 
-    private func isApprovedEdit(revision: UInt64, bundle: String, window: AXUIElement, field: AXUIElement, facts: RiskControl) -> Bool {
-        approvedEdits.revision == revision &&
-            approvedEdits.keys.contains(editEntry(bundle: bundle, window: window, field: field, facts: facts))
-    }
-
     private func isApprovedSave(revision: UInt64, bundle: String, window: AXUIElement) -> Bool {
         approvedSaves.revision == revision &&
             approvedSaves.keys.contains(saveEntry(bundle: bundle, window: window))
     }
 
-    private func recordApprovedEdit(revision: UInt64, bundle: String, window: AXUIElement, field: AXUIElement, facts: RiskControl) {
+    private func recordApprovedEdit(_ entry: ApprovedEditEntry, revision: UInt64, web: Bool) {
         if approvedEdits.revision != revision {
             approvedEdits = (revision, [])
         }
-        approvedEdits.keys.insert(editEntry(bundle: bundle, window: window, field: field, facts: facts))
-        if !facts.web, ["com.apple.textedit", "com.apple.mail"].contains(bundle.lowercased()) {
+        approvedEdits.keys.insert(entry)
+        if !web, ["com.apple.textedit", "com.apple.mail"].contains(entry.scope.bundle.lowercased()) {
             if approvedSaves.revision != revision {
                 approvedSaves = (revision, [])
             }
-            approvedSaves.keys.insert(saveEntry(bundle: bundle, window: window))
+            approvedSaves.keys.insert(ApprovedSaveEntry(scope: entry.scope.saveScope, window: entry.window))
         }
     }
     private var handles: [Int: AXUIElement] = [:]
@@ -2825,7 +2820,12 @@ public final class DesktopActionExecutor {
     /// One number per real control for the length of a goal. A planner's own
     /// numbers can change while the control stays the same.
     private func inputTarget(_ action: DesktopAction, grant: ExecutionBroker.Grant) -> Int? {
-        if inputTargets.grant != grant { inputTargets = (grant, []) }
+        if inputTargets.grant != grant {
+            // A connection can serve another task without an interruption revision.
+            inputTargets = (grant, [])
+            approvedEdits.keys.removeAll()
+            approvedSaves.keys.removeAll()
+        }
         let control = action.element.map { handles[$0] } ?? (["type", "press"].contains(action.kind) ? focused : nil)
         guard let control else { return nil }
         if let known = inputTargets.controls.firstIndex(of: control) { return known }
@@ -4376,7 +4376,9 @@ public final class DesktopActionExecutor {
         let createdBlank = createdDocument?.window == window && createdDocument?.field == field
         func facts() -> RiskControl { RiskControl(field, chain: chain, window: window, bundle: context.bundle) }
         let seen = facts()
-        let approvedDest = isApprovedEdit(revision: revision, bundle: context.bundle, window: window, field: field, facts: seen)
+        // Never sample the destination for a reusable approval after AX readback.
+        let entry = editEntry(bundle: context.bundle, window: window, field: field, facts: seen)
+        let approvedDest = approvedEdits.revision == revision && approvedEdits.keys.contains(entry)
         let replacedCount = before?.count ?? 0
         func risk() -> ActionRisk {
             let decision = GeneralAction.recheck(seen, facts()) {
@@ -4495,7 +4497,7 @@ public final class DesktopActionExecutor {
                                    write: { AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, $0 as CFString) == .success })
         }
         if result.ok, result.verified, didAsk {
-            recordApprovedEdit(revision: revision, bundle: context.bundle, window: window, field: field, facts: seen)
+            recordApprovedEdit(entry, revision: revision, web: seen.web)
         }
         return result
     }

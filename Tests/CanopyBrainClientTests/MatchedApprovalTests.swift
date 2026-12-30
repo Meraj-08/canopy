@@ -33,6 +33,7 @@ struct MatchedApprovalTests {
 
     enum Attempt: CaseIterable {
         case stale, refreshed, declined, stopped, movedDuringApproval, changedAtCommit, repeated, flagged
+        case replacedDuringCoverCheck, windowChanged, documentChanged
     }
 
     @Test(arguments: Attempt.allCases)
@@ -51,6 +52,8 @@ struct MatchedApprovalTests {
         // Explicit review and repeat warnings must survive even a quiet base decision.
         let risk: ActionRisk = [.flagged, .repeated].contains(attempt) ? .run : .drivePress(circle)
         var current = attempt != .stale
+        var window = 1
+        var document = "A"
         var latest = risk
         var questions = 0
         var writes = 0
@@ -63,6 +66,14 @@ struct MatchedApprovalTests {
             }, current: { current }, recheck: { latest }, ready: {
                 if attempt == .changedAtCommit { latest = .refuse("Secure field") }
                 return true
+            }, grounded: {
+                GeneralAction.matchesWindow(1, windows: [window], focused: window, main: window,
+                    behind: false, owner: 42, pid: 42, document: document, observedDocument: "A")
+            }, precommit: {
+                if attempt == .replacedDuringCoverCheck { current = false }
+                if attempt == .windowChanged { window = 2 }
+                if attempt == .documentChanged { document = "B" }
+                return nil
             }, write: { writes += 1; return .delivered }, effect: { .verified("Circle added") }, evidence: "")
         let outcome = gate.endCommand(result)
         #expect(questions == (attempt == .stale ? 0 : 1))

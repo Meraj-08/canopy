@@ -188,6 +188,10 @@ enum GeneralAction {
         let role: String
         let label: String
         let identifier: String
+
+        var saveScope: ApprovedSaveScope {
+            .init(bundle: bundle, scope: scope, windowTitle: windowTitle, documentURL: documentURL)
+        }
     }
 
     /// Exact scope for a document save after an approved edit in that same document.
@@ -353,6 +357,11 @@ enum GeneralAction {
         // Approval and the Calm pause are both awaits. A cover or a layout notice
         // during either one is still a reason to look again, before any input.
         if let refusal = precommit() { return refusal }
+        // Hit testing and frame ancestry can block on AX. A clear hit alone
+        // cannot authorize a replacement control, window or document.
+        guard current(), grounded() else {
+            return .refused("The destination changed before the action. Nothing was sent.", refresh: !asked)
+        }
         guard let permit = action.permit, permit.cmdID == action.id,
               permit.expiresAt > Date().timeIntervalSince1970, authority.activeRevision == turn,
               requestDeadline.map({ .now < $0 }) ?? true,
