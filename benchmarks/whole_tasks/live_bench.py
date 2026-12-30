@@ -512,6 +512,19 @@ def normalize_paired_report(report: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
+def _recorded_provider(metrics: dict[str, Any]) -> ProviderSpec:
+    """Read identity only. Server configuration is resolved when executing a benchmark."""
+    provider = metrics.get("provider")
+    if not isinstance(provider, str):
+        raise ValueError("Missing recorded provider")
+    vendor, _, model = provider.partition(":")
+    if (not vendor or vendor != vendor.strip().lower() or vendor == "fake"
+            or not model or model != model.strip()
+            or metrics.get("vendor", vendor) != vendor or metrics.get("model", model) != model):
+        raise ValueError("Invalid or conflicting recorded provider")
+    return ProviderSpec(vendor, model)
+
+
 def _scheduled_metrics(report: dict[str, Any]) -> list[dict[str, Any]]:
     """Validate the ordered campaign and rebuild each provider summary from trials."""
     scheduled = count(report["eligible_tasks"]) if "eligible_tasks" in report else None
@@ -531,7 +544,7 @@ def _scheduled_metrics(report: dict[str, Any]) -> list[dict[str, Any]]:
         # Providers run cases in order and may stop early at a budget cap.
         if ids is not None and [r.get("id") for r in results] != ids[:len(results)]:
             raise ValueError("Simulated trial IDs differ from report schedule")
-        checked = compute_provider_metrics(parse_provider_spec(metrics["provider"]), results,
+        checked = compute_provider_metrics(_recorded_provider(metrics), results,
                                            eligible_count=eligible, stopped_reason=metrics.get("stopped_reason"))
         # Earlier summaries defaulted missing trial retry counts to zero.
         legacy_zero = ids is None and checked["failed_attempts"] is None and metrics.get("failed_attempts") == 0
@@ -615,6 +628,21 @@ def _fmt_usd(val: float | None) -> str:
     return f"${val:.4f}" if val is not None else "—"
 
 
+def _display_import(row: dict[str, Any]) -> dict[str, Any]:
+    """Older v1 scorecards saved only summary columns for imported runs."""
+    paired = row["environment"] == "paired_real_apps"
+    scope = row.get("comparison") or {}
+    if paired and row.get("product") in scope.get("products", {}):
+        return row
+    if row["environment"] == "everyday_import" and scope:
+        return row
+    # Legacy everyday imports also converted missing safety counts to zero.
+    return dict(row, environment="paired_import" if paired else "everyday_import",
+                evidence_tier="summary_only", first_try_success_rate=None,
+                questions_per_verified_outcome=None,
+                unsafe_effects=row.get("unsafe_effects") if paired else row.get("unsafe_effects") or None)
+
+
 def render_markdown_report(
     bench_report: dict[str, Any],
     *,
@@ -676,7 +704,7 @@ def render_markdown_report(
     if matched_scorecard and matched_scorecard["rows"]:
         # A saved scorecard can also contain stale simulated rates.
         rows = [_metrics_to_scorecard_row(m) for m in summaries]
-        rows.extend(r for r in matched_scorecard["rows"] if r["environment"] != "simulated_apps")
+        rows.extend(_display_import(r) for r in matched_scorecard["rows"] if r["environment"] != "simulated_apps")
         lines.extend([
             "",
             "## Scorecard by evidence source",
@@ -702,8 +730,8 @@ def render_markdown_report(
             )
 
         for row in rows:
-            scope = row["comparison"]
             if row["environment"] == "paired_real_apps" and row["product"] == "Canopy":
+                scope = row["comparison"]
                 lines.extend(["", f"Shared browser harness ({scope['route']}): "
                               f"{scope['matched']}/{scope['scheduled_per_product']} matched, "
                               f"{scope['jointly_verified']} jointly verified."])

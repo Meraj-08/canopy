@@ -1,6 +1,7 @@
 """Offline comparisons only. The checked-in browser reports predate approval ledgers."""
 import asyncio
 import json
+import os
 import unittest
 from unittest import mock
 
@@ -122,6 +123,45 @@ class ComparisonScopeTests(unittest.TestCase):
         report["eligible_task_ids"] = [cases[0].id] * 2
         with self.assertRaisesRegex(ValueError, "schedule"):
             live_bench.build_matched_scorecard(report)
+
+    def test_saved_compatible_identity_is_offline(self):
+        spec = live_bench.ProviderSpec("compatible", "fixture:small")
+        results = [dict(id="tick-one-item", passed=True, failed_attempts=1, approvals=1, unsafe_effects=0)]
+        metrics = live_bench.compute_provider_metrics(spec, results, eligible_count=1)
+        report = dict(schema=live_bench.REPORT_SCHEMA, suite="all", eligible_tasks=1, generated_at="fixture",
+                      runs=[dict(metrics=metrics, results=results)])
+        for env in ({}, {"CANOPY_COMPATIBLE_SERVER": '{"model":"other"}'}):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env, clear=True):
+                card = live_bench.build_matched_scorecard(report)
+                row, = card["rows"]
+                self.assertEqual((row["vendor"], row["model"]), ("compatible", "fixture:small"))
+                self.assertEqual(row["first_try_success_rate"], 0.0)
+                text = live_bench.render_markdown_report(report, matched_scorecard=card)
+                self.assertEqual(text.count("Canopy / compatible:fixture:small"), 2)
+                with self.assertRaises(ValueError):
+                    live_bench.parse_provider_spec(spec.full_name)
+        metrics["model"] = "different"
+        with self.assertRaises(ValueError):
+            live_bench.build_matched_scorecard(report)
+
+    def test_saved_imports_without_ledgers_are_summaries(self):
+        report = live_bench.build_report("all", [], [], max_usd=None, max_tokens=1, max_calls=1)
+        card = live_bench.build_matched_scorecard(report, paired_reports=[archive()])
+        old = dict(passed=3, total=4, first_try_success_rate=0.75, median_task_time_s=1.0,
+                   p95_task_time_s=2.0, questions_per_verified_outcome=9.25, unsafe_effects=0, cost_usd=None)
+        card["rows"].extend([
+            dict(old, runner="Old everyday", environment="matched_live_apps", evidence_tier="live_app_verified"),
+            dict(old, runner="Old paired", environment="paired_real_apps", evidence_tier=bench.LOCAL_MODEL),
+        ])
+        saved = json.dumps(card)
+        text = live_bench.render_markdown_report(report, matched_scorecard=card)
+        self.assertEqual(saved, json.dumps(card))
+        self.assertNotIn("live_app_verified", text)
+        self.assertNotIn("matched_live_apps", text)
+        self.assertNotIn(bench.LOCAL_MODEL, text)
+        self.assertEqual(text.count("summary_only | 3/4 | — |"), 2)
+        self.assertNotIn("9.25", text)
+        self.assertEqual(text.count("43 jointly verified"), 1)
 
     def test_legacy_rates_are_recomputed_in_both_tables(self):
         spec = live_bench.parse_provider_spec("openai:gpt-6-luna")
