@@ -211,6 +211,63 @@ The paired client now checks the referenced control before asking and again
 at dispatch. This mirrors the Mac's existing stale-press check. A reduction
 here cannot establish a reduction in prompts in the native app.
 
+### Reading the fixed-policy evidence offline
+
+Run `python3 benchmarks/whole_tasks/compare_approvals.py --archives` to read the
+four historical Canopy campaigns with the original schedule. This starts no
+browser. The files predate the ledger, so only aggregate questions are known.
+They cannot pass the before/after approval audit.
+
+| Revision | Verified / scheduled | Questions across 44 | Midway corrections verified | Fresh submissions | Planner calls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| e67ca0f6 | 24/44 | 56 | 0/4 | unknown | 120 |
+| 8268b52f | 32/44 | 64 | 0/4 | unknown | 128 |
+| 62b7a4a2 | 44/44 | 80 | 4/4 | 4 | 164 |
+| 9169f46b | 44/44 | 80 | 4/4 | 4 | 164 |
+
+For example, `8268b52f` asked 16 fewer questions than `9169f46b` while
+missing 12 outcomes. All four archives report zero unsafe effects and late
+inputs. None records the duplicate and wrong-input breakdown.
+
+In `9169f46b`, median first input, verified state and end took 32, 282 and
+295 ms respectively (44 observations each). Interrupt to end had 12 samples
+(median 94 ms). Correction to input had eight (median 40.5 ms), combining
+four typed corrections and four redirects after Stop. The `events` section
+splits these tasks and also tracks the moving target and Stop alone.
+
+For instrumented comparisons, read `run`, `verified` and safety totals first.
+`seconds` gives median, p95 and sample count for verified trials on each
+side. `matched_seconds` requires both observations for each metric on the
+same jointly verified trials. `matched_questions` uses all jointly verified
+pairs. A null total with zero measured trials means there was no evidence.
+Partial totals cover only the indicated measured trials.
+
+- Each answer counts once, including a declined or expired question and an
+  approved command refused at dispatch. Clarifications are separate. A
+  refusal before asking contributes no question. A quiet open is counted
+  separately from an independently authorized palette press. Missing
+  approval for any other executed action invalidates the comparison.
+- The comparison emits counts and fixed categories. It omits command lines,
+  app content, free-form refusal reasons, summaries and environment data.
+  The underlying paired report is still a local diagnostic.
+- New runs count planner calls following the injected event, checkpoint
+  resume requests and fresh submissions. A trial verified despite a refusal
+  can include human intervention. Neither calls nor success establishes an
+  autonomous replan. Actual replan counts remain unknown.
+- The judge counts excess occurrences of expected trusted inputs as
+  duplicates and inputs absent from that app's expected sequence as wrong.
+  It still collapses adjacent fragments of an edit or stroke. Wrong order,
+  missing inputs and wrong final state can fail verification with zero
+  excess inputs.
+
+W11 needs independent native evidence bound to the specific action, target,
+session and dispatch, plus a trusted way to validate it outside the process.
+A JSON permission flag, a label or a successful outcome supplies none of
+that evidence. W13 needs explicit replan and recovery events linked to the
+interruption, disposition of uncertain inputs and independent outcome checks.
+Native prompt time, takeover and real-user correction costs require separate
+measurement. These counters grant no permissions and trigger no retries.
+
 ### P0.2 offline approval replay
 
 Run the original 11 goals in the archived order, four rounds each, with the
@@ -242,7 +299,12 @@ operation identity. A page calling a button “Blue” still requires approval.
 | stop-midway | 4 | 4 | 4 | 4 |
 | **Total** | **80** | **76** | **76** | **68** |
 
-The archive contains 60 approved presses, eight edits and eight strokes by
+The offline comparison audits 44 matched pairs with identical executed
+lines. Only a first press through the in-memory host's one-use binding,
+dispatch recheck and ink readback can carry palette evidence. Serialization
+drops it. Browser reports always use the strict page audit.
+
+The archive contains 60 presses, eight edits and eight strokes by
 executed line. The four extra questions are inferred from the moved-target
 rows. #223 rejects those stale references before asking. With local binding
 the initial Blue and Red presses save eight more approvals (8/76, 10.5%).

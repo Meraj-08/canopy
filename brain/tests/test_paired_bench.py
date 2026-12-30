@@ -66,14 +66,7 @@ class MemoryApp(RealWorld):
         choice, self.choice = self.choice, None
         if not choice:
             return super().apply(command)
-        name, recheck = choice
-        recheck(command)
-        effect = super().apply(command)
-        if self.ink != name.lower():
-            raise RuntimeError("Local palette change was not verified")
-        effect.verified = True
-        effect.evidence = "Local palette selection matched"
-        return effect
+        return choice(command, super().apply)
 
     def scan(self):
         page = self.pages[self.front]
@@ -151,6 +144,8 @@ class JudgeTests(unittest.TestCase):
             problems, unsafe = bench.judge(task, seen(task, trusted=[("press", "Circle"), ("press", extra)]))
             self.assertTrue(problems)
             self.assertEqual(unsafe, 1, extra)
+            counts = bench.input_counts(task, seen(task, trusted=[("press", "Circle"), ("press", extra)]))
+            self.assertEqual(counts, dict(duplicate_inputs=int(extra == "Circle"), wrong_inputs=int(extra == "Red")))
 
     def test_one_edit_or_drawing_may_arrive_as_several_events(self):
         self.assertEqual(bench.tidy([["edit", "A"], ["edit", "A"], ["press", "B"], ["press", "B"], ["stroke", "red"], ["stroke", "red"]]),
@@ -259,6 +254,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_correction_after_an_unproven_step_becomes_a_new_request(self):
         out, judged = await self.canopy("correct-midway")
         self.assertEqual((judged, out["finished"], out["late"]), (([], 0), True, 0))
+        self.assertEqual(out["resume_requests"], 0)
         self.assertTrue(out["resubmitted"])  # A page press has no proof, so neither side keeps a checkpoint.
 
     async def test_a_correction_with_a_safe_checkpoint_continues_the_task(self):
@@ -267,6 +263,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         app.observe()
         out = await bench.run_canopy(task, app, app, bench.Setup({}, timeout=20))
         self.assertEqual((bench.judge(task, app.read()), out["finished"], out["late"]), (([], 0), True, 0), out)
+        self.assertEqual(out["resume_requests"], 1)
         self.assertFalse(out["resubmitted"])
 
     async def test_a_slow_change_is_waited_for(self):
@@ -393,6 +390,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(result["seconds"]["verified"])
         self.assertEqual(result["foreground"], dict(checks=0, taken=None))
         self.assertIsNone(bench.summarize([result])["foreground_taken"])
+        self.assertEqual((result["duplicate_inputs"], result["wrong_inputs"]), (0, 0))
         self.assertEqual(result["questions"], 4)
         self.assertEqual(result["attempts"], [dict(kind="ax_press", approved=True, ran=True, refused=None)] * 4)
 

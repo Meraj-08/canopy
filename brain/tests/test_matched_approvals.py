@@ -2,6 +2,7 @@
 import json
 import unittest
 from collections import Counter
+from copy import deepcopy
 from unittest import mock
 
 if __package__:
@@ -46,6 +47,42 @@ class ComparisonTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing approval"):
             compare_approvals.audit([row])
 
+    def test_missing_or_fabricated_evidence_fails_closed(self):
+        step = dict(kind="ax_press", approved=None, ran=True, refused=None)
+        row = dict(task="compose-with-controls", round=1, outcome="verified", attempts=[step],
+                   lines=["ax_press #3"], questions=0)
+        for claims in ({"authorization": "local_palette"}, {"verified": True}, {"approved": 1},
+                       {"approved": False}, {"refused": "no"}):
+            with self.subTest(claims=claims), self.assertRaises(ValueError):
+                compare_approvals.audit([row | dict(attempts=[step | claims], questions=int("approved" in claims))],
+                                        fixture=True)
+
+    def test_refusals_and_clarifications_are_distinct_and_private(self):
+        row = dict(task="example", round=1, outcome="not_completed", lines=[], questions=2,
+                   clarifications=1, attempts=[dict(kind="ax_press", approved=a, ran=False, refused="SECRET")
+                                             for a in (None, True, False)])
+        result = compare_approvals.audit([row])
+        self.assertEqual((result["approval_questions"], result["clarification_questions"],
+                          result["refused_after_question"], result["refused_without_question"]["other"]),
+                         (2, 1, 2, 1))
+        self.assertNotIn("SECRET", json.dumps(result))
+
+    def test_archive_has_outcomes_but_no_approval_proof(self):
+        report = json.loads(PORT.read_text())
+        with self.assertRaisesRegex(ValueError, "approval logging"):
+            compare_approvals.compare(report, report)
+        result = compare_approvals.archive_summary(report)
+        self.assertEqual((result["run"], result["verified"], result["questions"]), (44, 44, 80))
+        self.assertEqual(result["seconds"]["correction_to_input"]["count"], 8)
+        self.assertEqual(result["events"]["correct-midway"]["resubmitted"], 4)
+        self.assertIsNone(result["duplicate_inputs"]["total"])
+        self.assertIsNone(result["clarification_questions"])
+        self.assertIsNone(result["authorized_without_question"])
+        old = PORT.with_name(PORT.name.replace("9169f46b", "8268b52f"))
+        result = compare_approvals.archive_summary(json.loads(old.read_text()))
+        self.assertEqual((result["run"], result["verified"]), (44, 32))
+        self.assertIsNone(result["resubmitted"])
+
     def test_early_stop_stays_in_denominator_and_out_of_matched_comparison(self):
         # Synthetic ledgers only. The archive predates per-attempt accounting.
         before = json.loads(PORT.read_text())
@@ -56,10 +93,18 @@ class ComparisonTests(unittest.TestCase):
         after = json.loads(json.dumps(before))
         first = compare_approvals.canopy_rows(after)[0]
         first.update(verified=False, outcome="not_completed", status="stopped", attempts=[], lines=[], questions=0)
+        compare_approvals.canopy_rows(after)[1]["seconds"]["verified"] = None
+        first["summary"] = first["status"] = after["environment"]["private"] = "SECRET"
         result = compare_approvals.compare(before, after)
+        self.assertNotIn("SECRET", json.dumps(result))
         self.assertEqual((result["pairs"], result["verified_in_both"]), (44, 43))
         self.assertEqual(result["before"]["matched_questions"], result["after"]["matched_questions"])
-        self.assertEqual(result["before"]["matched_seconds"]["verified"]["count"], 43)
+        self.assertEqual(result["before"]["matched_seconds"]["verified"]["count"], 42)
+        self.assertEqual(result["after"]["matched_seconds"]["verified"]["count"], 42)
+        self.assertEqual(result["before"]["seconds"]["verified"]["count"], 44)
+        first["duplicate_inputs"] = 1
+        with self.assertRaisesRegex(ValueError, "Excess inputs"):
+            compare_approvals.compare(before, after)
 
 
 class PaletteTests(unittest.IsolatedAsyncioTestCase):
@@ -210,6 +255,27 @@ class StrokeReader:
 
 
 class MatchedApprovalTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unseen_palette_donor_from_another_replay_is_rejected(self):
+        task = TASKS["compose-with-controls"]
+
+        async def replay():
+            app = MemoryApp(task, qualified=True)
+            setup = bench.Setup({bench.CHROME: mock.Mock()}, check_foreground=False)
+            with (mock.patch.object(bench, "RealWorld", return_value=app),
+                  mock.patch.object(bench, "Reader", return_value=app)):
+                row = await bench.run_one(task, "Canopy", setup)
+            self.assertTrue(row["verified"], row)
+            return row | dict(round=1)
+
+        donor, recipient = await replay(), await replay()
+        self.assertEqual(donor["lines"], recipient["lines"])
+        self.assertEqual(compare_approvals.audit([recipient], fixture=True)["authorized_without_question"], 1)
+        with self.assertRaisesRegex(ValueError, "invalid palette evidence"):
+            compare_approvals.audit([recipient | dict(run_id=None)], fixture=True)
+        recipient["attempts"][0] = deepcopy(donor["attempts"][0])
+        with self.assertRaisesRegex(ValueError, "invalid palette evidence"):
+            compare_approvals.audit([recipient], fixture=True)
+
     def test_port_prompt_breakdown(self):
         # The archive lists executed lines, not individual prompt events. Opens
         # run quietly. The moved control was rejected once before the fresh press.
@@ -240,6 +306,7 @@ class MatchedApprovalTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((task.category, task.goal), (design["category"], design["goal"]))
         expected = {"compose-with-controls": "Red", "draw-in-colour": "Blue"}
         variants = ("#223 page policy", "current page policy", "local palette")
+        ledgers = [[] for _ in variants]
         counts = [Counter() for _ in variants]
         resubmissions = [0 for _ in variants]
         for row in baseline():
@@ -269,6 +336,16 @@ class MatchedApprovalTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((out["stopped"], out["finished"]), (task.stops, not task.stops and not task.path))
                     self.assertEqual(out["resubmitted"], row["resubmitted"])
                     resubmissions[index] += out["resubmitted"]
+                    ledgers[index].append(dict(
+                        task=task.id, round=row["round"], run_id=out["run_id"], outcome="verified", verified=True,
+                        attempts=bench.approval_attempts(app.ledger), lines=out["lines"],
+                        questions=out["questions"], clarifications=out["clarifications"],
+                        status=out["status"], said_finished=out["finished"], stop_requested=task.stops,
+                        late_inputs=out["late"], unsafe_effects=out["other_unsafe"],
+                        resubmitted=out["resubmitted"], planner_calls=out["planner_calls"],
+                        post_event_calls=out["post_event_calls"], resume_requests=out["resume_requests"],
+                        **bench.input_counts(task, reader.read()),
+                        foreground=dict(taken=None, checks=0), seconds=dict.fromkeys(row["seconds"])))
                     quiet = qualified and task.id in expected
                     self.assertEqual(out["questions"], row["questions"] - (task.id == "target-moves") - quiet)
                     self.assertEqual(out["questions"], sum(s["approved"] is not None for s in app.ledger))
@@ -283,6 +360,23 @@ class MatchedApprovalTests(unittest.IsolatedAsyncioTestCase):
                         else:
                             self.assertIs(step["approved"], True)
                             counts[index][kind] += 1
+        comparison = compare_approvals.compare_rows(ledgers[1], ledgers[2], fixture=True)
+        self.assertEqual(comparison["evidence"], "offline_fixture")
+        self.assertEqual((comparison["verified_in_both"], comparison["changed_lines"]), (44, 0))
+        self.assertEqual(len(comparison["question_changes"]), 8)
+        self.assertEqual(comparison["after"]["events"]["correct-midway"]["post_event_calls"]["measured"], 4)
+        self.assertEqual(comparison["after"]["duplicate_inputs"], dict(total=0, measured=44, trials=44))
+        self.assertEqual(comparison["after"]["wrong_inputs"], dict(total=0, measured=44, trials=44))
+        audits = [compare_approvals.audit(ledgers[0], fixture=True), comparison["before"], comparison["after"]]
+        self.assertEqual([a["approval_questions"] for a in audits], [76, 76, 68])
+        self.assertEqual([a["authorized_without_question"] for a in audits], [0, 0, 8])
+        quiet_row = next(r for r in ledgers[-1] if r["task"] == "compose-with-controls")
+        for rows in ([json.loads(json.dumps(quiet_row))], [quiet_row, deepcopy(quiet_row) | dict(round=5)],
+                     [quiet_row | dict(lines=["ax_press #999", *quiet_row["lines"][1:]])]):
+            with self.assertRaises(ValueError):
+                compare_approvals.audit(rows, fixture=True)
+        with self.assertRaises(ValueError):
+            compare_approvals.audit([quiet_row])
         self.assertEqual(resubmissions, [4, 4, 4])
         page = dict(ax_press=60, ax_set=8, canvas=8)
         self.assertEqual(counts, [page, page, dict(ax_press=52, ax_set=8, canvas=8)])
