@@ -275,10 +275,12 @@ private final class CompactMeasurement {
 
 @MainActor
 private func checkCompactWarning(_ session: LiveSessionController, warning: String, bundle: String) throws {
+    let companion = session.companion
     let running = session.isRunning
     let handoff = session.voiceHandoff
     let sharing = session.screenCaptureEnabled
     defer {
+        session.companion = companion
         session.isRunning = running
         session.voiceHandoff = handoff
         session.screenCaptureEnabled = sharing
@@ -286,9 +288,13 @@ private func checkCompactWarning(_ session: LiveSessionController, warning: Stri
     session.isRunning = true
     session.voiceHandoff = Task {}
     session.screenCaptureEnabled = true
+    // A marked preview alone loses its bubble when statusLine changes. Retain
+    // its sanitized caption through the same independent reply as an instant answer.
+    session.companion.displayReply(companion.statusText, listening: session.isLiveStreaming)
     let title = "Guiding · Mic on · Reconnecting · Window capture requested"
     try #require(session.hudPresentation().startupAwareTitle == title)
-    try #require(session.compactConversationBubble(dismissed: nil) != nil)
+    let retained = try #require(session.compactConversationBubble(dismissed: nil))
+    #expect(retained.fullText == companion.statusText && retained.fullText != warning)
 
     for (width, height, zoom) in [(208, 54, 8), (208, 54, 0), (328, 146, 8)] {
         let editor = HUDEditor()
