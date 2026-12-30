@@ -500,6 +500,52 @@ def _stroke_pause_intent(phrase: str) -> Literal["stop", "pause", "local_pause",
     return "ordinary" if _STROKE_ORDINARY.fullmatch(clean) else "pause"
 
 
+@dataclass(slots=True)
+class _MotionRefusal:
+    """Correlation until task.updated only. Native alone knows the veto and local writer."""
+    task_id: str
+    task_identity: int
+    command: str
+    session_id: str
+    app: str
+    scope: str
+    binding: CaptureBinding
+    revision: int
+    frame: int
+    expires: float
+    deadline: float
+    received: bool = False
+    settled: bool = False
+
+    def accepts(self, env: Envelope) -> bool:
+        data = env.data
+        return (not self.received and env.session == self.session_id and env.type == "action.result"
+                and data.keys() == {"cmd_id", "ok", "verified", "message", "evidence", "approved",
+                                    "retryable", "partial_change", "dispatch_certainty"}
+                and data["cmd_id"] == self.command and data["approved"] is True
+                and data["dispatch_certainty"] == "not_sent" and data["retryable"] is False
+                and data["ok"] is False and data["verified"] is False
+                and data["partial_change"] is False and data["evidence"] == ""
+                and isinstance(data["message"], str) and 0 < len(data["message"]) <= 300)
+
+    def current(self, s: BrainSession, task: TaskRecord, command: str) -> bool:
+        return (self.settled and self.command == command and self.session_id == s.session_id
+                and self.task_id == task.task_id and self.task_identity == id(task)
+                and task.status == "failed" and task.commands_dispatched == 1 and not task.commands_verified
+                and not (task.resumable or task.resumed or task.redirected or task.saw_directives)
+                and s.general_act and s.tracked_observations and s.mode == ExecutionMode.DRIVE
+                and not s.mic_authorized and not (s.live_bridge and s.live_bridge.live)
+                and s.safety.drive_consent and s.safety.confirmations_enabled and s.screen_authorized
+                and not (s.stopped or s.pending_effect or s.observation_invalidated.is_set()
+                         or s.transient_layer or s.is_visual_turn_blocked())
+                and s.scan_status == "complete" and s.visual_binding_complete
+                and self.scope == s.scope_id and self.app == s.active_app
+                and self.binding == s.current_capture_binding() and self.binding.window_id == s.observed_window_id
+                and self.binding.display_id == s.observed_display_id and self.revision == s.observation_id
+                and self.frame == s.latest_frame_seq and time.time() < self.expires
+                and time.monotonic() < self.deadline)
+
+
 class _SessionDispatch(DesktopDispatch):
     """Settle the existing receipt normally. Gate only the next send."""
 
@@ -598,6 +644,7 @@ class BrainSession:
         self._deferred_step: DeferredStep | None = None
         self.pending_effect: PendingEffect | None = None
         self._document_origin: CreatedDocument | None = None
+        self._motion_refusal: _MotionRefusal | None = None
         self._draft_decline: DraftDecline | None = None
         self._deferred_draft: DraftDecline | None = None
         self._draft_timer: asyncio.TimerHandle | None = None
@@ -1002,6 +1049,7 @@ class BrainSession:
         """Immediate Esc x2 kill-switch: revokes all outstanding permits and halts live session."""
         self._forget_task_plan()
         self._document_origin = None
+        self._motion_refusal = None
         self._draft_decline = None
         self.take_deferred_draft()
         self.stopped = True
@@ -1038,6 +1086,7 @@ class BrainSession:
         self.app_hints = None
         self.scroll_memory = ScrollFollowupMemory()
         if mode != self.mode or drive_consent is False:
+            self._motion_refusal = None
             self.take_deferred_draft()
             self._forget_task_plan()
             self.close_local_planner()
@@ -1048,6 +1097,7 @@ class BrainSession:
             self.safety.drive_consent = drive_consent
 
     def invalidate_observation(self) -> None:
+        self._motion_refusal = None
         self._draft_decline = None
         self.take_deferred_draft()
         if self._deferred_step:
@@ -1568,6 +1618,7 @@ class BrainSession:
                               repeated: bool = False, repeat_position: tuple[int, int] | None = None) -> dict[str, Any]:
         """Run a single Command through StreamGuard -> SafetyGate -> PermitIssuer -> Telemetry."""
         # Never carry a creation or approval through another command attempt.
+        self._motion_refusal = None
         self._draft_decline = None
         self.take_deferred_draft()
         origin, self._document_origin = self._document_origin, None
@@ -2049,6 +2100,14 @@ class BrainSession:
                 mail_operation=cmd.args.get("operation") if cmd.kind == CommandKind.MAIL else None,
                 mail_keep=cmd.args.get("count") if cmd.kind == CommandKind.MAIL else None,
             )
+            if (general and task and isinstance(self.desktop, _SessionDispatch) and self.scope_id
+                    and not self.mic_authorized and not (self.live_bridge and self.live_bridge.live)
+                    and cmd.kind == CommandKind.VISUAL_ACT and cmd.args.get("operation") == "move"
+                    and cmd_id.startswith(f"move-{task.task_id}-") and not repeated):
+                self._motion_refusal = _MotionRefusal(
+                    task.task_id, id(task), cmd_id, permit.session_id, permit.target_app, self.scope_id,
+                    binding, revision, permit.frame_seq, permit.expires_at,
+                    time.monotonic() + permit.expires_at - time.time())
             if (general and self.tracked_observations and origin and task and defer_document_receipt
                     and self.pending_effect.document_edit and cmd_id != origin.command_id
                     and origin.command_id.startswith(f"draft-{task.task_id}-")
@@ -2204,6 +2263,10 @@ class BrainSession:
                     # Swift uses the same rows.count and request.keep for both proofs.
                     expected = result["evidence"].replace("Mail selection", "Mail archive", 1)
                     self.mail_selection = (self.observation_id, expected)
+                motion = self._motion_refusal
+                if motion and motion.received and effect and motion.command == effect.command_id == cmd_id:
+                    motion.settled = (outcome == JournalStatus.NOT_SENT and not effect.interrupted
+                                      and not effect.timed_out and result.get("status") == "failed")
                 if self._draft_decline and self._draft_decline.command == cmd_id:
                     self._draft_decline.settled = (outcome == JournalStatus.NOT_SENT and effect is not None
                                                    and not effect.interrupted and not effect.timed_out
@@ -3704,6 +3767,28 @@ class CanopyBrainServer:
                     if (len(self.sessions) == 1 and session.journal is self.journal
                             and not session.scoped_background and not voice and not current_lesson):
                         session.defer_draft(draft)
+            if kind == "task.updated" and session:
+                motion, session._motion_refusal = session._motion_refusal, None
+                rows = data.get("results") or []
+                row = rows[0] if len(rows) == 1 and isinstance(rows[0], dict) else {}
+                command = row.get("cmd_id")
+                if (data.get("route") == "planner" and data["task"].get("status") == "failed"
+                        and isinstance(command, str) and command.startswith("move-task_")
+                        and row.get("status") == "failed" and row.get("dispatch_certainty") == "not_sent"
+                        and row.get("retryable") is False):
+                    # Recheck ownership after any awaited history send. start() keeps this
+                    # worker exclusive through the terminal send, including backpressure.
+                    task = session.tasks.get(data["task"].get("task_id"))
+                    if (worker is not asyncio.current_task() or worker.cancelling() or correction_paused
+                            or self.sessions.get(sid) is not session or not task
+                            or next(reversed(session.tasks.values()), None) is not task
+                            or (motion and motion.task_identity != id(task))):
+                        return
+                    if (not motion or not motion.current(session, task, command)
+                            or voice or current_lesson or session.scoped_background):
+                        # Only the wire copy loses MotionReceipt correlation. Preserve
+                        # the ordinary failure, internal history and all uncertain IDs.
+                        data = dict(data, results=[{k: v for k, v in row.items() if k != "cmd_id"}])
             await websocket.send(Envelope(kind, data, session=sid).to_json())
 
         # No paid submission until the authenticated owner has recorded its
@@ -4805,6 +4890,7 @@ class CanopyBrainServer:
         async def shutdown(reason: str, *, written_reply: str | None = None, revoke: str | None = None,
                            task_stop: bool = False) -> None:
             nonlocal voice, current_lesson, checkpoint_on_disconnect
+            session._motion_refusal = None
             session._draft_decline = None
             session.take_deferred_draft()
             checkpoint_on_disconnect = reason == "disconnect" and not correction_paused and not session.scoped_background
@@ -4895,6 +4981,12 @@ class CanopyBrainServer:
                 if session and (env is None or env.type != "draft.correction.check"
                                 or env.session != session.session_id):
                     session.take_deferred_draft()
+                # Staging a native motion veto skips recapture. Any other frame,
+                # even a duplicate during cleanup, breaks this one result pair.
+                if session and session._motion_refusal:
+                    if (env is None or not self.owner_token or self.host not in LOOPBACK_HOSTS
+                            or not session._motion_refusal.accepts(env)):
+                        session._motion_refusal = None
                 if session and session._draft_decline:
                     if (env is None or not self.owner_token or self.host not in LOOPBACK_HOSTS
                             or (env.type == "ax.elements" and not self._valid_voice_controls(env.data.get("elements")))
@@ -5290,6 +5382,11 @@ class CanopyBrainServer:
                         # before it can consume the native result.
                         session.pending_effect = replace(effect, confirmed=True)
                     received = session.desktop and session.desktop.receive(env)
+                    if session._motion_refusal:
+                        if received and env.data == raw_result:
+                            session._motion_refusal.received = True
+                        else:
+                            session._motion_refusal = None
                     if received and deferred:
                         # receive accepted this session and the first pending command only.
                         step.accept()
