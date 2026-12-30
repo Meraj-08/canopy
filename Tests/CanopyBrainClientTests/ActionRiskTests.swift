@@ -515,7 +515,11 @@ struct ActionRiskTests {
                 return ["How to " + phrase, "Where to " + phrase].map { ($0, phrase) }
             }
         }
-        for (question, phrase) in questions {
+        let orderQuestions = ["place an order", "confirm your order", "submit my order", "complete the order",
+                              "place order"].flatMap { phrase in
+            ["How to " + phrase, "Where to " + phrase].map { ($0, phrase) }
+        }
+        for (question, phrase) in questions + orderQuestions {
             let path = "/help"
             let command = phrase.prefix(1).uppercased() + phrase.dropFirst()
             let slug = "/" + question.lowercased().replacingOccurrences(of: " ", with: "-")
@@ -533,6 +537,16 @@ struct ActionRiskTests {
             #expect(link(question + " then " + command, path) == .refuse)
             #expect(link(question, "/checkout") == .refuse)
             #expect(link("Read more", slug + "/checkout") == .refuse)
+        }
+        for (question, phrase) in orderQuestions {
+            let slug = "/help/" + question.lowercased().replacingOccurrences(of: " ", with: "-")
+            #expect(link(question + " — Place order", slug) == .refuse)
+            #expect(link(question, slug + "/order-now") == .refuse)
+            #expect(link("Read more", slug + "?action=place_order") == .refuse)
+            #expect(link("Read more", "/how-to/" + phrase.replacingOccurrences(of: " ", with: "-")) == .refuse)
+            let button = RiskControl(role: "AXButton", label: question, bundle: "com.apple.Safari",
+                                     web: true, page: "https://shop.example/cart", form: .inside)
+            #expect(outcome(.drivePress(button)) == .refuse)
         }
         for prefix in ["How to ", "Where to "] {
             #expect(link(prefix + "pay 500", "/help") == .refuse)

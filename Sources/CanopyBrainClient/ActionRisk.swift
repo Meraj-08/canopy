@@ -427,15 +427,22 @@ extension ActionRisk {
     // For navigation, distinguish an instruction from a retailer name or a
     // history page. A new clause or route segment can start an independent
     // instruction, even when the preceding text is informational.
-    private static func paymentInstruction(_ name: String) -> Bool {
+    private static func instructionClauses(_ name: String) -> [Substring] {
         // Keep hyphenated slugs and punctuation between digits (1,500.00) intact.
         // Other commas, sentence stops and spaced dashes can start a new instruction.
         let boundaries = #"\s-\s|(?<!\d)[,.]|[,.](?!\d)|[\p{Ps}\p{Pe}]"#
         // Map compatibility punctuation before splitting, preserving case and line breaks.
         let text = name.decomposedStringWithCompatibilityMapping
             .replacingOccurrences(of: boundaries, with: "—", options: .regularExpression)
-        let clauses = text.split(whereSeparator: { "/:;!?…，。！？|—–•·▪‣&".contains($0) || $0.isNewline })
-        return clauses.lazy.flatMap { wordSequences(String($0)) }.contains { terms in
+        return text.split(whereSeparator: { "/:;!?…，。！？|—–•·▪‣&".contains($0) || $0.isNewline })
+    }
+
+    private static func helpQuestion(_ before: ArraySlice<String>) -> Bool {
+        before.last == "to" && ["how", "where"].contains(before.dropLast().last ?? "")
+    }
+
+    private static func paymentInstruction(_ name: String) -> Bool {
+        instructionClauses(name).lazy.flatMap { wordSequences(String($0)) }.contains { terms in
             let tokens = Set(terms)
             guard !tokens.isDisjoint(with: paymentWords) else { return false }
             // Match each instruction locally. A qualifier or price elsewhere in
@@ -458,7 +465,7 @@ extension ActionRisk {
                 if !retailer { hasIndependentPaymentWord = true }
                 // A product number or payment method can qualify a question.
                 // Scope that reading to this verb so later instructions still count.
-                let question = previous == "to" && ["how", "where"].contains(before.dropLast().last ?? "")
+                let question = helpQuestion(before)
                 let buyQuestion = question && terms[index] == "buy"
                 let payQuestion = question && terms[index] == "pay"
                 // A trailing “pay” can end a help question or “equal pay”.
@@ -528,7 +535,6 @@ extension ActionRisk {
                context == .action || paymentInstruction(name) { return true }
             if tokens.contains("checkout") { return true }
             if tokens.contains("order") {
-                if !tokens.isDisjoint(with: ["place", "confirm", "submit"]) { return true }
                 if tokens.contains("now") || tokens.contains("today") {
                     if sequences.contains(where: orderInstruction) { return true }
                     // A lookup prefix in another segment cannot qualify /order-now.
@@ -538,9 +544,18 @@ extension ActionRisk {
                         }
                     }
                 }
-                for terms in sequences {
-                    for index in terms.indices where terms[index] == "complete" {
-                        if context == .action || !viewingHistory(terms, completeAt: index) { return true }
+                let verbs: Set<String> = ["place", "confirm", "submit", "complete"]
+                if !tokens.isDisjoint(with: verbs) {
+                    if context == .action { return true }
+                    // A question can qualify only its own verb and order object.
+                    for terms in instructionClauses(name).lazy.flatMap({ wordSequences(String($0)) }) {
+                        for index in terms.indices where verbs.contains(terms[index]) {
+                            if terms[index] == "complete" && viewingHistory(terms, completeAt: index) { continue }
+                            let after = terms.dropFirst(index + 1)
+                            let article = ["an", "the", "my", "your", "this"].contains(after.first ?? "")
+                            guard context == .link || context == .route, helpQuestion(terms.prefix(index)),
+                                  after.dropFirst(article ? 1 : 0).first == "order" else { return true }
+                        }
                     }
                 }
             }
