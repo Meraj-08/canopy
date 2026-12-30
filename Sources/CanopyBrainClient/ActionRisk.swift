@@ -469,9 +469,9 @@ extension ActionRisk {
                 let previous = before.last ?? ""
                 let next = after.first ?? ""
                 if previous == "complete" && viewingHistory(terms, completeAt: index - 1) { continue }
-                // Only the original spelling establishes a standalone verb in a link.
+                // Only the original spelling establishes a standalone verb in search fields, links and routes.
                 // Camel-case splits still expose commands like buyTicketsNow and payWithCard.
-                let standalone = spelling == 0 || (context != .link && context != .route)
+                let standalone = spelling == 0
                 let commandObject = ["tickets", "ticket", "remaining", "outstanding"].contains(next) ||
                     after.dropFirst().first == "now"
                 if (standalone || commandObject), before.isEmpty || ["and", "or", "then"].contains(previous) {

@@ -1001,6 +1001,9 @@ extension GeneralActionTests {
                                 web: true, page: completeHistory.url, focusOnly: true)
         let gitDocs = RiskControl(role: "AXLink", label: "git checkout", bundle: "com.apple.Safari",
                                   web: true, url: "https://git-scm.com/docs/git-checkout", page: base)
+        var brandedSearch = field
+        brandedSearch.page = base + "/search"
+        brandedSearch.identifier = "payScaleSearch"
         let navigationLinks = [
             ("How to check payment status", "/help"),
             ("Read more", "/help/how-to-check-payment-status"),
@@ -1041,7 +1044,7 @@ extension GeneralActionTests {
             RiskControl(role: "AXLink", label: title, bundle: "com.apple.Safari",
                         web: true, url: base + path, page: base)
         }
-        for control in navigationLinks + [gitDocs, history, completeHistory, field, search, guide, report, article,
+        for control in navigationLinks + [brandedSearch, gitDocs, history, completeHistory, field, search, guide, report, article,
                                        stores, help, filters, blog, billing, billingSlug] {
             let returning = control.role == "AXSearchField"
             for checkout in [false, true] {

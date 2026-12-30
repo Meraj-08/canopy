@@ -203,6 +203,21 @@ struct ActionRiskTests {
             #expect(outcome(.drivePress(field)) == expected)
             #expect(outcome(.shortcut("return", bundle: safari, field: field)) == expected)
         }
+        for (role, subrole) in [("AXSearchField", ""), ("AXTextField", "AXSearchField"), ("AXComboBox", "AXSearchField")] {
+            var branded = RiskControl(role: role, subrole: subrole, label: "Search", bundle: safari,
+                                      web: true, page: "https://shop.example/search", focusOnly: true)
+            for identifier in ["payScaleSearch", "payPalHelpSearch", "buyGuideSearch"] {
+                branded.identifier = identifier
+                check(branded, .ask)
+                var checkout = branded
+                checkout.page = "https://shop.example/checkout"
+                check(checkout, .refuse)
+            }
+            for command in ["payNow", "payWithCard", "buyTicketsNow", "Pay vendor", "payScaleSearchAndPayNow"] {
+                branded.identifier = command
+                check(branded, .refuse)
+            }
+        }
         check(search, .ask)
         var field = search
         field.label = "Search Best Buy"
