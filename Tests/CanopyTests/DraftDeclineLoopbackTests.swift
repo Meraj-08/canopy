@@ -1,6 +1,8 @@
+import CoreGraphics
 import Foundation
 import Testing
 @testable import CanopyBrainClient
+@testable import Canopy
 
 #if DEBUG
 @MainActor
@@ -11,7 +13,11 @@ struct DraftDeclineLoopbackTests {
 
     @Test(.enabled(if: python != nil, "Requires the brain test environment"),
           arguments: ["typed", "voice", "legacy", "stale", "absent", "malformed", "wrongTask",
-                      "ambiguous", "intervening", "duplicate"])
+                      "ambiguous", "intervening", "duplicate",
+                      "check-ok", "check-panel", "check-edit", "check-session", "check-request", "check-false", "check-number", "check-extra",
+                      "check-field", "check-window", "check-preempted", "check-revoked", "check-intervening", "check-budget",
+                      "check-late", "check-missing", "check-disconnect", "check-replay", "check-stop",
+                      "check-replacement", "check-session-change", "check-observation", "check-blur", "check-scope", "check-supersede", "check-outbound"])
     func terminalReceipt(_ scenario: String) async throws {
         let tests = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         let brain = tests.deletingLastPathComponent().appending(path: "brain")
@@ -38,22 +44,72 @@ struct DraftDeclineLoopbackTests {
         let client = BrainConnection(url: url, ownerToken: token, authority: gate)
         try await client.connect(mode: .drive, driveConsent: true, reportTaskStarts: true, refreshVoice: true,
                                  generalActions: true, localOnly: true, integrationMode: .canopyUsesPlanner)
-        try await exercise(client, gate, token, scenario)
+        try await exercise(client, gate, token, scenario, scratch)
         #expect(gate.lastWriteTimestamp == nil)
         await client.stopAndDisconnect(preservingTask: true)
         server.waitUntilExit()
         #expect(server.terminationStatus == 0)
     }
 
+    @Test func ordinaryPanelRefusalStillRestoresText() throws {
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil },
+                                            conversations: ConversationStore(inMemory: true))
+        session.activeMode = .drive
+        session.setHUDVisible(true)
+        session.accessibilityAllowed = { false }
+        let panel = PanelConnection(session: session, stopPending: false, mode: .act, openPip: {},
+                                    openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+        let text = "Describe this window"
+        panel.draftText.wrappedValue = text
+        let revision = session.draft.revision
+        _ = panel.perform(.submit(text))
+        #expect(session.draft.revision != revision && session.draft.text == text)
+        #expect(!session.draft.isTypedSubmission(text) && session.draftCheckTask == nil)
+        #expect(session.connection == nil && !session.isRunning)
+    }
+
     private func exercise(_ client: BrainConnection, _ gate: LiveExecutionAuthority,
-                          _ token: String, _ scenario: String) async throws {
+                          _ token: String, _ scenario: String, _ scratch: URL) async throws {
         let revision = try #require(gate.activeRevision)
         let sid = try #require(await client.sessionID)
-        let turn = UUID(), card = UUID(), scope = UUID(), opened = UUID()
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil },
+                                            conversations: ConversationStore(inMemory: true))
+        session.activeMode = .drive
+        session.setHUDVisible(true)
+        let detector = HumanTakeoverDetector(revoking: gate, probe: .init(frontmostPID: { 501 }, windows: { [] }))
+        detector.arm(initialCursor: .zero)
+        session.takeoverDetector = detector
+        session.authority = gate
+        session.connection = client
+        session.connectionState = .connected
+        let original = try #require(ConversationTurn(store: session.conversations, requestID: UUID(),
+                                                     goal: "Create a draft", target: app, mode: .drive, typed: true))
+        session.currentTurn = original
+        session.activeEntryID = original.entryID
+        session.isRunning = true
+        session.taskStarted = true
+        let turn = original.entryID, card = UUID(), scope = UUID(), opened = UUID()
+        let checking = scenario.hasPrefix("check-")
+        var settlements = 0
+        var scopeCurrent = true
+        var reads = 0
         var accepted = 0
         await client.onDraftDecline { review in
             #expect(review.turn == turn && review.id == card && review.fresh.fieldRef == 7)
             accepted += 1
+            guard checking else { return }
+            original.confirmDraftDecline()
+            let comparison = DraftComparison(review: review, window: 11, field: 22) {
+                reads += 1
+                return (scenario == "check-window" ? 12 : 11, scenario == "check-field" ? [22, 23] : [22])
+            }
+            session.stageDraftComparison(comparison, turn: original, current: { scopeCurrent })
         }
         let events = await client.eventStream()
         func scan(_ ref: Int) -> DesktopObservation {
@@ -118,7 +174,8 @@ struct DraftDeclineLoopbackTests {
                 let began = gate.beginCommand(revision: revision, expiresAt: permit.expiresAt, commandID: action.id)
                 try #require(began)
                 let decision = await GeneralAction.perform(action, authority: gate, risk: .run, confirm: { _ in
-                    draft.decline(review: card, turn: turn, action: action, displayed: "amber", scan: before)
+                    draft.decline(review: card, turn: turn, action: action, displayed: "amber", scan: before,
+                                  now: ["check-late", "check-missing"].contains(scenario) ? .now - .seconds(9) : .now)
                     return false
                 }, current: { true }, recheck: { .run }, write: {
                     Issue.record("Declined action reached the write boundary")
@@ -144,7 +201,73 @@ struct DraftDeclineLoopbackTests {
                 terminals += 1
                 if scenario == "duplicate" && terminals == 1 { continue }
                 #expect(actions == 3)
-                #expect(accepted == (["typed", "voice", "duplicate"].contains(scenario) ? 1 : 0))
+                #expect(accepted == (checking || ["typed", "voice", "duplicate"].contains(scenario) ? 1 : 0))
+                if checking {
+                    await session.handleServerEvent(event)
+                    try #require(session.pendingDraftCorrection != nil)
+                    continue
+                }
+                return
+            case .budgetUpdate where checking && terminals == 1:
+                await session.handleServerEvent(event)
+                settlements += 1
+                if scenario == "check-preempted" && settlements == 1 { continue }
+                let request = "Correct declined draft to Blue"
+                session.composerFocusChanged { true }
+                let paste = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true))
+                paste.flags = .maskCommand
+                paste.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(getpid()))
+                detector.receive(.keyDown, paste)
+                session.draft.editorText.wrappedValue = request
+                if scenario == "check-revoked" { gate.revoke() }
+                let panelRequest = ["check-panel", "check-replacement", "check-edit"].contains(scenario)
+                if panelRequest {
+                    let panel = PanelConnection(session: session, stopPending: false, mode: .act, openPip: {},
+                                                openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+                    let revision = session.draft.revision
+                    _ = panel.perform(.submit(request))
+                    #expect(session.draft.revision == revision)
+                } else {
+                    #expect(!session.submitDraft())
+                }
+                let check = session.draftCheckTask
+                if panelRequest || ["check-stop", "check-session-change", "check-observation",
+                                    "check-blur", "check-scope", "check-supersede", "check-outbound"].contains(scenario) {
+                    let deadline = ContinuousClock.now + .seconds(2)
+                    let received = scratch.appending(path: "received")
+                    while !FileManager.default.fileExists(atPath: received.path) && ContinuousClock.now < deadline {
+                        try await Task.sleep(for: .milliseconds(10))
+                    }
+                    try #require(FileManager.default.fileExists(atPath: received.path))
+                    switch scenario {
+                    case "check-panel": break
+                    case "check-edit": session.draft.editorText.wrappedValue = request + " sky"
+                    case "check-replacement": session.draft.load(request)
+                    case "check-session-change": session.generation += 1
+                    case "check-observation": session.observationGeneration += 1
+                    case "check-blur": session.composerFocusChanged(nil)
+                    case "check-stop": gate.revoke()
+                    case "check-scope": scopeCurrent = false
+                    case "check-outbound": try await client.invalidateAXObservation()
+                    default: #expect(!session.submitDraft())
+                    }
+                    try Data().write(to: scratch.appending(path: "release"))
+                }
+                await check?.value
+                if ["check-late", "check-supersede", "check-outbound"].contains(scenario) {
+                    try await Task.sleep(for: .milliseconds(400))
+                }
+                #expect(session.statusLine.contains("still blank") == ["check-ok", "check-panel"].contains(scenario))
+                #expect(!session.submitDraft())
+                #expect(!session.statusLine.contains("still blank"))
+                let expected = scenario == "check-edit" ? request + " sky" : request
+                #expect(session.draft.text == expected && reads == 1)
+                #expect(session.currentTurn == nil && session.pendingApproval == nil && session.grant == nil)
+                #expect(!session.isRunning && !session.taskStarted && session.pendingDraftCorrection == nil)
+                if scenario == "check-intervening" { continue }
+                return
+            case .statusUpdate("ordinary") where scenario == "check-intervening":
+                #expect(terminals == 1)
                 return
             case .error, .voiceUnavailable:
                 Issue.record("Session failed before terminal decline")

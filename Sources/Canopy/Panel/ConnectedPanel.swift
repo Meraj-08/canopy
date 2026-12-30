@@ -171,6 +171,8 @@ struct PanelConnection {
                 !(interruptedWithoutCheckpoint && session.correctionPhase == .idle) &&
                 !(session.taskView.blocker == .needsPointer && session.draft.text == text) &&
                 !(runningWithoutConnection && !session.isRunning && session.pausedTask == nil && !session.draft.text.isEmpty) &&
+                // Restoring an unchanged correction would invalidate the typed revision being checked.
+                !(session.draftCheckTask != nil && LiveSessionController.draftCorrectionRequested(text)) &&
                 !session.unresolvedIntentPanel.isPresenting &&
                 session.draft.notice != LiveSessionController.pendingHistoryCheckDraftNotice &&
                 session.draft.notice != LiveSessionController.unsupportedStrokeLengthClarification

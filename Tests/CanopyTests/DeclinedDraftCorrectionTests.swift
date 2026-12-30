@@ -42,7 +42,7 @@ struct DeclinedDraftCorrectionTests {
             try key(detector, 9, flags: .maskCommand)
             session.draft.editorText.wrappedValue = request
             #expect(!session.submitDraft())
-            #expect(session.statusLine.contains("still blank"))
+            #expect(session.statusLine == "Draft correction unavailable. Nothing was sent.")
             #expect(!session.submitDraft())
             #expect(session.statusLine == "Draft correction unavailable. Nothing was sent.")
             #expect(reads == 1)
@@ -141,7 +141,7 @@ struct DeclinedDraftCorrectionTests {
             try #require(detector.isArmed && gate.isActive && session.draft.text == request)
             try key(detector, 36)
             let sent = paste ? session.sendCommand(request, mode: .drive) : session.submitDraft()
-            #expect(!sent && session.statusLine.contains("still blank"))
+            #expect(!sent && session.statusLine == "Draft correction unavailable. Nothing was sent.")
             #expect(!session.submitDraft())
             #expect(reads == 1 && gate.lastWriteTimestamp == nil)
             #expect(session.currentTurn == nil && session.grant == nil && session.pendingApproval == nil)
@@ -381,7 +381,7 @@ struct DeclinedDraftCorrectionTests {
         let text = "Correct declined draft to Blue"
         session.draft.editorText.wrappedValue = text
         let sent = PanelDraftGate.submit(text, draft: session.draft, isPrivate: false) { session.submitDraft() }
-        #expect(!sent && session.statusLine.contains("still blank") == (scenario == "same"))
+        #expect(!sent && session.statusLine == "Draft correction unavailable. Nothing was sent.")
         #expect(!session.submitDraft() && session.draft.text == text)
         #expect(reads == (valid ? 1 : 0))
         #expect(session.grant == nil && session.currentTurn == nil && !session.nativeActionPending)
