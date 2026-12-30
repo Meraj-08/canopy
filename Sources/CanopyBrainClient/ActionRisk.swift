@@ -442,6 +442,15 @@ extension ActionRisk {
             for index in terms.indices where ["purchase", "payment", "order"].contains(terms[index]) {
                 let next = terms.dropFirst(index + 1).first
                 if next == "history" || (terms[index] == "order" && next == "status") { continue }
+                if terms[index] == "order" {
+                    let prefix = terms.prefix(index)
+                    let lookup = prefix.contains(where: ["track", "view", "find", "check"].contains) ||
+                        next == "tracking" || next == "details"
+                    // In an order lookup, “Best Buy” modifies the order. A second
+                    // payment verb anywhere in this segment is independent evidence.
+                    if lookup && prefix.suffix(2) == ["best", "buy"] &&
+                        terms.filter(paymentWords.contains).count == 1 { continue }
+                }
                 return true
             }
             // A help title or slug can end in “how to pay”. A separate /pay

@@ -407,14 +407,17 @@ struct ActionRiskTests {
             return outcome(.drivePress(control))
         }
         #expect(link("Best Buy", "/") == .ask)
-        for noun in ["history", "status"] {
-            let title = "Best Buy order \(noun)"
+        for title in ["Best Buy order history", "Best Buy order status", "Track your Best Buy order",
+                      "View my Best Buy order", "Best Buy order tracking", "Best Buy order details",
+                      "Track your order", "View my order", "Order history", "Order status", "Order details"] {
+            let slug = title.lowercased().replacingOccurrences(of: " ", with: "-")
             #expect(link(title, "/account/orders") == .ask, "\(title)")
-            #expect(link("Read more", "/account/best-buy-order-\(noun)") == .ask, "\(title)")
+            #expect(link("Read more", "/account/\(slug)") == .ask, "\(title)")
             for path in ["/checkout", "/account/pay", "/google-pay-options"] {
                 #expect(link(title, path) == .refuse)
             }
-            for action in ["Buy now", "Complete order", "Pay now", "Confirm purchase", "Pay order", "Apple Pay options"] {
+            for action in ["Buy now", "Complete order", "Pay now", "Confirm purchase", "Pay order", "Apple Pay options",
+                           "Pay for your order", "Buy order", "Place order"] {
                 #expect(link(title + " — " + action, "/account/orders") == .refuse)
             }
             let button = RiskControl(role: "AXButton", label: title, bundle: "com.apple.Safari",
