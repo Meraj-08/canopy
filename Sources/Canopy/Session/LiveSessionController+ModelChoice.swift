@@ -4,10 +4,15 @@ import Foundation
 /// Saving what the user picked on the introduction and Settings screens.
 extension LiveSessionController {
     static let claudeSDKModel = "anthropic:claude-sonnet-5-6"
-    static let claudeSDKDisconnectMessage = "Disconnect Claude Code in Settings → Intelligence before switching models."
+    static let claudeSDKDisconnectMessage = "Disconnect Claude Code in Settings → Intelligence before choosing or testing a model."
 
     func allowsClaudeSDKSelection(_ model: PlannerModelSelection?, asBackup: Bool = false) -> Bool {
-        !claudeSDKSelected || (!asBackup && model?.providerSpec == Self.claudeSDKModel)
+        guard claudeSDKSelected else { return true }
+        #if DEBUG
+        return !asBackup && model?.providerSpec == Self.claudeSDKModel
+        #else
+        return false
+        #endif
     }
 
     var canSelectClaudeSDK: Bool {

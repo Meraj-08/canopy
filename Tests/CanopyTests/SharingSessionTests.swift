@@ -547,6 +547,7 @@ struct SharingSessionTests {
         }
     }
 
+    #if DEBUG
     @Test(.enabled(if: python != nil))
     func freshSetupAnswersFromSharedSyntheticNotesWithMicrophoneDenied() async throws {
         let mac = TestMac()
@@ -646,6 +647,7 @@ struct SharingSessionTests {
         #expect(relaunched.session.preferredPlannerModel == key.model)
         #expect(!relaunched.choices.listenOnOpen)
     }
+    #endif
 
     /// The real brain on this Mac. Requests to companies are only written to a file.
     func withRecordedBrain(voice: Bool = false, answer: Bool = false, localOnly: Bool = false, canvas: Bool = false,

@@ -129,6 +129,40 @@ struct SettingsRecoveryTests {
     }
     #endif
 
+    @Test func restoredSDKSelectionRespectsBuildAvailabilityDuringSonnetKeyReplacement() async throws {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let candidate = try #require(APIKeyCandidate(company: "Anthropic", model: "claude-sonnet-5-6"))
+        let initial = mac.launch()
+        try #require(initial.session.saveChosenModel(candidate.model))
+        try mac.keys.setSecret("original-fixture", for: candidate.account)
+        mac.defaults.set(true, forKey: "canopy.claudeSDKSelected")
+
+        let restored = mac.launch()
+        try #require(restored.session.claudeSDKSelected)
+        try #require(restored.session.preferredPlannerModel == candidate.model)
+        let result = await restored.connections.testAndUse(candidate, key: "replacement-fixture")
+        #if DEBUG
+        #expect(result == nil)
+        #expect(mac.checks.asked == [candidate.model.providerSpec])
+        #expect(try mac.keys.getSecret(for: candidate.account) == "replacement-fixture")
+        #else
+        #expect(result == LiveSessionController.claudeSDKDisconnectMessage)
+        #expect(mac.checks.asked.isEmpty)
+        #expect(try mac.keys.getSecret(for: candidate.account) == "original-fixture")
+        #endif
+        #expect(restored.session.claudeSDKSelected)
+        #expect(restored.session.preferredPlannerModel == candidate.model)
+
+        restored.settings.send(.claudeSDK(false))
+        try #require(!restored.session.claudeSDKSelected)
+        let afterDisconnect = await restored.connections.testAndUse(candidate, key: "next-fixture")
+        #expect(afterDisconnect == nil)
+        #expect(try mac.keys.getSecret(for: candidate.account) == "next-fixture")
+        #expect(restored.session.preferredPlannerModel == candidate.model)
+        #expect(!restored.session.claudeSDKSelected)
+    }
+
     @Test func recheckingGrantsNeverPromptsAndRevocationSurvivesRelaunch() async throws {
         let mac = TestMac()
         defer { mac.erase() }
