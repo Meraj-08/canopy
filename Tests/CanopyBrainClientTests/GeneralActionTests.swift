@@ -974,7 +974,11 @@ extension GeneralActionTests {
                                   page: base + "/account/purchase-history", form: .inside)
         let blog = RiskControl(role: "AXLink", label: "Check out our blog", bundle: "com.apple.Safari",
                                web: true, url: base + "/check-out-our-blog", page: base)
-        for control in [history, search, guide, report, article, stores, help, filters, blog] {
+        let billing = RiskControl(role: "AXLink", label: "How to pay your bill", bundle: "com.apple.Safari",
+                                  web: true, url: base + "/help", page: base)
+        let billingSlug = RiskControl(role: "AXLink", label: "Read more", bundle: "com.apple.Safari",
+                                      web: true, url: base + "/help/how-to-pay-your-bill", page: base)
+        for control in [history, search, guide, report, article, stores, help, filters, blog, billing, billingSlug] {
             for checkout in [false, true] {
                 var target = control
                 if checkout { target.url = base + "/checkout" }

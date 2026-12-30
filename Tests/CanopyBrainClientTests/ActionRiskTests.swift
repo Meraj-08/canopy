@@ -476,6 +476,10 @@ struct ActionRiskTests {
             ("Where to buy 4K TVs", "Buy 4K TVs", "/stores"),
             ("How to pay with a gift card", "Pay with a gift card", "/help"),
             ("Where to buy 65 inch TVs", "Buy 65 inch TVs", "/stores"),
+            ("How to pay your bill", "Pay your bill", "/help"),
+            ("How to pay my invoice", "Pay my invoice", "/help"),
+            ("How to pay the balance", "Pay the balance", "/help"),
+            ("How to pay this total", "Pay this total", "/help"),
             ("How to pay via bank transfer", "Pay via bank transfer", "/help")
         ] {
             let slug = "/" + question.lowercased().replacingOccurrences(of: " ", with: "-")
@@ -486,6 +490,9 @@ struct ActionRiskTests {
             #expect(link(question, "/checkout") == .refuse)
             #expect(link("Read more", slug + "/checkout") == .refuse)
         }
+        #expect(link("Read more", "/help/how-to-pay-your-bill") == .ask)
+        #expect(link("Read more", "/help/how-to-pay-your-bill/pay-your-bill") == .refuse)
+        #expect(link("How to pay your bill — Pay your invoice", "/help") == .refuse)
         #expect(link("How to pay", "/help") == .ask)
         #expect(link("Read more", "/help/how-to-pay") == .ask)
         #expect(link("How to pay", "/help/how-to-pay") == .ask)

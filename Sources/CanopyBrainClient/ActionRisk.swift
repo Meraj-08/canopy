@@ -458,7 +458,7 @@ extension ActionRisk {
 
                 // Allow a determiner between the verb and its object, as in “pay your bill”.
                 let object = ["a", "the", "my", "your", "this"].contains(next) ? after.dropFirst().first : next
-                if let object, ["invoice", "bill", "balance", "total"].contains(object) { return true }
+                if !howToPay, let object, ["invoice", "bill", "balance", "total"].contains(object) { return true }
                 if previous == "to", let action = before.dropLast().last,
                    ["continue", "press", "select", "swipe", "slide", "go", "ready", "click", "tap",
                     "proceed", "start"].contains(action) { return true }
