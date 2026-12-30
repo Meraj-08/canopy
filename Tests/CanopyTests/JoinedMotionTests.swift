@@ -324,9 +324,23 @@ struct JoinedMotionTests {
         } else {
             #expect(session.draft.notice.contains("Nothing moved"))
         }
-        // Resubmitting an uncertain write would open the separate interrupted
-        // request review. Leave both fences intact in that case.
-        if !uncertain {
+        if uncertain {
+            // Probe the reserved command directly. Panel submission would
+            // instead open the separate interrupted-request review.
+            let sameText = session.draft.text
+            try #require(sameText == "Move the pointer to that same target")
+            let revision = gate.activeRevision
+            let written = try #require(gate.lastWriteTimestamp)
+            #expect(!session.sendCommand(sameText, mode: .drive))
+            await Task.yield()
+            #expect(session.draft.notice.contains("No current target"))
+            #expect(session.authority === gate && gate.activeRevision == revision)
+            #expect(session.grant == nil && session.currentTurn == nil && session.pendingMotion == nil)
+            #expect(!session.isRunning && !session.taskStarted && !session.nativeActionPending)
+            #expect(gate.lastWriteTimestamp == written)
+            #expect(throws: ExecutionBroker.Failure.unavailable) { try broker.local(sameText) }
+            #expect(gate.hasUnresolvedWrite && broker.hasBlockingReceipts)
+        } else {
             _ = panel.perform(.submit(session.draft.text))
             #expect(session.draft.notice.contains("No current target"))
         }
