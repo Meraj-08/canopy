@@ -488,7 +488,7 @@ struct MotionIntentTests {
 
     @Test(arguments: [CGPoint(x: -1220, y: 200), CGPoint(x: -120, y: 780),
                       CGPoint(x: -900, y: 370), CGPoint(x: -1432, y: 40)])
-    func offscreenMoveCardClickStartsOneStep(_ goal: CGPoint) throws {
+    func offscreenMoveCardClickStartsOneStep(_ goal: CGPoint) async throws {
         let area = CGRect(x: -1440, y: 24, width: 1440, height: 860)
         let bounds = CGRect(x: max(area.minX, goal.x - 75), y: max(area.minY, goal.y - 65), width: 150, height: 130)
         let scope = WindowCaptureScope(pid: 100, bundle: "com.example.fixture", windowID: 51, bounds: bounds)
@@ -516,11 +516,15 @@ struct MotionIntentTests {
         try #require(gate.admit { { true } })
         let revision = try #require(gate.activeRevision)
         let id = UUID(), end = ContinuousClock.now + .seconds(1)
-        let outcome = MotionPointer(simulated: cursor).move(destination, gate: gate, id: id, deadline: end) {
+        let pointer = MotionPointer(simulated: cursor)
+        let posted = pointer.post(destination) {
             gate.commitOnce(id, revision: revision, deadline: end, expiresAt: Date().timeIntervalSince1970 + 1,
                             replacing: nil)
         }
-        #expect(outcome == .verified && cursor.events.count == 1 && cursor.cursorLocation == goal)
+        let start = try #require(posted)
+        let exact = await pointer.arrived(destination, from: start, until: end, current: { true })
+        #expect(gate.finishOnce(id, exact: exact, deadline: end))
+        #expect(cursor.events.count == 1 && cursor.cursorLocation == goal)
         #expect(placement.origin(size: size, button: button, visible: bounds) == nil)
     }
 

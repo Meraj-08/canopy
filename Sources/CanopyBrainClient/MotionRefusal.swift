@@ -173,6 +173,15 @@ package final class MotionRefusal {
         return true
     }
 
+    package private(set) var delivering: UUID?
+
+    package func writerCurrent(_ gate: LiveExecutionAuthority, revision: UInt64) -> Bool {
+        guard let delivering else { return gate.motionComparisonCurrent(revision: revision, command: command) }
+        return gate.activeRevision == revision && !gate.takeoverVetoed &&
+            gate.stopTimingSnapshot().stopRequestedAt == nil &&
+            gate.allowsCommittedWrite(revision: revision, commandID: delivering.uuidString)
+    }
+
     package func reviewMove(connection: BrainConnection, broker: ExecutionBroker, original: UUID,
                             gate: LiveExecutionAuthority, current: @MainActor () -> Bool,
                             decide: @MainActor (ActionConfirmation, MotionPlacement) async -> Bool,
@@ -203,15 +212,23 @@ package final class MotionRefusal {
         guard let signed = await connection.signMotion(prior, evidence: evidence), let id = signed.id,
               current(), .now < end else { return .notSent }
         defer { signed.invalidate() }
-        return broker.moveOnce(original, command: command, request: evidence.id, approval: id) {
-            MotionComparison.bounded(until: end) {
+        return await broker.moveOnce(original, command: command, request: evidence.id, approval: id) {
+            let start: CGPoint? = MotionComparison.bounded(until: end) {
                 guard current(), compare(), hitCurrent(until: end),
                       let limit = MotionComparison.deadline, .now < limit,
-                      broker.motionWriterCurrent(original), cacheCurrent() else { return .notSent }
-                return pointer.move(destination, gate: gate, id: id, deadline: end) {
+                      broker.motionWriterCurrent(original), cacheCurrent() else { return nil }
+                return pointer.post(destination) {
                     .now < limit && cacheCurrent() && signed.commit(id, gate: gate, revision: revision, original: command)
                 }
             }
+            guard let start else { return .notSent }
+            delivering = id
+            defer { delivering = nil }
+            let arrived = await pointer.arrived(destination, from: start, until: end) {
+                writerCurrent(gate, revision: revision) && broker.motionWriterCurrent(original) && cacheCurrent()
+            }
+            let exact = arrived && MotionComparison.bounded(until: end) { current() && cacheCurrent() }
+            return gate.finishOnce(id, exact: exact, deadline: end) ? .verified : .uncertain
         }
     }
 

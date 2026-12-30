@@ -51,7 +51,7 @@ extension LiveSessionController {
             guard let self, let gate else { return false }
             return self.authority === gate && self.localWriter === broker && self.takeoverDetector?.isArmed == true &&
                 self.correctionPhase == .idle && !Task.isCancelled &&
-                gate.motionComparisonCurrent(revision: revision, command: command) &&
+                refusal.writerCurrent(gate, revision: revision) &&
                 (self.grant == nil ? broker.motionWriterCurrent(original) : broker.motionRefusalCurrent(original, finished: false))
         }
         let current: @MainActor () -> Bool = {
@@ -102,7 +102,7 @@ extension LiveSessionController {
             guard let refusal, self?.pendingMotion?.refusal === refusal else { return }
             // Settlement replaces the short receipt timeout with one fixed editor deadline.
             if let review = refusal.reviewDeadline {
-                guard .now >= review else { return }
+                guard .now >= review, refusal.delivering == nil else { return }
                 self?.draft.notice = "Target recheck expired. Nothing moved."
                 self?.statusLine = "Target recheck expired. Nothing moved."
             } else if let editor = refusal.editorDeadline, editor > deadline { return }

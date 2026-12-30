@@ -87,19 +87,31 @@ package struct MotionPointer {
     }
     #endif
 
-    func move(_ destination: MotionDestination, gate: LiveExecutionAuthority, id: UUID,
-              deadline: ContinuousClock.Instant, commit: () -> Bool) -> DraftCorrectionReview.Outcome {
+    func post(_ destination: MotionDestination, commit: () -> Bool) -> CGPoint? {
         let goal = destination.goal
         guard permitted(), let start = transport.currentCursorLocation(),
               hypot(start.x - goal.x, start.y - goal.y) > 0.5,
               LocalMovementDecisionEngine.permitsStep(from: start, to: goal, traveled: 0,
                   bounds: destination.scope.bounds, policy: BoundedMotionPolicy()),
-              commit() else { return .notSent }
+              commit() else { return nil }
         transport.post(.mouseMoved(point: goal, tag: LiveCGEventDriver.defaultMagicTag))
-        let exact = transport.currentCursorLocation().map {
-            destination.scope.bounds.contains($0) && hypot($0.x - goal.x, $0.y - goal.y) <= 0.5
-        } ?? false
-        return gate.finishOnce(id, exact: exact, deadline: deadline) ? .verified : .uncertain
+        return start
+    }
+
+    /// HID delivery can lag the post. Only an unchanged cursor is evidence
+    /// that the event may still be queued. Never correct an unexpected move.
+    func arrived(_ destination: MotionDestination, from start: CGPoint, until deadline: ContinuousClock.Instant,
+                 current: () -> Bool) async -> Bool {
+        let end = min(deadline, ContinuousClock.now + .milliseconds(100))
+        while !Task.isCancelled && .now < end && current() {
+            guard let point = transport.currentCursorLocation(), .now < end,
+                  destination.scope.bounds.contains(point) else { return false }
+            if hypot(point.x - destination.goal.x, point.y - destination.goal.y) <= 0.5 { return true }
+            guard point == start else { return false }
+            do { try await Task.sleep(until: min(end, .now + .milliseconds(8)), clock: .continuous) }
+            catch { return false }
+        }
+        return false
     }
 }
 

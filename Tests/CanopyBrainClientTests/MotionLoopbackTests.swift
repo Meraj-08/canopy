@@ -14,11 +14,11 @@ struct MotionLoopback {
     let scratch: URL
     let events: AsyncStream<BrainServerEvent>
 
-    var posted: Bool { ["ok", "moveBoundary", "moveUnknown"].contains(scenario) }
+    var posted: Bool { (["ok", "moveBoundary", "moveUnknown"].contains(scenario) || scenario.hasPrefix("moveDelivery")) }
 
     func settle(_ result: DesktopResult, executor: DesktopActionExecutor,
                 broker: ExecutionBroker, grant: ExecutionBroker.Grant, stream: WindowFrameStream,
-                changeHit: () -> Void) async throws {
+                changeHit: @escaping () -> Void) async throws {
         var witness: MotionReference?
         let refusal = try #require(MotionRefusal(executor: executor, action: action, result: result,
                                                   session: session, grant: grant))
@@ -72,7 +72,7 @@ struct MotionLoopback {
                     func current() -> Bool {
                         refusal.reviewCurrent(authorityCurrent: {
                             broker.motionWriterCurrent(grant.id) &&
-                                authority.motionComparisonCurrent(revision: revision, command: action.id)
+                                refusal.writerCurrent(authority, revision: revision)
                         }, windowCurrent: { stream.consentIsCurrent })
                     }
                     func scan(_ nodes: [Int]) -> Bool {
@@ -89,6 +89,8 @@ struct MotionLoopback {
                     }
                     defer { stream.syntheticStill = nil }
                     try #require(await stream.checkMotionStill(until: deadline, current: current) { _ in scan([1]) })
+                    var deliveryTask: Task<Void, Never>?
+                    var request: Task<DraftCorrectionReview.Outcome?, Never>?
                     func move() async -> DraftCorrectionReview.Outcome? {
                         await refusal.reviewMove(connection: client, broker: broker, original: grant.id,
                             gate: authority, current: current, decide: { question, placement in
@@ -103,6 +105,22 @@ struct MotionLoopback {
                                     let x = scenario == "moveBoundary" ? -362.0 : -361.99
                                     cursor.cursorLocation = CGPoint(x: x, y: 100)
                                     #expect(button.offsetBy(dx: origin.x, dy: origin.y).contains(cursor.cursorLocation))
+                                }
+                                if scenario.hasPrefix("moveDelivery") {
+                                    let start = cursor.cursorLocation
+                                    cursor.onPost = { _, _ in
+                                        cursor.cursorLocation = start
+                                        deliveryTask = Task { @MainActor in
+                                            #expect(broker.motionWriterCurrent(grant.id))
+                                            #expect((try? broker.local("competing")) == nil)
+                                            if scenario == "moveDeliveryScope" { _ = executor.revokeCaptureScope() }
+                                            if scenario == "moveDeliveryCancel" { request?.cancel() }
+                                            if scenario == "moveDeliveryLate" { try? await Task.sleep(for: .milliseconds(160)) }
+                                            if scenario == "moveDeliveryStop" { authority.recordStopRequested() }
+                                            if scenario == "moveDeliveryTakeover" { authority.revoke() }
+                                            if scenario != "moveDeliveryMissing" { cursor.cursorLocation = placement.goal }
+                                        }
+                                    }
                                 }
                                 decisions += 1
                                 #expect(question.title == MotionPointer.title && question.picture == nil)
@@ -121,8 +139,13 @@ struct MotionLoopback {
                                 return scan(scenario == "moveFinal" ? [1, 2] : [1]) && scenario != "moveWriter"
                             }, pointer: MotionPointer(simulated: cursor))
                     }
-                    let outcome = await move()
-                    #expect(outcome == (["ok", "moveBoundary"].contains(scenario) ? .verified : scenario == "moveUnknown" ? .uncertain : .notSent))
+                    request = Task { @MainActor in await move() }
+                    let outcome = await request?.value
+                    await deliveryTask?.value
+                    request = nil
+                    let verified = ["ok", "moveBoundary", "moveDelivery"].contains(scenario)
+                    let uncertain = posted && !verified
+                    #expect(outcome == (verified ? .verified : uncertain ? .uncertain : .notSent))
                     if scenario == "moveLate" { try await Task.sleep(for: .milliseconds(600)) }
                     #expect(await move() == nil)
                     #expect(decisions == 1 && captures == (scenario == "moveCancel" ? 1 : 2))
@@ -131,8 +154,8 @@ struct MotionLoopback {
                         #expect(point == CGPoint(x: -410, y: 100))
                     } else { #expect(!posted) }
                     cursor.onPost = nil
-                    #expect(broker.hasBlockingReceipts == (scenario == "moveUnknown"))
-                    #expect(authority.hasUnresolvedWrite == (scenario == "moveUnknown"))
+                    #expect(broker.hasBlockingReceipts == uncertain)
+                    #expect(authority.hasUnresolvedWrite == uncertain)
                     #expect(broker.status(caller: "local", id: grant.id)?.state == .finished)
                 }
                 refusal.finishReview()
@@ -151,7 +174,9 @@ struct MotionLoopbackTests {
     private nonisolated static let python = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"]
 
     @Test(.enabled(if: python != nil, "Requires the brain test environment"),
-          arguments: ["ok", "moveBoundary", "moveUnknown", "moveFar", "movePeer", "moveLate", "moveTamper",
+          arguments: ["ok", "moveBoundary", "moveUnknown", "moveDelivery", "moveDeliveryStop",
+                      "moveDeliveryScope", "moveDeliveryCancel", "moveDeliveryLate",
+                      "moveDeliveryTakeover", "moveDeliveryMissing", "moveFar", "movePeer", "moveLate", "moveTamper",
                       "moveReplay", "moveDisconnect", "moveCancel", "moveChanged", "moveFinal", "moveStop",
                       "moveTakeover", "moveWriter", "moveHitStop", "moveHitStall", "moveGeometry", "moveCovered", "moveRevoked", "peer", "invalid", "superseded", "legacy", "wrong", "session", "number",
                       "extra", "replay", "disconnect", "missing", "target", "stop", "scope", "replacement"])
@@ -202,7 +227,7 @@ struct MotionLoopbackTests {
             if case .plannerResult(_, let summary, _) = event { Issue.record("No command: \(summary)"); break }
         }
         #expect(dispatched)
-        #expect((gate.lastWriteTimestamp != nil) == ["ok", "moveBoundary", "moveUnknown"].contains(scenario))
+        #expect((gate.lastWriteTimestamp != nil) == (["ok", "moveBoundary", "moveUnknown"].contains(scenario) || scenario.hasPrefix("moveDelivery")))
         await client.stopAndDisconnect(preservingTask: true)
         server.waitUntilExit()
         #expect(server.terminationStatus == 0)
