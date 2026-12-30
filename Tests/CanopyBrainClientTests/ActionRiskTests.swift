@@ -270,7 +270,8 @@ struct ActionRiskTests {
         var field = RiskControl(role: "AXSearchField", label: "Search", bundle: safari, web: true, focusOnly: true)
         var button = RiskControl(role: "AXButton", label: "Next", bundle: safari, web: true, form: .unknown)
         for (route, expected) in [
-            ("search?q=checkout", Outcome.ask), ("search?q=pay%26route%3Dcheckout", .ask),
+            ("item?do=buy_now", Outcome.refuse), ("item?do=search&q=buy_now", .ask),
+            ("search?q=checkout", .ask), ("search?q=pay%26route%3Dcheckout", .ask),
             ("articles/pay-gap-report", .ask), ("articles/pay-gap-report/pay", .refuse),
             ("articles/pay-gap-report/checkout", .refuse), ("?route=articles%2Fpay-gap-report", .ask),
             ("account/purchase-history?q=checkout", .ask), ("account/purchase-history/checkout", .refuse),
@@ -597,6 +598,45 @@ struct ActionRiskTests {
             var secure = control
             secure.secure = true
             #expect(ActionRisk.drivePress(secure) == ActionRisk.press(secure))
+        }
+    }
+
+    @Test func safariBookmarksAndLinksCheckActionQueries() {
+        let safari = "com.apple.Safari"
+        var item = RiskControl(role: "AXMenuItem", label: "Best Buy", bundle: safari, surface: .menu,
+                               url: "https://www.bestbuy.com/", menuBar: "Bookmarks")
+        func menu() -> Outcome {
+            outcome(QuietMenu.risk(item, appleSigned: true, windowClear: true, privateFolder: false))
+        }
+        #expect(menu() == .ask)
+        item.menuBar = "Edit"
+        #expect(menu() == .refuse)
+        item.menuBar = "Bookmarks"
+        item.web = true
+        #expect(menu() == .refuse)
+        item.web = false
+        item.url = nil
+        #expect(menu() == .refuse)
+        item.url = "javascript:void(0)"
+        #expect(menu() == .refuse)
+        item.url = "https://example.com/"
+        item.label = "Buy now"
+        #expect(menu() == .refuse)
+        item.label = "Best Buy"
+        var link = RiskControl(role: "AXLink", label: "Read more", bundle: safari, web: true,
+                               page: "https://example.com/start")
+        for (route, expected) in [
+            ("item?do=buy_now", Outcome.refuse), ("item?do=view&DO=buy%5Fnow", .refuse),
+            ("checkout", .refuse), ("item?action=pay", .refuse), ("item?do=search&q=buy_now", .ask),
+            ("item?q=checkout", .ask), ("?action=logout", .ask), ("account/close", .ask)
+        ] {
+            for prefix in ["", "#/"] {
+                let url = "https://example.com/" + prefix + route
+                item.url = url
+                link.url = url
+                #expect(menu() == expected, "\(url)")
+                #expect(outcome(.drivePress(link)) == expected, "\(url)")
+            }
         }
     }
 

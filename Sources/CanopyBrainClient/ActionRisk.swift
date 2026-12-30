@@ -529,7 +529,16 @@ extension ActionRisk {
             (returning || control.focusOnly)
         // Selecting a proven native tab does not activate the page named by its title.
         let selectingTab = !returning && control.isNativeWindowTab
-        let linkPath = !returning && control.role == "AXLink" ? control.url.flatMap { URLComponents(string: $0)?.path } : nil
+        let linkPath: String? = {
+            guard !returning, let url = control.url, let parts = URLComponents(string: url) else { return nil }
+            if control.role == "AXLink" { return parts.path }
+            // A native Safari bookmark navigates to its URL. Other menu commands
+            // retain the strict name check, even if they expose a URL.
+            guard !finder, !control.web, control.surface == .menu, control.role == "AXMenuItem",
+                  control.menuBar == "Bookmarks", ["http", "https"].contains(parts.scheme?.lowercased() ?? ""),
+                  parts.host?.isEmpty == false else { return nil }
+            return parts.path
+        }()
         // A search placeholder can name a retailer. Check the field and its
         // page for payment instructions on both focus and Return.
         let search = !finder && (returning || control.focusOnly) && control.surface == .window &&
@@ -557,7 +566,7 @@ extension ActionRisk {
                 func riskyLocation(_ location: URLComponents) -> Bool {
                     if riskyRoute(location.path) { return true }
                     return location.queryItems?.contains { item in
-                        ["route", "path", "page", "action", "controller", "dispatch"].contains(item.name.lowercased()) &&
+                        ["route", "path", "page", "action", "controller", "dispatch", "do"].contains(item.name.lowercased()) &&
                             riskyRoute(item.value ?? "")
                     } == true
                 }
