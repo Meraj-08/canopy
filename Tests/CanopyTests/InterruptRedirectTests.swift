@@ -593,7 +593,8 @@ struct InterruptRedirectTests {
                       "lateStop", "lateMicOff", "lateDisconnect", "lateUnavailable", "stopped",
                       "blocked", "fast", "fast-ready", "timeout", "success",
                       "observeStop", "observeMicOff", "startupStop", "startupMicOff", "startupDeviceLost",
-                      "inFlightStop", "inFlightSendStop", "inFlightLostStop", "transfer"])
+                      "inFlightStop", "inFlightSendStop", "inFlightLostStop", "startupQueuedStop",
+                      "startupQueuedMicOff", "startupGap", "transfer"])
     func retiringVoiceCancelsAcrossObservation(_ scenario: String) async throws {
         try await SharingSessionTests().withRecordedBrain(voice: true) { url, token, requests in
             let folder = requests.deletingLastPathComponent()
@@ -650,7 +651,14 @@ struct InterruptRedirectTests {
                         for i in 0..<(10 * 480) { samples[i] = 0.42 * sin(Float(i) * .pi / 40) }
                     }
                     let (data, rms) = PCM16Resampler.encodeFloat32ToPCM16(samples)
-                    let packet = AudioCaptureChunk(seq: seq, generation: 1, pcm16: data, rms: rms, captureStart: .now)
+                    let packet = AudioCaptureChunk(seq: seq, generation: 1, pcm16: data, rms: rms,
+                        captureStart: .now, tapSequence: scenario == "startupGap" && seq == 2 ? 3 : UInt64(seq))
+                    if seq == 2 && (scenario.hasPrefix("startupQueued") || ["startupGap", "transfer"].contains(scenario)) {
+                        try mark("release-start")
+                        try await waitForBridge { session.retiringVoice?.cutover != nil }
+                        try #require(!b.commitWrite() && session.confirmedVoice == first)
+                        #expect(!FileManager.default.fileExists(atPath: folder.appending(path: "draining").path))
+                    }
                     await session.deliverCapturedAudio(packet, deviceSession: id)
                 }
                 session.submissionFixture = .init(connect: { owner, mode in
@@ -711,7 +719,12 @@ struct InterruptRedirectTests {
                     try await capture("Canopy, continue", seq: 1)
                 } else {
                     session.takeoverSpeech?.observe(1, captured: .now)
+                    session.takeoverSpeech?.sends.lastTap = 1
                     try await source.pauseTask()
+                    if scenario == "success" || scenario == "fast-ready" {
+                        try await waitForBridge { session.retiringVoice?.cutover != nil }
+                        try await capture("", seq: 2)
+                    }
                 }
                 if pcm {
                     if duringObservation {
@@ -721,15 +734,26 @@ struct InterruptRedirectTests {
                         if scenario != "transfer" {
                             try await waitForBridge { session.retiringVoice?.heldAction != nil }
                         }
-                        try #require(session.confirmedVoice == first && !b.commitWrite() && !b.hasUnresolvedWrite)
+                        try #require(session.confirmedVoice == first)
+                        try #require(!b.commitWrite())
+                        try #require(!b.hasUnresolvedWrite)
                         try FileManager.default.removeItem(at: folder.appending(path: "heard"))
-                        if scenario == "inFlightStop" || scenario == "inFlightLostStop" { try mark("delay-final") }
+                        if ["inFlightStop", "inFlightLostStop"].contains(scenario) { try mark("delay-final") }
                         let word = scenario.hasSuffix("MicOff") ? "Mic off" : "Stop"
                         if scenario == "inFlightSendStop" {
                             session.sendVoicePCM = { [weak session] conn, bytes, seq in
+                                if seq == 3 {
+                                    try #require(conn === replacement)
+                                    return try await conn.sendAudioPCM16(bytes, seq: seq)
+                                }
                                 try #require(conn === source && seq == 2)
                                 try mark("release-start")
-                                try await waitForBridge { session?.retiringVoice?.draining == true }
+                                try await waitForBridge { session?.retiringVoice?.cutover != nil }
+                                let silence = AudioCaptureChunk(seq: 3, generation: 1, pcm16: Data(count: 960),
+                                    rms: 0, captureStart: .now)
+                                let captureID = try #require(device)
+                                await session?.deliverCapturedAudio(silence, deviceSession: captureID)
+                                try await waitForBridge { lines("packets").contains("replacement 3") }
                                 #expect(!FileManager.default.fileExists(atPath: folder.appending(path: "draining").path))
                                 #expect(!b.commitWrite())
                                 try await conn.sendAudioPCM16(bytes, seq: seq)
@@ -737,7 +761,7 @@ struct InterruptRedirectTests {
                         }
                         if scenario == "startupDeviceLost" { session.captureDeviceCurrent = { false } }
                         try await capture(scenario == "transfer" ? "Canopy, actually, use Monday" : word, seq: 2)
-                        if scenario != "startupDeviceLost" {
+                        if scenario != "startupDeviceLost" && scenario != "startupGap" {
                             try await waitForBridge { FileManager.default.fileExists(atPath: folder.appending(path: "heard").path) }
                         }
                         if scenario == "inFlightLostStop" {
@@ -747,8 +771,13 @@ struct InterruptRedirectTests {
                             try #require(session.retiringVoice?.heldAction != nil && !b.commitWrite())
                             try mark("release-start")
                         }
-                        if scenario == "transfer" || scenario == "inFlightStop" {
-                            try mark("release-start")
+                        if ["transfer", "inFlightStop", "inFlightLostStop"].contains(scenario) {
+                            if scenario == "inFlightStop" { try mark("release-start") }
+                            try await waitForBridge { session.retiringVoice?.cutover != nil }
+                            if scenario == "transfer" {
+                                try await waitForBridge { lines("recognized").count == 2 }
+                            }
+                            try await capture("", seq: scenario == "inFlightLostStop" ? 4 : 3)
                             if scenario == "inFlightStop" {
                                 try await waitForBridge { FileManager.default.fileExists(atPath: folder.appending(path: "draining").path) }
                                 try #require(!b.commitWrite() && !b.hasUnresolvedWrite)
@@ -762,19 +791,19 @@ struct InterruptRedirectTests {
                         #expect(lines("recognized") == ["resume", "actually, use Monday"])
                         let permitsInput = b.consume { true }
                         #expect(permitsInput)
-                        try await capture("", seq: 3)
                         try await waitForBridge { lines("packets").count == 3 }
                         #expect(lines("packets") == ["controls 1", "controls 2", "replacement 3"])
                     } else {
                         try await waitForBridge { session.connection == nil && !session.micEnabled }
-                        if scenario == "startupDeviceLost" {
+                        if scenario == "startupDeviceLost" || scenario == "startupGap" {
                             #expect(lines("packets") == ["controls 1"])
                         } else {
                             if scenario == "inFlightLostStop" {
-                                #expect(lines("packets") == ["controls 1", "controls 2", "controls 3"])
+                                #expect(lines("packets").filter { $0.hasPrefix("controls") } == ["controls 1", "controls 2", "controls 3"])
                                 #expect(FileManager.default.fileExists(atPath: folder.appending(path: "draining").path))
                             } else {
-                                #expect(lines("packets") == ["controls 1", "controls 2"])
+                                #expect(lines("packets").filter { $0.hasPrefix("controls") } == ["controls 1", "controls 2"])
+                                if !["inFlightStop", "inFlightSendStop"].contains(scenario) { #expect(lines("packets").count == 2) }
                             }
                             #expect(a.takeoverVetoed)
                         }

@@ -6,6 +6,7 @@ import Foundation
 @MainActor final class ControlAudioSends {
     nonisolated init() {}
     var count = 0
+    var lastTap: UInt64?
     let finished = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
 }
 
@@ -123,6 +124,8 @@ extension LiveSessionController {
     let drained = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
     let sends: ControlAudioSends
     var next: VoiceRoute?
+    var cutover: ContinuousClock.Instant?
+    let crossed = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
     var draining = false
     var timeout: Task<Void, Never>?
     var heldAction: BrainServerEvent?
@@ -178,16 +181,17 @@ extension LiveSessionController {
     }
 
     func confirmReplacementVoice(_ route: VoiceRoute, retiring old: RetiringVoice) async {
-        guard old.next == route, !old.draining, controlsCaptureCurrent,
+        guard old.next == route, old.cutover == nil, controlsCaptureCurrent,
               let conn = connection, let target = boundTarget, foreground() == target,
               authority?.isActive == true, old.connection.authority?.takeoverVetoed == false else {
             return stopVoiceStart(.confirmation)
         }
-        // The new socket can now receive PCM. The prior socket still fences
-        // writes until it has settled everything sent before this boundary.
-        old.draining = true
-        requestedVoice = route
-        localVoicePause.startRecording()
+        // Wait for a contiguous tap captured strictly after confirmation.
+        // Older callbacks can still be queued on either main-actor hop.
+        old.cutover = .now
+        for await _ in old.crossed.stream { break }
+        guard retiringVoice === old else { return }
+        guard old.draining, controlsCaptureCurrent else { return stopVoiceStart(.confirmation) }
         if old.sends.count != 0 {
             for await _ in old.sends.finished.stream where old.sends.count == 0 { break }
             guard retiringVoice === old else { return }
@@ -225,6 +229,7 @@ extension LiveSessionController {
         guard let retired = retiringVoice else { return true }
         retiringVoice = nil
         retired.timeout?.cancel()
+        retired.crossed.continuation.finish()
         retired.sends.finished.continuation.finish()
         retired.drained.continuation.finish()
         let accepted = retired.connection.authority?.finishReplacement(confirmed: confirmed) == true

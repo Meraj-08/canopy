@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreAudio
 import Foundation
+import os
 
 /// Pure-Swift PCM16 24kHz mono converter and RMS audio-level meter for live voice input streaming.
 public enum PCM16Resampler {
@@ -53,6 +54,8 @@ public enum AudioOutputGuardError: Error, Sendable, Equatable {
 /// Generation-tagged, input-only PCM16 audio chunk held in volatile memory until drained or purged.
 public struct AudioCaptureChunk: Sendable, Equatable {
     public let seq: UInt32
+    /// Assigned before resampling and either actor hop, independently of wire order.
+    public let tapSequence: UInt64
     public let generation: UInt64
     public let pcm16: Data
     public let rms: Double
@@ -67,9 +70,11 @@ public struct AudioCaptureChunk: Sendable, Equatable {
         pcm16: Data,
         rms: Double,
         timestamp: Double = Date().timeIntervalSince1970,
-        captureStart: ContinuousClock.Instant? = nil
+        captureStart: ContinuousClock.Instant? = nil,
+        tapSequence: UInt64? = nil
     ) {
         self.seq = seq
+        self.tapSequence = tapSequence ?? UInt64(seq)
         self.generation = generation
         self.pcm16 = pcm16
         self.rms = rms
@@ -110,7 +115,8 @@ public struct BoundedAudioChunkBuffer: Sendable {
         rms: Double,
         timestamp: Double = Date().timeIntervalSince1970,
         generation explicitGeneration: UInt64? = nil,
-        captureStart: ContinuousClock.Instant? = nil
+        captureStart: ContinuousClock.Instant? = nil,
+        tapSequence: UInt64? = nil
     ) -> AudioCaptureChunk? {
         guard !isRevoked else { return nil }
         if let explicitGeneration, explicitGeneration != generation {
@@ -137,7 +143,7 @@ public struct BoundedAudioChunkBuffer: Sendable {
             pcm16: pcm16,
             rms: rms,
             timestamp: timestamp,
-            captureStart: captureStart
+            captureStart: captureStart, tapSequence: tapSequence
         )
         chunks.append(chunk)
         bufferedBytes += pcm16.count
@@ -290,7 +296,12 @@ public final class AudioCaptureStreamer {
 
         let sessionGeneration = inputBuffer.resetForNewSession()
         let sourceRate = inputFormat.sampleRate
+        let tapCounter = OSAllocatedUnfairLock(initialState: UInt64(0))
         input.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] buffer, time in
+            let ordinal = tapCounter.withLock { value in
+                value &+= 1
+                return value
+            }
             let tap = ContinuousClock.now
             let hostNow = mach_absolute_time()
             let frameCount = Int(buffer.frameLength)
@@ -309,7 +320,7 @@ public final class AudioCaptureStreamer {
                     pcm16: pcm,
                     rms: rms,
                     generation: sessionGeneration,
-                    captureStart: start
+                    captureStart: start, tapSequence: ordinal
                 ) else { return }
                 self.seq = chunk.seq
                 onTaggedChunk(chunk)

@@ -321,7 +321,28 @@ extension LiveSessionController {
         }
         let now = ContinuousClock.now
         lastAudio = now
+        var crossing: RetiringVoice?
+        if let old = retiringVoice, !old.draining {
+            guard let start = chunk.captureStart, let last = old.sends.lastTap,
+                  chunk.tapSequence == last &+ 1, audioDestination(captured: start) === old.connection else {
+                return endFailedVoice("Voice interrupted. Start again or keep typing.")
+            }
+            old.sends.lastTap = chunk.tapSequence
+            if let boundary = old.cutover, start > boundary, let route = old.next {
+                old.draining = true
+                acceptAudioAfter = boundary
+                requestedVoice = route
+                localVoicePause.startRecording()
+                crossing = old
+            }
+        }
         guard let conn = audioDestination(for: chunk) else { return }
+        if let sends = takeoverSpeech?.sends {
+            if let last = sends.lastTap, chunk.tapSequence != last &+ 1 {
+                return endFailedVoice("Voice interrupted. Start again or keep typing.")
+            }
+            sends.lastTap = chunk.tapSequence
+        }
         let current = mediaGeneration
         if let sends = takeoverSpeech?.sends ?? (retiringVoice?.connection === conn ? retiringVoice?.sends : nil) {
             // Never send the same packet to both routes, even if confirmation
@@ -349,6 +370,7 @@ extension LiveSessionController {
         companion.updateAudioLevel(rms)
         overlayController.update(annotations: annotationStore.items, companion: companion)
         await forwardCapturedAudio(pcm, seq: seq, generation: current, on: conn)
+        crossing?.crossed.continuation.yield()
     }
 
     func activeVoiceGeneration(on conn: BrainConnection) -> Int? {
