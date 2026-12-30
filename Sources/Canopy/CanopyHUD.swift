@@ -169,7 +169,7 @@ struct CanopyHUD: View {
             focusComposer()
         }
         .onDisappear {
-            liveSession.motionComposerFocusChanged(false)
+            liveSession.composerFocusChanged(nil)
             panelTalk.hudDidDisappear(liveSession)
             appNotesEditor.reset()
             liveSession.pipWatch.dismiss()
@@ -181,13 +181,15 @@ struct CanopyHUD: View {
         }
         .onChange(of: appNotes.library) { _, _ in appNotesEditor.reset() }
         .onChange(of: fieldFocused) { _, focused in
-            liveSession.motionComposerFocusChanged(focused && expanded && NSApp.keyWindow is AssistantPanel)
+            guard focused, expanded else { return liveSession.composerFocusChanged(nil) }
+            let field = $fieldFocused
+            liveSession.composerFocusChanged { field.wrappedValue && NSApp.keyWindow is AssistantPanel }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
-            if note.object is AssistantPanel { liveSession.motionComposerFocusChanged(false) }
+            if note.object is AssistantPanel { liveSession.composerFocusChanged(nil) }
         }
         .onChange(of: liveSession.isRunning) { _, running in
-            if !running, liveSession.pendingMotion != nil { focusComposer() }
+            if !running, liveSession.pendingMotion != nil || liveSession.pendingDraftCorrection != nil { focusComposer() }
         }
         .onChange(of: draft.text) { _, _ in appNotesEditor.reset() }
         .onChange(of: canStop) { _, busy in
@@ -197,6 +199,7 @@ struct CanopyHUD: View {
         .onChange(of: liveSession.activeMode) { _, _ in appNotesEditor.reset() }
         .onChange(of: expanded) { _, expanded in
             if !expanded {
+                liveSession.composerFocusChanged(nil)
                 liveSession.pipDidCollapse(notes: appNotesEditor)
             }
             focusComposer()

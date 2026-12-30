@@ -5,11 +5,16 @@ import Foundation
 final class PendingDraftCorrection {
     let entry: UUID
     let revision: UUID
+    let deadline: ContinuousClock.Instant
+    let current: @MainActor () -> Bool
     let compare: @MainActor () -> Bool
 
-    init(entry: UUID, revision: UUID, compare: @escaping @MainActor () -> Bool) {
+    init(entry: UUID, revision: UUID, deadline: ContinuousClock.Instant,
+         current: @escaping @MainActor () -> Bool, compare: @escaping @MainActor () -> Bool) {
         self.entry = entry
         self.revision = revision
+        self.deadline = deadline
+        self.current = current
         self.compare = compare
     }
 }
@@ -21,18 +26,17 @@ extension LiveSessionController {
               let executor, let detector = takeoverDetector, let target = boundTarget, target.window != nil else { return }
         let scope = sharingScope
         let observed = observationGeneration
-        let pending = PendingDraftCorrection(entry: turn.entryID, revision: draft.revision) {
+        let current: @MainActor () -> Bool = {
             [weak self, weak conn, weak gate, weak executor, weak detector] in
             guard let self, let conn, let gate, let executor, let detector else { return false }
-            @MainActor func current() -> Bool {
-                self.accessibilityAllowed() && self.inputMonitoringAllowed() &&
+            return self.accessibilityAllowed() && self.inputMonitoringAllowed() &&
                     self.connection === conn && self.connectionState == .connected && self.authority === gate &&
                     self.executor === executor && self.takeoverDetector === detector && !gate.takeoverVetoed &&
                     self.observationGeneration == observed && self.boundTarget == target && self.targetIsCurrent &&
                     self.actionScopeIsCurrent(scope) && self.generalAccess().sessionAllowed
-            }
-            return current() && comparison.consume() && current()
         }
+        let pending = PendingDraftCorrection(entry: turn.entryID, revision: draft.revision,
+                                             deadline: comparison.expires, current: current, compare: comparison.consume)
         turn.draftComparison = pending
         Task { @MainActor [weak self, weak pending, weak turn, deadline = comparison.expires] in
             try? await Task.sleep(until: deadline, clock: .continuous)
@@ -67,12 +71,13 @@ extension LiveSessionController {
     /// No approval or distinct correction command exists yet. Even a match ends locally.
     func handleDraftCorrection(_ text: String, typed: Bool) -> Bool {
         let pending = pendingDraftCorrection
+        let edited = pending.map { takeoverDetector?.endComposer(.draft($0.entry)) == true } == true
         pendingDraftCorrection = nil
         currentTurn?.draftComparison = nil
         guard Self.draftCorrectionRequested(text) else { return false }
         let conflicting = pendingMotion != nil
         pendingMotion = nil
-        let matched = !conflicting && typed && draft.isTypedSubmission(text) && draft.text.utf8.elementsEqual(text.utf8) &&
+        let matched = edited && composerFocused && !conflicting && typed && draft.isTypedSubmission(text) && draft.text.utf8.elementsEqual(text.utf8) &&
             Self.draftReplacement(text) != nil && draft.followUpReview == nil && draft.spokenRequest == nil &&
             !liveEnabled && !isLiveStreaming && !external && !conversations.isPrivate && activeMode == .drive &&
             !isRunning && !taskStarted && currentTurn == nil && grant == nil && !nativeActionPending &&
@@ -80,7 +85,8 @@ extension LiveSessionController {
             pending.map {
                 $0.revision != draft.revision && $0.entry == activeEntryID &&
                 conversations.selectedConversation?.entries.last?.id == $0.entry &&
-                conversations.selectedConversation?.entries.last?.status == .refused && $0.compare()
+                conversations.selectedConversation?.entries.last?.status == .refused &&
+                ContinuousClock.now < $0.deadline && $0.current() && $0.compare() && $0.current()
             } == true
         draft.notice = matched
             ? "The original draft is still blank. Correction approval is unavailable. Nothing was sent."

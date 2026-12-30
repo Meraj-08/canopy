@@ -144,9 +144,10 @@ struct MotionIntentTests {
     @Test func expiredComposerDoesNotSpareInput() throws {
         let detector = HumanTakeoverDetector { _ in }
         detector.arm()
-        detector.beginMotionComposer(until: .now - .seconds(1))
+        let owner = HumanTakeoverDetector.ComposerOwner.motion(UUID())
+        detector.beginComposer(owner, until: .now - .seconds(1))
         try key(detector, code: 46, pid: getpid())
-        #expect(!detector.isArmed && !detector.endMotionComposer())
+        #expect(!detector.isArmed && !detector.endComposer(owner))
     }
 
     @Test func terminalWithoutLocalPinCannotMoveOrFinishAnotherTurn() async throws {
@@ -172,5 +173,12 @@ struct MotionIntentTests {
         await session.handleServerEvent(event)
         #expect(session.currentTurn === replacement && session.isRunning && session.taskStarted)
         #expect(session.pendingMotion == nil && session.grant == nil)
+    }
+}
+
+private extension LiveSessionController {
+    func motionComposerFocusChanged(_ focused: Bool) {
+        if focused { composerFocusChanged { true } }
+        else { composerFocusChanged(nil) }
     }
 }

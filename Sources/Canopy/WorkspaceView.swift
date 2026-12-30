@@ -12,6 +12,8 @@ final class GoalDraft: ObservableObject {
     @Published var voice = MascotExpression.VoiceActivity.idle
     private(set) var revision = UUID()
     private var typedRevision: UUID?
+    // $text publishes before revision changes, so observers need the assignment's origin.
+    private(set) var assigningEditorText = false
     private var followUpEditRevision: UUID?
     var followUpReview: TaskFollowUpReview?
     var needsFollowUpWindow = false
@@ -108,7 +110,9 @@ final class GoalDraft: ObservableObject {
         Binding(get: { self.text }, set: { value in
             guard value != self.text else { return }
             let typed = self.text.isEmpty || self.isTypedSubmission(self.text)
+            self.assigningEditorText = true
             self.text = value
+            self.assigningEditorText = false
             // An edit can revise a proposal but never makes a generated goal typed.
             if self.followUpReview != nil { self.followUpEditRevision = self.revision }
             if value.isEmpty {

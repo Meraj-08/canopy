@@ -131,7 +131,9 @@ package final class DraftComparison {
 
     init<Handle: Equatable>(review: DraftReview, window: Handle, field: Handle,
                             read: @escaping () -> (Handle, [Handle])?) {
-        expires = review.expires
+        // The original permit may end before the ten-second decline window.
+        let remaining = max(0, review.permitExpiry - Date().timeIntervalSince1970)
+        expires = min(review.expires, .now + .seconds(min(10, remaining)))
         check = {
             guard review.current, let (freshWindow, fields) = read() else { return false }
             return freshWindow == window && fields == [field] && review.current
