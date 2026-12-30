@@ -9,6 +9,8 @@ package final class DeclinedDraft<Handle: Equatable> {
         let command, proof: String
         let scan: DocumentBlankness.Scan
         let expires: ContinuousClock.Instant
+        let permitExpiry: Double?
+        let display: UInt32?
     }
     private enum State {
         case waiting
@@ -35,8 +37,15 @@ package final class DeclinedDraft<Handle: Equatable> {
               (action.kind == "ax_set" && action.element == scan.fieldRef && action.args.text == nil &&
                action.args.value?.utf8.elementsEqual(displayed.utf8) == true)
         else { return invalidate() }
+        if let task = scan.origin.draftTaskID {
+            guard let permit = action.permit, permit.cmdID == action.id,
+                  permit.sessionID == scan.origin.sessionID, permit.targetApp == "com.apple.TextEdit",
+                  permit.windowID == scan.origin.windowID, permit.captureGeneration == scan.generation,
+                  action.referenceOwner.map({ $0.task_id == task }) ?? true else { return invalidate() }
+        }
         state = .declined(Review(id: review, turn: turn, command: action.id, proof: proof, scan: scan,
-                                 expires: now + .seconds(10)))
+                                 expires: now + .seconds(10), permitExpiry: action.permit?.expiresAt,
+                                 display: action.permit?.displayID))
     }
 
     var reviewedOrigin: DocumentBlankness.Origin? {
@@ -55,6 +64,7 @@ package final class DeclinedDraft<Handle: Equatable> {
 
     func compare(turn: UUID, session: String, command: String, window currentWindow: Handle?, field currentField: Handle?,
                  now: ContinuousClock.Instant = .now,
+                 matched: (DraftReview) -> Void = { _ in },
                  read: (DocumentBlankness.Origin) -> DocumentBlankness.Scan?) -> Bool {
         guard case let .unsent(card, window, field) = state else {
             invalidate()
@@ -65,8 +75,13 @@ package final class DeclinedDraft<Handle: Equatable> {
         guard turn == card.turn, session == before.origin.sessionID, command == card.command,
               window == currentWindow, field == currentField, now < card.expires,
               let fresh = read(before.origin) else { return false }
-        return fresh.origin == before.origin && fresh.binding != before.binding &&
-            fresh.generation > before.generation && fresh.generation - before.generation == 1 &&
-            fresh.fieldRef > 0 && .now < card.expires
+        guard fresh.origin == before.origin, fresh.binding != before.binding,
+              fresh.generation > before.generation, fresh.generation - before.generation == 1,
+              fresh.fieldRef > 0, .now < card.expires else { return false }
+        if let expiry = card.permitExpiry, let display = card.display, let task = before.origin.draftTaskID {
+            matched(DraftReview(id: card.id, turn: turn, task: task, command: command,
+                                fresh: fresh, display: display, expires: card.expires, permitExpiry: expiry))
+        }
+        return true
     }
 }

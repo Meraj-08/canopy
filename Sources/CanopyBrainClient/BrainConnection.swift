@@ -468,6 +468,23 @@ public actor BrainConnection {
     private var transportClosed: (@MainActor @Sendable () -> Void)?
     private var voiceRefreshUnavailable = true
     private var voiceGate = VoiceGate.idle
+    private var draftExchange = DraftExchange.idle
+    private var draftDeclined: (@MainActor @Sendable (DraftReview) -> Void)?
+
+    package func onDraftDecline(_ callback: @escaping @MainActor @Sendable (DraftReview) -> Void) {
+        draftExchange = .idle
+        draftDeclined = callback
+    }
+
+    private var draftRevision: UInt64? {
+        // General actions require the authenticated loopback owner even when
+        // the user has selected a non-local planner.
+        guard state == .connected, supportsGeneralActions, !isHistoryOnly, !Task.isCancelled,
+              routeHandshake?.integrationMode == BrainIntegrationMode.canopyUsesPlanner.rawValue,
+              let authority, authority.mode == .drive, !authority.hasUnresolvedWrite,
+              authority.stopTimingSnapshot().stopRequestedAt == nil else { return nil }
+        return authority.activeRevision
+    }
 
     public init(url: URL = URL(string: "ws://127.0.0.1:8765/v1/session")!, ownerToken: String? = nil,
                 authority: LiveExecutionAuthority? = nil) {
@@ -841,6 +858,8 @@ public actor BrainConnection {
     }
 
     private func closeTransportHealth() {
+        draftExchange = .idle
+        draftDeclined = nil
 #if DEBUG
         if let approvalProbe {
             self.approvalProbe = nil
@@ -888,6 +907,7 @@ public actor BrainConnection {
         onStroke: (@MainActor @Sendable (String, UInt32, String?, ClosedRange<UInt32>?) -> Void)? = nil
     ) -> AsyncStream<BrainServerEvent> {
         AsyncStream { continuation in
+            draftExchange = .idle
             self.receiveLoopTask?.cancel()
             guard let ws = self.task else {
                 authority?.received(.disconnected)
@@ -900,6 +920,9 @@ public actor BrainConnection {
                 while !Task.isCancelled {
                     do {
                         let message = try await ws.receive()
+                        guard self.task === ws, !Task.isCancelled else { break }
+                        var priorDraft = draftExchange
+                        draftExchange = .idle
                         switch message {
                         case .string(let text):
                             if let onHistory, let notice = HistoryCheck(wire: text, session: sessionID) {
@@ -933,6 +956,13 @@ public actor BrainConnection {
                                 case .budgetReservation:
                                     if await actionFeedback?(event) == true { continue }
                                 default: break
+                                }
+                                if case .execute(let action) = event, !priorDraft.pending {
+                                    draftExchange.begin(action)
+                                } else if priorDraft.pending, case .taskUpdated("declined", _) = event.lifecycleEvent,
+                                          let draftDeclined,
+                                          let review = priorDraft.receive(text, session: sessionID, revision: draftRevision) {
+                                    await draftDeclined(review)
                                 }
                                 let checked = prepareForOrderedDelivery(event)
                                 if case .taskPausing = checked {
@@ -1120,7 +1150,9 @@ public actor BrainConnection {
         }
         if screenAuthorized == true, windowShared, let windowText { data["window_text"] = windowText }
         lesson?.add(to: &data)
-        try await sendEnvelope(type: "ax.elements", data: data)
+        let compared = observation?.draftReview != nil && observation?.bundleID == activeApp && observation?.elements == elements
+            && lesson == nil && !windowShared && windowText == nil ? observation : nil
+        try await sendEnvelope(type: "ax.elements", data: data, observation: compared, binding: binding)
     }
 
     public func sendObservationHeld(generation: UInt64, reason: CaptureInvalidationReason, scopeBundle: String? = nil) async throws {
@@ -1206,6 +1238,7 @@ public actor BrainConnection {
         guard !Task.isCancelled, authority?.isActive != false else { throw CancellationError() }
         let frame = BinaryMediaFrame(kind: .screenFrame, timestamp: timestamp, seq: seq, payload: jpeg)
         guard !isHistoryOnly else { throw CancellationError() }
+        draftExchange = .idle
         try await task.send(.data(frame.encode()))
     }
 
@@ -1248,6 +1281,7 @@ public actor BrainConnection {
               authority?.allowsLiveAudio == true else { throw CancellationError() }
         let frame = BinaryMediaFrame(kind: .audioIn, timestamp: timestamp, seq: seq, payload: pcm)
         guard !isHistoryOnly else { throw CancellationError() }
+        draftExchange = .idle
         try await task.send(.data(frame.encode()))
     }
 
@@ -1328,7 +1362,8 @@ public actor BrainConnection {
 #endif
 
     public func sendActionResult(id: String, result: DesktopResult, declinedDraft: DesktopAction? = nil) async throws {
-        try await sendEnvelope(type: "action.result", data: result.wire(id: id, declinedDraft: declinedDraft))
+        try await sendEnvelope(type: "action.result", data: result.wire(id: id, declinedDraft: declinedDraft),
+                               declined: declinedDraft)
     }
 
     package func pauseTask() async throws {
@@ -1399,7 +1434,15 @@ public actor BrainConnection {
     }
 #endif
 
-    private func sendEnvelope(type: String, data: [String: Any]) async throws {
+    private func sendEnvelope(type: String, data: [String: Any], observation: DesktopObservation? = nil,
+                              binding: CaptureGrantBinding? = nil, declined: DesktopAction? = nil) async throws {
+        var data = data
+        if draftExchange.pending {
+            draftExchange.outgoing(type: type, data: &data, observation: observation, binding: binding,
+                                   declined: declined, session: sessionID, revision: draftRevision)
+        }
+        var sent = false
+        defer { if !sent { draftExchange = .idle } }
 #if DEBUG
         guard task != nil || loopbackEnvelopes != nil else { throw BrainProtocolError.invalidEnvelope("Not connected") }
 #else
@@ -1432,6 +1475,7 @@ public actor BrainConnection {
         guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
 #endif
         try await task.send(.string(text))
+        sent = true
     }
 }
 
