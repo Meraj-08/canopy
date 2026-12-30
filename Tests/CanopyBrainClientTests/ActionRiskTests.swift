@@ -301,6 +301,11 @@ struct ActionRiskTests {
             ("complete-order/account/complete-order-history", .refuse),
             ("account/complete-order-history-and-complete-order", .refuse),
             ("account/complete-order-history?action=complete_order", .refuse),
+            ("account/purchase/history", .ask), ("account/payment/history", .ask),
+            ("?route=account%2Fpurchase%2Fhistory", .ask), ("?path=account%2Fpayment%2Fhistory", .ask),
+            ("account/payment/history/pay", .refuse), ("account/purchase/history/purchase", .refuse),
+            ("account/payment/history?action=pay", .refuse), ("account/purchase/history?do=order_now", .refuse),
+            ("purchase/account/history", .refuse), ("payment/history-now", .refuse),
             ("account/purchase-history?q=checkout", .ask), ("account/purchase-history/checkout", .refuse),
             ("track-your/order-now", .refuse), ("cart/order/now", .refuse),
             ("account/track-your-order-now", .ask), ("account/order-lookup", .ask),
@@ -346,8 +351,12 @@ struct ActionRiskTests {
 
     @Test func safariPurchaseHistoryFiltersKeepReview() {
         let base = "https://shop.example/"
-        for (title, slug) in [
-            ("Purchase history", "account/purchase-history"),
+        let historyRoutes = ["purchase", "payment"].flatMap { subject in
+            ["-", "/"].map { separator in
+                (subject.capitalized + " history", "account/" + subject + separator + "history")
+            }
+        }
+        for (title, slug) in historyRoutes + [
             ("View complete order history", "account/complete-order-history"),
             ("Check out our blog", "check-out-our-blog"),
             ("Check out this guide", "articles/check-out-this-guide"),
@@ -359,6 +368,9 @@ struct ActionRiskTests {
             var filter = RiskControl(role: "AXButton", label: "Apply filters", bundle: "com.apple.Safari",
                                      web: true, page: address, form: .inside)
             #expect(outcome(.drivePress(link)) == .ask)
+            link.label = "Order now"
+            #expect(outcome(.drivePress(link)) == .refuse)
+            link.label = title
             #expect(outcome(.drivePress(filter)) == .ask)
             filter.url = address
             #expect(outcome(.drivePress(filter)) == .ask)

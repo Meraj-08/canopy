@@ -652,13 +652,16 @@ extension ActionRisk {
             func checkout(_ address: String?) -> Bool {
                 guard let address, let parts = URLComponents(string: address) else { return false }
                 func riskyRoute(_ route: String) -> Bool {
-                    // A standalone history slug can omit “view”. Keep every other
-                    // segment intact so separate commands still require handoff.
-                    let segments = route.components(separatedBy: "/").map { segment in
+                    // Treat purchase/history and payment/history like their hyphenated
+                    // slugs. Keep every other segment available for independent checks.
+                    var segments: [String] = []
+                    for segment in route.components(separatedBy: "/") {
                         switch segment.lowercased() {
+                        case "history" where ["purchase", "payment"].contains(segments.last?.lowercased() ?? ""):
+                            segments[segments.count - 1] += "-history"
                         case "complete-order-history", "complete-payment-history", "complete-purchase-history":
-                            return String(segment.dropFirst("complete-".count))
-                        default: return segment
+                            segments.append(String(segment.dropFirst("complete-".count)))
+                        default: segments.append(segment)
                         }
                     }
                     return requiresUser(segments.joined(separator: "/"), bundle: bundle, context: .route)

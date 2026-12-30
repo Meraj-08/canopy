@@ -993,6 +993,8 @@ extension GeneralActionTests {
             ("How to buy with a gift card", "/help"),
             ("Read more", "/help/how-to-buy-4k-tvs"),
             ("Read more", "/help/how-to-buy-with-a-gift-card"),
+            ("Purchase history", "/account/purchase/history"),
+            ("Payment history", "/account/payment/history"),
             ("View complete purchase history", "/account/purchase-history"),
             ("View complete payment history", "/account/payment-history"),
             ("Order tracking", "/account/order-tracking"),
