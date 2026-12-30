@@ -294,6 +294,7 @@ struct NativeGateTests {
             default: break
             }
         }
+        var movedFrame = false
         let source = ManipulationBoundary.Window(
             identity: InputTargetIdentity(bundleID: bundle, pid: 100, windowID: 51, windowBounds: bounds,
                                           displayID: 101, captureGeneration: generation),
@@ -317,7 +318,7 @@ struct NativeGateTests {
                 }
                 let replaced = (primitive == "move_replaced" && !distances.isEmpty) ||
                     (primitive == "move_read_changed" && requestedFrame)
-                let relocated = primitive == "move_read_relocated" && requestedFrame
+                let relocated = movedFrame || (primitive == "move_read_relocated" && requestedFrame)
                 let identity = ManipulationBoundary.MotionIdentity(element: replaced ? 2 : 1, role: "AXCanvas",
                     frame: relocated ? bounds.offsetBy(dx: 1, dy: 0) : bounds, parents: [51])
                 return .init(motionIdentity: primitive == "move_no_identity" ? nil : identity,
@@ -547,7 +548,11 @@ struct NativeGateTests {
                 #expect(!duplicate.ok && duplicate.dispatchCertainty == .notSent)
             }
             if let loopback {
-                try await loopback.settle(result, executor: executor, broker: broker, grant: grant)
+                try await loopback.settle(result, executor: executor, broker: broker, grant: grant,
+                                          stream: try #require(stream)) {
+                    movedFrame = loopback.scenario == "moveGeometry"
+                    covered = loopback.scenario == "moveCovered"
+                }
                 #expect(transport.events.isEmpty && approved == 1)
                 return
             }

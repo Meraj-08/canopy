@@ -471,6 +471,19 @@ struct MotionIntentTests {
         #expect(broker.hasBlockingReceipts == (scenario == "uncertain"))
     }
 
+    @Test func moveCardNamesTheLocalPointAndSeparateDecision() throws {
+        let scope = WindowCaptureScope(pid: 100, bundle: "com.example.fixture", windowID: 51,
+                                       bounds: CGRect(x: -450, y: 50, width: 300, height: 250))
+        let destination = MotionDestination(goal: CGPoint(x: -410, y: 100), scope: scope,
+                                            generation: 1, sameHit: { true })
+        let question = destination.question
+        let card = try #require(ApprovalCard.native(question))
+        #expect(card.yes == "Move once" && card.no == "Cancel")
+        #expect(card.warnings.contains { $0.contains("(40, 50)") && $0.contains("No click") })
+        #expect(card.warnings.contains { $0.contains("local screenshot") && $0.contains("No image") })
+        #expect(question.picture == nil && question.mark == nil)
+    }
+
     @Test func expiredMotionCardDoesNotPresent() async throws {
         let target = try #require(DesktopTarget(pid: .max, bundle: "com.example.canvas", window: AXUIElementCreateApplication(.max)))
         let panel = EditReviewPanel()

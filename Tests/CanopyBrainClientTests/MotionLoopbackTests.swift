@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 @testable import CanopyBrainClient
@@ -13,8 +14,12 @@ struct MotionLoopback {
     let scratch: URL
     let events: AsyncStream<BrainServerEvent>
 
+    var posted: Bool { ["ok", "moveUnknown"].contains(scenario) }
+
     func settle(_ result: DesktopResult, executor: DesktopActionExecutor,
-                broker: ExecutionBroker, grant: ExecutionBroker.Grant) async throws {
+                broker: ExecutionBroker, grant: ExecutionBroker.Grant, stream: WindowFrameStream,
+                changeHit: () -> Void) async throws {
+        var witness: MotionReference?
         let refusal = try #require(MotionRefusal(executor: executor, action: action, result: result,
                                                   session: session, grant: grant))
         try #require(broker.pinMotionRefusal(grant, command: action.id))
@@ -29,7 +34,8 @@ struct MotionLoopback {
                 if scenario == "superseded" { broker.finish(try broker.local("Other request")) }
                 let matched = refusal.request("Move the pointer to that same target", typed: true, draft: UUID(),
                     authorityCurrent: { broker.motionRefusalCurrent(grant.id, finished: true) }) { reference in
-                    reference.matches(window: 51, limit: 2, current: { true },
+                    witness = reference
+                    return reference.matches(window: 51, limit: 2, current: { true },
                         readRole: { $0 == 51 ? "AXWindow" : "AXCanvas" }, parent: { _ in 51 },
                         children: { node, _ in (node == 51 ? [scenario == "target" ? 2 : 1] : [], .complete) })
                 }
@@ -54,8 +60,70 @@ struct MotionLoopback {
                     try Data().write(to: scratch.appending(path: "release"))
                 }
                 let confirmed = await check.value
-                #expect(confirmed == (scenario == "ok"))
+                #expect(confirmed == (scenario == "ok" || scenario.hasPrefix("move")))
                 #expect(!(await refusal.checkConnection(client)))
+                if confirmed {
+                    let cursor = RecordingEventTransport(initialCursor: CGPoint(
+                        x: scenario == "moveFar" ? -361.99 : -362, y: 100))
+                    if scenario == "moveUnknown" { cursor.onPost = { _, _ in cursor.cursorLocation.x += 3 } }
+                    var decisions = 0, captures = 0
+                    let revision = try #require(authority.activeRevision)
+                    let reference = try #require(witness)
+                    let deadline = try #require(refusal.reviewDeadline)
+                    func current() -> Bool {
+                        refusal.reviewCurrent(authorityCurrent: {
+                            broker.motionWriterCurrent(grant.id) &&
+                                authority.motionComparisonCurrent(revision: revision, command: action.id)
+                        }, windowCurrent: { stream.consentIsCurrent })
+                    }
+                    func scan(_ nodes: [Int]) -> Bool {
+                        reference.matches(window: 51, limit: 4, current: current,
+                            readRole: { $0 == 51 ? "AXWindow" : "AXCanvas" }, parent: { _ in 51 },
+                            children: { node, _ in (node == 51 ? nodes : [], .complete) })
+                    }
+                    stream.syntheticStill = {
+                        captures += 1
+                        #expect(captures == decisions + 1)
+                        return CGContext(data: nil, width: 600, height: 500, bitsPerComponent: 8,
+                            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage()
+                    }
+                    defer { stream.syntheticStill = nil }
+                    try #require(await stream.checkMotionStill(until: deadline, current: current) { _ in scan([1]) })
+                    func move() async -> DraftCorrectionReview.Outcome? {
+                        await refusal.reviewMove(connection: client, broker: broker, original: grant.id,
+                            gate: authority, current: current, decide: { question in
+                                decisions += 1
+                                #expect(question.title == MotionPointer.title && question.picture == nil)
+                                #expect(question.reason.contains("local screenshot"))
+                                return scenario != "moveCancel"
+                            }, capture: {
+                                await stream.checkMotionStill(until: deadline, current: current) { _ in
+                                    changeHit()
+                                    if scenario == "moveRevoked" { _ = executor.revokeCaptureScope() }
+                                    return scan(scenario == "moveChanged" ? [2] : [1])
+                                }
+                            }, compare: {
+                                if scenario == "moveStop" { authority.recordStopRequested() }
+                                if scenario == "moveTakeover" { authority.revoke() }
+                                if scenario == "moveWriter" { #expect((try? broker.local("competing")) == nil) }
+                                return scan(scenario == "moveFinal" ? [1, 2] : [1]) && scenario != "moveWriter"
+                            }, pointer: MotionPointer(simulated: cursor))
+                    }
+                    let outcome = await move()
+                    #expect(outcome == (scenario == "ok" ? .verified : scenario == "moveUnknown" ? .uncertain : .notSent))
+                    if scenario == "moveLate" { try await Task.sleep(for: .milliseconds(600)) }
+                    #expect(await move() == nil)
+                    #expect(decisions == 1 && captures == (scenario == "moveCancel" ? 1 : 2))
+                    #expect(cursor.events.count == (posted ? 1 : 0))
+                    if case .mouseMoved(let point, _) = cursor.events.first {
+                        #expect(point == CGPoint(x: -410, y: 100))
+                    } else { #expect(!posted) }
+                    cursor.onPost = nil
+                    #expect(broker.hasBlockingReceipts == (scenario == "moveUnknown"))
+                    #expect(authority.hasUnresolvedWrite == (scenario == "moveUnknown"))
+                    #expect(broker.status(caller: "local", id: grant.id)?.state == .finished)
+                }
                 refusal.finishReview()
                 return
             case .error(let message): Issue.record("Brain error: \(message)"); return
@@ -72,7 +140,9 @@ struct MotionLoopbackTests {
     private nonisolated static let python = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"]
 
     @Test(.enabled(if: python != nil, "Requires the brain test environment"),
-          arguments: ["ok", "peer", "invalid", "superseded", "legacy", "wrong", "session", "number",
+          arguments: ["ok", "moveUnknown", "moveFar", "movePeer", "moveLate", "moveTamper",
+                      "moveReplay", "moveDisconnect", "moveCancel", "moveChanged", "moveFinal", "moveStop",
+                      "moveTakeover", "moveWriter", "moveGeometry", "moveCovered", "moveRevoked", "peer", "invalid", "superseded", "legacy", "wrong", "session", "number",
                       "extra", "replay", "disconnect", "missing", "target", "stop", "scope", "replacement"])
     func joined(_ scenario: String) async throws {
         let tests = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
@@ -120,7 +190,8 @@ struct MotionLoopbackTests {
             if case .error(let message) = event { Issue.record("Brain error: \(message)"); break }
             if case .plannerResult(_, let summary, _) = event { Issue.record("No command: \(summary)"); break }
         }
-        #expect(dispatched && gate.lastWriteTimestamp == nil)
+        #expect(dispatched)
+        #expect((gate.lastWriteTimestamp != nil) == ["ok", "moveUnknown"].contains(scenario))
         await client.stopAndDisconnect(preservingTask: true)
         server.waitUntilExit()
         #expect(server.terminationStatus == 0)

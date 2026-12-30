@@ -92,6 +92,25 @@ public final class ExecutionBroker {
         return active?.id == id && receipts[id]?.state == .admitted
     }
 
+    private var moving: (original: UUID, writer: Grant)?
+
+    package func motionWriterCurrent(_ original: UUID) -> Bool {
+        guard let moving else { return motionRefusalCurrent(original, finished: true) }
+        return moving.original == original && healthy && !draining && active == moving.writer &&
+            receipts[moving.writer.id]?.state == .dispatching
+    }
+
+    func moveOnce(_ original: UUID, command: String, request: UUID, approval: UUID,
+                  attempt: () -> DraftCorrectionApproval.Outcome) -> DraftCorrectionApproval.Outcome {
+        guard motionRefusalCurrent(original, finished: true),
+              lastCommand == fingerprint(Data(command.utf8)) else { return .notSent }
+        return performOnce(original, caller: "motion-move", request: request, approval: approval) { writer in
+            moving = (original, writer)
+            defer { moving = nil }
+            return attempt()
+        }
+    }
+
     fileprivate func pinRefusal(_ grant: Grant, command: String) -> Bool {
         guard draftRefusal?.id == grant.id, draftRefusal?.pinned == false,
               lastCommandSettled(grant, command: command) else { return false }
@@ -107,9 +126,14 @@ public final class ExecutionBroker {
 
     fileprivate func correct(_ original: UUID, command: String, request: UUID, approval: UUID,
                              attempt: () -> DraftCorrectionApproval.Outcome) -> DraftCorrectionApproval.Outcome {
-        guard canCorrect(original, command: command),
-              case .accepted(let fresh) = try? admit(caller: "draft-correction", request: request.uuidString,
-                                                      body: original.uuidString) else { return .notSent }
+        guard canCorrect(original, command: command) else { return .notSent }
+        return performOnce(original, caller: "draft-correction", request: request, approval: approval) { _ in attempt() }
+    }
+
+    private func performOnce(_ original: UUID, caller: String, request: UUID, approval: UUID,
+                             attempt: (Grant) -> DraftCorrectionApproval.Outcome) -> DraftCorrectionApproval.Outcome {
+        guard case .accepted(let fresh) = try? admit(caller: caller, request: request.uuidString,
+                                                     body: original.uuidString) else { return .notSent }
         // The grant never leaves this stack frame. No content, content hash
         // or reusable permission is required in the journal.
         do {
@@ -118,7 +142,7 @@ public final class ExecutionBroker {
             finish(fresh, stopped: true)
             return .notSent
         }
-        let result = attempt()
+        let result = attempt(fresh)
         guard active == fresh, !draining, receipts[fresh.id]?.state == .dispatching else {
             receipts[fresh.id]?.state = .unresolved
             finish(fresh, uncertain: true)
@@ -740,7 +764,7 @@ final class DraftCorrectionTarget {
                     gate.stopTimingSnapshot().stopRequestedAt == nil &&
                     inspect(true)?.utf8.elementsEqual(replacement.utf8) == true &&
                     current() && match.current
-                return gate.finishDraftCorrection(id, exact: exact, deadline: match.deadline) ? .verified : .uncertain
+                return gate.finishOnce(id, exact: exact, deadline: match.deadline) ? .verified : .uncertain
             }
         }
     }

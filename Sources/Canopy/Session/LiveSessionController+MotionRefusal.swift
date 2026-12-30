@@ -49,10 +49,10 @@ extension LiveSessionController {
         // to the local comparison and must remain valid through the entire AX read.
         let authorityCurrent: @MainActor () -> Bool = { [weak self, weak gate] in
             guard let self, let gate else { return false }
-            return self.authority === gate && self.takeoverDetector?.isArmed == true &&
+            return self.authority === gate && self.localWriter === broker && self.takeoverDetector?.isArmed == true &&
                 self.correctionPhase == .idle && !Task.isCancelled &&
                 gate.motionComparisonCurrent(revision: revision, command: command) &&
-                broker.motionRefusalCurrent(original, finished: self.grant == nil)
+                (self.grant == nil ? broker.motionWriterCurrent(original) : broker.motionRefusalCurrent(original, finished: false))
         }
         let current: @MainActor () -> Bool = {
             [weak self, weak conn, weak stream, weak executor] in
@@ -229,7 +229,31 @@ extension LiveSessionController {
             executor.compareMotion(reference, in: target, capturedBounds: bounds, readAllowed: current)
         }
         if verified && current() {
-            result = "Verified that the same accessible target was inside the shared window at the time of the check. Nothing moved. Moving still requires separate approval and a fresh check."
+            result = "Verified the same accessible target in the shared window. Nothing moved."
+            guard let connection, let broker = localWriter, let gate = authority else { return }
+            let outcome = await pending.refusal.reviewMove(connection: connection, broker: broker,
+                original: pending.grantID, gate: gate, current: current, decide: { question in
+                    guard !detector.reviewPending else { return false }
+                    let allowed = await reviewPanel.confirmAction(question, deadline: deadline, pointer: { number in
+                        ApprovalPointer(detector: detector, window: number, overlay: nil) { [weak self] in
+                            self?.statusLine = "Keep the mouse still for the move."
+                        }
+                    }, current: current)
+                    return allowed && !detector.reviewPending
+                }, capture: {
+                    await stream.checkMotionStill(until: deadline, current: current) { bounds in
+                        executor.compareMotion(reference, in: target, capturedBounds: bounds, readAllowed: current)
+                    }
+                }, compare: {
+                    executor.compareMotion(reference, in: target, capturedBounds: stream.currentScope?.bounds,
+                                           readAllowed: current)
+                }, pointer: MotionPointer())
+            switch outcome {
+            case .verified: result = "Verified the pointer moved to the rechecked target. No click."
+            case .uncertain: result = "The pointer may have moved. Check its position before continuing."
+            case .notSent: result = "Move canceled or unavailable. Nothing moved."
+            case nil: break
+            }
         }
     }
 }

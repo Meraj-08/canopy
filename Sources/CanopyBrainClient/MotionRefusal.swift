@@ -42,6 +42,8 @@ package final class MotionRefusal {
     private enum Phase { case awaiting, acknowledged(UUID, ContinuousClock.Instant), reviewing(ContinuousClock.Instant), spent }
     private var phase = Phase.awaiting
     private var receipt: MotionReceipt?
+    private var checked: MotionReceipt?
+    private var destination: MotionDestination?
     private var reference: MotionReference?
     private var pinCurrent: (@MainActor () -> Bool)?
     private let comparisonNow: () -> ContinuousClock.Instant
@@ -72,6 +74,8 @@ package final class MotionRefusal {
                   stream.activeMotionCache === cache else { return false }
             return cache.comparisonRevision == revision
         }) { pin.current }
+        destination = MotionDestination(goal: pin.goal, scope: pin.frame.scope,
+                                        generation: generation, sameHit: pin.sameHit)
     }
 
     init(target: ManipulationBoundary.MotionIdentity, session: String, command: String,
@@ -153,10 +157,44 @@ package final class MotionRefusal {
         guard let receipt, let deadline = reviewDeadline, cacheCurrent(), Date().timeIntervalSince1970 < expiry else { return false }
         self.receipt = nil
         guard await connection.checkMotion(receipt, until: deadline) else { return false }
-        return reviewDeadline == deadline && cacheCurrent() && .now < deadline && Date().timeIntervalSince1970 < expiry
+        guard reviewDeadline == deadline, cacheCurrent(), .now < deadline,
+              Date().timeIntervalSince1970 < expiry else { return false }
+        checked = receipt
+        return true
+    }
+
+    package func reviewMove(connection: BrainConnection, broker: ExecutionBroker, original: UUID,
+                            gate: LiveExecutionAuthority, current: @MainActor () -> Bool,
+                            decide: @MainActor (ActionConfirmation) async -> Bool,
+                            capture: @MainActor () async -> Bool, compare: @MainActor () -> Bool,
+                            pointer: MotionPointer) async -> DraftCorrectionReview.Outcome? {
+        let prior = checked
+        checked = nil
+        guard let prior, let destination, let deadline = reviewDeadline, let revision = gate.activeRevision,
+              current(), destination.sameHit(), current() else { return nil }
+        guard await decide(destination.question), current() else { return .notSent }
+        let end = min(deadline, ContinuousClock.now + .seconds(BoundedMotionPolicy.maxAllowedCrossModalSkewSeconds))
+        guard await capture(), current(), .now < end, destination.sameHit(), current() else { return .notSent }
+        let evidence = MotionEvidence(window: destination.scope.windowID, generation: destination.generation,
+                                      deadline: end)
+        guard let signed = await connection.signMotion(prior, evidence: evidence), let id = signed.id,
+              current(), .now < end else { return .notSent }
+        defer { signed.invalidate() }
+        return broker.moveOnce(original, command: command, request: evidence.id, approval: id) {
+            MotionComparison.bounded(until: end) {
+                guard current(), compare(), current(), destination.sameHit(), current(),
+                      let limit = MotionComparison.deadline, .now < limit,
+                      broker.motionWriterCurrent(original), cacheCurrent() else { return .notSent }
+                return pointer.move(destination, gate: gate, id: id, deadline: end) {
+                    .now < limit && cacheCurrent() && signed.commit(id, gate: gate, revision: revision, original: command)
+                }
+            }
+        }
     }
 
     package func finishReview() {
+        checked = nil
+        destination = nil
         if case .reviewing = phase { phase = .spent }
     }
 
@@ -184,6 +222,7 @@ package final class MotionRefusal {
 final class MotionCheck {
     let receipt: MotionReceipt
     let completion: CheckedContinuation<Bool, Never>
+    var move: SignedMotion?
     var sent = false
     var matched = false
     var timeout: Task<Void, Never>?
@@ -193,15 +232,17 @@ final class MotionCheck {
         self.completion = completion
     }
 
-    func accepts(_ message: URLSessionWebSocketTask.Message) -> Bool {
+    func accepts(_ message: URLSessionWebSocketTask.Message, token: String) -> Bool {
         guard !matched, case .string(let text) = message,
               let envelope = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
               Set(envelope.keys) == ["type", "id", "session", "ts", "data"],
-              envelope["type"] as? String == "motion.checked",
+              envelope["type"] as? String == (move == nil ? "motion.checked" : "motion.signed"),
               envelope["session"] as? String == receipt.session,
               let frame = envelope["id"] as? String, frame.wholeMatch(of: /[0-9a-f]{16}/) != nil,
               let timestamp = envelope["ts"] as? NSNumber, CFGetTypeID(timestamp) != CFBooleanGetTypeID(),
-              let data = envelope["data"] as? [String: Any], data.count == 2,
+              let data = envelope["data"] as? [String: Any] else { return false }
+        if let move { return move.accept(data, receipt: receipt, token: token) }
+        guard data.count == 2,
               data["request_id"] as? String == receipt.request,
               let result = data["matched"] as? NSNumber, CFGetTypeID(result) == CFBooleanGetTypeID()
         else { return false }

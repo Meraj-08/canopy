@@ -646,6 +646,7 @@ class BrainSession:
         self._document_origin: CreatedDocument | None = None
         self._motion_refusal: _MotionRefusal | None = None
         self._motion_check: tuple[str, _MotionRefusal] | None = None
+        self._motion_move: tuple[str, _MotionRefusal] | None = None
         self._motion_timer: asyncio.TimerHandle | None = None
         self._draft_decline: DraftDecline | None = None
         self._deferred_draft: DraftDecline | None = None
@@ -1035,6 +1036,7 @@ class BrainSession:
             self._plan_observation = _PlanObservation(task, plan, target, result)
 
     def take_motion_check(self) -> tuple[str, _MotionRefusal] | None:
+        self._motion_move = None
         pending, self._motion_check = self._motion_check, None
         if self._motion_timer:
             self._motion_timer.cancel()
@@ -1064,7 +1066,34 @@ class BrainSession:
             key, motion = pending
             matched = (data == dict(request_id=key, task_id=motion.task_id, cmd_id=motion.command)
                        and motion.current(self, task, motion.command))
+            if matched:
+                # Correlation only. A separate post-consent request must be the very next frame.
+                self._motion_move = pending
+                self._motion_timer = asyncio.get_running_loop().call_later(
+                    motion.deadline - time.monotonic(), self.take_motion_check)
         return dict(request_id=request, matched=matched)
+
+    def sign_motion_move(self, data: dict, *, idle: bool, token: str) -> dict:
+        pending = self._motion_move
+        self.take_motion_check()
+        task = next(reversed(self.tasks.values()), None)
+        evidence = data.get("request_id")
+        if not (idle and token and pending and task and isinstance(evidence, str)
+                and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", evidence)):
+            return {}
+        check, motion = pending
+        if (evidence == check or data != dict(check_id=check, task_id=motion.task_id,
+                                              cmd_id=motion.command, request_id=evidence)
+                or not motion.current(self, task, motion.command)):
+            return {}
+        # This domain cannot authorize action.execute. No coordinates or content cross the socket.
+        command = str(uuid.uuid4())
+        until = str(int(min(motion.expires, time.time() + 1) * 1000))
+        payload = "\n".join(("canopy move once v1", self.session_id, task.task_id, motion.command,
+                             check, motion.scope, evidence, str(motion.binding.window_id),
+                             str(motion.binding.capture_generation), command, until))
+        proof = hmac.digest(token.encode(), payload.encode(), "sha256").hex()
+        return dict(command=command, until=until, proof=proof)
 
     def take_deferred_draft(self) -> DraftDecline | None:
         draft, self._deferred_draft = self._deferred_draft, None
@@ -5020,7 +5049,7 @@ class CanopyBrainServer:
                     env = None
                 # The very next inbound frame spends the opportunity, even
                 # malformed input, a different session ID, or an early check.
-                if session and (env is None or env.type != "motion.check" or env.session != session.session_id):
+                if session and (env is None or env.type not in ("motion.check", "motion.move") or env.session != session.session_id):
                     session.take_motion_check()
                 if session and (env is None or env.type != "draft.correction.check"
                                 or env.session != session.session_id):
@@ -5143,13 +5172,17 @@ class CanopyBrainServer:
                         or (task_events and env.session is None)):
                     await emit("error", {"code": "no_session", "message": "Session mismatch"})
                     continue
-                if env.type == "motion.check":
+                if env.type in ("motion.check", "motion.move"):
                     idle = (self.owner_token and self.host in LOOPBACK_HOSTS and len(self.sessions) == 1
                             and self.sessions.get(env.session) is session and session.journal is self.journal
                             and worker and worker.done() and not worker.cancelled() and not worker.exception()
                             and not (voice or current_lesson or hints or correction_paused
                                      or session.review or session.history_offer or session.scoped_background))
-                    await emit("motion.checked", session.check_motion(env.data, idle=bool(idle)))
+                    if env.type == "motion.check":
+                        await emit("motion.checked", session.check_motion(env.data, idle=bool(idle)))
+                    else:
+                        await emit("motion.signed", session.sign_motion_move(
+                            env.data, idle=bool(idle), token=self.owner_token or ""))
                     continue
                 if env.type == "draft.correction.check" and not session.scoped_background:
                     idle = (self.owner_token and self.host in LOOPBACK_HOSTS and len(self.sessions) == 1
