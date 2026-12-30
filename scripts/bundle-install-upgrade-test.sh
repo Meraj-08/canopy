@@ -33,7 +33,7 @@ Runs repeatable offline checks in a private temporary folder for:
 Options:
   --with-swift-probe   Run the compiled Swift persistence probe even when on battery power.
   --with-swift-tests   Run the Swift persistence probe and focused Swift tests (OnboardingStateTests,
-                       ConversationStoreTests, BrainProcessReadinessTests) serially under the shared lock.
+                       ConversationStoreTests, BrainProcessReadinessTests, InstallJourneyTests) serially under the shared lock.
 USAGE
             exit 0
             ;;
@@ -458,21 +458,6 @@ import CanopyBrainClient
 import CanopyEngine
 import Foundation
 
-private final class ProbeDefaults: UserDefaults, @unchecked Sendable {
-    var values: [String: Any] = [:]
-
-    override func object(forKey key: String) -> Any? { values[key] }
-    override func dictionaryRepresentation() -> [String: Any] { values }
-    override func bool(forKey key: String) -> Bool { values[key] as? Bool ?? false }
-    override func double(forKey key: String) -> Double { values[key] as? Double ?? 0 }
-    override func string(forKey key: String) -> String? { values[key] as? String }
-    override func data(forKey key: String) -> Data? { values[key] as? Data }
-    override func set(_ value: Any?, forKey key: String) { values[key] = value }
-    override func set(_ value: Bool, forKey key: String) { values[key] = value }
-    override func set(_ value: Double, forKey key: String) { values[key] = value }
-    override func removeObject(forKey key: String) { values.removeValue(forKey: key) }
-}
-
 @main
 struct PersistenceProbe {
     static func fail(_ message: String) -> Never {
@@ -481,7 +466,7 @@ struct PersistenceProbe {
     }
 
     static func loadPlistIntoVolatileDefaults(plistPath: String, suiteName: String) -> UserDefaults {
-        guard let defaults = ProbeDefaults(suiteName: suiteName) else {
+        guard let defaults = InstallProbeDefaults(suiteName: suiteName) else {
             fail("could not create isolated UserDefaults suite")
         }
         if FileManager.default.fileExists(atPath: plistPath) {
@@ -608,6 +593,7 @@ SWIFT
         "$REPO_ROOT/Sources/Canopy/ConversationMemory.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationTurn.swift" \
         "$REPO_ROOT/Sources/Canopy/AnswerProvenance.swift" \
+        "$REPO_ROOT/Tests/CanopyTests/InstallProbeDefaults.swift" \
         "$PROBE_SRC" -o "$PROBE_BIN"
     PROBE_PREFIX="canopy.install.upgrade.probe.$$"
     assert_ok "clean install opens onboarding, starts empty, and persists its first verified task" \
@@ -769,7 +755,7 @@ if [[ "$WITH_SWIFT_TESTS" -eq 1 ]]; then
     SWIFT_SCRATCH="$TMP_ROOT/swift-build"
     echo "Running focused Swift onboarding/history/readiness tests serially under the shared advisory lock..."
     swift_locked "$REPO_ROOT" swift test -j 1 --scratch-path "$SWIFT_SCRATCH" \
-        --filter "OnboardingStateTests|ConversationStoreTests|BrainProcessReadinessTests"
+        --filter "OnboardingStateTests|ConversationStoreTests|BrainProcessReadinessTests|InstallJourneyTests"
 fi
 
 echo "Install & upgrade offline tests: $PASS passed, $FAIL failed"
