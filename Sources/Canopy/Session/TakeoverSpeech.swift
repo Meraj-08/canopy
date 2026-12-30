@@ -36,18 +36,20 @@ struct TakeoverSpeech {
         return start
     }
 
-    static func handsOff(since start: ContinuousClock.Instant) -> Bool {
-        let elapsed = (ContinuousClock.now - start).components
+    static func handsOff(
+        since start: ContinuousClock.Instant, now: ContinuousClock.Instant = .now,
+        buttonDown: (CGMouseButton) -> Bool = { CGEventSource.buttonState(.combinedSessionState, button: $0) },
+        secondsSince: (CGEventType) -> Double = {
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0)
+        }
+    ) -> Bool {
+        let elapsed = (now - start).components
         let quiet = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18 + 0.4
         let events: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp,
                                     .rightMouseDown, .rightMouseUp, .leftMouseDragged, .rightMouseDragged,
-                                    .otherMouseDown, .otherMouseDragged, .otherMouseUp, .scrollWheel]
-        return !CGEventSource.buttonState(.combinedSessionState, button: .left)
-            && !CGEventSource.buttonState(.combinedSessionState, button: .right)
-            && !CGEventSource.buttonState(.combinedSessionState, button: .center)
-            && events.allSatisfy {
-                CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) >= quiet
-            }
+                                    .otherMouseDown, .otherMouseDragged, .otherMouseUp, .mouseMoved, .scrollWheel]
+        return !buttonDown(.left) && !buttonDown(.right) && !buttonDown(.center)
+            && events.allSatisfy { secondsSince($0) >= quiet }
     }
 }
 

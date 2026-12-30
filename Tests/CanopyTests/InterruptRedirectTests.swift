@@ -567,6 +567,7 @@ struct InterruptRedirectTests {
 
     @Test(arguments: ["spoken", "editing", "stale", "delayedClick", "beforeConfirmation", "wrongRecording", "wrongTarget", "orderedStop",
                       "orderedMicOff", "spokenChanged", "spokenStopDuringObservation", "restartRefused",
+                      "movingPointer", "stillPointer", "motionDuringObservation",
                       "staged", "replaceVoice", "protectTyped", "canvas", "typedCanvas", "reviewCanvas"])
     func spokenTakeoverRequiresFreshIntent(_ scenario: String) async throws {
         try await exerciseComposerResume(scenario)
@@ -808,7 +809,8 @@ struct InterruptRedirectTests {
                 session.takeoverHandsOff = { _ in !editing }
                 session.takeoverSpeech = TakeoverSpeech(recording: recording, checkpoint: id, target: target)
                 let delivered = ContinuousClock.now
-                let queued = scenario == "delayedClick" || scenario == "beforeConfirmation"
+                let pointerCase = ["movingPointer", "stillPointer", "motionDuringObservation"].contains(scenario)
+                let queued = scenario == "delayedClick" || scenario == "beforeConfirmation" || pointerCase
                 let start = delivered - .seconds(scenario == "stale" ? 3 : queued ? 1 : 0)
                 session.acceptAudioAfter = scenario == "beforeConfirmation" ? start + .milliseconds(10) : start - .seconds(1)
                 let chunk = AudioCaptureChunk(seq: 1, generation: 1, pcm16: Data(repeating: 0, count: 4_800),
@@ -816,7 +818,24 @@ struct InterruptRedirectTests {
                 let destination = session.audioDestination(for: chunk)
                 #expect((destination == nil) == (scenario == "beforeConfirmation"))
                 var checked: [ContinuousClock.Instant] = []
-                if queued {
+                if pointerCase {
+                    // Recognition arrives one second after onset. Motion stopped 600 ms ago,
+                    // but overlapped speech. The still case last moved 500 ms before onset.
+                    session.takeoverHandsOff = { captured in
+                        checked.append(captured)
+                        let now = observations == 0 ? delivered : delivered + .milliseconds(200)
+                        let lastMotion: ContinuousClock.Instant
+                        if scenario == "motionDuringObservation" && observations > 0 {
+                            lastMotion = delivered + .milliseconds(100)
+                        } else {
+                            lastMotion = scenario == "movingPointer" ? start + .milliseconds(400) : start - .milliseconds(500)
+                        }
+                        let age = (now - lastMotion).components
+                        let seconds = Double(age.seconds) + Double(age.attoseconds) / 1e18
+                        return TakeoverSpeech.handsOff(since: captured, now: now, buttonDown: { _ in false },
+                                                       secondsSince: { $0 == .mouseMoved ? seconds : 60 })
+                    }
+                } else if queued {
                     // A click 50 ms into this packet looks quiet at delivery one second later.
                     let click = start + .milliseconds(50)
                     session.takeoverHandsOff = { captured in
@@ -854,9 +873,10 @@ struct InterruptRedirectTests {
                     editing = false
                     await session.handleServerEvent(event)
                 }
-                if scenario == "delayedClick" { #expect(checked == [start]) }
+                if scenario == "delayedClick" || scenario == "movingPointer" { #expect(checked == [start]) }
                 if scenario == "beforeConfirmation" { #expect(checked.isEmpty) }
-                if !["spoken", "spokenChanged", "spokenStopDuringObservation", "replaceVoice", "restartRefused"].contains(scenario) {
+                if !["spoken", "spokenChanged", "spokenStopDuringObservation", "replaceVoice", "restartRefused",
+                     "stillPointer", "motionDuringObservation"].contains(scenario) {
                     #expect(session.pausedTask == id && !session.isRunning && observations == 0)
                     #expect(session.submissionFixture?.task == nil && !controls.commitWrite())
                     return
@@ -902,7 +922,7 @@ struct InterruptRedirectTests {
             #expect(!session.micEnabled && !session.screenCaptureEnabled && session.pendingApproval == nil)
             let sent = await connection.loopbackEnvelopes
             let frames = try #require(sent)
-            if scenario == "stopDuringObservation" || scenario == "spokenStopDuringObservation" || scenario == "spokenChanged" {
+            if ["stopDuringObservation", "spokenStopDuringObservation", "spokenChanged", "motionDuringObservation"].contains(scenario) {
                 #expect(!session.resumeLiveMicrophone && session.retiringVoice == nil)
                 #expect(session.connection == nil && !session.isRunning && !gate.isActive)
                 #expect(session.drivePause.revoked.contains(id))
