@@ -404,15 +404,10 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
 
     async def test_new_untitled_document_stops_at_save_panel(self):
         self.s.active_app = TEXTEDIT
-        self.s.scope_id = "original"
+        self.s.scope_id = "11111111-1111-1111-1111-111111111111"
         self.s.update_elements([editor(2)], window_id=41)
         draft = editor(1, "Body")
 
-        async def created_scope(raw):
-            await self.native(raw)
-            self.s.scope_id = "draft"
-
-        self.s.desktop.send = created_scope
         typed = dict(verified("AX selection replacement matched"), edit_stamp="untitled:" + "a" * 64)
         task = await self.run_goal(
             ["new_document", 'type "Ready"', "press cmd+s"],

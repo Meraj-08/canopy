@@ -358,6 +358,11 @@ enum GeneralAction {
         // Approval and the Calm pause are both awaits. A cover or a layout notice
         // during either one is still a reason to look again, before any input.
         if let refusal = precommit() { return refusal }
+        // Recheck the created editor's live AX handles, unsaved state and
+        // blank selection after the cover check, even if its title is unchanged.
+        if action.args.expect == "new_document", !ready() {
+            return .refused("The new document changed. Nothing was sent.")
+        }
         // Hit testing and frame ancestry can block on AX. A clear hit alone
         // cannot authorize a replacement control, window or document.
         guard current(), grounded() else {

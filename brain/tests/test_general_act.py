@@ -5,11 +5,13 @@ import sys
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from canopy_brain.providers import ProviderSpec
 from canopy_brain.commands import CommandParseError, CommandStreamGuard, parse_command
 from canopy_brain.dispatch import DesktopDispatch
+from canopy_brain.goal_check import requests_document
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, MediaRequirement, SameLabel
 from canopy_brain.recovery import GENERAL_SYSTEM, SYSTEM
 from canopy_brain.safety import PermitIssuer, SafetyDecision, SafetyGate
@@ -48,6 +50,7 @@ class GeneralActFixture(unittest.IsolatedAsyncioTestCase):
         self.s.update_elements([button()])
         self.commands, self.permits, self.prompts, self.systems = [], [], [], []
         self.outcomes = []
+        self.document_goal = False
         self.s.desktop = DesktopDispatch(self.s.session_id, self.native, 5)
         if self.general:
             self.s.enable_general_act()
@@ -62,11 +65,23 @@ class GeneralActFixture(unittest.IsolatedAsyncioTestCase):
         if app:
             self.s.active_app = app[0]
         if controls is not None:
-            self.s.update_elements(controls, window_id=app[1] if len(app) > 1 else None)
+            generation = None
+            if (self.s.active_app == "com.apple.TextEdit" and self.document_goal
+                    and event.data["kind"] in ("open", "new_document")):
+                self.s.scope_id = str(uuid4())
+                self.s.scan_status = "complete"
+                generation = self.s.capture_generation + 1
+                if event.data["kind"] == "new_document":
+                    self.s.pending_effect = self.s.pending_effect.with_creation_scan(self.s.session_id, dict(
+                        cmd_id=event.data["cmd_id"], active_app=self.s.active_app, capture_generation=generation,
+                        scope_id=self.s.scope_id, window_id=app[1], elements=[el.safe_summary() for el in controls]))
+            self.s.update_elements(controls, window_id=app[1] if len(app) > 1 else None,
+                                   capture_generation=generation)
         data = {"cmd_id": event.data["cmd_id"], **result}
         self.assertTrue(self.s.desktop.receive(Envelope("action.result", data, session=self.s.session_id)))
 
     async def run_goal(self, plans, outcomes, goal="Go forward two pages"):
+        self.document_goal = requests_document(goal)
         self.outcomes = list(outcomes)
         plans = [[p] if isinstance(p, str) else p for p in plans]
 
