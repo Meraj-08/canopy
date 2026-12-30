@@ -1,4 +1,5 @@
 import AppKit
+import CanopyBrainClient
 import SwiftUI
 
 /// Shows one question next to the control it is about. The window can't take
@@ -7,6 +8,9 @@ import SwiftUI
 final class ApprovalPanel {
     private var panel: NSPanel?
     private var session: ApprovalSession?
+    #if DEBUG
+    var syntheticHost: ((ApprovalSession) -> Int)?
+    #endif
     // Pointer settling must finish within the same budget, even after close.
     private(set) var deadline: ContinuousClock.Instant?
 
@@ -18,21 +22,42 @@ final class ApprovalPanel {
     ///   - deadline: may be sooner than the card's own limit, never later.
     ///   - reply: called exactly once. Only `.allowed` allows the step.
     func present(_ card: ApprovalCard, near mark: CGRect? = nil, deadline: ContinuousClock.Instant? = nil,
-                 beforeShowing: @MainActor (Int) -> Bool,
+                 motion: MotionPlacement? = nil, editCurrent: (() -> Bool)? = nil, beforeShowing: @MainActor (Int) -> Bool,
                  reply: @escaping @MainActor (ApprovalAnswer) -> Void) {
         withdraw()
         self.deadline = nil
-        let session = ApprovalSession(card, deadline: deadline) { [weak self] answer in
+        let session = ApprovalSession(card, deadline: deadline, editCurrent: editCurrent) { [weak self] answer in
             self?.close()
             reply(answer)
         }
-        let host = FirstClickHost(rootView: ApprovalCardView(session: session))
+        #if DEBUG
+        if let syntheticHost {
+            self.session = session
+            guard beforeShowing(syntheticHost(session)) else { return session.withdraw() }
+            session.start()
+            return
+        }
+        #endif
+        let screens = NSScreen.screens
+        let height = screens.first?.frame.height ?? 0
+        let area = motion.flatMap { placement in
+            screens.map { Self.flipped($0.visibleFrame, mainHeight: height) }.first { $0.contains(placement.goal) }
+        }
+        let host = FirstClickHost(rootView: Self.view(session: session, motion: motion, area: area))
         let size = host.fittingSize
         host.sizingOptions = []
         let panel = Self.makePanel(size: size)
         panel.contentView = host
-        let screens = NSScreen.screens
-        if let main = screens.first {
+        if let motion {
+            guard let area, let button = Self.approvalButton(in: host),
+                  let origin = motion.origin(size: size, button: button, visible: area) else {
+                panel.contentView = nil
+                session.withdraw()
+                return
+            }
+            panel.setFrameOrigin(Self.flipped(CGRect(origin: origin, size: size), mainHeight: height).origin)
+            panel.isMovableByWindowBackground = false
+        } else if let main = screens.first {
             let target = mark.map { Self.flipped($0, mainHeight: main.frame.height) }
             let screen = target.flatMap { target in
                 screens.first { $0.frame.contains(CGPoint(x: target.midX, y: target.midY)) }
@@ -68,6 +93,27 @@ final class ApprovalPanel {
         session = nil
         panel?.orderOut(nil)
         panel = nil
+    }
+
+    static func view(session: ApprovalSession, motion: MotionPlacement?, area: CGRect?) -> ApprovalCardView {
+        guard let motion, let area else { return ApprovalCardView(session: session) }
+        return ApprovalCardView(session: session, actionsAbove: motion.goal.y < area.midY,
+                                allowOnLeft: motion.goal.x < area.midX)
+    }
+
+    /// Measure the real mouse-up surface after SwiftUI has laid out the card.
+    static func approvalButton(in host: NSView) -> CGRect? {
+        host.layoutSubtreeIfNeeded()
+        func find(_ view: NSView) -> NSView? {
+            if view is ApprovalClickSurface.Surface { return view }
+            for child in view.subviews {
+                if let surface = find(child) { return surface }
+            }
+            return nil
+        }
+        guard let surface = find(host) else { return nil }
+        let rect = host.convert(surface.bounds, from: surface)
+        return host.isFlipped ? rect : flipped(rect, mainHeight: host.bounds.height)
     }
 
     static func makePanel(size: CGSize) -> NSPanel {

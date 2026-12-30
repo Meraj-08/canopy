@@ -8,6 +8,8 @@ import SwiftUI
 struct ApprovalCardView: View {
     static let maxHeight: CGFloat = 500
     @ObservedObject var session: ApprovalSession
+    var actionsAbove = false
+    var allowOnLeft = false
     @KitState private var pressing = false
 
     private var card: ApprovalCard { session.card }
@@ -18,6 +20,7 @@ struct ApprovalCardView: View {
 
     var body: some View {
         ApprovalStack(maxHeight: Self.maxHeight) {
+            if actionsAbove { actions }
             heading
             if !card.details.isEmpty { reading.layoutValue(key: ApprovalStack.Scrolls.self, value: true) }
             footer
@@ -31,14 +34,17 @@ struct ApprovalCardView: View {
     /// The button draws itself and answers assistive tools. Clicks go to the
     /// surface over it, which can tell where they come from.
     private var yesButton: some View {
-        Button(card.yes) { session.sayYes() }
+        let phase = session.editPhase
+        return Button(card.yes) { session.sayYes(phase: phase) }
             .disabled(!session.canSayYes)
             .accessibilityHint(session.mustScroll ? "Read to the end first."
                                : card.yesAnswer == .allowed ? "Needs a mouse or trackpad click." : "")
             .opacity(pressing ? 0.7 : 1)
             .overlay {
-                ApprovalClickSurface(isEnabled: session.canSayYes, pressing: { pressing = $0 },
-                                     click: { session.sayYes(.realClick) })
+                // A double-click on Finish review must not carry into Insert once.
+                ApprovalClickSurface(isEnabled: session.canSayYes, singleClickOnly: card.isDraftInsertion || card.isPointerMove,
+                                     pressing: { pressing = $0 },
+                                     click: { session.sayYes(.realClick, phase: phase) })
             }
     }
 
@@ -78,6 +84,33 @@ struct ApprovalCardView: View {
         .clipped()
     }
 
+    private var actions: some View {
+        HStack(spacing: Theme.Space.s) {
+            if allowOnLeft { yesButton.id(session.editPhase) }
+            else { Button(card.no) { session.sayNo() } }
+            Spacer(minLength: Theme.Space.s)
+            // Between the buttons, so the card keeps its height when the hint goes.
+            VStack(spacing: 2) {
+                if session.mustScroll {
+                    Text("Scroll to see everything")
+                        .font(.canopyCallout.weight(.medium)).foregroundStyle(.canopyAccentText)
+                }
+                Text(verbatim: ApprovalCard.timeLeft(session.secondsLeft))
+                    .font(.canopyCaption).foregroundStyle(.canopyTextSecondary)
+                    .accessibilityHidden(true)
+            }
+            .lineLimit(1)
+            .fixedSize()
+            .frame(height: 34)
+            Spacer(minLength: Theme.Space.s)
+            if allowOnLeft { Button(card.no) { session.sayNo() } }
+            else { yesButton.id(session.editPhase) }
+        }
+        .buttonStyle(.canopySecondary)
+        .controlSize(.large)
+        .padding(Theme.Space.l)
+    }
+
     private var footer: some View {
         VStack(alignment: .leading, spacing: 0) {
             if !card.warnings.isEmpty {
@@ -85,29 +118,19 @@ struct ApprovalCardView: View {
                     .padding(.horizontal, Theme.Space.l)
                     .padding(.vertical, Theme.Space.m)
             }
-            CountdownBar(secondsLeft: session.secondsLeft, total: card.limit / .seconds(1))
-            HStack(spacing: Theme.Space.s) {
-                Button(card.no) { session.sayNo() }
-                Spacer(minLength: Theme.Space.s)
-                // Between the buttons, so the card keeps its height when the hint goes.
-                VStack(spacing: 2) {
-                    if session.mustScroll {
-                        Text("Scroll to see everything")
-                            .font(.canopyCallout.weight(.medium)).foregroundStyle(.canopyAccentText)
-                    }
-                    Text(verbatim: ApprovalCard.timeLeft(session.secondsLeft))
-                        .font(.canopyCaption).foregroundStyle(.canopyTextSecondary)
-                        .accessibilityHidden(true)
+            if let phase = session.editPhase {
+                HStack {
+                    Text(session.isWaiting ? "Waiting. The timer is still running." : "Wait keeps the timer running.")
+                        .font(.canopyCallout)
+                    Spacer()
+                    Button(session.isWaiting ? "Continue" : "Wait") { session.toggleEditWait(for: phase) }
+                        .buttonStyle(.canopySecondary)
                 }
-                .lineLimit(1)
-                .fixedSize()
-                .frame(height: 34)
-                Spacer(minLength: Theme.Space.s)
-                yesButton
+                .padding(.horizontal, Theme.Space.l)
+                .padding(.bottom, Theme.Space.s)
             }
-            .buttonStyle(.canopySecondary)
-            .controlSize(.large)
-            .padding(Theme.Space.l)
+            CountdownBar(secondsLeft: session.secondsLeft, total: card.limit / .seconds(1))
+            if !actionsAbove { actions }
         }
         // A line of its own, so scrolled text never seems to belong to the warning.
         .overlay(alignment: .top) { RowDivider(inset: 0) }

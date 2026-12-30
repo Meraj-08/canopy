@@ -248,6 +248,16 @@ public final class LiveExecutionAuthority: Sendable {
         state.withLock { $0.active && $0.unwrittenCommand == command }
     }
 
+    /// A local comparison cannot outlive the original unwritten command.
+    /// Check monitor health outside the lock, then sample every veto together.
+    package func motionComparisonCurrent(revision: UInt64, command: String) -> Bool {
+        checkMonitor()
+        return state.withLock {
+            $0.active && $0.revision == revision && !$0.takeoverVeto && $0.stopRequestedAt == nil &&
+                !$0.unresolved && $0.unwrittenCommand == command
+        }
+    }
+
     func takeUnsentCorrectionCommand() -> String? {
         state.withLock { state in
             guard state.correctionPaused, !state.unresolved else { return nil }
@@ -378,6 +388,45 @@ public final class LiveExecutionAuthority: Sendable {
 
     @MainActor func onInterruptedEditConfirmation(_ settle: @escaping () -> Bool) {
         interruptedEditSettlement = settle
+    }
+
+    /// A local correction has no remote command or reusable permit. Check
+    /// Stop under the same lock as the single commit, even before revocation.
+    func commitDraftCorrection(_ id: UUID, revision: UInt64, deadline: ContinuousClock.Instant,
+                               expiresAt: Double) -> Bool {
+        commitOnce(id, revision: revision, deadline: deadline, expiresAt: expiresAt, replacing: nil)
+    }
+
+    func commitOnce(_ id: UUID, revision: UInt64, deadline: ContinuousClock.Instant,
+                    expiresAt: Double, replacing original: String?) -> Bool {
+        checkMonitor()
+        return state.withLock {
+            let now = Date().timeIntervalSince1970
+            let instant = ContinuousClock.now
+            guard mode == .drive, $0.inputAllowed, !$0.takeoverVeto, $0.stopRequestedAt == nil,
+                  $0.revision == revision, $0.command == nil, !$0.unresolved, !Task.isCancelled,
+                  original == nil || $0.unwrittenCommand == original,
+                  instant < deadline, now < expiresAt else { return false }
+            $0.command = Command(id: id.uuidString, revision: revision, expiresAt: expiresAt, committed: true)
+            $0.unresolved = true
+            $0.unwrittenCommand = nil
+            $0.lastWrite = now
+            $0.lastWriteMonotonic = instant
+            return true
+        }
+    }
+
+    func finishOnce(_ id: UUID, exact: Bool, deadline: ContinuousClock.Instant) -> Bool {
+        checkMonitor()
+        return state.withLock {
+            guard let command = $0.command, command.id == id.uuidString else { return false }
+            $0.command = nil
+            guard exact, command.committed, $0.unresolved, $0.revision == command.revision,
+                  $0.inputAllowed, !$0.takeoverVeto, $0.stopRequestedAt == nil, !Task.isCancelled,
+                  ContinuousClock.now < deadline, Date().timeIntervalSince1970 < command.expiresAt else { return false }
+            $0.unresolved = false
+            return true
+        }
     }
 
     /// Linearization point immediately before each individual native call.

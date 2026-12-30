@@ -30,6 +30,7 @@ struct BackgroundSchedule {
     private(set) var steps: [Step] = []
     private(set) var running = false
     private var effect = Effect.ready
+    private var singleStep = false
     var current: Step? { running ? steps.first : nil }
     var scope: TakeoverScope? { running ? .apps(Set(steps.map(\.target.pid))) : nil }
 
@@ -56,8 +57,17 @@ struct BackgroundSchedule {
 
     mutating func start() -> Bool {
         guard !running, !steps.isEmpty else { return false }
+        singleStep = steps.count == 1
         running = true
         return true
+    }
+
+    // Finishing earlier steps must not turn the tail of a batch into a single request.
+    func waitableStep(for review: EditReview, in target: DesktopTarget) -> Step? {
+        guard singleStep, let step = current, !step.repeatsEdit, step.literal != nil,
+              target.bundle == "com.apple.TextEdit", review.targetApp == target.bundle,
+              review.mode == .background, allows(review.command, in: target) else { return nil }
+        return step
     }
 
     /// Only one effect can leave a step, including when the planner changes

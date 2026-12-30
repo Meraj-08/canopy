@@ -20,7 +20,7 @@ struct DraftReviewTests {
     func review(expired: Bool = false) -> DraftReview {
         let origin = DocumentBlankness.Origin(sessionID: "session", localTaskID: UUID(), revision: 4,
                                               creationID: creation, scopeID: UUID(), windowID: 33, draftTaskID: task)
-        return DraftReview(id: UUID(), turn: UUID(), task: task, command: "declined",
+        return DraftReview(id: UUID(), turn: UUID(), task: task, command: "declined", declinedHash: "amber".hashValue,
                            fresh: .init(origin: origin, binding: UUID(), generation: 5, fieldRef: 7), display: 1,
                            expires: .now + .seconds(expired ? -1 : 10), permitExpiry: Date().timeIntervalSince1970 + 20)
     }
@@ -113,9 +113,11 @@ struct DraftReviewTests {
             default: return (10, [20])
             }
         }
-        let matched = comparison.consume()
+        let matched = comparison.consume("Blue")
         #expect(matched == (scenario == "same"))
-        #expect(!comparison.consume())
+        #expect((comparison.takeMatch() != nil) == matched)
+        #expect(comparison.takeMatch() == nil)
+        #expect(!comparison.consume("Blue"))
         #expect(reads == (scenario == "expired" ? 0 : 1))
     }
 }

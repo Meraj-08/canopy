@@ -135,7 +135,14 @@ public struct DesktopTarget: Equatable {
     }
 
     @MainActor public static func foreground() -> Self? {
-        foreground { $0.element(kAXFocusedWindowAttribute) ?? $0.element(kAXMainWindowAttribute) }
+        foreground { root in
+            if let deadline = MotionComparison.deadline {
+                let reader = MotionAXReader(budget: .init(deadline: deadline))
+                // A main window can remain onscreen after losing focus.
+                return reader.element(root, kAXFocusedWindowAttribute)
+            }
+            return root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute)
+        }
     }
 
     /// Read exactly the requested window attribute, without substituting the main window.
@@ -877,6 +884,8 @@ public final class DesktopActionExecutor {
         var observation: DesktopObservation
         var sensitive = false
         var readScope: (@MainActor () -> WindowCaptureScope)?
+        var motionReader: AXNodeReader<AXUIElement>?
+        var motionScopeRead: ((AXUIElement, String) -> (AXError, CFTypeRef?))?
         var hitTest: (@MainActor (Int, CGPoint) -> Bool)?
         var openApp: (@MainActor (String) -> DesktopResult)?
         var reviewPress: (@MainActor (DesktopAction) async -> Bool)?
@@ -2124,23 +2133,47 @@ public final class DesktopActionExecutor {
         return element.bool(kAXSelectedAttribute) ?? element.bool(kAXValueAttribute)
     }
 
-    private func readSurface(root: AXUIElement, window: AXUIElement, pid: pid_t) -> Surface {
-        let focused = root.element(kAXFocusedUIElementAttribute)
-        let frame = path(focused)?.first { $0.string(kAXRoleAttribute) == "AXWebArea" }
+    private func readSurface(root: AXUIElement, window: AXUIElement, pid: pid_t,
+                             motion: MotionAXReader? = nil) -> Surface {
+        func read(_ node: AXUIElement, _ key: String) -> CFTypeRef? {
+            if let motion { return motion.value(node, key) }
+            return node.read(key)
+        }
+        func string(_ node: AXUIElement, _ key: String) -> String {
+            if let motion { return motion.text(node, key) }
+            return node.string(key)
+        }
+        let frame: AXUIElement?
+        if let motion {
+            frame = motion.focusedArea(root, window: window)
+        } else {
+            let focused = root.element(kAXFocusedUIElementAttribute)
+            frame = path(focused)?.first { $0.string(kAXRoleAttribute) == "AXWebArea" }
+        }
         let webArea: AXUIElement?
         if ActionRisk.isBrowser(app?.bundleIdentifier ?? "") {
             let deadline = ContinuousClock.now + .milliseconds(150)
-            webArea = BrowserPage.resolve(window: window, withinBudget: { .now < deadline },
-                role: { $0.string(kAXRoleAttribute) }, hidden: { $0.bool("AXHidden") == true },
-                children: children)
+            webArea = BrowserPage.resolve(window: window, withinBudget: { .now < deadline && motion?.available != false },
+                role: { string($0, kAXRoleAttribute) }, hidden: { node in
+                    if let motion { return motion.flag(node, "AXHidden") == true }
+                    return node.bool("AXHidden") == true
+                }, children: { node, limit in
+                    if let motion { return motion.children(node, limit) }
+                    return self.children(node, limit: limit)
+                })
         } else {
             webArea = frame
         }
         let profile = [root, window].flatMap { node in
-            ["AXProfile", "AXProfileName", kAXIdentifierAttribute, kAXTitleAttribute].map { node.string($0) }
+            ["AXProfile", "AXProfileName", kAXIdentifierAttribute, kAXTitleAttribute].map { string(node, $0) }
         }
         func address(_ area: AXUIElement?) -> String {
-            (area?.read(kAXURLAttribute) as? URL)?.absoluteString ?? area?.string(kAXURLAttribute) ?? ""
+            if motion == nil {
+                return (area?.read(kAXURLAttribute) as? URL)?.absoluteString ?? area?.string(kAXURLAttribute) ?? ""
+            }
+            guard let area else { return "" }
+            let value = read(area, kAXURLAttribute)
+            return (value as? URL)?.absoluteString ?? value as? String ?? ""
         }
         let url = address(webArea)
         let focusedFrame = BrowserPage.Frame(area: frame, url: frame == webArea ? url : address(frame))
@@ -2148,11 +2181,23 @@ public final class DesktopActionExecutor {
             Display(id: $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
                     frame: $0.frame, scale: $0.backingScaleFactor)
         }
-        return Surface(pid: pid, window: window, document: window.documentReference,
+        let document = read(window, kAXDocumentAttribute)
+        return Surface(pid: pid, window: window, document: (document as? URL)?.absoluteString ?? document as? String ?? "",
                        profile: profile, webArea: webArea, url: url, focusedFrame: focusedFrame, displays: displays)
     }
 
-    private func scopeMatches(root: AXUIElement, window: AXUIElement) -> Bool {
+    private func scopeMatches(root: AXUIElement, window: AXUIElement, motion: MotionAXReader? = nil) -> Bool {
+        if let motion {
+            guard motion.available, let app, app.isActive, !app.isTerminated, let surface,
+                  (!ActionRisk.isBrowser(app.bundleIdentifier ?? "") || surface.webArea != nil),
+                  motion.element(root, kAXFocusedWindowAttribute) == window else { return false }
+            if let requiredDocument,
+               !AXEditorEvidence.matchesDocument(motion.value(window, kAXDocumentAttribute), required: requiredDocument) {
+                return false
+            }
+            return readSurface(root: root, window: window, pid: app.processIdentifier, motion: motion) == surface &&
+                motion.tabsMatch(selectedTabs)
+        }
         guard let app, !app.isTerminated, let surface,
               (root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute)) == window,
               documentMatches(window), readSurface(root: root, window: window, pid: app.processIdentifier) == surface
@@ -2326,25 +2371,60 @@ public final class DesktopActionExecutor {
         }
     }
 
-    // Only the terminal receipt may consult the settled command. The returned
-    // comparison holds local identities, never an edit lease or writer grant.
-    package func currentDraftDecline(_ review: DraftReview, turn: UUID,
-                                     current: @escaping () -> Bool) -> DraftComparison? {
-        guard let window, let focused, let scope = boundScope, review.turn == turn, review.current,
-              blankDraftScan(review.fresh.origin, command: review.command, editor: (window, focused), current: current) == review.fresh,
-              review.current else { return nil }
-        return DraftComparison(review: review, window: window, field: focused) { [weak self] in
-            guard let self else { return nil }
-            return self.readDeclinedEditor(review, scope: scope)
+    // The comparison owns the lifetime. Retiring its check closure drops
+    // the only strong reference until a fresh private review takes it.
+    private weak var correctionTarget: DraftCorrectionTarget?
+
+    func pinDraftCorrection<Handle: Equatable>(_ target: DraftCorrectionTarget?, review: DraftReview,
+                                               window: Handle, field: Handle,
+                                               read: @escaping () -> (Handle, [Handle])?) -> DraftComparison {
+        correctionTarget = target
+        return DraftComparison(review: review, window: window, field: field) { [weak self, target] in
+            guard let self, self.correctionTarget === target else { return nil }
+            return read()
         }
     }
 
-    private func readDeclinedEditor(_ review: DraftReview, scope: WindowCaptureScope) -> (AXUIElement, [AXUIElement])? {
+    package func currentDraftDecline(_ review: DraftReview, turn: UUID,
+                                     current: @escaping () -> Bool) -> DraftComparison? {
+        correctionTarget = nil
+        guard let window, let focused, let scope = boundScope, review.turn == turn, review.current,
+              blankDraftScan(review.fresh.origin, command: review.command, editor: (window, focused), current: current) == review.fresh,
+              review.current, let authority, let grant = inputTargets.grant,
+              let broker = isolatedBroker ?? ExecutionBroker.shared else { return nil }
+        let target = DraftCorrectionTarget(review: review, broker: broker, grant: grant, gate: authority,
+            window: window, field: focused, read: { [weak self] after in
+                guard let self, self.window == window, self.focused == focused,
+                      scope.windowID == review.fresh.origin.windowID, scope.display?.id == review.display,
+                      scope.pid == self.app?.processIdentifier, scope.bundle == "com.apple.TextEdit",
+                      after || focused.accepts(kAXSelectedTextAttribute) else { return nil }
+                return self.readDeclinedEditor(review, scope: scope, after: after)
+            }, write: { text in
+                AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFString) == .success
+            })
+        return pinDraftCorrection(target, review: review, window: window, field: focused) { [weak self] in
+            guard let (win, fields, _) = self?.readDeclinedEditor(review, scope: scope, after: false) else { return nil }
+            return (win, fields)
+        }
+    }
+
+    // Only accept the UUID of the request confirmed by the connection reader.
+    func takeDraftCorrection(_ match: DraftComparison.Match, request: UUID, revision: UUID, replacement: String,
+                             current: @escaping @MainActor () -> Bool) -> DraftCorrectionApproval? {
+        guard request == UUID(uuidString: match.request.id), let target = correctionTarget else { return nil }
+        return target.take(match, request: request, revision: revision, replacement: replacement) { [weak self, weak target] in
+            guard let self, let target, self.correctionTarget === target else { return false }
+            return current()
+        }
+    }
+
+    private func readDeclinedEditor(_ review: DraftReview, scope: WindowCaptureScope,
+                                    after: Bool) -> (AXUIElement, [AXUIElement], String)? {
         let scan = review.fresh
         guard let app, let window, let focused, let authority else { return nil }
         func current() -> Bool {
             review.current && authority.mode == .drive && authority.activeRevision == scan.origin.revision &&
-                !authority.hasUnresolvedWrite && authority.stopTimingSnapshot().stopRequestedAt == nil &&
+                authority.hasUnresolvedWrite == after && authority.stopTimingSnapshot().stopRequestedAt == nil &&
                 self.app === app && app.isActive && !app.isTerminated && app.bundleIdentifier == "com.apple.TextEdit" &&
                 self.boundScope == scope && self.scopeID == scan.origin.scopeID && self.captureGeneration == scan.generation &&
                 self.observationCurrent(scan.binding) && self.activeLayer == nil && !self.hasSensitiveContent &&
@@ -2369,10 +2449,22 @@ public final class DesktopActionExecutor {
             guard !role.isEmpty, budget.available else { return nil }
             if role == kAXTextAreaRole { fields.append(node) }
         }
-        guard fields == [focused], current(),
-              NewDocumentAction.blankDocument(window, field: focused, root: root, pid: app.processIdentifier),
+        guard fields == [focused], budget.available, current() else { return nil }
+        if after {
+            var path: CFTypeRef?
+            let status = AXUIElementCopyAttributeValue(window, kAXDocumentAttribute as CFString, &path)
+            guard NewDocumentPolicy.unsaved(result: status, path: path as? String),
+                  window.bool(kAXEditedAttribute) == true, window.bool(kAXModalAttribute) == false,
+                  window.string(kAXSubroleAttribute) == kAXStandardWindowSubrole,
+                  focused.bool(kAXEnabledAttribute) == true, !focused.sensitive,
+                  focused.element(kAXWindowAttribute) == window,
+                  let text = focused.editorText, root.element(kAXFocusedUIElementAttribute) == focused,
+                  root.element(kAXFocusedWindowAttribute) == window, budget.available, current() else { return nil }
+            return (window, fields, text)
+        }
+        guard NewDocumentAction.blankDocument(window, field: focused, root: root, pid: app.processIdentifier),
               budget.available, current() else { return nil }
-        return (window, fields)
+        return (window, fields, "")
     }
 
     private func blankDraftScan(_ origin: DocumentBlankness.Origin, command: String,
@@ -2410,6 +2502,18 @@ public final class DesktopActionExecutor {
         _ = holdCapture()
         editLease = EditLease(review: request, identity: identity, expires: deadline)
         return true
+    }
+
+    package func canWaitForEdit(_ request: EditReview, literal: String, target: DesktopTarget) -> Bool {
+        guard let lease = editLease, lease.review == request, captureHeld, !generalActions,
+              !hasSensitiveContent, activeLayer == nil, scanStatus == .complete,
+              let app, !app.isActive, observedTarget == target,
+              isAppleSigned(app, bundle: "com.apple.TextEdit"),
+              let field = handles[request.editorRef], isObservedEditor(field), !field.sensitive else { return false }
+        let root = AXUIElementCreateApplication(target.pid)
+        guard AXUIElementSetMessagingTimeout(root, 0.04) == .success,
+              root.element(kAXFocusedUIElementAttribute) == field else { return false }
+        return lease.canWaitForLiteral(literal, current: editorIdentity(request))
     }
 
     private func editorIdentity(_ request: EditReview) -> AXEditorIdentity<AXUIElement>? {
@@ -3409,19 +3513,7 @@ public final class DesktopActionExecutor {
                 return .refused("Use one exact request in a clear Notes, Finder or TextEdit window.")
             }
             let identity = binding, task = readGate.task
-            let adapter = EverydayAccessibility(root: root, window: window, scanWindow: { [self] window in
-                let budget = AXReadBudget(deadline: .now + .milliseconds(350))
-                let scan = AXTraversal.scan([window], limit: Self.generalScanLimit,
-                    withinBudget: { budget.available }, children: children)
-                return scan.status == .complete ? scan.nodes : nil
-            }, name: { [self] row in
-                AXScreenReading.name(of: row, focused: focused, reader: reader(.window()))
-            }, nativeInWindow: { [self] node, owner in
-                var pid: pid_t = 0
-                guard AXUIElementGetPid(node, &pid) == .success, pid == target.processIdentifier,
-                      node.element(kAXWindowAttribute) == owner, let chain = path(node, through: owner) else { return false }
-                return ReadContentGate.Place(roles: chain.map { $0.string(kAXRoleAttribute) }) == .native
-            })
+            let adapter = everydayAccessibility(context)
             return await adapter.run(intent, action: action, authority: authority, pace: actionPace, sleep: paceSleep,
                 confirm: { step in confirmation(action, title: step.title, detail: step.detail, text: step.text, in: context) },
                 current: context.stillCurrent, selectionReady: context.selectionReady,
@@ -4090,6 +4182,83 @@ public final class DesktopActionExecutor {
                 onMotionVeto: onMotionVeto, strokePoint: strokePoint)
     }
 
+    /// A veto while reviewing consent. This never proves target identity.
+    package func motionWindowCurrent(in target: DesktopTarget, readAllowed: @MainActor () -> Bool) -> Bool {
+        checkMotionWindow(target, reference: nil, capturedBounds: nil, readAllowed: readAllowed)
+    }
+
+    /// A fresh, read-only comparison in the still-bound Drive window. Never reacquire by point.
+    package func compareMotion(_ reference: MotionReference, in target: DesktopTarget,
+                               capturedBounds: CGRect? = nil,
+                               readAllowed: @MainActor () -> Bool) -> Bool {
+        checkMotionWindow(target, reference: reference, capturedBounds: capturedBounds, readAllowed: readAllowed)
+    }
+
+    private func checkMotionWindow(_ target: DesktopTarget, reference: MotionReference?, capturedBounds: CGRect?,
+                                   readAllowed: @MainActor () -> Bool) -> Bool {
+        let revision = binding
+        guard let deadline = MotionComparison.deadline else { return false }
+        let budget = AXReadBudget(deadline: deadline)
+        guard let window = target.window, observedTarget == target,
+              !ActionRisk.protected(target.bundle) else { return false }
+        func current() -> Bool {
+            budget.available && observationCurrent(revision) && authority?.isActive == true &&
+                authority?.takeoverVetoed == false && authority?.stopTimingSnapshot().stopRequestedAt == nil
+        }
+        func authorized() -> Bool {
+            current() && generalActions && readAllowed() && activeLayer == nil &&
+                !hasSensitiveContent && observedTarget == target && current()
+        }
+        let reader = MotionAXReader(budget: budget)
+        func geometry(_ element: AXUIElement, _ window: AXUIElement) -> Bool {
+            guard let capturedBounds else { return true }
+            func frame(_ node: AXUIElement) -> CGRect? {
+                #if DEBUG
+                if let syntheticWindow { return syntheticWindow.motionReader?.frame(node) }
+                #endif
+                return reader.frame(node)
+            }
+            guard authorized(), frame(window) == capturedBounds, current(),
+                  let rect = frame(element), rect.size.width > 0, rect.size.height > 0,
+                  capturedBounds.contains(rect) else { return false }
+            return current()
+        }
+        guard authorized() else { return false }
+        #if DEBUG
+        if let syntheticWindow {
+            guard let reader = syntheticWindow.motionReader else { return false }
+            if let copy = syntheticWindow.motionScopeRead {
+                let scope = MotionAXReader(budget: budget, configure: { _, _ in true }, copy: copy)
+                let root = AXUIElementCreateApplication(target.pid)
+                guard scope.element(root, kAXFocusedWindowAttribute) == window else { return false }
+                _ = scope.focusedArea(root, window: window)
+                guard scope.available, scope.clearAttachments(root: root, window: window),
+                      authorized() else { return false }
+            }
+            guard let reference else { return authorized() }
+            return reference.matches(window: window, limit: Self.generalScanLimit, current: current,
+                                     geometry: geometry, readRole: reader.role, parent: reader.parent,
+                                     children: reader.children) && authorized()
+        }
+        #endif
+        guard let app, app.isActive, AXIsProcessTrusted() else { return false }
+        let root = AXUIElementCreateApplication(target.pid)
+        func sameWindow() -> Bool {
+            current() && scopeMatches(root: root, window: window, motion: reader) &&
+                reader.clearAttachments(root: root, window: window) && current()
+        }
+        guard sameWindow() else { return false }
+        guard let reference else { return authorized() }
+        return reference.matches(window: window, limit: Self.generalScanLimit, current: current,
+                                 geometry: geometry, readRole: { node in
+            var owner: pid_t = 0
+            guard reader.call(node, { AXUIElementGetPid($0, &owner) }) == .success,
+                  owner == target.pid else { return nil }
+            return reader.safeRole(node, bundle: target.bundle)
+        }, parent: { reader.element($0, kAXParentAttribute) }, children: reader.children) &&
+            sameWindow() && authorized()
+    }
+
     private func manipulationWindows(named name: String, only allowed: NSRunningApplication? = nil)
         -> [ManipulationBoundary.Window] {
         let matches = NSWorkspace.shared.runningApplications.filter { candidate in
@@ -4193,7 +4362,8 @@ public final class DesktopActionExecutor {
                       "AXTextField", "AXTextArea", "AXComboBox", "AXPopUpButton", "AXTab"].contains(node.string(kAXRoleAttribute)))
             }
             let motionIdentity = AXTreeCrawler.frameAttribute(hit).map {
-                ManipulationBoundary.MotionIdentity(element: AnyHashable(hit), role: hit.string(kAXRoleAttribute), frame: $0)
+                ManipulationBoundary.MotionIdentity(element: AnyHashable(hit), role: hit.string(kAXRoleAttribute),
+                                                    frame: $0, parents: chain.dropFirst().map(AnyHashable.init))
             }
             // Generic AX supplies bounds and scroll, but cannot attest to a pen or
             // document transform. Never infer either from control titles.
@@ -4448,6 +4618,23 @@ public final class DesktopActionExecutor {
         return TextEditSaveProof.stamp(owner: ownerToken, window: windowID, document: reference, text: text)
     }
 
+    private func everydayAccessibility(_ context: GeneralContext) -> EverydayAccessibility {
+        let root = context.root, window = context.window, target = context.target
+        return EverydayAccessibility(root: root, window: window, scanWindow: { [self] window in
+            let budget = AXReadBudget(deadline: .now + .milliseconds(350))
+            let scan = AXTraversal.scan([window], limit: Self.generalScanLimit,
+                withinBudget: { budget.available }, children: children)
+            return scan.status == .complete ? scan.nodes : nil
+        }, name: { [self] row in
+            AXScreenReading.name(of: row, focused: focused, reader: reader(.window()))
+        }, nativeInWindow: { [self] node, owner in
+            var pid: pid_t = 0
+            guard AXUIElementGetPid(node, &pid) == .success, pid == target.processIdentifier,
+                  node.element(kAXWindowAttribute) == owner, let chain = path(node, through: owner) else { return false }
+            return ReadContentGate.Place(roles: chain.map { $0.string(kAXRoleAttribute) }) == .native
+        })
+    }
+
     private func textGeneral(_ action: DesktopAction, field: AXUIElement, lease: EditLease?, line: String? = nil,
                              in context: GeneralContext) async -> DesktopResult {
         let window = context.window, identity = binding, inserting = line != nil || action.kind == "type"
@@ -4507,6 +4694,38 @@ public final class DesktopActionExecutor {
         guard let destination = editDestination, let title = destination.name else {
             return .refused("Pip couldn’t identify the document. Nothing was typed.")
         }
+        // Only a marked native Notes heading gets this additional veto.
+        // Never turn a heading match into approval or a different write path.
+        var heading: NotesHeadingEdit<AXUIElement>?
+        if context.mode == .drive, !context.behind, action.kind == "type", line == nil, let selection,
+           NotesHeadingEdit<AXUIElement>.applies(bundle: context.bundle, role: snapshot.role, selection: selection,
+               formatMenu: { everydayAccessibility(context).formatMenu() },
+               menuItem: { AXPresentationControls.child($0, role: kAXMenuItemRole, title: $1) },
+               mark: { $0.string(kAXMenuItemMarkCharAttribute) }) {
+            let adapter = everydayAccessibility(context)
+            guard !context.repeated, readsText, !hasSensitiveContent, context.target.isActive,
+                  isAppleSigned(context.target, bundle: context.bundle),
+                  let gate = readGate, gate.isConnected(to: self) else {
+                return .refused("Check the Notes heading before replacing it.")
+            }
+            let task = gate.task
+            func observe(_ beforeWrite: Bool) -> NotesHeadingEdit<AXUIElement>.Observation? {
+                func authorized() -> Bool {
+                    readsText && !hasSensitiveContent && gate.task == task && gate.isConnected(to: self) &&
+                        generalConsent?() == true && context.target.isActive && observationCurrent(identity)
+                }
+                guard authorized(), context.owns(field), context.grounded(),
+                      let observation = adapter.headingObservation(field: field, beforeWrite: beforeWrite),
+                      authorized() else { return nil }
+                return observation
+            }
+            guard let original = observe(true),
+                  let edit = NotesHeadingEdit(original: original, prior: prior, selection: selection,
+                                              replacement: text, observe: observe) else {
+                return .refused("Select one complete heading in an unlocked, unshared note.")
+            }
+            heading = edit
+        }
         let label = field.rawLabel
         guard let revision = context.authority.activeRevision else { return .refused("Stopped") }
         let createdBlank = createdDocument?.window == window && createdDocument?.field == field
@@ -4559,7 +4778,7 @@ public final class DesktopActionExecutor {
             return paragraph == nil ? decision : decision.raised(to: .ask("Review the selected paragraph."))
         }
         let stepRisk = reviewed()
-        let listCovered = paragraph == nil && !context.repeated && lease == nil &&
+        let listCovered = heading == nil && paragraph == nil && !context.repeated && lease == nil &&
             consumeListGrant(action: action, target: context.target, bundle: context.bundle,
                              window: window, control: field, currentText: prior, risk: stepRisk)
         var didAsk = false
@@ -4592,10 +4811,11 @@ public final class DesktopActionExecutor {
                 let fresh = reviewed()
                 return listCovered && fresh == stepRisk ? .run : fresh
             }, ready: ready, requireVerification: true,
+            requestDeadline: context.mode == .background && context.bundle == "com.apple.TextEdit" ? lease?.expires : nil,
             grounded: { context.owns(field) && context.grounded() },
             precommit: {
                 self.coverHold(field, role: snapshot.role, observed: snapshot.frame, kind: action.kind,
-                               mode: context.mode, window: window)
+                               mode: context.mode, window: window) ?? heading?.precommit(text)
             },
             write: {
                 guard paragraph?.begin() != false,
@@ -4606,6 +4826,7 @@ public final class DesktopActionExecutor {
                 }
                 return .delivered
             }, effect: {
+                if let heading { return heading.effect() }
                 if paragraph != nil {
                     return ParagraphWrite.readback(editor: field, focused: context.root.element(kAXFocusedUIElementAttribute),
                                                    expected: expected, text: field.editorText)
@@ -6119,6 +6340,19 @@ extension AXUIElement {
 struct AXReadBudget {
     let deadline: ContinuousClock.Instant?
     var available: Bool { deadline.map { .now < $0 && !Task.isCancelled } ?? true }
+
+    func motionRead<Node, Value>(of node: Node, now: () -> ContinuousClock.Instant = { .now },
+                            configure: (Node, Float) -> Bool, read: (Node) -> Value?) -> Value? {
+        // AX timeouts are per handle. A child or freshly returned ancestor may never
+        // have had its role read. Never pass zero (the default timeout) on expiry.
+        guard let deadline, !Task.isCancelled else { return nil }
+        let remaining = min(now().duration(to: deadline), .milliseconds(40))
+        guard remaining > .zero else { return nil }
+        let seconds = Float(Double(remaining.components.attoseconds) / 1e18)
+        guard configure(node, seconds), !Task.isCancelled, now() < deadline,
+              let result = read(node), !Task.isCancelled, now() < deadline else { return nil }
+        return result
+    }
 
     func limiting<Node>(_ reader: AXNodeReader<Node>) -> AXNodeReader<Node> {
         guard deadline != nil else { return reader }

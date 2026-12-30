@@ -11,7 +11,7 @@ enum PanelDraftGate {
                        send: () -> Bool) -> Bool {
         // Keep an unchanged editor revision. A replacement or a restored
         // request must pass the ordinary approval policy.
-        if draft.text != text { draft.text = text }
+        if !draft.text.utf8.elementsEqual(text.utf8) { draft.text = text }
         guard draft.readyToSubmit(isPrivate: isPrivate, resolve: resolve) else { return false }
         if !send() {
             // Reassigning the same text loses its typed revision. Keep it for

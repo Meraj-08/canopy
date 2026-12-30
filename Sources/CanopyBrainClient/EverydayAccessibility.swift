@@ -189,10 +189,15 @@ struct EverydayAccessibility {
         let rows: [AXUIElement]
     }
 
-    func format(_ intent: EverydayIntent) -> AXUIElement? {
+    func formatMenu() -> AXUIElement? {
         guard let bar = root.element(kAXMenuBarAttribute),
               let heading = AXPresentationControls.child(bar, role: kAXMenuBarItemRole, title: "Format"),
               let menu = AXPresentationControls.child(heading, role: kAXMenuRole) else { return nil }
+        return menu
+    }
+
+    func format(_ intent: EverydayIntent) -> AXUIElement? {
+        guard let menu = formatMenu() else { return nil }
         let item: AXUIElement?
         switch intent {
         case .heading: item = AXPresentationControls.child(menu, role: kAXMenuItemRole, title: "Heading")
@@ -289,6 +294,25 @@ struct EverydayAccessibility {
         }
         return Note(state: state, folderRow: folder, list: list.node, selected: row,
                     editor: editor, boxes: boxes, rows: list.rows)
+    }
+
+    /// A heading replacement can collapse the selection. Read the same note
+    /// after dispatch without requiring the original formatted range to survive.
+    func headingObservation(field: AXUIElement, beforeWrite: Bool) -> NotesHeadingEdit<AXUIElement>.Observation? {
+        guard let current = note(beforeWrite ? .heading : .insert("")),
+              let row = current.selected, current.editor == field,
+              root.element(kAXFocusedWindowAttribute) == window,
+              root.element(kAXFocusedUIElementAttribute) == field else { return nil }
+        if beforeWrite {
+            let state = current.state
+            guard let range = AXPresentationPolicy.editorRange(state.range, in: state.text),
+                  TextEditSelection(range: state.range, text: String(state.text[range]),
+                                    replacementField: state.text).current(field)
+            else { return nil }
+        }
+        guard let selected = current.list.read(kAXSelectedRowsAttribute) as? [AXUIElement],
+              selected == [row] else { return nil }
+        return .init(folder: current.folderRow, list: current.list, row: row, editor: field, state: current.state)
     }
 
     func notesStep(_ intent: EverydayIntent) throws -> Step {

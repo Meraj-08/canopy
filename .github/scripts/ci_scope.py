@@ -30,7 +30,7 @@ ALL = tuple(JOBS)
 BRIDGE = "bridge"
 BRIDGE_TESTS = ("AssistantDispatchTests", "SharingSessionTests", "LiveSessionRuntimeTests",
                 "ContinuousVisionTests", "ContinuousVisionSessionTests",
-                "DocumentBlanknessLoopbackTests", "WindowUndoRequestTests", "InterruptRedirectTests",
+                "DocumentBlanknessLoopbackTests", "MotionLoopbackTests", "WindowUndoRequestTests", "InterruptRedirectTests",
                 "DeferredApprovalBridgeTests")
 # Pull requests may omit these expensive stages only when every changed path is
 # classified. Main, daily, manual, unknown and error cases always run both.

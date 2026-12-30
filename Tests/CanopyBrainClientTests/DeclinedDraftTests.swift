@@ -158,7 +158,16 @@ struct DeclinedDraftTests {
             ticket.decline(review: review, turn: turn, action: action, displayed: "amber", scan: before)
             ticket.settle(review: review, turn: turn, action: action, result: .refused("Declined"),
                           scan: before, window: 11, field: 22)
-            #expect(!compare(ticket, scan: .init(origin: drift, binding: UUID(), generation: 6, fieldRef: 8)))
+            let fresh = DocumentBlankness.Scan(origin: drift, binding: UUID(), generation: 6, fieldRef: 8)
+            var reads = 0
+            let matched = ticket.compare(turn: turn, session: "session", command: "draft", window: 11, field: 22) { original in
+                reads += 1
+                #expect(original == origin)
+                return fresh
+            }
+            #expect(reads == 1)
+            #expect(!matched, "Accepted changed \(change)")
+            #expect(!compare(ticket))
         }
     }
 

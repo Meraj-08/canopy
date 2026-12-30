@@ -6,6 +6,7 @@ import SwiftUI
 /// trackpad, can allow anything.
 struct ApprovalClickSurface: NSViewRepresentable {
     let isEnabled: Bool
+    var singleClickOnly = false
     let pressing: @MainActor (Bool) -> Void
     let click: @MainActor () -> Void
 
@@ -23,6 +24,7 @@ struct ApprovalClickSurface: NSViewRepresentable {
 
     final class Surface: NSView {
         var isEnabled = false
+        var singleClickOnly = false
         var pressing: (@MainActor (Bool) -> Void)?
         var click: (@MainActor () -> Void)?
         private var began = false
@@ -48,7 +50,7 @@ struct ApprovalClickSurface: NSViewRepresentable {
         }
 
         override func mouseDown(with event: NSEvent) {
-            began = accepts(event)
+            began = accepts(event) && (!singleClickOnly || event.clickCount == 1)
             pressing?(began)
         }
 
@@ -64,6 +66,7 @@ struct ApprovalClickSurface: NSViewRepresentable {
 
     func updateNSView(_ view: Surface, context: Context) {
         view.isEnabled = isEnabled
+        view.singleClickOnly = singleClickOnly
         view.pressing = pressing
         view.click = click
     }

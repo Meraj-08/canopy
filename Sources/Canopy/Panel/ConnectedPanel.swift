@@ -167,10 +167,13 @@ struct PanelConnection {
         let runningWithoutConnection = session.isRunning && session.connection == nil
         PanelDraftGate.submit(text, draft: session.draft, isPrivate: session.conversations.isPrivate,
                               keepAfterRefusal: {
-            !(reviewingVoice && session.voiceDraftReview.stage == .idle) &&
+            !(session.pendingMotion?.refusal.reviewDeadline != nil && MotionRefusal.matches(text)) &&
+                !(reviewingVoice && session.voiceDraftReview.stage == .idle) &&
                 !(interruptedWithoutCheckpoint && session.correctionPhase == .idle) &&
                 !(session.taskView.blocker == .needsPointer && session.draft.text == text) &&
                 !(runningWithoutConnection && !session.isRunning && session.pausedTask == nil && !session.draft.text.isEmpty) &&
+                // Restoring an unchanged correction would invalidate the typed revision being checked.
+                !(session.draftCheckTask != nil && LiveSessionController.draftCorrectionRequested(text)) &&
                 !session.unresolvedIntentPanel.isPresenting &&
                 session.draft.notice != LiveSessionController.pendingHistoryCheckDraftNotice &&
                 session.draft.notice != LiveSessionController.unsupportedStrokeLengthClarification

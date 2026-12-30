@@ -202,7 +202,11 @@ final class WindowFrameCache: Sendable {
         var stopped = false
         var newest = -Double.infinity
         var lastSeen = -Double.infinity
-        var observedSample: [UInt8] = []
+        // Invalidate local AX comparisons on drift, even if the original sample returns.
+        var comparisonRevision: UInt64 = 0
+        var observedSample: [UInt8] = [] {
+            didSet { if observedSample != oldValue { comparisonRevision &+= 1 } }
+        }
         var sample: [UInt8] = []
         var observedPicture: StreamPicture?
         /// The stream frame that `sample` stands for. A still is reduced differently, so after one
@@ -346,6 +350,7 @@ final class WindowFrameCache: Sendable {
                     signal = signal.reportingMaterialChange(cells: change.cells, fraction: change.fraction)
                 }
             }
+            if signal.kind != .baseline && signal.kind != .staticScene { $0.comparisonRevision &+= 1 }
             $0.motionHistory.record(signal)
             $0.latestMotion = signal
 
@@ -606,6 +611,7 @@ final class WindowFrameCache: Sendable {
             state.newest = frame.timestamp
             state.sample = frame.sample
             state.referencePicture = state.observedPicture
+            state.comparisonRevision &+= 1
             state.sampleIsStill = true
             state.latest = frame
             state.publishedCount += 1
@@ -636,6 +642,11 @@ final class WindowFrameCache: Sendable {
         }
         state.wakeupCount += continuations.count
         return continuations
+    }
+
+    /// A veto only. Static stream refreshes need no old image or extended frame lifetime.
+    var comparisonRevision: UInt64? {
+        state.withLock { $0.stopped ? nil : $0.comparisonRevision }
     }
 
     func latest(now: Double, since: Double = 0) -> CapturedObservationFrame? {
@@ -1694,6 +1705,37 @@ package final class WindowFrameStream {
         let age = now - frame.timestamp
         return generation == frame.captureGeneration && age >= 0 &&
             age <= WindowFrameCache.maxAge && cache?.supersedes(frame) != true
+    }
+
+    /// One post-consent still. No cache lookup, publication, encoding, restart or scope recovery.
+    /// Only its validated window geometry reaches the synchronous accessibility check.
+    package func checkMotionStill(until expiry: ContinuousClock.Instant, current: @MainActor () -> Bool,
+                                  check: @MainActor (CGRect) -> Bool) async -> Bool {
+        guard let scope = pinned, scope.windowID != 0, isStreaming else { return false }
+        let settings = LiveScreenCapturer.configuration(scope: scope, maxDimension: config.maxDimensionPx)
+        let deadline = min(expiry, ContinuousClock.now + .seconds(WindowFrameCache.maxAge))
+        func valid() -> Bool {
+            MotionComparison.bounded(until: deadline) {
+                guard let limit = MotionComparison.deadline else { return false }
+                return !Task.isCancelled && .now < limit && reviewedScope() == scope && current() && .now < limit
+            }
+        }
+        guard valid() else { return false }
+        func verify(_ image: CGImage?) -> Bool {
+            guard let image, image.width == settings.width, image.height == settings.height else { return false }
+            return MotionComparison.bounded(until: deadline) {
+                valid() && check(scope.bounds) && valid()
+            }
+        }
+        #if DEBUG
+        if let syntheticStill { return verify(syntheticStill()) }
+        #endif
+        guard let resolved = try? await LiveScreenCapturer.resolveWithDisplay(scope: scope, privacy: CapturePrivacyFilter()),
+              resolved.window.windowID == scope.windowID, resolved.window.frame == scope.bounds,
+              resolved.display == scope.display, valid() else { return false }
+        let image = try? await SCScreenshotManager.captureImage(
+            contentFilter: SCContentFilter(desktopIndependentWindow: resolved.window), configuration: settings)
+        return verify(image)
     }
 
     /// Event-driven fresh scoped snapshot acquisition: returns an already-fresh frame,

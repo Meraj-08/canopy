@@ -40,6 +40,8 @@ struct ApprovalCard: Equatable, Sendable {
         case request(agent: String?, text: String, mode: String?)
         /// An earlier task was interrupted and may have changed `app`.
         case checkFirst
+        case draftCorrection(String)
+        case insertCorrection(String)
     }
 
     struct Message: Equatable, Sendable {

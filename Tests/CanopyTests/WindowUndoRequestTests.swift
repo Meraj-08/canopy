@@ -140,7 +140,8 @@ struct WindowUndoRequestTests {
         guard case .sessionCreated = await events.next() else { Issue.record("No session"); return }
         if let typed {
             var prompts = 0
-            session.reviewPanel.syntheticDecision = { [unowned session] request in
+            session.reviewPanel.syntheticDecision = { [unowned session] request, deadline in
+                #expect(deadline == nil)
                 prompts += 1
                 #expect(request.mark == actual && session.pendingApproval != nil)
                 switch typed {

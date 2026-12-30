@@ -1,7 +1,8 @@
+import {crc32, deflateSync} from "node:zlib";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import {active, probe} from "../extension/tab.mjs";
+import {active, probe, ChartPreview} from "../extension/tab.mjs";
 
 const source = "https://library.example/docs/start";
 const destination = "https://library.example/docs/maps";
@@ -66,8 +67,9 @@ function fixture(t) {
     }}
   };
   const initial = {window: 3, tab: 7, url: source};
+  const preview = new ChartPreview();
   function run(action, phase, bound = initial, deadline) {
-    return probe(api, action, bound, phase, "key", () => live, deadline);
+    return probe(api, action, bound, phase, "key", () => live, deadline, preview);
   }
   return {win, tab, sent, node, nodes, doc, location, api, run, Anchor,
     replace: () => { documentId = "aa73f370-03f4-463b-b2ed-384dcbd96920"; },
@@ -193,6 +195,31 @@ test("scroll verifies heading and refuses expired or missing script acknowledgem
 
 const chart = {action: "chart", label: "Sales"};
 
+function chunk(type, data = Buffer.alloc(0)) {
+  const result = Buffer.alloc(data.length + 12);
+  result.writeUInt32BE(data.length);
+  result.write(type, 4);
+  data.copy(result, 8);
+  result.writeUInt32BE(crc32(result.subarray(4, -4)), result.length - 4);
+  return result;
+}
+
+const rows = Buffer.alloc(40100, 255);
+for (let i = 0; i < rows.length; i += 401) rows[i] = 0;
+function png({width = 100, depth = 8, extra = [], stream = deflateSync(rows),
+              tail = Buffer.alloc(0)} = {}) {
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width);
+  header.writeUInt32BE(100, 4);
+  header.set([depth, 6], 8);
+  return Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), chunk("IHDR", header),
+    ...extra, chunk("IDAT", stream.subarray(0, 2)), chunk("IDAT", stream.subarray(2)),
+    chunk("IEND"), tail]);
+}
+
+const rendered = png().toString("base64");
+const changed = png({stream: deflateSync(Buffer.from(rows).fill(0, 1, 4))}).toString("base64");
+
 function chartFixture(t) {
   const f = fixture(t);
   const events = {};
@@ -200,7 +227,22 @@ function chartFixture(t) {
     outerHeight: 500, devicePixelRatio: 2, visualViewport: {scale: 1, offsetLeft: 0, offsetTop: 0},
     addEventListener: (event, fn) => { events[event] = fn; },
     removeEventListener: event => { delete events[event]; }});
+  f.doc.createElement = name => {
+    assert.equal(name, "canvas");
+    return {
+      getContext: () => ({
+        drawImage: image => assert.equal(image, f.nodes[0]),
+        getImageData: () => ({data: new Uint8ClampedArray(40000).fill(f.doc.transparent ? 0 : 255)})
+      }),
+      toDataURL: () => {
+        if (f.doc.tainted) throw new Error("tainted");
+        return "data:image/png;base64," + (f.doc.pixels ?? rendered);
+      }
+    };
+  };
   const plain = {
+    opacity: "1", filter: "none", maskImage: "none", mixBlendMode: "normal",
+    overflowX: "visible", overflowY: "visible", clip: "auto",
     transform: "none", rotate: "none", translate: "none", scale: "none", clipPath: "none",
     objectFit: "fill", content: "normal",
     paddingTop: "0px", paddingRight: "0px", paddingBottom: "0px", paddingLeft: "0px",
@@ -216,7 +258,7 @@ function chartFixture(t) {
   f.doc.getAnimations = () => [];
   const src = new URL("/sales.jpg", source).href;
   Object.assign(f.node, {localName: "img", alt: "Sales", src, currentSrc: src,
-    complete: true, naturalWidth: 100, naturalHeight: 100});
+    crossOrigin: null, complete: true, naturalWidth: 100, naturalHeight: 100});
   return {...f, events};
 }
 
@@ -233,6 +275,22 @@ test("chart selection requires a unique visible plain image", async t => {
   await assert.rejects(f.run(chart, "prepare"));
   f.node.checkVisibility = () => true;
   f.node.getBoundingClientRect = () => ({left: -1, top: 1, width: 20, height: 20});
+  await assert.rejects(f.run(chart, "prepare"));
+});
+
+test("chart refuses unsafe or excessive rendering before review", async t => {
+  const f = chartFixture(t);
+  for (const [obj, key, value] of [
+    [f.node, "naturalWidth", 4097], [f.node, "crossOrigin", "anonymous"],
+    [f.node.style, "filter", "blur(5px)"], [f.node.style, "opacity", "0.8"],
+    [f.doc, "tainted", true], [f.doc, "transparent", true]
+  ]) {
+    const previous = obj[key];
+    obj[key] = value;
+    await assert.rejects(f.run(chart, "prepare"), undefined, key);
+    obj[key] = previous;
+  }
+  f.node.naturalWidth = f.node.naturalHeight = 1025;
   await assert.rejects(f.run(chart, "prepare"));
 });
 
@@ -274,6 +332,9 @@ test("chart review binds one image, geometry, frame and active tab", async t => 
     replacement: f => { f.nodes[0] = Object.assign(new f.Anchor(), f.node); },
     resource: f => { f.node.src = f.node.currentSrc = new URL("/other.jpg", source).href; },
     missing: f => { f.node.complete = false; },
+    pixels: f => { f.doc.pixels = changed; },
+    tainted: f => { f.doc.tainted = true; },
+    overlay: f => f.nodes.push(Object.assign(new f.Anchor(), {alt: "", style: f.node.style})),
     moved: f => { window.screenX++; },
     resized: f => { globalThis.innerWidth++; },
     bounds: f => { f.node.getBoundingClientRect = () => ({left: 3, top: 0, width: 20, height: 20}); },
@@ -298,11 +359,15 @@ test("chart review binds one image, geometry, frame and active tab", async t => 
   }
 });
 
-for (const mode of ["chart", "read", "navigate", "stop", "changed", "disconnect", "switch", "focus", "detach", "replace", "remove"]) {
+for (const mode of ["chart", "chart-display", "chart-size", "chart-expire", "chart-revoke", "chart-stop-decode",
+                    "chart-change", "chart-late-change", "read", "navigate", "stop", "changed", "disconnect", "switch", "focus", "detach", "replace", "remove"]) {
   test("popup handshake · " + mode, async t => {
-    const f = mode === "chart" ? chartFixture(t) : fixture(t);
+    const isChart = mode.startsWith("chart");
+    const f = isChart ? chartFixture(t) : fixture(t);
     const fields = {code: {value: "ABCDEFGH2345"}, approve: {hidden: true}};
     f.doc.getElementById = id => fields[id] ??= {};
+    fields.preview = {hidden: true, naturalWidth: 100, naturalHeight: 100,
+      async decode() { this.currentSrc = this.src; }, removeAttribute(key) { delete this[key]; }};
     const messages = [];
     let deliver, disconnect, disconnected = false;
     const port = {
@@ -338,20 +403,44 @@ for (const mode of ["chart", "read", "navigate", "stop", "changed", "disconnect"
     fields.pair.onsubmit({preventDefault() {}});
     await flush();
     assert.deepEqual(messages[0], {phase: "pair", code: "ABCDEFGH2345", binding: {window: 3, tab: 7, url: source}});
-    deliver({phase: "inspect", request: mode === "chart" ? chart : mode === "read" ? read : follow});
+    deliver({phase: "inspect", request: isChart ? chart : mode === "read" ? read : follow});
     await flush(() => messages.length === 2);
     assert.equal(messages[1].phase, "prepare");
     assert.equal(fields.approve.hidden, true);
+    if (mode === "chart-stop-decode") fields.preview.decode = async () => fields.stop.onclick();
     deliver({phase: "review", ticket: "unique"});
-    await flush();
+    await flush(() => disconnected || !fields.approve.hidden);
+    if (mode === "chart-stop-decode") {
+      assert.ok(disconnected && fields.approve.hidden && fields.preview.hidden);
+      assert.equal(fields.preview.src, undefined);
+      assert.equal(messages.length, 2);
+      return;
+    }
     assert.equal(fields.approve.hidden, false);
     assert.match(fields.review.textContent, /Window 3 · Tab 7/);
     assert.ok(fields.review.textContent.includes(source));
-    if (mode === "chart") assert.match(fields.review.textContent, /Sales\n50 × 50 CSS px/);
-    else if (mode !== "read") assert.ok(fields.review.textContent.includes(destination));
+    if (isChart) {
+      assert.match(fields.review.textContent, /Sales\n50 × 50 CSS px/);
+      assert.equal(fields.preview.hidden, false);
+      assert.equal(fields.preview.src, "data:image/png;base64," + rendered);
+      assert.match(fields.status.textContent, /rendered/i);
+    } else if (mode !== "read") assert.ok(fields.review.textContent.includes(destination));
     assert.deepEqual(f.sent, []);
+    if (mode === "chart-display") fields.preview.currentSrc = "data:image/png;base64," + changed;
+    if (mode === "chart-size") fields.preview.naturalWidth++;
+    if (mode === "chart-expire") t.mock.timers.tick(90001);
+    if (mode === "chart-revoke") disconnect();
+    if (mode === "chart-change") f.doc.pixels = changed;
     fields.approve.onclick();
-    await flush(() => messages.length === 3);
+    if (isChart) fields.approve.onclick();
+    await flush(() => disconnected || messages.length === 3);
+    if (["chart-display", "chart-size", "chart-change", "chart-expire", "chart-revoke"].includes(mode)) {
+      assert.ok(disconnected && fields.preview.hidden);
+      assert.equal(fields.preview.src, undefined);
+      assert.equal(messages.length, 2);
+      return;
+    }
+    if (mode === "chart-late-change") f.doc.pixels = changed;
     assert.deepEqual(messages[2], {phase: "approve", binding: messages[1].binding, ticket: "unique"});
     events.onRemoved(15); // Unrelated tab.
     if (mode === "switch") {
@@ -373,7 +462,11 @@ for (const mode of ["chart", "read", "navigate", "stop", "changed", "disconnect"
     if (mode === "navigate" || mode === "read" || mode === "chart") {
       assert.equal(messages[3].phase, "result");
       if (mode === "chart") {
-        assert.deepEqual(messages[3].binding, messages[1].binding);
+        const binding = messages[1].binding;
+        assert.deepEqual(Object.keys(binding).sort(), ["chart", "destination", "document", "tab", "url", "window"]);
+        assert.deepEqual(Object.keys(binding.chart).sort(),
+          ["height", "id", "viewportHeight", "viewportWidth", "width", "x", "y"]);
+        assert.deepEqual(messages[3], {phase: "result", binding, excerpt: null});
         assert.equal(messages[3].excerpt, null);
         assert.deepEqual(f.sent, []);
       } else if (mode === "navigate") {
@@ -387,6 +480,83 @@ for (const mode of ["chart", "read", "navigate", "stop", "changed", "disconnect"
       assert.deepEqual(f.sent, []);
     }
     assert.ok(disconnected);
+    assert.equal(fields.preview.src, undefined);
+    assert.ok(!JSON.stringify(messages).includes("data:image"));
     assert.equal(fields.review.textContent, "");
   });
 }
+
+test("chart refuses a PNG prefix without a PNG before review", async t => {
+  const f = chartFixture(t);
+  f.doc.pixels = "AAAA";
+  await assert.rejects(f.run(chart, "prepare"));
+});
+
+test("chart validates bounded canvas PNG before accepting a frozen source", async t => {
+  const f = chartFixture(t);
+  const corrupt = png();
+  corrupt[30] ^= 1;
+  const invalidFilter = Buffer.from(rows);
+  invalidFilter[401] = 5;
+  for (const [name, data] of Object.entries({
+    crc: corrupt, truncated: png().subarray(0, -1), trailing: png({tail: Buffer.of(0)}),
+    size: png({width: 101}), depth: png({depth: 16}),
+    metadata: png({extra: [chunk("tEXt", Buffer.from("hidden"))]}),
+    animated: png({extra: [chunk("acTL")]}),
+    transparent: png({stream: deflateSync(Buffer.from(rows).fill(0, 4, 5))}),
+    filter: png({stream: deflateSync(invalidFilter)}),
+    short: png({stream: deflateSync(rows.subarray(1))}),
+    expansion: png({stream: deflateSync(Buffer.alloc(2000000))}),
+    incomplete: png({stream: deflateSync(rows).subarray(0, -1)}),
+    second: png({stream: Buffer.concat([deflateSync(rows), deflateSync(rows)])})
+  })) {
+    f.doc.pixels = data.toString("base64");
+    await assert.rejects(f.run(chart, "prepare"), undefined, name);
+  }
+  f.doc.pixels = rendered + "\n";
+  await assert.rejects(f.run(chart, "prepare"));
+  f.doc.pixels = png({extra: [chunk("sRGB", Buffer.of(0))]}).toString("base64");
+  await f.run(chart, "prepare");
+});
+
+test("all canvas filters preserve opaque alpha across row boundaries", async t => {
+  const f = chartFixture(t);
+  for (const filter of [1, 2, 3, 4]) {
+    const filtered = Buffer.alloc(rows.length);
+    for (let y = 0; y < 100; y++) {
+      const start = y * 401;
+      filtered[start] = filter;
+      filtered.fill([0, 255, y ? 0 : 255, y ? 128 : 255, y ? 0 : 255][filter], start + 1, start + 5);
+      filtered.fill([0, 0, y ? 0 : 255, y ? 0 : 128, 0][filter], start + 5, start + 401);
+    }
+    const preview = new ChartPreview();
+    f.doc.pixels = png({stream: deflateSync(filtered)}).toString("base64");
+    await probe(f.api, chart, {window: 3, tab: 7, url: source}, "prepare", "key", () => true, undefined, preview);
+    assert.equal(preview.source, "data:image/png;base64," + f.doc.pixels);
+  }
+});
+
+test("revocation during PNG validation cannot restore a cleared preview", async () => {
+  const preview = new ChartPreview();
+  let live = true;
+  const pending = preview.check("prepare", {
+    preview: "data:image/png;base64," + rendered, intrinsic: {width: 100, height: 100}
+  }, () => live);
+  live = false;
+  preview.clear();
+  await assert.rejects(pending);
+  assert.equal(preview.source, undefined);
+});
+
+test("chart rejects unexpected or non-numeric metadata before native review", async t => {
+  const f = chartFixture(t);
+  const execute = f.api.scripting.executeScript;
+  for (const fields of [{preview: rendered}, {width: rendered}, {id: rendered}, {x: NaN}]) {
+    f.api.scripting.executeScript = async args => {
+      const frames = await execute(args);
+      Object.assign(frames[0].result.chart, fields);
+      return frames;
+    };
+    await assert.rejects(f.run(chart, "prepare"));
+  }
+});

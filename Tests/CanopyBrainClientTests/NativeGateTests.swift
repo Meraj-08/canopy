@@ -79,7 +79,10 @@ struct NativeGateTests {
     }
 
     @Test(arguments: [
+        "move_read_ack_static", "move_read_ack_rebound", "move_read_ack_motion", "move_read_ack_during",
         "move_read_ack_session", "move_read_ack_newer", "move_read_ack_expired",
+        "move_read_ack_focus_drift", "move_read_ack_focus_return", "move_read_ack_focus_stopped",
+        "move_read_ack_focus_closed", "move_read_ack_focus_static",
         "move_read_ack", "move_read_ack_click", "move_read_ack_old", "move_read_ack_generated",
         "move_read_ack_duplicate", "move_read_ack_early", "move_read_ack_wrong", "move_read_ack_revoked",
         "move_read_relocated", "move_read_closed", "move_read_late_stop", "move_read_late_consent",
@@ -106,15 +109,24 @@ struct NativeGateTests {
         "draw_capture_refused", "draw_moved", "draw_resized", "draw_lost", "draw_scrolled", "draw_verify_stop"
     ])
     func signedManipulationUsesProductionDispatch(_ primitive: String) async throws {
+        try await dispatchFixture(primitive)
+    }
+
+    func dispatchFixture(_ primitive: String, loopback: MotionLoopback? = nil) async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
         let broker = try ExecutionBroker(directory: folder)
-        guard case .accepted(let grant) = try broker.admit(caller: "test", request: "r", body: "b") else {
+        let grant: ExecutionBroker.Grant
+        if loopback != nil {
+            grant = try broker.local("Move the pointer")
+        } else if case .accepted(let accepted) = try broker.admit(caller: "test", request: "r", body: "b") {
+            grant = accepted
+        } else {
             throw ExecutionBroker.Failure.unavailable
         }
-        let authority = LiveExecutionAuthority(mode: .drive)
-        #expect(authority.admit { { true } })
-        let executor = DesktopActionExecutor(ownerToken: "token", authority: authority)
+        let authority = loopback?.authority ?? LiveExecutionAuthority(mode: .drive)
+        if loopback == nil { #expect(authority.admit { { true } }) }
+        let executor = DesktopActionExecutor(ownerToken: loopback?.token ?? "token", authority: authority)
         executor.isolatedBroker = broker
         executor.generalActions = true
         executor.generalConsent = { true }
@@ -282,11 +294,21 @@ struct NativeGateTests {
             default: break
             }
         }
+        var reviewingMove = false, reviewHits = 0
+        var movedFrame = false
         let source = ManipulationBoundary.Window(
             identity: InputTargetIdentity(bundleID: bundle, pid: 100, windowID: 51, windowBounds: bounds,
                                           displayID: 101, captureGeneration: generation),
             title: "Source", current: { !drop || !["draw_lost", "draw_moved", "draw_resized"].contains(primitive) },
             hit: { point in
+                if reviewingMove {
+                    reviewHits += 1
+                    #expect(MotionComparison.deadline != nil && reviewHits <= 3)
+                    if reviewHits == 3 {
+                        if loopback?.scenario == "moveHitStop" { authority.recordStopRequested() }
+                        if loopback?.scenario == "moveHitStall" { Thread.sleep(forTimeInterval: 0.76) }
+                    }
+                }
                 if covered || (primitive == "handwriting_off_canvas" && point.y > 140) { return nil }
                 if primitive == "move_during_scan", distances.count == 1 { targetChange() }
                 if requestedFrame {
@@ -305,9 +327,9 @@ struct NativeGateTests {
                 }
                 let replaced = (primitive == "move_replaced" && !distances.isEmpty) ||
                     (primitive == "move_read_changed" && requestedFrame)
-                let relocated = primitive == "move_read_relocated" && requestedFrame
+                let relocated = movedFrame || (primitive == "move_read_relocated" && requestedFrame)
                 let identity = ManipulationBoundary.MotionIdentity(element: replaced ? 2 : 1, role: "AXCanvas",
-                    frame: relocated ? bounds.offsetBy(dx: 1, dy: 0) : bounds)
+                    frame: relocated ? bounds.offsetBy(dx: 1, dy: 0) : bounds, parents: [51])
                 return .init(motionIdentity: primitive == "move_no_identity" ? nil : identity,
                              namedControl: primitive == "ax_first", canvas: bounds.insetBy(dx: 10, dy: 10),
                              scroll: { drop && primitive == "draw_scrolled" ? [0.3] : [] })
@@ -498,9 +520,9 @@ struct NativeGateTests {
             }
         }
         let receiptCase = primitive.hasPrefix("move_read_ack")
-        let command = try signed(kind, args: args, bundle: bundle, bound: true,
+        let command = try loopback?.action ?? signed(kind, args: args, bundle: bundle, bound: true,
                                  id: receiptCase ? "move-task_12345678-c" : "c")
-        execution = Task { await executor.execute(command, sessionID: "ss", mode: .drive, grant: grant) }
+        execution = Task { await executor.execute(command, sessionID: loopback?.session ?? "ss", mode: .drive, grant: grant) }
         let result = try #require(await execution?.value)
         // Everything is up before the call returns, which P0.5 waits for.
         let ups = transport.events.count { if case .mouseUp = $0 { true } else { false } }
@@ -534,6 +556,17 @@ struct NativeGateTests {
                 let duplicate = await executor.execute(command, sessionID: "ss", mode: .drive, grant: grant)
                 #expect(!duplicate.ok && duplicate.dispatchCertainty == .notSent)
             }
+            if let loopback {
+                reviewingMove = true
+                try await loopback.settle(result, executor: executor, broker: broker, grant: grant,
+                                          stream: try #require(stream), reviewHits: { reviewHits }) {
+                    movedFrame = loopback.scenario == "moveGeometry"
+                    covered = loopback.scenario == "moveCovered"
+                }
+                if loopback.scenario.hasPrefix("moveHit") { #expect(reviewHits == 3) }
+                #expect(transport.events.isEmpty && approved == 1)
+                return
+            }
             if receiptCase {
                 let refusal = try #require(MotionRefusal(executor: executor, action: command, result: result,
                                                          session: "ss", grant: grant))
@@ -543,7 +576,8 @@ struct NativeGateTests {
                 let old = UUID(), next = UUID()
                 let text = "Move the pointer to that same target"
                 if primitive == "move_read_ack_early" {
-                    #expect(refusal.request(text, typed: true, draft: next) == nil)
+                    let reused = refusal.request(text, typed: true, draft: next, authorityCurrent: { true }, compare: { _ in true })
+                    #expect(!reused)
                 }
                 let wrong = try #require(BrainServerEvent.parse(jsonString: raw.replacingOccurrences(
                     of: "12345678-c", with: "12345678-d"), expectedSession: "ss"))
@@ -556,27 +590,76 @@ struct NativeGateTests {
                 if primitive == "move_read_ack_duplicate" {
                     #expect(!refusal.acknowledge(event, draft: old))
                 }
-                if primitive == "move_read_ack_expired" {
+                if primitive == "move_read_ack_expired" || primitive == "move_read_ack_static" {
                     try await Task.sleep(until: refusal.frameDeadline + .milliseconds(20))
                     #expect((refusal.editorDeadline ?? .now) > .now)
                 }
+                if primitive == "move_read_ack_static" {
+                    sample(time: Date().timeIntervalSince1970)
+                    #expect(stream?.latest()?.seq == frame.seq)
+                }
                 if primitive == "move_read_ack_revoked" { consent = false }
+                if primitive == "move_read_ack_rebound" {
+                    executor.bindObservationScope(scope, mediaRequirement: .imageRequired)
+                }
+                if primitive == "move_read_ack_motion" {
+                    sample(at: 2, time: Date().timeIntervalSince1970)
+                    sample(time: Date().timeIntervalSince1970 + 0.01)
+                }
                 if primitive == "move_read_ack_newer" {
                     let newer = CapturedObservationFrame(seq: 3, jpeg: frame.jpeg,
                         captureGeneration: frame.captureGeneration, scope: scope, sample: pixels,
                         timestamp: Date().timeIntervalSince1970, imageSizePx: frame.imageSizePx)
                     #expect(stream?.activeMotionCache?.publishStill(newer) == true)
                 }
-                let intent = refusal.request(primitive == "move_read_ack_click" ? "Click that same target" : text,
-                                             typed: primitive != "move_read_ack_generated",
-                                             draft: primitive == "move_read_ack_old" ? old : next)
-                if primitive == "move_read_ack" {
-                    let move = try #require(intent)
-                    #expect(move.id == next && move.target.element == AnyHashable(1))
-                    #expect(move.target.frame == bounds && move.goal == goal)
-                } else { #expect(intent == nil) }
+                var scans = 0
+                let duringFocus = primitive.hasPrefix("move_read_ack_focus_")
+                var finalReads = 0
+                let matched = refusal.request(primitive == "move_read_ack_click" ? "Click that same target" : text,
+                                              typed: primitive != "move_read_ack_generated",
+                                              draft: primitive == "move_read_ack_old" ? old : next,
+                                              authorityCurrent: {
+                    // The foreground lookup can block while the output queue admits
+                    // samples. Keep the original focused window and gate unchanged.
+                    if duringFocus && scans == 1 {
+                        finalReads += 1
+                        guard let cache = stream?.activeMotionCache, let before = cache.comparisonRevision else {
+                            Issue.record("Missing comparison cache"); return false
+                        }
+                        switch primitive {
+                        case "move_read_ack_focus_stopped": cache.stop()
+                        case "move_read_ack_focus_closed": stream?.close()
+                        default:
+                            let time = max(stamp + 0.01, Date().timeIntervalSince1970)
+                            var observed = pixels
+                            if primitive != "move_read_ack_focus_static" { observed[0] += 1 }
+                            let grid = [UInt8](repeating: 80, count: 1024)
+                            _ = cache.admit(timestamp: time, sample: observed, motionGrid: grid,
+                                            gridWidth: 32, gridHeight: 32, now: time)
+                            if primitive == "move_read_ack_focus_return" {
+                                _ = cache.admit(timestamp: time + 0.01, sample: pixels, motionGrid: grid,
+                                                gridWidth: 32, gridHeight: 32, now: time + 0.01)
+                            }
+                        }
+                        #expect((cache.comparisonRevision == before) == (primitive == "move_read_ack_focus_static"))
+                        #expect(authority.isActive)
+                    }
+                    return authority.isActive
+                }) { reference in
+                    scans += 1
+                    if primitive == "move_read_ack_during" { consent = false }
+                    return reference.matches(window: 51, limit: 2, current: { true },
+                        readRole: { $0 == 51 ? "AXWindow" : "AXCanvas" }, parent: { _ in 51 },
+                        children: { node, _ in (node == 51 ? [1] : [], .complete) })
+                }
+                let expected = ["move_read_ack", "move_read_ack_expired", "move_read_ack_static",
+                                "move_read_ack_focus_static"].contains(primitive)
+                #expect(matched == expected)
+                #expect(finalReads == (duringFocus ? 1 : 0))
+                #expect(scans == (expected || duringFocus || primitive == "move_read_ack_during" ? 1 : 0))
                 #expect(!refusal.acknowledge(event, draft: next))
-                #expect(refusal.request(text, typed: true, draft: UUID()) == nil)
+                let reused = refusal.request(text, typed: true, draft: UUID(), authorityCurrent: { true }, compare: { _ in true })
+                #expect(!reused)
                 #expect(transport.events.isEmpty && approved == 1)
                 return
             }

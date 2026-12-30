@@ -139,15 +139,34 @@ final class ApprovalSession: ObservableObject {
     private var wallTime: () -> Double = { Date().timeIntervalSince1970 }
     private var paused: Duration?
     private(set) var responseID: UUID?
-    private(set) var isWaiting = false
+    @Published private(set) var isWaiting = false
+
+    // An unsigned, scoped edit stays inside the original review clock. Rotate
+    // the click identity on both transitions so an old Yes cannot cross Wait.
+    @Published private(set) var editPhase: UUID?
+    private var editCurrent: (() -> Bool)?
+
+    func toggleEditWait(for phase: UUID) {
+        guard editPhase == phase, tick() != nil, editPhase == phase else { return }
+        editPhase = UUID()
+        isWaiting.toggle()
+    }
+
     var requiresHandoff: Bool { review == .handoff }
 
     /// - Parameter deadline: may be sooner than the card's own limit, never later.
     init(_ card: ApprovalCard, deadline: ContinuousClock.Instant? = nil,
+         editCurrent: (() -> Bool)? = nil,
          now: @escaping () -> ContinuousClock.Instant = { .now }, reply: @escaping (ApprovalAnswer) -> Void) {
         review = nil
         self.card = card
         ownerDeadline = deadline
+        self.editCurrent = editCurrent
+        switch card.situation {
+        case .draftCorrection, .insertCorrection: editPhase = nil
+        default:
+            editPhase = editCurrent == nil ? nil : UUID()
+        }
         self.now = now
         self.reply = reply
         secondsLeft = Self.seconds(card.limit)
@@ -261,7 +280,7 @@ final class ApprovalSession: ObservableObject {
     var mustScroll: Bool { !card.details.isEmpty && !gate.reachedEnd }
     var canSayYes: Bool {
         guard review == nil, let deadline else { return false }
-        return answer == nil && !mustScroll && now() < deadline
+        return answer == nil && !isWaiting && !mustScroll && now() < deadline
     }
 
     func start() {
@@ -281,6 +300,13 @@ final class ApprovalSession: ObservableObject {
         if review == nil, deadline == nil {
             if let ownerDeadline, now() >= ownerDeadline { finish(.expired) }
             return nil
+        }
+        if let editCurrent {
+            if let deadline, now() >= deadline { finish(.expired); return nil }
+            guard !Task.isCancelled, editCurrent(), !finished else {
+                withdraw()
+                return nil
+            }
         }
         if let stillCurrent {
             guard responseID != nil || pending != nil else { return nil }
@@ -309,8 +335,9 @@ final class ApprovalSession: ObservableObject {
 
     /// Only a real click allows a step. The cards that allow nothing also take
     /// a press from VoiceOver or another assistive tool.
-    func sayYes(_ press: Press = .other) {
-        guard tick() != nil, canSayYes, press == .realClick || card.yesAnswer != .allowed else { return }
+    func sayYes(_ press: Press = .other, phase: UUID? = nil) {
+        guard phase == editPhase, tick() != nil, phase == editPhase, canSayYes,
+              press == .realClick || card.yesAnswer != .allowed else { return }
         finish(card.yesAnswer)
     }
 
@@ -332,6 +359,8 @@ final class ApprovalSession: ObservableObject {
     private func finish(_ value: ApprovalAnswer) {
         guard !finished else { return }
         finished = true
+        editCurrent = nil
+        editPhase = nil
         responseID = nil
         paused = nil
         isWaiting = false

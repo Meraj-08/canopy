@@ -69,6 +69,109 @@ public final class ExecutionBroker {
     private var lastCommand: Data?
     private var healthy = true
 
+    // A local clean refusal can pin one comparison before the goal
+    // closes. Never carry its grant or content into the next task.
+    private var draftRefusal: (id: UUID, pinned: Bool)?
+
+    // Read-only correlation for one approved, definitely unsent move. The executor
+    // separately proves the motion veto. Neither the grant nor the AX target is kept.
+    private var motionRefusal: (id: UUID, pinned: Bool)?
+
+    package func pinMotionRefusal(_ grant: Grant, command: String) -> Bool {
+        guard motionRefusal?.id == grant.id, motionRefusal?.pinned == false,
+              lastCommandSettled(grant, command: command),
+              status(caller: "local", id: grant.id)?.commands.count == 1 else { return false }
+        motionRefusal?.pinned = true
+        return true
+    }
+
+    package func motionRefusalCurrent(_ id: UUID, finished: Bool) -> Bool {
+        guard healthy, !draining, motionRefusal?.id == id, motionRefusal?.pinned == true else { return false }
+        // Acknowledgement precedes release. Only a clean finish can survive it.
+        if finished { return active == nil && receipts[id]?.state == .finished }
+        return active?.id == id && receipts[id]?.state == .admitted
+    }
+
+    private var moving: (original: UUID, writer: Grant)?
+
+    package func motionWriterCurrent(_ original: UUID) -> Bool {
+        guard let moving else { return motionRefusalCurrent(original, finished: true) }
+        return moving.original == original && healthy && !draining && active == moving.writer &&
+            receipts[moving.writer.id]?.state == .dispatching
+    }
+
+    func moveOnce(_ original: UUID, command: String, request: UUID, approval: UUID,
+                  attempt: () async -> DraftCorrectionApproval.Outcome) async -> DraftCorrectionApproval.Outcome {
+        guard motionRefusalCurrent(original, finished: true),
+              lastCommand == fingerprint(Data(command.utf8)),
+              let writer = beginOnce(original, caller: "motion-move", request: request, approval: approval)
+        else { return .notSent }
+        moving = (original, writer)
+        defer { moving = nil }
+        let result = await attempt()
+        return settleOnce(writer, result)
+    }
+
+    fileprivate func pinRefusal(_ grant: Grant, command: String) -> Bool {
+        guard draftRefusal?.id == grant.id, draftRefusal?.pinned == false,
+              lastCommandSettled(grant, command: command) else { return false }
+        draftRefusal?.pinned = true
+        return true
+    }
+
+    fileprivate func canCorrect(_ original: UUID, command: String) -> Bool {
+        canAdmitWrites && active == nil && draftRefusal?.id == original && draftRefusal?.pinned == true &&
+            status(caller: "local", id: original)?.state == .finished &&
+            lastCommand == fingerprint(Data(command.utf8))
+    }
+
+    fileprivate func correct(_ original: UUID, command: String, request: UUID, approval: UUID,
+                             attempt: () -> DraftCorrectionApproval.Outcome) -> DraftCorrectionApproval.Outcome {
+        guard canCorrect(original, command: command),
+              let writer = beginOnce(original, caller: "draft-correction", request: request, approval: approval)
+        else { return .notSent }
+        return settleOnce(writer, attempt())
+    }
+
+    private func beginOnce(_ original: UUID, caller: String, request: UUID, approval: UUID) -> Grant? {
+        guard case .accepted(let fresh) = try? admit(caller: caller, request: request.uuidString,
+                                                     body: original.uuidString) else { return nil }
+        // The grant stays inside the broker. No content, content hash
+        // or reusable permission is required in the journal.
+        do {
+            try consume(fresh, command: approval.uuidString, body: Data(request.uuidString.utf8))
+        } catch {
+            finish(fresh, stopped: true)
+            return nil
+        }
+        return fresh
+    }
+
+    private func settleOnce(_ fresh: Grant, _ result: DraftCorrectionApproval.Outcome) -> DraftCorrectionApproval.Outcome {
+        guard active == fresh, !draining, receipts[fresh.id]?.state == .dispatching else {
+            receipts[fresh.id]?.state = .unresolved
+            finish(fresh, uncertain: true)
+            return .uncertain
+        }
+        active = nil
+        switch result {
+        case .verified: receipts[fresh.id]?.state = .finished
+        case .notSent: receipts[fresh.id]?.state = .stopped
+        case .uncertain: receipts[fresh.id]?.state = .unresolved
+        }
+        // A sync failure disables this writer even if the replacement
+        // already installed the known AX outcome. Recovery will see either
+        // that outcome or the earlier dispatching receipt, never a new grant.
+        var installed = false
+        do { try persist(onReplacement: { installed = true }) }
+        catch {
+            if installed { return result }
+            receipts[fresh.id]?.state = .unresolved
+            return .uncertain
+        }
+        return result
+    }
+
     public init(directory: URL) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true,
@@ -110,11 +213,23 @@ public final class ExecutionBroker {
         Data(HMAC<SHA256>.authenticationCode(for: data, using: key))
     }
 
-    private func persist() throws {
+#if DEBUG
+    enum JournalFault { case replacement, synchronization }
+    var journalFault: JournalFault?
+#endif
+
+    private func persist(onReplacement: () -> Void = {}) throws {
         do {
+#if DEBUG
+            if journalFault == .replacement { throw Failure.unavailable }
+#endif
             try JSONEncoder().encode(receipts).write(to: journal, options: .atomic)
+            onReplacement()
             let file = try FileHandle(forWritingTo: journal)
             defer { try? file.close() }
+#if DEBUG
+            if journalFault == .synchronization { throw Failure.unavailable }
+#endif
             try file.synchronize()
             let directory = open(journal.deletingLastPathComponent().path,
                                  O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -240,6 +355,8 @@ public final class ExecutionBroker {
         undoRequest = nil
         undoReady = false
         undoCommand = nil
+        draftRefusal = nil
+        motionRefusal = nil
         lastCommand = nil
         attempts = [:]
         retryAttempts = [:]
@@ -513,6 +630,8 @@ public final class ExecutionBroker {
         if let old = receipt.commands[id] { throw old == digest || attempt > 0 ? Failure.revoked : Failure.conflict }
         // A new transport ID cannot turn the same effect into fresh intent.
         guard !receipt.commands.values.contains(digest) else { throw Failure.revoked }
+        draftRefusal = nil
+        motionRefusal = nil
         lastCommand = id
         receipt.commands[id] = digest
         receipt.state = .dispatching
@@ -531,8 +650,15 @@ public final class ExecutionBroker {
     /// A native refusal leaves the goal available for a fresh command.
     /// The refused command and its digest remain spent.
     func returned(_ grant: Grant, result: DesktopResult, verifiedAppTransition: Bool = false, opensStep: Bool = false) {
+        if draftRefusal?.id == grant.id { draftRefusal = nil }
+        if motionRefusal?.id == grant.id { motionRefusal = nil }
         // A duplicate reply for a stopped goal must not settle a newer pending input.
         guard active == grant, receipts[grant.id]?.state == .dispatching else { return }
+        if result.isCleanUnsentResult { draftRefusal = (grant.id, false) }
+        if result.approved, !result.ok, !result.verified, !result.retryable, result.dispatchCertainty == .notSent,
+           !result.partialChange, !result.changeObserved, result.evidence.isEmpty {
+            motionRefusal = (grant.id, false)
+        }
         let settled = (result.verified && result.dispatchCertainty == .observedEffect)
             || result.settledPartial
             || result.dispatchCertainty == .notSent
@@ -543,6 +669,8 @@ public final class ExecutionBroker {
     }
 
     public func returned(_ grant: Grant, verified: Bool) {
+        if draftRefusal?.id == grant.id { draftRefusal = nil }
+        if motionRefusal?.id == grant.id { motionRefusal = nil }
         returned(grant, verified: verified, advanceActivation: false)
     }
 
@@ -585,6 +713,94 @@ public final class ExecutionBroker {
         }
         active = nil
         try? persist()
+    }
+}
+
+/// Retained by the original comparison's read closure. No grant survives
+/// through this interface. The broker checks the closed task by its ID.
+@MainActor
+final class DraftCorrectionTarget {
+    private let review: DraftReview
+    private let broker: ExecutionBroker
+    private let original: UUID
+    private let gate: LiveExecutionAuthority
+    private let inspect: (Bool) -> String?
+    private let write: (String) -> Bool
+    private var spent = false
+
+    init?<Handle: Equatable>(review: DraftReview, broker: ExecutionBroker, grant: ExecutionBroker.Grant,
+                             gate: LiveExecutionAuthority, window: Handle, field: Handle,
+                             read: @escaping (Bool) -> (Handle, [Handle], String)?,
+                             write: @escaping (String) -> Bool) {
+        guard broker.pinRefusal(grant, command: review.command),
+              review.task == review.fresh.origin.draftTaskID, review.current else { return nil }
+        self.review = review
+        self.broker = broker
+        original = grant.id
+        self.gate = gate
+        inspect = { after in
+            guard let (win, fields, text) = read(after), win == window, fields == [field] else { return nil }
+            return text
+        }
+        self.write = write
+    }
+
+    func take(_ match: DraftComparison.Match, request: UUID, revision: UUID, replacement: String,
+              current: @escaping @MainActor () -> Bool) -> DraftCorrectionApproval? {
+        guard !spent else { return nil }
+        spent = true
+        guard match.review == review, match.isCurrent(for: gate), current(),
+              !replacement.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              replacement.hashValue != review.declinedHash,
+              broker.canCorrect(original, command: review.command) else { return nil }
+        return DraftCorrectionApproval(request: request, revision: revision, replacement: replacement) { [self] id in
+            guard current(), match.isCurrent(for: gate) else { return .notSent }
+            return broker.correct(original, command: review.command, request: request, approval: id) {
+                let origin = review.fresh.origin
+                guard current(), match.isCurrent(for: gate), inspect(false)?.isEmpty == true,
+                      current(), match.isCurrent(for: gate),
+                      gate.commitDraftCorrection(id, revision: origin.revision, deadline: match.deadline,
+                                                 expiresAt: review.permitExpiry) else { return .notSent }
+
+                // A failed AX call may still have changed the editor. Never
+                // turn its return code or a later matching value into a retry.
+                let exact = write(replacement) && current() && match.current &&
+                    gate.allowsCommittedWrite(revision: origin.revision, commandID: id.uuidString) &&
+                    gate.stopTimingSnapshot().stopRequestedAt == nil &&
+                    inspect(true)?.utf8.elementsEqual(replacement.utf8) == true &&
+                    current() && match.current
+                return gate.finishOnce(id, exact: exact, deadline: match.deadline) ? .verified : .uncertain
+            }
+        }
+    }
+}
+
+/// One explicit insert action. A historical match,
+/// a completed comparison or a read-only acknowledgement cannot dispatch.
+@MainActor
+final class DraftCorrectionApproval {
+    typealias Outcome = DraftCorrectionReview.Outcome
+    let id = UUID()
+    private let request, revision: UUID
+    private var insert: ((UUID, String) -> Outcome)?
+
+    fileprivate init(request: UUID, revision: UUID, replacement: String, insert: @escaping (UUID) -> Outcome) {
+        self.request = request
+        self.revision = revision
+        self.insert = { id, answer in
+            guard answer.utf8.elementsEqual(replacement.utf8) else { return .notSent }
+            return insert(id)
+        }
+    }
+
+    func cancel() { insert = nil }
+
+    func answer(id: UUID, request: UUID, revision: UUID, replacement: String, approved: Bool) -> Outcome {
+        let attempt = insert
+        cancel()
+        guard approved, id == self.id, request == self.request, revision == self.revision,
+              let attempt else { return .notSent }
+        return attempt(id, replacement)
     }
 }
 

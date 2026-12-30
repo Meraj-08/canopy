@@ -37,7 +37,8 @@ struct NativeApprovalScopeTests {
         try #require(gate.beginCommand(revision: revision, expiresAt: now + 60, commandID: action.id))
         var prompts = 0
         var writes = 0
-        session.reviewPanel.syntheticDecision = { [unowned session] _ in
+        session.reviewPanel.syntheticDecision = { [unowned session] _, deadline in
+            #expect(deadline == nil)
             prompts += 1
             await Task.yield()
             switch change {
@@ -52,7 +53,9 @@ struct NativeApprovalScopeTests {
             }
             return true
         }
-        func current() -> Bool { gate.activeRevision == revision && session.actionScopeIsCurrent(scope) }
+        let current: @MainActor @Sendable () -> Bool = {
+            gate.activeRevision == revision && session.actionScopeIsCurrent(scope)
+        }
         let result = await GeneralAction.perform(action, authority: gate, risk: .ask("Review"), confirm: { reason in
             await session.reviewPanel.confirmAction(.init(app: "Editor", title: "Press?", detail: "Button", reason: reason),
                                                     pointer: { _ in nil }, current: current)
