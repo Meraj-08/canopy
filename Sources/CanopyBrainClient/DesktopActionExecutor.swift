@@ -3899,7 +3899,7 @@ public final class DesktopActionExecutor {
                     pairedFrame = frame
                 }
                 return matchingTimestamp() != nil
-            })
+            }, motionStream: steering ? stream : nil)
             if action.kind == "canvas" {
                 func visible(_ area: CGRect) -> Bool {
                     guard validScope(), self.observationCurrent(identity), self.generalConsent?() == true,

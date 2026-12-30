@@ -974,12 +974,13 @@ struct LocalMotionDetectorTests {
         #expect(stream.latestLocalMotionSignal == nil)
     }
 
-    @MainActor private func makeStream(
+    @MainActor func makeStream(
+        scope fixtureScope: WindowCaptureScope? = nil,
         authorized: @escaping @MainActor () -> Bool = { true },
         permitted: @escaping @MainActor () -> Bool = { true },
         focused: (@MainActor () -> WindowCaptureScope?)? = nil
     ) throws -> WindowFrameStream {
-        let fixture = scope
+        let fixture = fixtureScope ?? scope
         let target = try #require(DesktopTarget(pid: fixture.pid, bundle: fixture.bundle, window: AXUIElementCreateApplication(fixture.pid)))
         let stream = WindowFrameStream(target: target, authorized: authorized, lostConsent: {}, windows: WindowFacts(
             permitted: permitted,
