@@ -78,9 +78,19 @@ final class SettingsHost: ObservableObject {
         login.refresh()
         session.voiceChoice.refreshMicrophones()
         content.hasActivity = hasActivity()
-        if !connections.isChecking { connections.look() }
+        // An account-free scan reports unchecked plans during activation and can erase the verified reply.
+        if !connections.isChecking && !hasVerifiedPlanAwaitingActivation { connections.look() }
         Task { await session.voiceChoice.inspect() }
         refresh()
+    }
+
+    private var hasVerifiedPlanAwaitingActivation: Bool {
+        let saved = session.preferences.value
+        guard saved.step == .firstTask, let model = session.preferredPlannerModel,
+              saved.setupCheckedModel == model.providerSpec,
+              let plan = ModelAccountCheck(rawValue: model.routeID),
+              connections.entry(plan.rawValue)?.row.state == .working else { return false }
+        return connections.hasSetupModel(model)
     }
 
     func refreshSystemAccess() {
