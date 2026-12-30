@@ -22,13 +22,19 @@ struct MotionIntentTests {
     #if DEBUG
     @Test(arguments: ["original", "replacement", "revoked", "expired", "superseded", "duringScan",
                       "finalStop", "finalRevoke", "finalRegrant", "finalRevision",
-                      "finalOtherWindow", "finalOtherApp", "finalMissingFocus", "finalFocusStop", "finalFocusRevoke", "finalFocusLate"])
+                      "finalOtherWindow", "finalOtherApp", "finalMissingFocus", "finalFocusStop", "finalFocusRevoke", "finalFocusLate",
+                      "approvedFocusDrift", "approvedFocusStatic", "approvedOtherWindow", "approve", "settlingExpiry", "decline", "missing", "changed", "outside", "stop", "newDraft",
+                      "lostFocus", "wrongSize", "offWindow", "revokedAfter", "duplicate",
+                      "late", "disconnected", "reparented", "ambiguous", "newTask", "slowApproval", "grew", "timeout",
+                      "overlayDuringReview", "overlayDuringCapture", "menuReadError", "otherWindowFocus",
+                      "incompleteContainer", "initialPrivacyStop", "approvedPrivacyStop",
+                      "correctionDuringReview", "motionDuringCorrection"])
     func compareAfterNativeCleanup(_ scenario: String) async throws {
         let home = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: home) }
         let broker = try ExecutionBroker(directory: home)
         let pid = pid_t.max
-        let window = AXUIElementCreateApplication(pid)
+        let window = AXUIElementCreateApplication(pid - 5)
         let element = AXUIElementCreateApplication(pid - 1)
         let replacement = AXUIElementCreateApplication(pid - 2)
         let target = try #require(DesktopTarget(pid: pid, bundle: "com.example.canvas", window: window))
@@ -37,12 +43,25 @@ struct MotionIntentTests {
         let gate = LiveExecutionAuthority(mode: .drive)
         var finalScans = 0
         var postScanReads = 0
+        var sampleOnFocus: (@MainActor () -> Void)?
+        var switchedAt: ContinuousClock.Instant?
+        var switchObserved = false
+        var approvedRead = false
         var late = false
         var consentDeadlines: [ContinuousClock.Instant?] = []
         let session = LiveSessionController(foreground: {
+            if let sample = sampleOnFocus {
+                sampleOnFocus = nil
+                sample()
+            }
+            if let switchedAt {
+                #expect(MotionComparison.deadline == switchedAt)
+                switchObserved = true
+                return otherWindow
+            }
             guard finalScans > 0, let deadline = MotionComparison.deadline else { return target }
             postScanReads += 1
-            #expect(consentDeadlines.last == .some(deadline))
+            if postScanReads == 1 { #expect(consentDeadlines.last == .some(deadline)) }
             switch scenario {
             case "finalOtherWindow": return otherWindow
             case "finalOtherApp": return otherApp
@@ -58,7 +77,9 @@ struct MotionIntentTests {
         try #require(session.preferences.update { $0.driveConsent = true; $0.confirmations = true })
         try #require(gate.admit { { true } })
         let transport = RecordingEventTransport()
-        gate.inputDriver = LiveCGEventDriver(transport: transport, stepSleepMs: 0, approachTarget: false)
+        let driver = LiveCGEventDriver(transport: transport, stepSleepMs: 0, approachTarget: false)
+        gate.inputDriver = driver
+        defer { withExtendedLifetime(driver) {} }
         let detector = HumanTakeoverDetector(revoking: gate, probe: .init(frontmostPID: { pid }, windows: { [] }))
         detector.arm()
         session.takeoverDetector = detector
@@ -74,6 +95,10 @@ struct MotionIntentTests {
         let stream = session.makeWindowStream(for: target, windows: WindowFacts(
             permitted: { true }, focused: { [weak session] _, _ in
                 consentDeadlines.append(MotionComparison.deadline)
+                if approvedRead && scenario == "approvedOtherWindow" {
+                    // The shared window stays visible and consent still succeeds.
+                    switchedAt = MotionComparison.deadline
+                }
                 if finalRead {
                     finalScans += 1
                     switch scenario {
@@ -101,20 +126,146 @@ struct MotionIntentTests {
         let pinned = try #require(stream.pin(scope))
         stream.deliver(from: stream.makeOutput(for: pinned), scope: pinned)
         defer { stream.close() }
+        let cache = try #require(stream.activeMotionCache)
+        let sampleDuringFocus = scenario == "approvedFocusDrift" || scenario == "approvedFocusStatic"
+        var sampled = false
+        if scenario == "missing" || sampleDuringFocus {
+            let old = CapturedObservationFrame(seq: 5, jpeg: Data([1]), captureGeneration: stream.currentGeneration,
+                scope: pinned, sample: Array(repeating: 40, count: 256), timestamp: Date().timeIntervalSince1970,
+                imageSizePx: CGSize(width: 800, height: 600))
+            try #require(cache.publishStill(old))
+        }
+        let revision = try #require(cache.comparisonRevision)
+        let published = cache.metrics.publishedCount
         let executor = DesktopActionExecutor(ownerToken: "fixture", authority: gate)
         session.executor = executor
         executor.generalActions = true
         executor.syntheticWindow = .init(target: target, scope: scope,
             observation: DesktopObservation(bundleID: target.bundle, elements: [], scopeID: UUID()))
+        var comparisonNow: ContinuousClock.Instant?
         var scans = 0
+        var prompts = 0
+        var answered = false
+        var captures = 0
+        var overlay = false
+        var vetoRead = false
+        let focus = AXUIElementCreateApplication(pid - 3)
+        let otherAXWindow = AXUIElementCreateApplication(pid - 4)
+        var conflictingFocusRead = false
+        executor.syntheticWindow?.motionScopeRead = { node, key in
+            #expect(MotionComparison.deadline != nil)
+            if key == kAXFocusedWindowAttribute { return (.success, window) }
+            if key == kAXFocusedUIElementAttribute { return (.success, focus) }
+            if key == kAXRoleAttribute {
+                return (.success, (node == focus ? "AXGroup" : "AXWindow") as CFString)
+            }
+            if node == focus && key == kAXParentAttribute {
+                if scenario == "otherWindowFocus" && answered {
+                    conflictingFocusRead = true
+                    return (.success, otherAXWindow)
+                }
+                return (.success, window)
+            }
+            if overlay && node == window && key == "AXShownMenuUIElement" {
+                vetoRead = true
+                if scenario == "menuReadError" { return (.cannotComplete, nil) }
+                return (.success, replacement)
+            }
+            return (.attributeUnsupported, nil)
+        }
+        let recheck = !scenario.hasPrefix("final") && !["original", "replacement", "revoked", "expired", "superseded", "duringScan",
+                        "incompleteContainer", "initialPrivacyStop"].contains(scenario)
+        stream.syntheticStill = {
+            captures += 1
+            #expect(prompts == 1)
+            if scenario == "overlayDuringCapture" { overlay = true }
+            if scenario == "missing" { return nil }
+            if scenario == "revokedAfter" { _ = executor.revokeCaptureScope() }
+            return CGContext(data: nil, width: scenario == "wrongSize" ? 300 : 800, height: 600,
+                bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage()
+        }
+        session.reviewPanel.syntheticDecision = { [weak session] request, deadline in
+            #expect(MotionComparison.deadline == nil)
+            prompts += 1
+            defer { answered = true }
+            #expect(captures == 0 && scans == 1)
+            #expect(request.everyday && request.picture == nil && request.mark == nil)
+            #expect(request.detail.contains("screenshot") && request.reason.contains("pointer"))
+            guard let session else { return false }
+            guard let deadline, let end = session.pendingMotion?.refusal.reviewDeadline,
+                  let card = ApprovalCard.native(request) else {
+                Issue.record("Missing motion review deadline or card")
+                return false
+            }
+            #expect(deadline == end)
+            if scenario == "approve" {
+                let started = end - .seconds(30)
+                let countdown = ApprovalSession(card, deadline: deadline, now: { started + .seconds(25) }) { _ in }
+                countdown.becameVisible()
+                #expect(countdown.secondsLeft == 5)
+                #expect(countdown.deadline == end)
+            }
+            switch scenario {
+            case "overlayDuringReview", "menuReadError": overlay = true
+            case "stop": gate.recordStopRequested()
+            case "slowApproval": try? await Task.sleep(for: .milliseconds(800))
+            case "disconnected": session.connection = nil
+            case "newTask": session.activeEntryID = UUID()
+            case "correctionDuringReview":
+                let panel = PanelConnection(session: session, stopPending: false, mode: .act,
+                    openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+                panel.draftText.wrappedValue = "Correct declined draft to Blue"
+                _ = panel.perform(.submit(session.draft.text))
+                #expect(session.pendingMotion == nil && session.draftCheckTask == nil)
+                #expect(session.draft.notice.contains("unavailable"))
+            case "motionDuringCorrection": return false
+            case "late": try? await Task.sleep(for: .milliseconds(600))
+            case "newDraft":
+                session.draft.editorText.wrappedValue = "Another task"
+                session.draft.notice = "New task"
+                await Task.yield()
+            case "lostFocus": session.motionComposerFocusChanged(false)
+            case "duplicate": _ = session.submitDraft()
+            case "outside", "approve", "settlingExpiry":
+                var settling = false
+                let pointer = ApprovalPointer(detector: detector, window: 42, overlay: nil) { settling = true }
+                defer { pointer.cancel() }
+                guard let event = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+                                          mouseCursorPosition: .zero, mouseButton: .left) else { return false }
+                event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: scenario == "outside" ? 43 : 42)
+                detector.receive(.leftMouseDown, event, hitTest: { _ in scenario == "outside" ? 43 : 42 })
+                #expect(detector.isArmed == (scenario != "outside"))
+                let ready = await withCheckedContinuation { continuation in
+                    EditReviewPanel.resolve(.allowed, pointer: pointer, requiresRest: true,
+                                            deadline: deadline) {
+                        continuation.resume(returning: $0)
+                    }
+                }
+                #expect(settling == (scenario != "outside"))
+                #expect(ready == (scenario == "approve"))
+                return ready
+            default: break
+            }
+            return scenario != "decline"
+        }
         executor.syntheticWindow?.motionReader = .init(text: { node, _ in node == window ? "AXWindow" : "AXCanvas" },
-            frame: { _ in nil }, parent: { _ in window }, children: { node, _ in
+            frame: { node in
+                node == window ? scope.bounds : CGRect(x: scenario == "offWindow" ? 450 : 20, y: 20, width: 40, height: 40)
+            }, parent: { _ in scenario == "reparented" && captures > 0 ? replacement : window }, children: { node, _ in
+                if scenario == "incompleteContainer" && node == element { return ([], .unavailable) }
                 guard node == window else { return ([], .complete) }
                 scans += 1
                 #expect(MotionComparison.deadline != nil)
                 #expect(consentDeadlines.last == .some(MotionComparison.deadline))
+                if scenario == "grew" && captures > 0 { return ([element], .truncated) }
+                if scenario == "timeout" && captures > 0 {
+                    if let limit = MotionComparison.deadline { comparisonNow = limit }
+                }
                 if scenario == "duringScan" { gate.recordStopRequested() }
-                return ([scenario == "replacement" ? replacement : element], .complete)
+                if scenario == "ambiguous" && captures > 0 { return ([element, replacement], .complete) }
+                let swapped = scenario == "replacement" || (scenario == "changed" && captures > 0)
+                return ([swapped ? replacement : element], .complete)
             }, acceptsText: { _ in false })
         let grant = try broker.local("Move the pointer")
         session.grant = grant
@@ -127,17 +278,40 @@ struct MotionIntentTests {
         session.currentTurn?.record(id: action.id, kind: action.kind, verified: false, certainty: .notSent)
         session.nativeActionPending = true
         executor.generalConsent = { [weak session] in session?.grant == grant && session?.currentTurn != nil }
+        var stoppedInPrivacyRead = false
         let refusal = MotionRefusal(target: .init(element: AnyHashable(element), role: "AXCanvas", frame: .zero,
                                                    parents: [AnyHashable(window)]),
             session: "ss", command: action.id, expiry: Date.distantFuture.timeIntervalSince1970,
             frameDeadline: scenario == "expired" ? .now : .now + .milliseconds(500),
-            comparisonNow: { late ? .now + .seconds(1) : .now },
+            comparisonNow: { late ? .now + .seconds(1) : (comparisonNow ?? .now) },
+            editorLimit: scenario == "settlingExpiry" ? .milliseconds(200) :
+                (scenario == "late" ? .milliseconds(400) : .seconds(30)),
             sourceCurrent: {
                 sourceReads += 1
                 finalRead = sourceReads == 2
-                defer { finalRead = false }
-                return stream.consentIsCurrent
-            }) { true }
+                approvedRead = answered
+                defer { finalRead = false; approvedRead = false }
+                let consent = stream.consentIsCurrent
+                if (scenario == "initialPrivacyStop" && scans == 1) || (scenario == "approvedPrivacyStop" && answered) {
+                    stoppedInPrivacyRead = true
+                    gate.recordStopRequested()
+                }
+                if sampleDuringFocus && answered && !sampled {
+                    let deadline = MotionComparison.deadline
+                    sampleOnFocus = {
+                        #expect(deadline != nil && MotionComparison.deadline == deadline)
+                        #expect(gate.isActive)
+                        sampled = true
+                        let now = Date().timeIntervalSince1970
+                        var pixels = [UInt8](repeating: 40, count: 256)
+                        if scenario == "approvedFocusDrift" { pixels[0] += 1 }
+                        _ = cache.admit(timestamp: now, sample: pixels, motionGrid: Array(repeating: 80, count: 1024),
+                                        gridWidth: 32, gridHeight: 32, now: now)
+                        #expect((cache.comparisonRevision == revision) == (scenario == "approvedFocusStatic"))
+                    }
+                }
+                return consent
+            }, cacheCurrent: { cache.comparisonRevision == revision }) { true }
         try #require(session.stageMotionRefusal(refusal, command: action.id))
         session.finishNativeAction(executor)
         session.motionComposerFocusChanged(true)
@@ -150,6 +324,51 @@ struct MotionIntentTests {
         if scenario == "revoked" { _ = executor.revokeCaptureScope() }
         if scenario == "superseded" { session.activeEntryID = UUID() }
         consentDeadlines.removeAll()
+        if recheck {
+            let panel = PanelConnection(session: session, stopPending: false, mode: .act,
+                openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+            if scenario == "motionDuringCorrection" {
+                session.draftCheckTask = Task { @MainActor in
+                    if !Task.isCancelled { Issue.record("stale draft check") }
+                }
+            }
+            let previousCheck = session.draftCheckTask
+            _ = panel.perform(.submit(session.draft.text))
+            if let previousCheck {
+                #expect(previousCheck.isCancelled && session.draftCheckTask == nil)
+            }
+            #expect(captures == 0)
+            let end = ContinuousClock.now + .seconds(3)
+            while ContinuousClock.now < end && (!answered || session.pendingMotion != nil) {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(prompts == 1 && answered)
+            let rescanned = ["approvedFocusStatic", "approve", "changed", "offWindow", "reparented", "ambiguous", "slowApproval", "grew", "timeout"].contains(scenario)
+            let captured = rescanned || ["missing", "wrongSize", "revokedAfter", "overlayDuringCapture"].contains(scenario)
+            #expect(scans == (rescanned ? 2 : 1))
+            let verified = ["approve", "slowApproval", "approvedFocusStatic"].contains(scenario)
+            #expect(sampled == sampleDuringFocus)
+            #expect(stoppedInPrivacyRead == (scenario == "approvedPrivacyStop"))
+            #expect(switchObserved == (scenario == "approvedOtherWindow"))
+            #expect(vetoRead == overlay)
+            #expect(conflictingFocusRead == (scenario == "otherWindowFocus"))
+            if (captured || overlay || conflictingFocusRead || switchObserved || sampled) && !verified { #expect(session.draft.notice.contains("unavailable")) }
+            if scenario == "late" || scenario == "settlingExpiry" { #expect(session.draft.notice.contains("expired")) }
+            #expect(captures == (captured ? 1 : 0))
+            #expect(cache.metrics.publishedCount == published)
+            #expect(session.draft.notice.contains("Verified") == verified)
+            if scenario == "newDraft" {
+                #expect(session.draft.text == "Another task" && session.draft.notice == "New task")
+            } else if scenario == "approve" {
+                _ = panel.perform(.submit(session.draft.text))
+                #expect(prompts == 1 && captures == 1 && scans == 2)
+                #expect(session.draft.notice.contains("No current target"))
+                #expect(!session.draft.isTypedSubmission(session.draft.text))
+            }
+            #expect(session.pendingMotion == nil && session.grant == nil && session.currentTurn == nil)
+            #expect(gate.lastWriteTimestamp == nil && transport.events.isEmpty)
+            return
+        }
         #expect(!session.submitDraft())
         #expect(MotionComparison.deadline == nil)
         if scenario == "original" {
@@ -157,17 +376,28 @@ struct MotionIntentTests {
             #expect(!consentDeadlines.contains(nil) && Set(consentDeadlines).count == 1)
         }
         #expect(session.draft.notice.contains("same accessible element was found") == (scenario == "original"))
-        let finalConsent = scenario.hasPrefix("final") || scenario == "original"
+        #expect(stoppedInPrivacyRead == (scenario == "initialPrivacyStop"))
+        #expect(prompts == 0 && captures == 0)
+        let finalConsent = scenario.hasPrefix("final") || scenario == "original" || scenario == "initialPrivacyStop"
         #expect(finalScans == (finalConsent ? 1 : 0))
         if scenario == "original" || ["finalOtherWindow", "finalOtherApp", "finalMissingFocus",
                                      "finalFocusStop", "finalFocusRevoke", "finalFocusLate"].contains(scenario) {
             #expect(postScanReads == 1)
         }
-        let expected = finalConsent || ["replacement", "duringScan"].contains(scenario) ? 1 : 0
+        let expected = finalConsent || ["replacement", "duringScan", "incompleteContainer"].contains(scenario) ? 1 : 0
         #expect(scans == expected)
         #expect(!session.sendCommand(session.draft.text, mode: .drive))
         #expect(scans == expected && session.pendingMotion == nil && session.pendingApproval == nil)
         #expect(session.grant == nil && gate.lastWriteTimestamp == nil && transport.events.isEmpty)
+    }
+
+    @Test func expiredMotionCardDoesNotPresent() async throws {
+        let target = try #require(DesktopTarget(pid: .max, bundle: "com.example.canvas", window: AXUIElementCreateApplication(.max)))
+        let panel = EditReviewPanel()
+        panel.syntheticDecision = { _, _ in Issue.record("Expired card presented"); return true }
+        let approved = await panel.confirmAction(MotionRefusal.confirmation(for: target), deadline: .now,
+            pointer: { _ in Issue.record("Expired pointer started"); return nil }, current: { true })
+        #expect(!approved)
     }
     #endif
 
@@ -335,6 +565,27 @@ struct MotionIntentTests {
         let first = refusal.request(text, typed: true, draft: UUID(), authorityCurrent: { true }) { _ in scans += 1; return false }
         let second = refusal.request(text, typed: true, draft: UUID(), authorityCurrent: { true }) { _ in scans += 1; return true }
         #expect(!first && !second && scans == 1)
+    }
+
+    @Test func stopDuringReviewPrivacyReadVetoesTheStill() throws {
+        var reviewing = false
+        var authorized = true
+        let refusal = MotionRefusal(target: .init(element: 1, role: "AXCanvas", frame: .zero, parents: [2]),
+            session: "ss", command: "move-task_12345678-c", expiry: Date.distantFuture.timeIntervalSince1970,
+            frameDeadline: .now + .seconds(1.5), sourceCurrent: {
+                if reviewing { authorized = false }
+                return true
+            }) { true }
+        let event = try receipt()
+        try #require(refusal.acknowledge(event, draft: UUID()))
+        let matched = refusal.request("Move the pointer to that same target", typed: true,
+                                      draft: UUID(), authorityCurrent: { authorized }, compare: { _ in true })
+        try #require(matched)
+        reviewing = true
+        let valid = refusal.reviewCurrent(authorityCurrent: { authorized }, windowCurrent: { authorized })
+        #expect(!authorized && !valid)
+        refusal.finishReview()
+        #expect(refusal.reviewDeadline == nil)
     }
 
     @Test func permitExpiresDuringTyping() async throws {

@@ -30,7 +30,7 @@ public struct MotionReceipt: Equatable, Sendable {
 /// One local request about a historical target. Never a permit or an executable action.
 @MainActor
 package final class MotionRefusal {
-    private enum Phase { case awaiting, acknowledged(UUID, ContinuousClock.Instant), spent }
+    private enum Phase { case awaiting, acknowledged(UUID, ContinuousClock.Instant), reviewing(ContinuousClock.Instant), spent }
     private var phase = Phase.awaiting
     private var reference: MotionReference?
     private var pinCurrent: (@MainActor () -> Bool)?
@@ -40,6 +40,7 @@ package final class MotionRefusal {
     package let frameDeadline: ContinuousClock.Instant
     private let session, command: String
     private let expiry: Double
+    private let editorLimit: Duration
 
     package convenience init?(executor: DesktopActionExecutor, action: DesktopAction, result: DesktopResult,
                   session: String, grant: ExecutionBroker.Grant) {
@@ -66,6 +67,7 @@ package final class MotionRefusal {
     init(target: ManipulationBoundary.MotionIdentity, session: String, command: String,
          expiry: Double, frameDeadline: ContinuousClock.Instant,
          comparisonNow: @escaping () -> ContinuousClock.Instant = { .now },
+         editorLimit: Duration = .seconds(30),
          sourceCurrent: @escaping @MainActor () -> Bool = { true },
          cacheCurrent: @escaping @MainActor () -> Bool = { true },
          pinCurrent: @escaping @MainActor () -> Bool) {
@@ -77,6 +79,7 @@ package final class MotionRefusal {
         self.session = session
         self.command = command
         self.expiry = expiry
+        self.editorLimit = min(editorLimit, .seconds(30))
         self.frameDeadline = frameDeadline
     }
 
@@ -101,7 +104,7 @@ package final class MotionRefusal {
         defer { pinCurrent = nil }
         guard case .awaiting = previous, reference != nil, case .plannerResult("failed", _, let receipt?) = event,
               receipt.session == session, receipt.command == command, current else { return false }
-        phase = .acknowledged(draft, .now + .seconds(30))
+        phase = .acknowledged(draft, .now + editorLimit)
         return true
     }
 
@@ -115,16 +118,43 @@ package final class MotionRefusal {
         pinCurrent = nil
         guard case .acknowledged(let old, let deadline) = previous, old != draft, typed,
               Self.matches(text), let original else { return false }
-        return MotionComparison.bounded(start: comparisonNow(), until: deadline) {
-            guard let limit = MotionComparison.deadline else { return false }
-            @MainActor func available() -> Bool { !Task.isCancelled && comparisonNow() < limit }
-            @MainActor func valid() -> Bool {
-                // The output queue can advance during either consent or foreground AX reads.
-                available() && cacheCurrent() && sourceCurrent() && available() && cacheCurrent()
-                    && authorityCurrent() && cacheCurrent() && available()
-            }
-            return valid() && compare(original) && valid()
+        let matched = MotionComparison.bounded(start: comparisonNow(), until: deadline) {
+            comparisonCurrent(authorityCurrent) && compare(original) && comparisonCurrent(authorityCurrent)
         }
+        guard matched else { return false }
+        phase = .reviewing(deadline)
+        return true
+    }
+
+    package var reviewDeadline: ContinuousClock.Instant? {
+        guard case .reviewing(let deadline) = phase else { return nil }
+        return deadline
+    }
+
+    package func reviewCurrent(authorityCurrent: @MainActor () -> Bool, windowCurrent: () -> Bool) -> Bool {
+        guard let reviewDeadline else { return false }
+        return MotionComparison.bounded(until: reviewDeadline) {
+            windowCurrent() && comparisonCurrent(authorityCurrent)
+        }
+    }
+
+    package func finishReview() {
+        if case .reviewing = phase { phase = .spent }
+    }
+
+    private func comparisonCurrent(_ authorityCurrent: @MainActor () -> Bool) -> Bool {
+        guard let limit = MotionComparison.deadline else { return false }
+        @MainActor func available() -> Bool { !Task.isCancelled && comparisonNow() < limit }
+        // The output queue can advance during either consent or foreground AX reads.
+        return available() && cacheCurrent() && sourceCurrent() && available() && cacheCurrent()
+            && authorityCurrent() && cacheCurrent() && available()
+    }
+
+    package static func confirmation(for target: DesktopTarget) -> ActionConfirmation {
+        ActionConfirmation(app: target.bundle, title: "Recheck the same target once",
+            detail: "Take one new local screenshot of this shared window and check the accessible target, its parents and its bounds.",
+            reason: "This check sends no data and does not authorize moving or clicking the pointer.",
+            everyday: true)
     }
 
     package static func matches(_ text: String) -> Bool {

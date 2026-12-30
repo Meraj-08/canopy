@@ -37,7 +37,8 @@ struct NativeApprovalScopeTests {
         try #require(gate.beginCommand(revision: revision, expiresAt: now + 60, commandID: action.id))
         var prompts = 0
         var writes = 0
-        session.reviewPanel.syntheticDecision = { [unowned session] _ in
+        session.reviewPanel.syntheticDecision = { [unowned session] _, deadline in
+            #expect(deadline == nil)
             prompts += 1
             await Task.yield()
             switch change {

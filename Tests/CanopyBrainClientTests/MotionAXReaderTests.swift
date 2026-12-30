@@ -5,6 +5,30 @@ import Testing
 
 @MainActor
 struct MotionAXReaderTests {
+    @Test(arguments: ["valid", "expired", "missing", "wrongType"])
+    func freshBounds(_ scenario: String) {
+        let node = AXUIElementCreateApplication(.max)
+        let deadline = ContinuousClock.now + .milliseconds(700)
+        var time = deadline - .milliseconds(100)
+        var keys: [String] = []
+        let reader = MotionAXReader(budget: .init(deadline: deadline), now: { time }, configure: { _, _ in true }) {
+            _, key in
+            keys.append(key)
+            var origin = CGPoint(x: 10, y: 20)
+            var size = CGSize(width: 30, height: 40)
+            if key == kAXPositionAttribute {
+                if scenario == "expired" { time = deadline }
+                return (.success, AXValueCreate(.cgPoint, &origin))
+            }
+            if scenario == "missing" { return (.noValue, nil) }
+            if scenario == "wrongType" { return (.success, "40" as CFString) }
+            return (.success, AXValueCreate(.cgSize, &size))
+        }
+        let frame = reader.frame(node)
+        #expect(frame == (scenario == "valid" ? CGRect(x: 10, y: 20, width: 30, height: 40) : nil))
+        #expect(keys == (scenario == "expired" ? [kAXPositionAttribute] : [kAXPositionAttribute, kAXSizeAttribute]))
+    }
+
     @Test(arguments: ["AXHidden", kAXModalAttribute], ["unsupported", "absent", "false", "true", "error", "malformed"])
     func ancestorEvidence(_ key: String, _ scenario: String) throws {
         let window = AXUIElementCreateApplication(.max)

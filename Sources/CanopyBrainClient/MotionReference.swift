@@ -16,6 +16,7 @@ package struct MotionReference {
     // Unlike a discovery traversal, duplicate edges are ambiguous, even to the same handle.
     // Without retaining content, conservatively reject every other node of the same role.
     func matches<Node: Hashable>(window: Node, limit: Int, current: () -> Bool,
+                                 geometry: (Node, Node) -> Bool = { _, _ in true },
                                  readRole: (Node) -> String?, parent: (Node) -> Node?,
                                  children: (Node, Int) -> (nodes: [Node], status: AXScanStatus)) -> Bool {
         guard path.last == AnyHashable(window), limit >= path.count else { return false }
@@ -41,11 +42,12 @@ package struct MotionReference {
                 queue.append(child)
             }
         }
-        guard var cursor = found, current(), readRole(cursor) == role else { return false }
+        guard let found, current(), readRole(found) == role else { return false }
+        var cursor = found
         for ancestor in path.dropFirst() {
             guard current(), let next = parent(cursor), AnyHashable(next) == ancestor else { return false }
             cursor = next
         }
-        return cursor == window && current()
+        return cursor == window && current() && geometry(found, window) && current()
     }
 }
