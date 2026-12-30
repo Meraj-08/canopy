@@ -1,0 +1,118 @@
+import ApplicationServices
+import Foundation
+
+/// One deadline and a latched failure for both scope checks and the intervening tree walk.
+@MainActor
+final class MotionAXReader {
+    let budget: AXReadBudget
+    private let now: () -> ContinuousClock.Instant
+    private let configure: (AXUIElement, Float) -> Bool
+    private let copy: (AXUIElement, String) -> (AXError, CFTypeRef?)
+    private var failed = false
+
+    init(budget: AXReadBudget, now: @escaping () -> ContinuousClock.Instant = { .now },
+         configure: @escaping (AXUIElement, Float) -> Bool = { AXUIElementSetMessagingTimeout($0, $1) == .success },
+         copy: @escaping (AXUIElement, String) -> (AXError, CFTypeRef?) = { node, key in
+             var value: CFTypeRef?
+             let status = AXUIElementCopyAttributeValue(node, key as CFString, &value)
+             return (status, value)
+         }) {
+        self.budget = budget
+        self.now = now
+        self.configure = configure
+        self.copy = copy
+    }
+
+    var available: Bool { !failed && !Task.isCancelled && budget.deadline.map { now() < $0 } == true }
+
+    func call<T>(_ node: AXUIElement, _ body: (AXUIElement) -> T) -> T? {
+        guard available, let result = budget.motionRead(of: node, now: now, configure: configure, read: body)
+        else { failed = true; return nil }
+        return result
+    }
+
+    func value(_ node: AXUIElement, _ key: String) -> CFTypeRef? {
+        guard let (status, value) = call(node, { copy($0, key) }) else { return nil }
+        switch status {
+        case .success where value != nil: return value
+        case .attributeUnsupported, .noValue: return nil
+        default: failed = true; return nil
+        }
+    }
+
+    func element(_ node: AXUIElement, _ key: String) -> AXUIElement? {
+        guard let value = value(node, key) else { return nil }
+        guard CFGetTypeID(value) == AXUIElementGetTypeID() else { failed = true; return nil }
+        return (value as! AXUIElement)
+    }
+
+    func flag(_ node: AXUIElement, _ key: String) -> Bool? {
+        guard let value = value(node, key) else { return nil }
+        guard let number = value as? NSNumber else { failed = true; return nil }
+        return number.boolValue
+    }
+
+    func text(_ node: AXUIElement, _ key: String) -> String {
+        guard let value = value(node, key) else { return "" }
+        guard let string = value as? String else { failed = true; return "" }
+        return string
+    }
+
+    func safeRole(_ node: AXUIElement, bundle: String) -> String? {
+        let role = text(node, kAXRoleAttribute)
+        let subrole = text(node, kAXSubroleAttribute)
+        guard !role.isEmpty, flag(node, "AXHidden") != true, available,
+              DesktopActionExecutor.transientRole(read: { key in
+                  if key == kAXRoleAttribute { return role as CFString }
+                  if key == kAXSubroleAttribute { return subrole as CFString }
+                  return flag(node, key).map { NSNumber(value: $0) }
+              }) == false, available else { return nil }
+        let title = text(node, kAXTitleAttribute), description = text(node, kAXDescriptionAttribute)
+        // Treat potentially protected controls as editable without probing their capabilities.
+        guard available, !AXControlPolicy.humanCheck(in: title.isEmpty ? description : title),
+              AXSensitivity.of(role: role, subrole: subrole, title: title, description: description,
+                               bundle: bundle, acceptsText: { true }) != .blocking else { return nil }
+        return role
+    }
+
+    func children(_ node: AXUIElement, _ limit: Int) -> (nodes: [AXUIElement], status: AXScanStatus) {
+        var count: CFIndex = 0
+        let key = kAXChildrenAttribute as CFString
+        let status = call(node) { AXUIElementGetAttributeValueCount($0, key, &count) }
+        if status == .noValue || status == .attributeUnsupported {
+            let role = text(node, kAXRoleAttribute)
+            let container = ["AXWindow", "AXSheet", "AXDialog", "AXMenu", "AXPopover", "AXWebArea",
+                             "AXGroup", "AXScrollArea"].contains(role)
+            return ([], available && !role.isEmpty && !container ? .complete : .unavailable)
+        }
+        guard status == .success, count >= 0 else { return ([], .unavailable) }
+        guard count <= limit else { return ([], .truncated) }
+        guard count > 0 else { return ([], .complete) }
+        var values: CFArray?
+        guard call(node, { AXUIElementCopyAttributeValues($0, key, 0, count, &values) }) == .success,
+              let nodes = values as? [AXUIElement], nodes.count == count else { return ([], .unavailable) }
+        return (nodes, .complete)
+    }
+
+    func focusedArea(_ root: AXUIElement) -> AXUIElement? {
+        var next = element(root, kAXFocusedUIElementAttribute)
+        var seen = Set<AXUIElement>()
+        var area: AXUIElement?
+        while let node = next {
+            guard seen.count < AXAncestry.limit, seen.insert(node).inserted else { failed = true; return nil }
+            let role = text(node, kAXRoleAttribute)
+            guard !role.isEmpty else { failed = true; return nil }
+            if area == nil && role == "AXWebArea" { area = node }
+            next = element(node, kAXParentAttribute)
+        }
+        return area
+    }
+
+    func tabsMatch(_ tabs: [AXUIElement: Bool]) -> Bool {
+        tabs.allSatisfy { node, expected in
+            let role = text(node, kAXRoleAttribute)
+            guard !role.isEmpty, role == "AXTab" || text(node, kAXSubroleAttribute) == "AXTabButton" else { return false }
+            return (flag(node, kAXSelectedAttribute) ?? flag(node, kAXValueAttribute)) == expected && available
+        } && available
+    }
+}

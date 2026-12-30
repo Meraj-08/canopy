@@ -65,7 +65,7 @@ struct MotionReferenceTests {
         var trace: [String] = []
         let matched = reference.matches(window: window, limit: 3, current: { true },
             readRole: { $0 == target ? "AXCanvas" : "AXGroup" }, parent: { handle in
-                budget.motionParent(of: handle, now: { time }, configure: { node, seconds in
+                budget.motionRead(of: handle, now: { time }, configure: { node, seconds in
                     trace.append(node.fresh ? "set fresh" : "set \(node.id)")
                     #expect(seconds > 0 && seconds <= 0.04)
                     if node.fresh { #expect(seconds <= 0.005) }
