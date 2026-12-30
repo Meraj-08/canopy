@@ -253,6 +253,31 @@ struct ActionRiskTests {
         var link = RiskControl(role: "AXLink", label: "Check out our blog", bundle: "com.apple.Safari",
                                web: true, url: "https://shop.example/blog", page: "https://shop.example/")
         #expect(outcome(.drivePress(link)) == .ask)
+        let docs = "https://git-scm.com/docs/git-checkout"
+        for (title, url) in [("git checkout", "https://example.org/guide"), ("Read more", docs),
+                             ("git checkout", docs), ("Git checkout reference", docs)] {
+            var documentation = RiskControl(role: "AXLink", label: title, bundle: "com.apple.Safari",
+                                            web: true, url: url, page: "https://example.org/")
+            #expect(outcome(.drivePress(documentation)) == .ask)
+            for suffix in ["/checkout", "-checkout", "?action=checkout", "#/checkout", "#/help?do=pay"] {
+                documentation.url = url + suffix
+                #expect(outcome(.drivePress(documentation)) == .refuse)
+            }
+            documentation.url = url
+            documentation.hints = ["Checkout"]
+            #expect(outcome(.drivePress(documentation)) == .refuse)
+        }
+        link.url = docs
+        for title in ["git checkout and checkout", "git checkout — Pay now", "Git: Checkout", "Checkout"] {
+            link.label = title
+            #expect(outcome(.drivePress(link)) == .refuse)
+        }
+        link.label = "git checkout"
+        link.url = "https://git-scm.com/docs/git/checkout"
+        #expect(outcome(.drivePress(link)) == .refuse)
+        let button = RiskControl(role: "AXButton", label: "git checkout", bundle: "com.apple.Safari",
+                                 web: true, page: "https://shop.example/cart", form: .inside)
+        #expect(outcome(.drivePress(button)) == .refuse)
         for title in ["Check out our MacBook guide", "Check out this iPhone guide", "Check out the SwiftUI docs"] {
             link.label = title
             link.url = "https://shop.example/blog"

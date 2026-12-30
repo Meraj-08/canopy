@@ -547,7 +547,15 @@ extension ActionRisk {
         case "com.apple.safari", "com.apple.safari.technologypreview":
             if !tokens.isDisjoint(with: paymentWords),
                context == .action || paymentInstruction(name) { return true }
-            if tokens.contains("checkout") { return true }
+            if tokens.contains("checkout") {
+                // The Git command qualifies only its adjacent token within one clause or slug.
+                guard context == .link || context == .route, tokens.contains("git") else { return true }
+                for terms in instructionClauses(name).lazy.flatMap({ wordSequences(String($0)) }) {
+                    for index in terms.indices where terms[index] == "checkout" {
+                        if terms.prefix(index).last != "git" { return true }
+                    }
+                }
+            }
             if tokens.contains("order") {
                 if tokens.contains("now") || tokens.contains("today") {
                     if sequences.contains(where: orderInstruction) { return true }
