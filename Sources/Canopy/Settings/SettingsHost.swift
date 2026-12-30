@@ -145,6 +145,8 @@ final class SettingsHost: ObservableObject {
         next.taskRunning = session.isRunning
         next.canRestartHelper = !restarting && helperIdle
         next.escapeReadiness = escapeReadiness
+        next.claudeSDKSelected = session.claudeSDKSelected
+        next.canSelectClaudeSDK = session.canSelectClaudeSDK
         next.shortcuts = AssistantShortcut.allCases.map(\.title)
         next.shortcut = shortcut?.preferred.title
         next.shortcutNote = shortcut.flatMap { $0.preferred != .disabled && $0.active != $0.preferred ? $0.status : nil }
@@ -448,6 +450,8 @@ final class SettingsHost: ObservableObject {
             if !connections.removeKey(for: company) { notice = "macOS couldn’t remove this key. Try again." }
         case .removePlan(let company): connections.disconnect(company)
         case .signOut(let plan): connections.signOut(plan)
+        case .claudeSDK(let enabled):
+            session.selectClaudeSDK(enabled)
         case .stopPlan:
             if let company = session.preferredPlannerModel.flatMap({ ModelIdentity($0).company }) { connections.disconnect(company) }
         case .chooseAnotherModel: connections.chooseAnotherModel()

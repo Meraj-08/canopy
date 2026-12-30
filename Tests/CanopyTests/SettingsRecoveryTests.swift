@@ -12,6 +12,32 @@ struct SettingsRecoveryTests {
         #expect(SettingsScreen.Page.safety == .advanced)
     }
 
+    #if DEBUG
+    @Test func intelligenceSettingsPersistSDKOptInAndDisconnectWithoutRemovingTheKey() throws {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let run = mac.launch()
+        run.settings.send(.claudeSDK(true))
+        #expect(!run.settings.content.claudeSDKSelected)
+
+        let model = PlannerModelSelection(routeID: "anthropic", modelID: "claude-sonnet-5-6")
+        try #require(run.session.saveChosenModel(model))
+        try mac.keys.setSecret("fixture", for: "ANTHROPIC_API_KEY")
+        run.settings.refresh()
+        #expect(run.settings.content.canSelectClaudeSDK)
+        run.settings.send(.claudeSDK(true))
+        #expect(run.settings.content.claudeSDKSelected)
+
+        let restored = mac.launch()
+        #expect(restored.settings.content.claudeSDKSelected)
+        restored.settings.send(.claudeSDK(false))
+        #expect(!restored.settings.content.claudeSDKSelected)
+        #expect(restored.session.preferredPlannerModel == nil)
+        #expect(try mac.keys.getSecret(for: "ANTHROPIC_API_KEY") == "fixture")
+        #expect(restored.runner.started.isEmpty)
+    }
+    #endif
+
     @Test func recheckingGrantsNeverPromptsAndRevocationSurvivesRelaunch() async throws {
         let mac = TestMac()
         defer { mac.erase() }

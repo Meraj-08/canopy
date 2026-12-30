@@ -3,6 +3,25 @@ import Foundation
 
 /// Saving what the user picked on the introduction and Settings screens.
 extension LiveSessionController {
+    var canSelectClaudeSDK: Bool {
+        canApplySetup && pausedTask == nil && !plannerLocalOnly && plannerFallback == nil
+            && preferredPlannerModel?.providerSpec == "anthropic:claude-sonnet-5-6"
+    }
+
+    func selectClaudeSDK(_ enabled: Bool) {
+        #if !DEBUG
+        guard !enabled else { return }
+        #endif
+        guard enabled != claudeSDKSelected, !enabled || canSelectClaudeSDK else { return }
+        retireModelSession()
+        if !enabled {
+            forgetModels { $0.providerSpec == "anthropic:claude-sonnet-5-6" }
+            guard preferredPlannerModel?.providerSpec != "anthropic:claude-sonnet-5-6" else { return }
+        }
+        defaults.set(enabled, forKey: "canopy.claudeSDKSelected")
+        claudeSDKSelected = enabled
+    }
+
     /// Call only after the user pressed Use for this exact model and it answered.
     func saveChosenModel(_ model: PlannerModelSelection, hosted: HostedModel? = nil, setupKeyVersion: String? = nil) -> Bool {
         guard canApplySetup, !reviewedVoice.isActive, lesson == nil, lessonResume == nil else { return false }

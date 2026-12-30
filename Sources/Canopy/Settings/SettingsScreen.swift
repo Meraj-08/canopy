@@ -96,6 +96,8 @@ struct SettingsContent {
     var canChangeLaunchListening: Bool {
         listenOnOpen || (permissions[.microphone] == .allowed && activeWhisper != nil)
     }
+    var claudeSDKSelected = false
+    var canSelectClaudeSDK = false
     var pointer = false
     var showAgentCursor = true
     var speed = Speed.standard
@@ -279,6 +281,7 @@ enum SettingsRequest {
     case allow(CanopyPermission), reopen, introduction, licences, source, history, clearHistory
     case forgetAppHints
     case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String), signOut(ModelAccountCheck)
+    case claudeSDK(Bool)
     case refresh, check(ModelRow), signIn(ModelRow), help(ModelRow), getOllama, stopPlan, chooseAnotherModel
     case use(ModelRow, shareText: Bool, creditNotice: String?), alternative(ModelRow?)
     case localOnly(Bool), goOnline(LiveSessionController.OnlineConfirmation), prepareWhisper(WhisperModel, download: Bool), importWhisperBase, cancelWhisper, configureTools, previewReport, activity, restart

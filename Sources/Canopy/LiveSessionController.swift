@@ -1000,6 +1000,7 @@ final class LiveSessionController: ObservableObject {
             ? KeychainStore(service: "com.canopy.app-notes")
             : InMemorySecretStore())
         self.defaults = defaults
+        self.claudeSDKSelected = defaults.bool(forKey: "canopy.claudeSDKSelected")
         self.claudeExternalAgent = ClaudeExternalAgentController(defaults: defaults)
         self.voiceChoice = voiceChoice ?? VoiceChoice(defaults: defaults)
         self.foreground = foreground
@@ -1092,6 +1093,7 @@ final class LiveSessionController: ObservableObject {
 
     // A changed selection requires a fresh helper even if the user switches
     // back before the next request and the original arguments match.
+    @Published var claudeSDKSelected = false
     var requiresFreshSetupPlan = false
 
     var grant: ExecutionBroker.Grant?

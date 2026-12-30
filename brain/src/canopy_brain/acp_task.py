@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from .egress.policy import EgressViolation
 from .plan_profile import LockedProfile, signal_group, stop_group, within
 from .subscription import SubscriptionError, tools_unverified
 from .tool_provider_mcp import (
@@ -44,6 +45,7 @@ class AcpTaskBridge(ABC):
     route_id: str
     name: str
     tool_names: frozenset[str]
+    proposal_only = False
 
     def __init__(
         self,
@@ -124,11 +126,11 @@ class AcpTaskBridge(ABC):
         binary = self.resolve(self._binary)
         if not binary:
             raise SubscriptionError("unavailable", f"{self.name} is not installed.")
-        if self._verify_binary and not self.checked(binary):
+        if self._verify_binary and not await asyncio.to_thread(self.checked, binary):
             raise tools_unverified(self.route_id)
 
         async with ToolProviderMCPServer(
-            on_read_window=on_read_window, on_propose_action=on_propose_action,
+            proposal_only=self.proposal_only, on_read_window=on_read_window, on_propose_action=on_propose_action,
             on_ask_user=on_ask_user, on_finish=on_finish,
             max_tool_calls=self._max_tool_calls, max_steps=self._max_steps,
         ) as mcp:
@@ -159,7 +161,7 @@ class AcpTaskBridge(ABC):
                 except asyncio.CancelledError:
                     kill_now = True
                     raise
-                except SubscriptionError:
+                except (SubscriptionError, EgressViolation):
                     self._check_stopped()
                     raise
                 except TimeoutError:
