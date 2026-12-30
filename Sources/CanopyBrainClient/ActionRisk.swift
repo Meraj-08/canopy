@@ -445,8 +445,13 @@ extension ActionRisk {
                 // A number after the retailer name can describe a product specification.
                 let retailer = previous == "best" && terms[index] == "buy"
                 if !retailer { hasIndependentPaymentWord = true }
-                if (!retailer && next.first?.isNumber == true) ||
-                    ["now", "with", "via", "securely", "button", "here", "express"].contains(next) ||
+                // A product number or payment method can qualify a question.
+                // Scope that reading to this verb so later instructions still count.
+                let whereToBuy = terms[index] == "buy" && before.suffix(2) == ["where", "to"]
+                let howToPay = terms[index] == "pay" && before.suffix(2) == ["how", "to"]
+                if (!retailer && !whereToBuy && next.first?.isNumber == true) ||
+                    (!howToPay && ["with", "via"].contains(next)) ||
+                    ["now", "securely", "button", "here", "express"].contains(next) ||
                     ["confirm", "submit", "tap", "click", "complete", "proceed", "quick", "instant",
                      "please", "start", "express", "securely", "continue"].contains(previous) ||
                     (terms[index] == "pay" && ["apple", "google"].contains(previous)) { return true }

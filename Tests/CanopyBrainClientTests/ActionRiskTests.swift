@@ -441,6 +441,20 @@ struct ActionRiskTests {
             #expect(outcome(.drivePress(button)) == .refuse)
         }
         #expect(link("How to buy", "/help/how-to-buy") == .ask)
+        for (question, command, path) in [
+            ("Where to buy 4K TVs", "Buy 4K TVs", "/stores"),
+            ("How to pay with a gift card", "Pay with a gift card", "/help"),
+            ("Where to buy 65 inch TVs", "Buy 65 inch TVs", "/stores"),
+            ("How to pay via bank transfer", "Pay via bank transfer", "/help")
+        ] {
+            let slug = "/" + question.lowercased().replacingOccurrences(of: " ", with: "-")
+            #expect(link(question, path) == .ask)
+            #expect(link("Read more", slug) == .ask)
+            #expect(link(command, path) == .refuse)
+            #expect(link(question + " then " + command, path) == .refuse)
+            #expect(link(question, "/checkout") == .refuse)
+            #expect(link("Read more", slug + "/checkout") == .refuse)
+        }
         #expect(link("How to pay", "/help") == .ask)
         #expect(link("Read more", "/help/how-to-pay") == .ask)
         #expect(link("How to pay", "/help/how-to-pay") == .ask)
