@@ -5202,22 +5202,16 @@ public final class DesktopActionExecutor {
             ready: context.stillCurrent,
             grounded: context.grounded,
             precommit: {
-                // The click is a point, not the element's midpoint. The frame read and the
-                // hit test finish before the picture is checked again. Nothing waits between
-                // that check and the write.
-                FinalAuthorization.allow(hold: {
-                    if self.applyPinnedStale() { return .refused("Observed layout changed", refresh: true) }
-                    if Self.recordedFrame(target) != targetFrame {
-                        return .refused("Observed layout changed", refresh: true)
-                    }
-                    guard hitTarget() == target else {
-                        return .refused(TargetRefusal.covered.message, refresh: true)
-                    }
-                    return nil
-                }, image: {
-                    stream.matches(bound) ? nil : .refused("The window image changed", refresh: true)
-                })
+                // Test the actual click point, which can differ from the element midpoint.
+                if self.applyPinnedStale() || Self.recordedFrame(target) != targetFrame {
+                    return .refused("Observed layout changed", refresh: true)
+                }
+                guard hitTarget() == target else {
+                    return .refused(TargetRefusal.covered.message, refresh: true)
+                }
+                return nil
             },
+            pixelImageMatches: { stream.matches(bound) },
             write: {
                 guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
                                          mouseCursorPosition: point, mouseButton: .left),

@@ -266,6 +266,7 @@ enum GeneralAction {
                         requestDeadline: ContinuousClock.Instant? = nil,
                         grounded: () -> Bool = { true }, openedWindow: () -> Bool = { false },
                         precommit: () -> DesktopResult? = { nil },
+                        pixelImageMatches: (() -> Bool)? = nil,
                         write: () async -> Delivery, effect: () -> Effect,
                         evidence: String, timing: Timing = .init()) async -> DesktopResult {
         guard let turn = authority.activeRevision, !authority.hasUnresolvedWrite, current() else {
@@ -364,8 +365,12 @@ enum GeneralAction {
         }
         guard let permit = action.permit, permit.cmdID == action.id,
               permit.expiresAt > Date().timeIntervalSince1970, authority.activeRevision == turn,
-              requestDeadline.map({ .now < $0 }) ?? true,
-              authority.commitWrite() else { return .refused("Action expired or stopped") }
+              requestDeadline.map({ .now < $0 }) ?? true else { return .refused("Action expired or stopped") }
+        // Grounding can outlast the approved frame even when the document is unchanged.
+        if action.kind == "pixel_click", pixelImageMatches?() != true {
+            return .refused("The window image changed or expired. Nothing was sent.")
+        }
+        guard authority.commitWrite() else { return .refused("Action expired or stopped") }
         let delivery = await write()
         if case .abandoned(let reason) = delivery, !asked, !Task.isCancelled, authority.activeRevision == turn {
             return .dispatched(reason, changed: false)
