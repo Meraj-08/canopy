@@ -539,6 +539,28 @@ struct ActionRiskTests {
             #expect(link(question, "/checkout") == .refuse)
             #expect(link("Read more", slug + "/checkout") == .refuse)
         }
+        for prefix in ["How do I", "Where do I", "How can I", "Where can I",
+                       "How do we", "Where could I", "How should I", "Where can we"] {
+            for phrase in ["pay my bill", "pay for my order", "buy 4K TVs", "place an order"] {
+                let question = prefix + " " + phrase
+                let slug = "/help/" + question.lowercased().replacingOccurrences(of: " ", with: "-")
+                #expect(link(question + "?", "/help") == .ask)
+                #expect(link("Read more", slug) == .ask)
+                #expect(link(question, slug) == .ask)
+                #expect(link(phrase, slug) == .refuse)
+                #expect(link(question + "? Pay now", slug) == .refuse)
+                #expect(link(question + " then " + phrase, slug) == .refuse)
+                #expect(link(question, slug + "/checkout") == .refuse)
+                #expect(link(question, slug + "?action=pay") == .refuse)
+                let button = RiskControl(role: "AXButton", label: question, bundle: "com.apple.Safari",
+                                         web: true, page: "https://shop.example/cart", form: .inside)
+                #expect(outcome(.drivePress(button)) == .refuse)
+            }
+        }
+        #expect(link("Read more", "/help/how-do-i/pay-my-bill") == .refuse)
+        #expect(link("Where can I — Pay my bill", "/help") == .refuse)
+        #expect(link("How do I continue to pay my bill?", "/help") == .refuse)
+        #expect(link("Can I pay my bill", "/help/checkout") == .refuse)
         let orderHelp = "/help/how-to-pay-for-your-order"
         let payButton = RiskControl(role: "AXButton", label: "How to pay for your order", bundle: "com.apple.Safari",
                                     web: true, page: "https://shop.example/cart", form: .inside)

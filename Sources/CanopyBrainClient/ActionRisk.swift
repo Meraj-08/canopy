@@ -438,7 +438,13 @@ extension ActionRisk {
     }
 
     private static func helpQuestion(_ before: ArraySlice<String>) -> Bool {
-        before.last == "to" && ["how", "where"].contains(before.dropLast().last ?? "")
+        // Match only the words immediately before this verb in the same clause.
+        let starters = ["how", "where"]
+        if before.last == "to" { return starters.contains(before.dropLast().last ?? "") }
+        guard let subject = before.last, ["i", "we"].contains(subject),
+              let auxiliary = before.dropLast().last, ["do", "can", "could", "should"].contains(auxiliary),
+              let starter = before.dropLast(2).last else { return false }
+        return starters.contains(starter)
     }
 
     private static func paymentInstruction(_ name: String) -> Bool {
