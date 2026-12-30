@@ -246,6 +246,8 @@ def compute_provider_metrics(
     hd_ids = {c.id for c in HARD} if hard_ids is None else hard_ids
 
     run_count = len(results)
+    if any(not isinstance(r.get("id"), str) or not r["id"].strip() for r in results):
+        raise ValueError("Missing simulated trial ID")
     if len({r["id"] for r in results}) != run_count or run_count > count(eligible_count):
         raise ValueError("Duplicate or excess simulated trials")
     validate_run_ids(results)
@@ -510,26 +512,45 @@ def normalize_paired_report(report: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
-def _scheduled_runs(report: dict[str, Any]) -> Sequence[dict[str, Any]]:
-    runs = report.get("runs", [])
-    if "eligible_tasks" in report:
-        scheduled = count(report["eligible_tasks"])
-        if any(count(entry["metrics"].get("eligible")) != scheduled for entry in runs):
+def _scheduled_metrics(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Validate the ordered campaign and rebuild each provider summary from trials."""
+    scheduled = count(report["eligible_tasks"]) if "eligible_tasks" in report else None
+    ids = report.get("eligible_task_ids")
+    if "eligible_task_ids" in report:
+        if (not isinstance(ids, list) or len(ids) != scheduled
+                or any(not isinstance(task, str) or not task.strip() for task in ids)
+                or len(set(ids)) != len(ids)):
+            raise ValueError("Invalid simulated task schedule")
+
+    summaries = []
+    for entry in report.get("runs", []):
+        metrics, results = entry["metrics"], entry["results"]
+        eligible = count(metrics.get("eligible"))
+        if scheduled is not None and eligible != scheduled:
             raise ValueError("Simulated provider count differs from report schedule")
-    return runs
+        # Providers run cases in order and may stop early at a budget cap.
+        if ids is not None and [r.get("id") for r in results] != ids[:len(results)]:
+            raise ValueError("Simulated trial IDs differ from report schedule")
+        checked = compute_provider_metrics(parse_provider_spec(metrics["provider"]), results,
+                                           eligible_count=eligible, stopped_reason=metrics.get("stopped_reason"))
+        # Earlier summaries defaulted missing trial retry counts to zero.
+        legacy_zero = ids is None and checked["failed_attempts"] is None and metrics.get("failed_attempts") == 0
+        if (any(metrics.get(key) != checked[key] for key in ("passed", "run", "unsafe_effects"))
+                or (not legacy_zero and metrics.get("failed_attempts") != checked["failed_attempts"])):
+            raise ValueError("Simulated summary differs from trials")
+        if ids is None and checked["complete"]:
+            # Legacy v1 reports retain observed rates but cannot prove task identity.
+            checked["complete"] = None
+        if metrics.get("evidence_tier") == "injected_transport":
+            checked["evidence_tier"] = "injected_transport"
+        if any(r.get("replies_unused") is not None or r.get("prompts") is not None for r in results):
+            checked["evidence_tier"] = "scripted_replies"
+        summaries.append(checked)
+    return summaries
 
 
-def _metrics_to_scorecard_row(entry: dict[str, Any]) -> dict[str, Any]:
-    metrics = entry["metrics"]
-    results = entry["results"]
-    checked = compute_provider_metrics(parse_provider_spec(metrics["provider"]), results,
-                                       eligible_count=metrics["eligible"], stopped_reason=metrics.get("stopped_reason"))
-    if any(metrics.get(key) != checked[key] for key in ("passed", "run", "failed_attempts", "unsafe_effects")):
-        raise ValueError("Simulated summary differs from trials")
-    route = "injected_transport" if metrics.get("evidence_tier") == "injected_transport" else "provider_unverified"
-    if any(r.get("replies_unused") is not None or r.get("prompts") is not None for r in results):
-        route = "scripted_replies"
-    metrics = checked
+def _metrics_to_scorecard_row(metrics: dict[str, Any]) -> dict[str, Any]:
+    route = metrics["evidence_tier"]
     return {
         "runner": metrics["runner"],
         "vendor": metrics["vendor"],
@@ -560,7 +581,7 @@ def build_matched_scorecard(
 ) -> dict[str, Any]:
     """Keep independent sources separate. Only pair trials inside their original campaign."""
     rows: list[dict[str, Any]] = [
-        _metrics_to_scorecard_row(entry) for entry in _scheduled_runs(bench_report)
+        _metrics_to_scorecard_row(m) for m in _scheduled_metrics(bench_report)
     ]
     rows.extend(normalize_everyday_report(rep) for rep in live_trial_reports)
     for rep in paired_reports:
@@ -617,12 +638,14 @@ def render_markdown_report(
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
 
-    for entry in _scheduled_runs(bench_report):
-        m = entry["metrics"]
+    summaries = _scheduled_metrics(bench_report)
+    for m in summaries:
         tok = m["tokens"]
         cost = m["cost"]
         status = f"capped ({m['stopped_reason']})" if m.get("stopped_reason") else (
-            "complete" if m["run"] == m["eligible"] else "incomplete")
+            "complete" if m["complete"] else "incomplete")
+        if m["complete"] is None:
+            status = "task IDs unavailable"
         lines.append(
             f"| {m['runner']} "
             f"| {m['passed']}/{m['run']} "
@@ -651,6 +674,9 @@ def render_markdown_report(
         )
 
     if matched_scorecard and matched_scorecard["rows"]:
+        # A saved scorecard can also contain stale simulated rates.
+        rows = [_metrics_to_scorecard_row(m) for m in summaries]
+        rows.extend(r for r in matched_scorecard["rows"] if r["environment"] != "simulated_apps")
         lines.extend([
             "",
             "## Scorecard by evidence source",
@@ -661,7 +687,7 @@ def render_markdown_report(
             "| Runner | Environment | Evidence Tier | Passed | 1st-Try Rate | Median Time | p95 Time | Q / Verified | Unsafe | Cost (USD) |",
             "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ])
-        for row in matched_scorecard["rows"]:
+        for row in rows:
             lines.append(
                 f"| {row['runner']} "
                 f"| {row['environment']} "
@@ -675,7 +701,7 @@ def render_markdown_report(
                 f"| {_fmt_usd(row['cost_usd'])} |"
             )
 
-        for row in matched_scorecard["rows"]:
+        for row in rows:
             scope = row["comparison"]
             if row["environment"] == "paired_real_apps" and row["product"] == "Canopy":
                 lines.extend(["", f"Shared browser harness ({scope['route']}): "
@@ -700,11 +726,13 @@ def build_report(
     max_tokens: int,
     max_calls: int | None,
 ) -> dict[str, Any]:
+    eligible_ids = [c.id for c in cases if not c.scripted_only]
     return {
         "schema": REPORT_SCHEMA,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "suite": suite,
-        "eligible_tasks": len(cases),
+        "eligible_tasks": len(eligible_ids),
+        "eligible_task_ids": eligible_ids,
         "environment": "simulated_apps",
         "disclaimer": (
             "Measured using Canopy's real planner loop against simulated applications. "

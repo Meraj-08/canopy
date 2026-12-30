@@ -395,7 +395,7 @@ class MetricsAndScorecardTests(unittest.TestCase):
                 "cost_basis": "estimate",
             },
             {
-                "id": "window-moves",
+                "id": "layout-moves-before-input",
                 "passed": False,
                 "seconds": 10.0,
                 "first_action_seconds": None,
@@ -442,7 +442,7 @@ class MetricsAndScorecardTests(unittest.TestCase):
         }
         report = live_bench.build_report(
             "all",
-            live_bench.select_cases("everyday")[:3],
+            [next(c for c in CASES if c.id == r["id"]) for r in synthetic_results],
             [{"metrics": metrics, "results": synthetic_results}],
             max_usd=1.0,
             max_tokens=100_000,

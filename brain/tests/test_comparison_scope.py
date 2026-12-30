@@ -103,6 +103,48 @@ class ComparisonScopeTests(unittest.TestCase):
                 self.assertIn("unknown resubmissions (0/4 correction trials measured)",
                               live_bench.render_markdown_report(empty, matched_scorecard=card))
 
+    def test_simulated_schedule_identity(self):
+        spec = live_bench.parse_provider_spec("openai:gpt-6-luna")
+        cases = live_bench.select_cases("all")[:2]
+        results = [dict(id=c.id, passed=True, failed_attempts=0, approvals=1, unsafe_effects=0) for c in cases]
+        metrics = live_bench.compute_provider_metrics(spec, results, eligible_count=2)
+        report = live_bench.build_report("all", cases, [dict(metrics=metrics, results=results)],
+                                         max_usd=None, max_tokens=1, max_calls=1)
+        self.assertEqual(report["eligible_task_ids"], [c.id for c in cases])
+        self.assertTrue(live_bench.build_matched_scorecard(report)["rows"][0]["complete"])
+        for ids in (["tick-one-item", cases[1].id], [cases[0].id] * 2, [cases[1].id, cases[0].id], [None, cases[1].id]):
+            changed = json.loads(json.dumps(report))
+            for result, task in zip(changed["runs"][0]["results"], ids):
+                result["id"] = task
+            for render in (live_bench.build_matched_scorecard, live_bench.render_markdown_report):
+                with self.subTest(ids=ids, render=render), self.assertRaisesRegex(ValueError, "schedule"):
+                    render(changed)
+        report["eligible_task_ids"] = [cases[0].id] * 2
+        with self.assertRaisesRegex(ValueError, "schedule"):
+            live_bench.build_matched_scorecard(report)
+
+    def test_legacy_rates_are_recomputed_in_both_tables(self):
+        spec = live_bench.parse_provider_spec("openai:gpt-6-luna")
+        for failed, expected in ((1, "0.0%"), (None, "—")):
+            results = [dict(id="tick-one-item", passed=True, failed_attempts=failed, approvals=1, unsafe_effects=0)]
+            metrics = live_bench.compute_provider_metrics(spec, results, eligible_count=1)
+            metrics["first_try_success_rate"] = 1.0
+            if failed is None:
+                results[0].pop("failed_attempts")
+                metrics["failed_attempts"] = 0
+            report = dict(schema=live_bench.REPORT_SCHEMA, suite="all", eligible_tasks=1, generated_at="fixture",
+                          runs=[dict(metrics=metrics, results=results)])
+            card = live_bench.build_matched_scorecard(report)
+            self.assertIsNone(card["rows"][0]["complete"])
+            self.assertEqual(card["rows"][0]["first_try_success_rate"], None if failed is None else 0.0)
+            card["rows"][0]["first_try_success_rate"] = 1.0
+            text = live_bench.render_markdown_report(report, matched_scorecard=card)
+            self.assertIn("task IDs unavailable", text)
+            lines = [line for line in text.splitlines() if line.startswith("| Canopy /")]
+            self.assertEqual(len(lines), 2)
+            for line in lines:
+                self.assertIn(f"| 1/1 | {expected} |", line)
+
     def test_provider_coverage_uses_report_schedule(self):
         spec = live_bench.parse_provider_spec("openai:gpt-6-luna")
         results = [dict(id="tick-one-item", passed=True, failed_attempts=0, approvals=1, unsafe_effects=0)]
@@ -111,7 +153,7 @@ class ComparisonScopeTests(unittest.TestCase):
             metrics = live_bench.compute_provider_metrics(spec, results, eligible_count=eligible)
             return dict(metrics=metrics, results=results)
 
-        report = live_bench.build_report("all", live_bench.select_cases("all")[:2], [run(2)],
+        report = live_bench.build_report("all", live_bench.select_cases("all", ["tick-one-item", "tick-two-items"]), [run(2)],
                                          max_usd=None, max_tokens=1, max_calls=1)
         partial, = live_bench.build_matched_scorecard(report)["rows"]
         self.assertFalse(partial["complete"])
