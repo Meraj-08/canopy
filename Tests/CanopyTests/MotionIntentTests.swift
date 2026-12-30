@@ -23,7 +23,7 @@ struct MotionIntentTests {
     @Test(arguments: ["original", "replacement", "revoked", "expired", "superseded", "duringScan",
                       "finalStop", "finalRevoke", "finalRegrant", "finalRevision",
                       "finalOtherWindow", "finalOtherApp", "finalMissingFocus", "finalFocusStop", "finalFocusRevoke", "finalFocusLate",
-                      "approvedFocusDrift", "approvedFocusStatic", "approvedOtherWindow", "approve", "decline", "missing", "changed", "outside", "stop", "newDraft",
+                      "approvedFocusDrift", "approvedFocusStatic", "approvedOtherWindow", "approve", "settlingExpiry", "decline", "missing", "changed", "outside", "stop", "newDraft",
                       "lostFocus", "wrongSize", "offWindow", "revokedAfter", "duplicate",
                       "late", "disconnected", "reparented", "ambiguous", "newTask", "slowApproval", "grew", "timeout",
                       "overlayDuringReview", "overlayDuringCapture", "menuReadError", "otherWindowFocus",
@@ -185,7 +185,7 @@ struct MotionIntentTests {
                 bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage()
         }
-        session.reviewPanel.syntheticDecision = { [weak session] request in
+        session.reviewPanel.syntheticDecision = { [weak session] request, deadline in
             #expect(MotionComparison.deadline == nil)
             prompts += 1
             defer { answered = true }
@@ -193,6 +193,19 @@ struct MotionIntentTests {
             #expect(request.everyday && request.picture == nil && request.mark == nil)
             #expect(request.detail.contains("screenshot") && request.reason.contains("pointer"))
             guard let session else { return false }
+            guard let deadline, let end = session.pendingMotion?.refusal.reviewDeadline,
+                  let card = ApprovalCard.native(request) else {
+                Issue.record("Missing motion review deadline or card")
+                return false
+            }
+            #expect(deadline == end)
+            if scenario == "approve" {
+                let started = end - .seconds(30)
+                let countdown = ApprovalSession(card, deadline: deadline, now: { started + .seconds(25) }) { _ in }
+                countdown.becameVisible()
+                #expect(countdown.secondsLeft == 5)
+                #expect(countdown.deadline == end)
+            }
             switch scenario {
             case "overlayDuringReview", "menuReadError": overlay = true
             case "stop": gate.recordStopRequested()
@@ -214,17 +227,24 @@ struct MotionIntentTests {
                 await Task.yield()
             case "lostFocus": session.motionComposerFocusChanged(false)
             case "duplicate": _ = session.submitDraft()
-            case "outside", "approve":
-                let pointer = ApprovalPointer(detector: detector, window: 42, overlay: nil) {}
+            case "outside", "approve", "settlingExpiry":
+                var settling = false
+                let pointer = ApprovalPointer(detector: detector, window: 42, overlay: nil) { settling = true }
                 defer { pointer.cancel() }
                 guard let event = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
                                           mouseCursorPosition: .zero, mouseButton: .left) else { return false }
                 event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: scenario == "outside" ? 43 : 42)
                 detector.receive(.leftMouseDown, event, hitTest: { _ in scenario == "outside" ? 43 : 42 })
-                #expect(detector.isArmed == (scenario == "approve"))
-                return await withCheckedContinuation { continuation in
-                    pointer.allow(deadline: .now + .seconds(2)) { continuation.resume(returning: $0) }
+                #expect(detector.isArmed == (scenario != "outside"))
+                let ready = await withCheckedContinuation { continuation in
+                    EditReviewPanel.resolve(.allowed, pointer: pointer, requiresRest: true,
+                                            deadline: deadline) {
+                        continuation.resume(returning: $0)
+                    }
                 }
+                #expect(settling == (scenario != "outside"))
+                #expect(ready == (scenario == "approve"))
+                return ready
             default: break
             }
             return scenario != "decline"
@@ -264,7 +284,8 @@ struct MotionIntentTests {
             session: "ss", command: action.id, expiry: Date.distantFuture.timeIntervalSince1970,
             frameDeadline: scenario == "expired" ? .now : .now + .milliseconds(500),
             comparisonNow: { late ? .now + .seconds(1) : (comparisonNow ?? .now) },
-            editorLimit: scenario == "late" ? .milliseconds(400) : .seconds(30),
+            editorLimit: scenario == "settlingExpiry" ? .milliseconds(200) :
+                (scenario == "late" ? .milliseconds(400) : .seconds(30)),
             sourceCurrent: {
                 sourceReads += 1
                 finalRead = sourceReads == 2
@@ -332,7 +353,7 @@ struct MotionIntentTests {
             #expect(vetoRead == overlay)
             #expect(conflictingFocusRead == (scenario == "otherWindowFocus"))
             if (captured || overlay || conflictingFocusRead || switchObserved || sampled) && !verified { #expect(session.draft.notice.contains("unavailable")) }
-            if scenario == "late" { #expect(session.draft.notice.contains("expired")) }
+            if scenario == "late" || scenario == "settlingExpiry" { #expect(session.draft.notice.contains("expired")) }
             #expect(captures == (captured ? 1 : 0))
             #expect(cache.metrics.publishedCount == published)
             #expect(session.draft.notice.contains("Verified") == verified)
@@ -368,6 +389,15 @@ struct MotionIntentTests {
         #expect(!session.sendCommand(session.draft.text, mode: .drive))
         #expect(scans == expected && session.pendingMotion == nil && session.pendingApproval == nil)
         #expect(session.grant == nil && gate.lastWriteTimestamp == nil && transport.events.isEmpty)
+    }
+
+    @Test func expiredMotionCardDoesNotPresent() async throws {
+        let target = try #require(DesktopTarget(pid: .max, bundle: "com.example.canvas", window: AXUIElementCreateApplication(.max)))
+        let panel = EditReviewPanel()
+        panel.syntheticDecision = { _, _ in Issue.record("Expired card presented"); return true }
+        let approved = await panel.confirmAction(MotionRefusal.confirmation(for: target), deadline: .now,
+            pointer: { _ in Issue.record("Expired pointer started"); return nil }, current: { true })
+        #expect(!approved)
     }
     #endif
 

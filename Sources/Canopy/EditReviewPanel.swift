@@ -180,16 +180,18 @@ final class EditReviewPanel {
     }
 
     #if DEBUG
-    var syntheticDecision: (@MainActor (ActionConfirmation) async -> Bool)?
+    var syntheticDecision: (@MainActor (ActionConfirmation, ContinuousClock.Instant?) async -> Bool)?
     #endif
 
     func confirmAction(_ request: ActionConfirmation, notice: String? = nil,
+                       deadline: ContinuousClock.Instant? = nil,
                        requiresRest: Bool = true, onDecline: @MainActor () -> Void = {},
                        pointer: @MainActor (Int?) -> (any ApprovalWait)?,
                        current: @MainActor () -> Bool) async -> Bool {
+        if let deadline, .now >= deadline { return false }
         #if DEBUG
         if let syntheticDecision {
-            guard current(), await syntheticDecision(request) else { return false }
+            guard current(), await syntheticDecision(request, deadline) else { return false }
             return current()
         }
         #endif
@@ -199,7 +201,7 @@ final class EditReviewPanel {
         defer { outline?.orderOut(nil); outlineID = nil }
         var answer: Bool?
         var declined = false
-        show(card, near: request.mark, pointer: pointer, requiresRest: requiresRest,
+        show(card, near: request.mark, deadline: deadline, pointer: pointer, requiresRest: requiresRest,
              onDecline: { declined = true }) { answer = $0 }
         guard let original = cardPanel else { return false }
         defer { if cardPanel === original { dismiss() } }

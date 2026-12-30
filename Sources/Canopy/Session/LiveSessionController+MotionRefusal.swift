@@ -206,7 +206,7 @@ extension LiveSessionController {
         guard current(), !detector.reviewPending else { return }
         let question = MotionRefusal.confirmation(for: target)
         var declined = false
-        let approved = await reviewPanel.confirmAction(question, onDecline: { declined = true }, pointer: { number in
+        let approved = await reviewPanel.confirmAction(question, deadline: deadline, onDecline: { declined = true }, pointer: { number in
             ApprovalPointer(detector: detector, window: number, overlay: nil) { [weak self] in
                 self?.statusLine = "Keep the mouse still for the local target check."
             }
