@@ -6,6 +6,7 @@ extension LiveSessionController {
     // Legacy HUD and voice copy never drive task state.
     func admitRequest(_ text: String) -> Bool {
         guard allowRequest(text) else {
+            retireRejectedDraftCorrection(text)
             if !isRunning {
                 taskView = TaskView(state: .ended(.notPossible(RequestGuard.refusal)), blocker: .secretInRequest)
             }

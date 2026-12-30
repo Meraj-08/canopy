@@ -41,6 +41,7 @@ final class GoalDraft: ObservableObject {
     }
 
     @Published var reviewingVoice = false
+    var onRequestRefused: ((String) -> Void)?
 
     /// A resolved alias replaces the draft for review. Only a further explicit
     /// submission of the canonical goal can enter the normal execution path.
@@ -48,6 +49,7 @@ final class GoalDraft: ObservableObject {
         openLookup?.cancel()
         openLookup = nil
         guard RequestGuard.allows(text) else {
+            onRequestRefused?(text)
             notice = RequestGuard.refusal
             return false
         }

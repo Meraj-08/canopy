@@ -55,6 +55,15 @@ extension LiveSessionController {
         return literal
     }
 
+    // Both editor preflight and controller admission can refuse before routing.
+    // Spend the attempt without inspecting the target or changing the refusal.
+    func retireRejectedDraftCorrection(_ text: String) {
+        guard Self.draftCorrectionRequested(text) else { return }
+        pendingDraftCorrection = nil
+        currentTurn?.invalidateDraftComparison()
+        pendingMotion = nil
+    }
+
     /// No approval or distinct correction command exists yet. Even a match ends locally.
     func handleDraftCorrection(_ text: String, typed: Bool) -> Bool {
         let pending = pendingDraftCorrection

@@ -1169,6 +1169,7 @@ final class LiveSessionController: ObservableObject {
             self.savedSharingWillChange(from: old.sharing, to: next.sharing)
             self.objectWillChange.send()
         }
+        draft.onRequestRefused = { [weak self] in self?.retireRejectedDraftCorrection($0) }
         self.voiceChoice.beforeChange = { [weak self] in
             guard let self else { return }
             if self.micEnabled { self.emergencyStop(reason: "Voice selection changed") }
