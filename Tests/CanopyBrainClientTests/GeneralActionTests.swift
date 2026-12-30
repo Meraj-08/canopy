@@ -952,6 +952,35 @@ extension GeneralActionTests {
         return cases
     }
 
+    @Test func safariNavigationNeedsApprovalAndCheckoutCannotUseIt() async throws {
+        let base = "https://shop.example"
+        let history = RiskControl(role: "AXLink", label: "View complete order history", bundle: "com.apple.Safari",
+                                  web: true, url: base + "/account/orders", page: base)
+        let search = RiskControl(role: "AXButton", label: "Search", hints: ["Search Best Buy"],
+                                 bundle: "com.apple.Safari", web: true, page: base + "/search", form: .search)
+        for control in [history, search] {
+            for checkout in [false, true] {
+                var target = control
+                if checkout { target.url = base + "/checkout" }
+                for answer in [true, false] {
+                    let app = App()
+                    app.risk = .drivePress(target)
+                    app.answer = answer
+                    app.effect = .changed
+                    var effects = 0
+                    app.onEffect = { effects += 1 }
+                    let result = try await run(app)
+                    #expect(app.asked.count == (checkout ? 0 : 1))
+                    if answer && !checkout {
+                        #expect(result.ok && app.writes == 1 && effects > 0)
+                    } else {
+                        #expect(result.dispatchCertainty == .notSent && app.writes == 0 && effects == 0)
+                    }
+                }
+            }
+        }
+    }
+
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
         #expect(cases.count == 33)

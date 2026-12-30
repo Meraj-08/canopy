@@ -485,8 +485,18 @@ extension ActionRisk {
         case "com.apple.safari", "com.apple.safari.technologypreview":
             if !tokens.isDisjoint(with: paymentWords),
                (!link && !navigationRoute) || paymentInstruction(name) { return true }
-            if tokens.contains("checkout") ||
-                (tokens.contains("order") && !tokens.isDisjoint(with: ["place", "confirm", "submit", "complete"])) { return true }
+            if tokens.contains("checkout") { return true }
+            if tokens.contains("order") {
+                if !tokens.isDisjoint(with: ["place", "confirm", "submit"]) { return true }
+                // “Complete” can describe the history being viewed. Check every
+                // occurrence so a separate command still requires handoff.
+                for index in terms.indices where terms[index] == "complete" {
+                    let before = terms.prefix(index)
+                    let verb = ["my", "your", "the"].contains(before.last ?? "") ? before.dropLast().last : before.last
+                    guard link || navigationRoute, let verb, ["view", "show"].contains(verb),
+                          terms.dropFirst(index + 1).starts(with: ["order", "history"]) else { return true }
+                }
+            }
             // An invitation need not repeat its subject in the URL. Check the
             // destination independently and never exempt a second instruction.
             let invitation = link && terms.count >= 4 && terms.starts(with: ["check", "out"]) &&
@@ -555,12 +565,14 @@ extension ActionRisk {
                   parts.host?.isEmpty == false else { return false }
             return true
         }()
-        // A search placeholder can name a retailer. Check the field and its
-        // page for payment instructions on both focus and Return.
+        // Search editors and recognized search buttons can name a retailer.
+        // Only the editor can submit the current page by pressing Return.
         let search = !finder && (returning || control.focusOnly) && control.surface == .window &&
             control.isSearchField && ["AXSearchField", "AXTextField", "AXComboBox"].contains(control.role)
+        let searchButton = !finder && !returning && control.web && control.surface == .window &&
+            control.role == "AXButton" && control.form == .search && searchLabels.contains(phrase(control.label))
         if !renaming && !selectingTab && names.contains(where: {
-            requiresUser($0, bundle: bundle, link: link, navigationRoute: search)
+            requiresUser($0, bundle: bundle, link: link, navigationRoute: search || searchButton)
         }) {
             return refusal
         }
@@ -696,13 +708,15 @@ extension ActionRisk {
         return .ask("Canopy cannot be sure what this control does.")
     }
 
+    private static let searchLabels = ["search", "खोजें", "खोज"].map(normalized)
+
     /// The page chooses every role and name here, so a role never helps.
     private static func page(_ control: RiskControl, label: String) -> Self {
         if control.role == "AXLink" { return link(control, label: label) }
         guard control.role == "AXButton" else { return .ask("Canopy cannot be sure what this control does.") }
         switch control.form {
         case .outside: if pageButtons.contains(label) { return .run }
-        case .search: if ["search", "खोजें", "खोज"].map(normalized).contains(label) { return .run }
+        case .search: if searchLabels.contains(label) { return .run }
         case .inside: return .ask("This button is in a form and may submit it.")
         case .unknown: break
         }

@@ -343,6 +343,30 @@ struct ActionRiskTests {
         }
     }
 
+    @Test func safariSearchButtonChecksHintsAndDestination() {
+        let search = RiskControl(role: "AXButton", label: "Search", hints: ["Search Best Buy"],
+                                 bundle: "com.apple.Safari", web: true, page: "https://shop.example/search", form: .search)
+        #expect(outcome(.drivePress(search)) == .ask)
+        for form in [RiskControl.Form.unknown, .inside, .outside] {
+            var other = search
+            other.form = form
+            #expect(outcome(.drivePress(other)) == .refuse)
+        }
+        for instruction in ["Buy now", "Pay remaining balance", "Complete order", "Search and buy tickets now"] {
+            var other = search
+            other.hints.append(instruction)
+            #expect(outcome(.drivePress(other)) == .refuse)
+            other = search
+            other.label = instruction
+            #expect(outcome(.drivePress(other)) == .refuse)
+        }
+        for path in ["/checkout", "/pay", "/item?do=buy_now"] {
+            var other = search
+            other.url = "https://shop.example" + path
+            #expect(outcome(.drivePress(other)) == .refuse)
+        }
+    }
+
     @Test func safariFormButtonsUseCheckoutPageEvidence() {
         var button = RiskControl(role: "AXButton", label: "Next", bundle: "com.apple.Safari", web: true,
                                  page: "https://shop.example/cart", form: .inside)
@@ -475,6 +499,16 @@ struct ActionRiskTests {
             return outcome(.drivePress(control))
         }
         #expect(link("Best Buy", "/") == .ask)
+        for title in ["View complete order history", "View my complete order history", "Show the complete order history"] {
+            let slug = title.lowercased().replacingOccurrences(of: " ", with: "-")
+            #expect(link(title, "/account/orders") == .ask)
+            #expect(link("Read more", "/account/" + slug) == .ask)
+            #expect(link(title, "/checkout") == .refuse)
+            #expect(link(title + " and complete your order", "/account/orders") == .refuse)
+            #expect(link("Place order — " + title, "/account/orders") == .refuse)
+            #expect(link(title + " and pay now", "/account/orders") == .refuse)
+        }
+        #expect(link("Complete order", "/account/orders") == .refuse)
         for lookup in ["Track your order", "View my order", "View order history", "Check order status", "Find order details"] {
             for title in ["Best Buy \(lookup)", lookup.replacingOccurrences(of: "order", with: "Best Buy order"),
                           "\(lookup) at Best Buy"] {
