@@ -2326,12 +2326,53 @@ public final class DesktopActionExecutor {
         }
     }
 
-    // The action-local generalConsent callback is gone by terminal delivery.
-    package func currentDraftDecline(_ review: DraftReview, turn: UUID, current: @escaping () -> Bool) -> Bool {
-        guard let window, let focused, review.turn == turn, review.current,
-              blankDraftScan(review.fresh.origin, command: review.command, editor: (window, focused), current: current) == review.fresh
-        else { return false }
-        return review.current
+    // Only the terminal receipt may consult the settled command. The returned
+    // comparison holds local identities, never an edit lease or writer grant.
+    package func currentDraftDecline(_ review: DraftReview, turn: UUID,
+                                     current: @escaping () -> Bool) -> DraftComparison? {
+        guard let window, let focused, let scope = boundScope, review.turn == turn, review.current,
+              blankDraftScan(review.fresh.origin, command: review.command, editor: (window, focused), current: current) == review.fresh,
+              review.current else { return nil }
+        return DraftComparison(review: review, window: window, field: focused) { [weak self] in
+            guard let self else { return nil }
+            return self.readDeclinedEditor(review, scope: scope)
+        }
+    }
+
+    private func readDeclinedEditor(_ review: DraftReview, scope: WindowCaptureScope) -> (AXUIElement, [AXUIElement])? {
+        let scan = review.fresh
+        guard let app, let window, let focused, let authority else { return nil }
+        func current() -> Bool {
+            review.current && authority.mode == .drive && authority.activeRevision == scan.origin.revision &&
+                !authority.hasUnresolvedWrite && authority.stopTimingSnapshot().stopRequestedAt == nil &&
+                self.app === app && app.isActive && !app.isTerminated && app.bundleIdentifier == "com.apple.TextEdit" &&
+                self.boundScope == scope && self.scopeID == scan.origin.scopeID && self.captureGeneration == scan.generation &&
+                self.observationCurrent(scan.binding) && self.activeLayer == nil && !self.hasSensitiveContent &&
+                self.ownsFocusedEditor(focused, in: window, ref: scan.fieldRef) && VerifiedTarget.resolve(scope) == scope
+        }
+        guard current() else { return nil }
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.04)
+        let deadline = min(review.expires, .now + .milliseconds(700))
+        let budget = AXReadBudget(deadline: deadline)
+        let nodes = AXTraversal.scan([window], limit: Self.generalScanLimit, withinBudget: { budget.available }, children: children)
+        let cache = AXReadCache.window()
+        let layer = transientLayer(root: root, window: window, observed: nodes, deadline: deadline, cache: cache)
+        guard layer.0 == nil, layer.1 == .complete, budget.available else { return nil }
+        let reader = budget.limiting(reader(cache))
+        let found = AXWindowScan(nodes, root: window, bundle: scope.bundle, general: true, reader: reader,
+                                 label: { budget.available ? cache.rawLabel($0) : "" }, withinBudget: { budget.available })
+        guard !found.hasUntraced, found.approvalRefusal(layer: layer.1) == nil else { return nil }
+        var fields: [AXUIElement] = []
+        for node in nodes.nodes {
+            let role = reader.role(node)
+            guard !role.isEmpty, budget.available else { return nil }
+            if role == kAXTextAreaRole { fields.append(node) }
+        }
+        guard fields == [focused], current(),
+              NewDocumentAction.blankDocument(window, field: focused, root: root, pid: app.processIdentifier),
+              budget.available, current() else { return nil }
+        return (window, fields)
     }
 
     private func blankDraftScan(_ origin: DocumentBlankness.Origin, command: String,

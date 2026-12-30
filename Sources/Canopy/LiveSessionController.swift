@@ -115,6 +115,7 @@ final class LiveSessionController: ObservableObject {
     var confirmedVoice: VoiceRoute? { isLiveStreaming ? requestedVoice : nil }
     var workspaceRecording = false
     let inputMonitor = VoiceInputDeviceMonitor()
+    var pendingDraftCorrection: PendingDraftCorrection?
     var currentTurn: ConversationTurn?
     var clarifyingParagraph = false
     var paragraphEdit: ParagraphEdit?
@@ -233,6 +234,9 @@ final class LiveSessionController: ObservableObject {
     @discardableResult
     func submitDraft(destination: UUID? = nil) -> Bool {
         guard canSubmitDraft, admitRequest(draft.text) else { return false }
+        if handleDraftCorrection(draft.text, typed: destination == nil && voiceDraftReview.stage == .idle) {
+            return false
+        }
         let pointing = draft.spokenRequest
         if pointing != nil && pointing?.points == nil {
             draft.notice = Self.pointAgain
@@ -511,6 +515,10 @@ final class LiveSessionController: ObservableObject {
         settleLiveAnswer()
         if currentTurn?.usedAppNotes == true || unresolved { modelIntentID = nil }
         currentTurn?.finish(status, summary: summary, unresolved: unresolved)
+        if let turn = currentTurn, turn.confirmedDraftDecline, status == .refused, !unresolved, !turn.uncertain {
+            pendingDraftCorrection = turn.draftComparison
+        }
+        currentTurn?.draftComparison = nil
         if let currentTurn { appNotes.preferenceLearning.finish(currentTurn, in: conversations) }
         tracingTextEdit = false
         currentTurn = nil
@@ -526,6 +534,7 @@ final class LiveSessionController: ObservableObject {
                 pendingMotion = nil
                 restartRecoveryOffer = nil
                 writtenHints.cancel()
+                pendingDraftCorrection = nil
             } else { leavePlanOnly() }
         }
     }
@@ -546,7 +555,10 @@ final class LiveSessionController: ObservableObject {
     var liveVoiceQueries = Set<String>()
     @Published var micEnabled = false {
         didSet {
-            if !micEnabled {
+            if micEnabled {
+                pendingDraftCorrection = nil
+                currentTurn?.invalidateDraftComparison()
+            } else {
                 captureID = nil
                 voiceStartupTask?.cancel()
                 voiceStartupTask = nil
@@ -1013,6 +1025,8 @@ final class LiveSessionController: ObservableObject {
         didSet {
             pendingMotion = nil
             activeGroundedGuide = nil
+            pendingDraftCorrection = nil
+            currentTurn?.draftComparison = nil
             if let preview = memoryMutationPreview {
                 memoryMutationPreview = nil
                 clearLocalMemoryReply(matching: preview.message)

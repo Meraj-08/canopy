@@ -579,10 +579,11 @@ extension LiveSessionController {
             guard let self, let conn, self.connection === conn, self.authority === conn.authority,
                   self.isRunning, self.taskStarted, self.activeMode == .drive, self.correctionPhase == .idle,
                   let turn = self.currentTurn, !turn.uncertain, !turn.confirmedDraftDecline,
-                  self.executor?.currentDraftDecline(review, turn: turn.entryID, current: {
+                  let comparison = self.executor?.currentDraftDecline(review, turn: turn.entryID, current: {
                       self.generalAccess(reviewing: true).allowed && self.targetIsCurrent
-                  }) == true else { return }
+                  }) else { return }
             turn.confirmDraftDecline()
+            self.stageDraftComparison(comparison, turn: turn)
         }
         let stream = await conn.eventStream(onHistory: { [weak self, weak conn] notice in
             guard let self, let conn, self.connection === conn else { return }

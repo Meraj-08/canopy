@@ -21,7 +21,7 @@ FIELD = dict(ref=2, label="Body", role="AXTextArea", focused=True, enabled=True,
              frame=[20, 20, 500, 300])
 
 
-class DocumentFixture:
+class DocumentSession:
     goal = "open TextEdit, create a new document, type amber"
     script = (OPEN, CREATE, TYPE, 'done "Typed"', 'complete')
     opened = dict(PairedOpenFixture.opened, elements=[dict(FIELD, ref=1, value="existing")])
@@ -74,6 +74,20 @@ class DocumentFixture:
         self.assertEqual(len(self.actions), count)
         return task
 
+    async def draft_scan(self):
+        edit = await self.reviewed_edit()
+        review = dict(review_id=REVIEW, creation_cmd_id=self.actions[1]["cmd_id"], field_ref=7)
+        scan = dict(self.draft, capture_generation=self.session.capture_generation + 1,
+                    elements=[dict(FIELD, ref=7)], draft_review=review)
+        return edit, scan
+
+    def refuse_draft(self, edit, **changes):
+        refusal = dict(ok=False, verified=False, dispatch_certainty="not_sent", retryable=False,
+                       decision="draft_declined", message="Review ended.")
+        self.result(edit, None, "", **dict(refusal, **changes))
+
+
+class DocumentFixture(DocumentSession):
     async def test_verified(self):
         edit = await self.reviewed_edit()
         self.result(edit, dict(self.draft, capture_generation=self.session.capture_generation + 1,
@@ -214,18 +228,6 @@ class DocumentFixture:
         await self.read("error")
         self.assertEqual(record.status, "declined")
         self.assertEqual(len(self.actions), 3)
-
-    async def draft_scan(self):
-        edit = await self.reviewed_edit()
-        review = dict(review_id=REVIEW, creation_cmd_id=self.actions[1]["cmd_id"], field_ref=7)
-        scan = dict(self.draft, capture_generation=self.session.capture_generation + 1,
-                    elements=[dict(FIELD, ref=7)], draft_review=review)
-        return edit, scan
-
-    def refuse_draft(self, edit, **changes):
-        refusal = dict(ok=False, verified=False, dispatch_certainty="not_sent", retryable=False,
-                       decision="draft_declined", message="Review ended.")
-        self.result(edit, None, "", **dict(refusal, **changes))
 
     async def test_creation_binds_task_before_review_without_progress(self):
         self.assertIsNone(self.session.on_progress)
@@ -567,3 +569,42 @@ class TestTyped(DocumentFixture, PairedOpenFixture):
 
 class TestSpoken(DocumentFixture, PairedOpenFixture):
     spoken = True
+
+
+class TestDraftProgress(DocumentSession, PairedOpenFixture):
+    spoken = False
+    options = dict(PairedOpenFixture.options, revoked_tasks=[],
+                   capabilities=[*PairedOpenFixture.options["capabilities"], "task.progress"])
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.progress = []
+        send = self.socket.send
+
+        async def capture(wire):
+            event = Envelope.from_json(wire)
+            if event.type == "task.progress":
+                self.progress.append(event.data["id"])
+            else:
+                await send(wire)
+
+        self.socket.send = capture
+
+    async def test_decline_receipt_cannot_resume_with_replacement(self):
+        edit, scan = await self.draft_scan()
+        self.observation("ax.elements", scan, cmd_id=edit)
+        self.refuse_draft(edit)
+        receipt = (await self.read("task.updated")).data["draft_decline"]
+        await self.read("budget.update")
+        calls = len(self.prompts)
+        for token in (receipt["review_id"], self.progress[-1]):
+            self.submit("task.resume", text="resume", resume_id=token,
+                        correction="Correct declined draft: Blue")
+            await self.read("task.started")
+            self.assertEqual((await self.closed(3))["status"], "blocked")
+            await self.read("budget.update")
+        self.assertEqual(len(self.prompts), calls)
+        self.assertFalse(self.session.tasks[receipt["task_id"]].resumable)
+        self.assertIsNone(self.session._draft_decline)
+        self.assertIsNone(self.session._document_origin)
+        self.assertIsNone(self.session.pending_effect)

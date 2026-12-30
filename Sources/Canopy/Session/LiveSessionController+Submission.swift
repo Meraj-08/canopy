@@ -36,6 +36,9 @@ extension LiveSessionController {
         let arrived = typed ? (ResponseTiming.currentUserInputEventMs() ?? ResponseTiming.uptimeMs()) : ResponseTiming.uptimeMs()
         let typedStopInputMs = typed ? ResponseTiming.currentUserInputEventMs() : nil
         guard admitRequest(text) else { return false }
+        if handleDraftCorrection(text, typed: typed && mode == .drive && notes == nil && resuming == nil &&
+                                 requiredReviewTarget == nil && !confirmedResume && routedTarget == nil &&
+                                 spokenPoints == nil && spokenTakeover == nil) { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if discardedContinuation, pausedTask == nil, mode == .drive, !isRunning,
            heldParagraph == nil, progressInCurrentConversation, !interruptedCanvas,

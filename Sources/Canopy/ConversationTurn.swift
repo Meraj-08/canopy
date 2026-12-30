@@ -7,6 +7,12 @@ import Foundation
 final class ConversationTurn {
     let entryID: UUID
     private let store: ConversationStore
+    private(set) var canCompareDraft: Bool
+    func invalidateDraftComparison() {
+        canCompareDraft = false
+        draftComparison = nil
+    }
+    var draftComparison: PendingDraftCorrection?
     private let liveVoice: Bool
     private let transientReply: Bool
     private var appNotesName: String?
@@ -36,6 +42,7 @@ final class ConversationTurn {
                                    excludeFromMemory: !typed || liveVoice || transientReply) else { return nil }
         self.store = store
         self.entryID = id
+        canCompareDraft = typed && mode == .drive && !liveVoice && !transientReply
         self.liveVoice = liveVoice
         self.transientReply = transientReply
     }

@@ -92,4 +92,28 @@ struct DraftReviewTests {
             #expect(taken == nil)
         }
     }
+
+    @MainActor
+    @Test(arguments: ["same", "window", "field", "multiple", "missing", "changed", "expired"])
+    func comparisonConsumesOriginalHandlesOnce(_ scenario: String) throws {
+        let card = review()
+        var exchange = DraftExchange.refused(card)
+        let receipt = try #require(exchange.receive(terminal(card), session: "session", revision: 4))
+        var reads = 0
+        let comparison = DraftComparison(review: scenario == "expired" ? review(expired: true) : receipt, window: 10, field: 20) {
+            reads += 1
+            switch scenario {
+            case "window": return (11, [20])
+            case "field": return (10, [21])
+            case "multiple": return (10, [20, 21])
+            case "missing": return (10, [])
+            case "changed": return nil
+            default: return (10, [20])
+            }
+        }
+        let matched = comparison.consume()
+        #expect(matched == (scenario == "same"))
+        #expect(!comparison.consume())
+        #expect(reads == (scenario == "expired" ? 0 : 1))
+    }
 }
