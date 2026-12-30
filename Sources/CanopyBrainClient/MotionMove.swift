@@ -43,9 +43,9 @@ final class SignedMotion: Sendable {
     var id: UUID? { command.withLock { $0?.0 } }
 
     func commit(_ id: UUID, gate: LiveExecutionAuthority, revision: UInt64, original: String) -> Bool {
-        command.withLock {
-            defer { $0 = nil }
-            guard let (active, expiry) = $0, active == id else { return false }
+        command.withLock { pending in
+            defer { pending = nil }
+            guard let (active, expiry) = pending, active == id else { return false }
             return gate.commitOnce(id, revision: revision, deadline: evidence.deadline,
                                    expiresAt: expiry, replacing: original)
         }
