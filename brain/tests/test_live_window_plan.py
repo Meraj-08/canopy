@@ -7,6 +7,7 @@ if __package__:
 else:
     from test_preliminary_voice import PairedOpenFixture
 
+from canopy_brain.commands import parse_command
 from canopy_brain.dispatch import validate_registered_command
 
 OPEN = 'plan 1 [[],[["app","TextEdit",[]],["window","move TextEdit left",[1]]]] :: open TextEdit'
@@ -16,6 +17,11 @@ MOVE = 'node 2 :: move_window TextEdit left'
 class WindowFixture(PairedOpenFixture):
     goal = "open TextEdit, move TextEdit left"
     script = (OPEN + "\nminimize TextEdit", MOVE, 'done "Placed"')
+
+    def placement(self, verb):
+        clause = f"{verb} TextEdit to the left half"
+        self.goal = f"open TextEdit, {clause}"
+        return OPEN.replace("move TextEdit left", clause)
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -32,7 +38,7 @@ class WindowFixture(PairedOpenFixture):
 
 class TestLiveWindowPlan(WindowFixture):
 
-    async def check_move(self, spoken):
+    async def check_move(self, spoken, *, replies=2):
         opened = await self.begin(spoken)
         move = (await self.read("action.execute")).data
         self.assertEqual(move["kind"], "move_window")
@@ -45,7 +51,7 @@ class TestLiveWindowPlan(WindowFixture):
         self.assertEqual(task["status"], "completed", task)
         self.assertEqual([c.args[0]["kind"] for c in self.validate.call_args_list],
                          ["move_window"] if spoken else ["open", "move_window"])
-        self.assertEqual(len(self.prompts), 2)
+        self.assertEqual(len(self.prompts), replies)
         self.assertTrue(any(plan and [r.cmd_id for r in plan.results] == [opened, move["cmd_id"]]
                             for (_, plan, _), _ in self.observe.call_args_list))
 
@@ -54,6 +60,34 @@ class TestLiveWindowPlan(WindowFixture):
 
     async def test_spoken(self):
         await self.check_move(True)
+
+    async def test_resize(self):
+        self.script = (self.placement("resize"), MOVE, 'done "Placed"', "complete")
+        await self.check_move(False, replies=4)
+
+    async def test_arrange(self):
+        self.script = (self.placement("arrange"), MOVE, 'done "Placed"', "complete")
+        await self.check_move(False, replies=4)
+
+    async def test_spoken_retry_same_window(self):
+        self.script = ("malformed", OPEN, MOVE)
+        await self.check_move(True, replies=3)
+        self.assertEqual([c.args[0].kind.value for c in self.process.await_args_list],
+                         ["open", "done", "move_window"])
+
+    async def test_spoken_retry_changed_window(self):
+        self.script = ("malformed", OPEN, MOVE)
+
+        def parse(line):
+            if line == "malformed":
+                self.session.observed_window_id += 1
+            return parse_command(line)
+
+        with patch("canopy_brain.recovery.parse_command", side_effect=parse):
+            await self.begin(True)
+            task = (await self.read("task.updated")).data["task"]
+        self.assertEqual(task["status"], "stale")
+        self.assertEqual([c.args[0].kind.value for c in self.process.await_args_list], ["open", "done"])
 
     async def test_direction_only_placement(self):
         self.goal = "open TextEdit, left half"
@@ -106,6 +140,12 @@ class TestWindowRejections(WindowFixture):
 
     async def test_wrong_window_action(self):
         await self.rejected("node 2 :: minimize TextEdit")
+
+    async def test_resize_rejects_minimize(self):
+        await self.rejected("node 2 :: minimize TextEdit", first=self.placement("resize"))
+
+    async def test_arrange_rejects_minimize(self):
+        await self.rejected("node 2 :: minimize TextEdit", first=self.placement("arrange"))
 
     async def test_wrong_app(self):
         await self.rejected("node 2 :: move_window Safari left")

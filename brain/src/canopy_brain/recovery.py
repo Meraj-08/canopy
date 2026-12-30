@@ -2068,7 +2068,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         # A direction alone must describe the entire placement. A word
         # boundary after "right" also matches "right-click the file".
         if (_POSITION.fullmatch(clause)
-                or (re.match(r"^(?:move|place|put|snap|tile|position)\s", clause)
+                or (re.match(r"^(?:move|place|put|snap|tile|position|resize|arrange)\s", clause)
                     and _POSITION.search(clause))):
             placement_app = requested_app(task.steps[0]["request"])
     placement_target = None
@@ -2131,6 +2131,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             # verified checklist step for a later correction.
             if not preliminary_open_id or (cursor == 1 and task.steps[0]["state"] == "verified"):
                 task.verified_prefix.append(row)
+                if placement_app and preliminary_open_id:
+                    # Pin the reobserved window before any planner reply or retry.
+                    placement_target = session._plan_target()
                 if eff:
                     extra_prior.append(eff)
                     task.verified_inputs.append(eff)
@@ -2604,9 +2607,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         if observed.results:
                             prefix = observed.project([(1, preliminary_open_id, cmd)])
                             if prefix:
+                                if placement_app and placement_target != session._plan_target():
+                                    return finish("stale", "Check the opened window before moving it.")
                                 plan, projection = observed, prefix
-                                if placement_app:
-                                    placement_target = session._plan_target()
                     rejected += 1
                     record_plan_attempt("blocked")
                     history.append(dict(
