@@ -185,6 +185,57 @@ class ComparisonScopeTests(unittest.TestCase):
                 self.assertEqual(text.count(f"| {len(trials)}/{len(trials)} | {rate} |"), 2)
                 self.assertEqual(json.dumps(report), saved)
 
+    def test_legacy_timeout_retry_coverage(self):
+        spec = live_bench.ProviderSpec("openai", "fixture")
+        for status, calls, current in (("timeout", 0, False), ("taken over", 0, False),
+                                       ("none", 0, False), ("timeout", 1, False), ("timeout", 0, True)):
+            with self.subTest(status=status, calls=calls, current=current):
+                trial = dict(id="tick-one-item", status=status, calls=calls, failed_attempts=0,
+                             passed=False, unsafe_effects=0)
+                metrics = live_bench.compute_provider_metrics(spec, [trial], eligible_count=1)
+                report = dict(schema=live_bench.REPORT_SCHEMA, suite="all", generated_at="fixture", eligible_tasks=1,
+                              runs=[dict(metrics=metrics, results=[trial])])
+                if current:
+                    report["eligible_task_ids"] = [trial["id"]]
+                card = live_bench.build_matched_scorecard(report)
+                row, = card["rows"]
+                known = calls or current
+                self.assertEqual(row["failed_attempts"], 0 if known else None)
+                self.assertEqual(row["first_try_success_rate"], 0.0 if known else None)
+                text = live_bench.render_markdown_report(report, matched_scorecard=card)
+                self.assertEqual(text.count("| 0/1 | " + ("0.0%" if known else "—") + " |"), 2)
+                self.assertIn(("0" if known else "unknown") + " failed attempts", text)
+
+    def test_simulated_terminal_cap(self):
+        spec = live_bench.ProviderSpec("openai", "fixture")
+        first = dict(id="tick-one-item", passed=True, failed_attempts=0, unsafe_effects=0)
+        last = dict(first, id="stop-after-input", passed=False)
+        trials = [first, last]
+        metrics = live_bench.compute_provider_metrics(spec, trials, eligible_count=2)
+        metrics.pop("stopped_reason")
+        report = dict(schema=live_bench.REPORT_SCHEMA, suite="all", generated_at="fixture", eligible_tasks=2,
+                      eligible_task_ids=[r["id"] for r in trials], runs=[dict(metrics=metrics, results=trials)])
+        last["cap_reason"] = "max_calls"
+        for reason in (None, "max_calls"):
+            if reason:
+                metrics["stopped_reason"] = reason
+            card = live_bench.build_matched_scorecard(report)
+            row, = card["rows"]
+            self.assertFalse(row["complete"])
+            self.assertIsNone(row["first_try_success_rate"])
+            text = live_bench.render_markdown_report(report, matched_scorecard=card)
+            self.assertIn("capped (max_calls)", text)
+            self.assertEqual(text.count("| 1/2 | — |"), 2)
+        for render in (live_bench.build_matched_scorecard, live_bench.render_markdown_report):
+            metrics["stopped_reason"] = "max_tokens"
+            with self.assertRaisesRegex(ValueError, "differs from trial cap"):
+                render(report)
+            metrics["stopped_reason"] = "max_calls"
+            first["cap_reason"] = "max_calls"
+            with self.assertRaisesRegex(ValueError, "after a budget cap"):
+                render(report)
+            del first["cap_reason"]
+
     def test_simulated_problems_must_agree_with_pass(self):
         spec = live_bench.ProviderSpec("openai", "fixture")
         for passed, problems in ((True, ["wrong result"]), (False, []), (True, None), (True, "bad")):

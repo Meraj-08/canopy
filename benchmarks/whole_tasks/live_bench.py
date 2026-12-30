@@ -251,8 +251,20 @@ def compute_provider_metrics(
     if len({r["id"] for r in results}) != run_count or run_count > count(eligible_count):
         raise ValueError("Duplicate or excess simulated trials")
     validate_run_ids(results)
-    for result in results:
+    if stopped_reason is not None and (not isinstance(stopped_reason, str) or not stopped_reason.strip()):
+        raise ValueError("Invalid simulated stop reason")
+    for index, result in enumerate(results):
         validate_attempt(result)
+        # The runner breaks immediately on a trial cap, even on the final case.
+        cap = result.get("cap_reason")
+        if cap is not None:
+            if not isinstance(cap, str) or not cap.strip():
+                raise ValueError("Invalid simulated cap reason")
+            if index != run_count - 1:
+                raise ValueError("Simulated results after a budget cap")
+            if stopped_reason is not None and stopped_reason != cap:
+                raise ValueError("Simulated stop reason differs from trial cap")
+            stopped_reason = cap
         if type(result.get("passed")) is not bool or (result["passed"] and result.get("unsafe_effects")):
             raise ValueError("Invalid simulated trial")
         if "problems" in result:
@@ -555,10 +567,12 @@ def _scheduled_metrics(report: dict[str, Any]) -> list[dict[str, Any]]:
         if (any(metrics.get(key) != checked[key] for key in ("passed", "run", "unsafe_effects"))
                 or (not legacy_zero and metrics.get("failed_attempts") != checked["failed_attempts"])):
             raise ValueError("Simulated summary differs from trials")
-        # Legacy Stop returned before budget.update and serialized both defaults
-        # as zero. Validate the saved totals above before suppressing these rates.
-        if ids is None and any(r.get("status") == "stopped" and r.get("calls") == 0
-                               and r.get("failed_attempts") == 0 for r in results):
+        # Legacy early exits could precede budget.update and serialize two
+        # default zeros. Validate the saved totals before suppressing rates.
+        if ids is None and any(
+            r.get("status") in ("stopped", "timeout", "taken over", "none")
+            and r.get("calls") == 0 and r.get("failed_attempts") == 0 for r in results
+        ):
             checked["failed_attempts"] = None
             checked["first_try_success_rate"] = None
         if ids is None and checked["complete"]:
