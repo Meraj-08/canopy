@@ -80,11 +80,12 @@ struct NativeGateTests {
 
     @Test(arguments: [
         "move_scope_step", "move_scope_arrival",
+        "move_hidden_step", "move_hidden_arrival", "move_hidden_disjoint",
         "move_pixels_step", "move_pixels_arrival",
         "move_consent_step", "move_consent_arrival",
         "move_lookup_fresh", "move_lookup_step", "move_lookup_arrival",
         "move_static", "move_noise", "move_unrelated", "move_preflight", "move_motion", "move_arrival",
-        "move_consent", "move_expired", "move_pause", "move_during_scan", "move_takeover", "move_refresh",
+        "move_consent", "move_expired", "move_pause", "move_during_scan", "move_takeover", "move_refresh", "move_refresh_hidden",
         "move_budget", "move_stale", "move_scan", "move_wait_stop", "move_no_identity",
         "move_drift", "move_stop", "move_replaced", "move_recover", "move_stalled",
         "move", "click", "double", "triple", "right", "middle", "drag", "scroll", "display_click",
@@ -313,6 +314,18 @@ struct NativeGateTests {
             image: .init(binding: image, preview: frame, current: currentImage, matchingTimestamp: {
                              // After a post, matchingTimestamp runs at the final checkpoint.
                              // Keep the frame fresh while the capture queue changes the goal.
+                             if primitive.hasPrefix("move_hidden_"), !lookupRan,
+                                distances.count == (primitive == "move_hidden_arrival" ? 5 : 1) {
+                                 duringConsent = {
+                                     let disjoint = primitive == "move_hidden_disjoint"
+                                     sample(at: disjoint ? 24 : 2)
+                                     #expect(stream?.activeMotionCache?.latestMotionSignal?.windowPointBounds?.contains(goal) == !disjoint)
+                                     sample()
+                                     sample()
+                                     #expect(stream?.activeMotionCache?.latestMotionSignal?.kind == .staticScene)
+                                     #expect(stream?.activeMotionCache?.matches(image, now: stamp) == true)
+                                 }
+                             }
                              if !lookupRan && ((primitive == "move_consent_step" && distances.count == 1) ||
                                                (primitive == "move_consent_arrival" && distances.count == 5)) {
                                  duringConsent = targetChange
@@ -338,9 +351,14 @@ struct NativeGateTests {
                                 distances.count == (primitive == "move_lookup_arrival" ? 5 : 1) {
                                  simulatedTime = Date().timeIntervalSince1970 + 0.5
                              }
-                             if primitive == "move_refresh", !distances.isEmpty, !injected {
+                             if primitive.hasPrefix("move_refresh"), !distances.isEmpty, !injected {
                                  injected = true
                                  targetChange()
+                                 if primitive == "move_refresh_hidden" {
+                                     sample()
+                                     sample()
+                                     #expect(stream?.latestLocalMotionSignal?.kind == .staticScene)
+                                 }
                                  return false
                              }
                              if primitive == "move_refresh", injected { sample() }
@@ -486,7 +504,8 @@ struct NativeGateTests {
                     && authority.hasUnresolvedWrite && broker.hasBlockingReceipts && approved == 1 && penDowns == 1, "\(result)")
             let drawn = transport.events.count { if case .mouseDragged = $0 { true } else { false } }
             #expect(drawn == 3)
-        case "move_lookup_step", "move_lookup_arrival", "move_consent_step", "move_consent_arrival",
+        case "move_hidden_step", "move_hidden_arrival",
+             "move_lookup_step", "move_lookup_arrival", "move_consent_step", "move_consent_arrival",
              "move_pixels_step", "move_pixels_arrival", "move_scope_step", "move_scope_arrival":
             #expect(lookupRan && !result.ok && !result.verified && !result.retryable)
             #expect(result.dispatchCertainty == .possiblySent && authority.hasUnresolvedWrite)
@@ -495,13 +514,14 @@ struct NativeGateTests {
                 #expect(stream?.consentIsCurrent == true && scopeChecksAfterLoss == 0)
                 #expect(transport.events.count == distances.count)
             }
-        case "move_static", "move_noise", "move_unrelated", "move_lookup_fresh":
-            if primitive == "move_lookup_fresh" { #expect(lookupRan) }
+        case "move_static", "move_noise", "move_unrelated", "move_lookup_fresh", "move_hidden_disjoint":
+            if primitive == "move_lookup_fresh" || primitive == "move_hidden_disjoint" { #expect(lookupRan) }
             #expect(result.dispatchCertainty == .dispatched && approved == 1 && transport.cursorLocation == goal)
             #expect(distances.count == 5 && transport.events.count == distances.count)
         case "move_preflight", "move_expired":
             #expect(result.dispatchCertainty == .notSent && transport.events.isEmpty && !authority.hasUnresolvedWrite)
-        case "move_motion", "move_arrival", "move_consent", "move_pause", "move_during_scan", "move_takeover", "move_refresh":
+        case "move_motion", "move_arrival", "move_consent", "move_pause", "move_during_scan", "move_takeover",
+             "move_refresh", "move_refresh_hidden":
             #expect(result.dispatchCertainty == .possiblySent && !result.ok && !result.retryable && authority.hasUnresolvedWrite)
             #expect(distances.count == (primitive == "move_arrival" ? 5 : 1))
             #expect(transport.events.count == distances.count && approved == 1)

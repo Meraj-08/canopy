@@ -686,6 +686,62 @@ struct LocalMotionDetectorTests {
         )
     }
 
+    @Test func motionHistoryOverflowRequiresANewerBasis() {
+        let cache = productionCache()
+        let quiet = flatGrid(80)
+        var changed = quiet
+        paintRect(in: &changed, cols: 20...24, rows: 4...8, luma: 180)
+        let first = capturedFrame(quiet, seq: 1, at: 10)
+        #expect(admit(quiet, to: cache, at: 10))
+        #expect(cache.publish(first))
+        // Overflow the 128-entry bound with disjoint changes. Even a goal
+        // outside all retained rectangles needs coverage back to its basis.
+        for index in 1...130 {
+            #expect(admit(index.isMultiple(of: 2) ? quiet : changed, to: cache, at: 10 + Double(index) / 100))
+        }
+        let restored = capturedFrame(quiet, seq: 131, at: 11.3)
+        #expect(cache.publish(restored))
+        #expect(!admit(quiet, to: cache, at: 11.31))
+        let goal = CGPoint(x: 220, y: 200)
+        let old = VisualFrameBinding(first, layoutRevision: 0)
+        let fresh = VisualFrameBinding(restored, layoutRevision: 0)
+        #expect(cache.matches(old, now: 11.31))
+        #expect(!cache.matchingSnapshot(old, now: 11.31, goal: goal).matches)
+        #expect(cache.matchingSnapshot(fresh, now: 11.31, goal: goal).matches)
+    }
+
+    @Test func motionHistoryFollowsTheSignedBasisAndGoalWithinOneCache() {
+        let cache = productionCache()
+        let quiet = flatGrid(80)
+        var changed = quiet
+        paintRect(in: &changed, cols: 2...6, rows: 4...8, luma: 180)
+        let first = capturedFrame(quiet, seq: 1, at: 10)
+        let restored = capturedFrame(quiet, seq: 3, at: 10.1)
+        let old = VisualFrameBinding(first, layoutRevision: 0)
+        let fresh = VisualFrameBinding(restored, layoutRevision: 0)
+        let goal = CGPoint(x: 220, y: 200)
+        let elsewhere = CGPoint(x: 820, y: 200)
+        #expect(admit(quiet, to: cache, at: 10))
+        #expect(cache.publish(first))
+        #expect(admit(changed, to: cache, at: 10.05))
+        #expect(cache.latestMotionSignal?.windowPointBounds?.contains(goal) == true)
+        #expect(admit(quiet, to: cache, at: 10.1))
+        #expect(cache.publish(restored))
+        #expect(!admit(quiet, to: cache, at: 10.15))
+        #expect(cache.latestMotionSignal?.kind == .staticScene)
+        #expect(cache.matches(old, now: 10.15))
+        #expect(cache.matchingSnapshot(old, now: 10.15, goal: elsewhere).matches)
+        #expect(!cache.matchingSnapshot(old, now: 10.15, goal: goal, requireAppearance: false).matches)
+        #expect(cache.matchingSnapshot(fresh, now: 10.15, goal: goal).matches)
+        #expect(!cache.matchingSnapshot(old, now: 10.15, goal: goal).matches)
+        #expect(!cache.matchingSnapshot(fresh, now: 12, goal: goal).matches)
+
+        let independent = productionCache()
+        #expect(admit(quiet, to: independent, at: 10))
+        #expect(independent.publish(first))
+        #expect(independent.matchingSnapshot(old, now: 10.15, goal: goal).matches)
+    }
+
     @Test(arguments: [15, 30, 60])
     func sparseMaterialStartupChangeRetiresThePreviousFrame(fps: Int) {
         let step = 1.0 / Double(fps)
