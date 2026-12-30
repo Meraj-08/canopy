@@ -916,6 +916,9 @@ extension GeneralActionTests {
         let buy = RiskControl(role: "AXLink", label: "Read more", bundle: safari, web: true,
                               url: "https://example.com/item?do=buy_now", page: "https://example.com/start")
         cases.append(("Purchase query", "ax_press", .drivePress(buy)))
+        let tickets = RiskControl(role: "AXLink", label: "Summer festival - Buy tickets now", bundle: safari,
+                                  web: true, url: "https://example.com/tickets", page: "https://example.com/")
+        cases.append(("Ticket purchase", "ax_press", .drivePress(tickets)))
         let bookmark = RiskControl(role: "AXMenuItem", label: "Best Buy", bundle: safari, surface: .menu,
                                    url: buy.url, menuBar: "Bookmarks")
         cases.append(("Purchase bookmark", "menu", QuietMenu.risk(bookmark, appleSigned: true,
@@ -947,7 +950,7 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 28)
+        #expect(cases.count == 29)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()

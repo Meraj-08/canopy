@@ -362,6 +362,14 @@ struct ActionRiskTests {
                                       web: true, url: "https://example.org" + path, page: "https://example.org/")
             return outcome(.drivePress(control))
         }
+        for separator in [" - ", " – ", " — ", "  -  ", "\t-\t"] {
+            let festival = "Summer festival" + separator
+            #expect(link(festival + "Buy tickets now", "/tickets") == .refuse)
+            #expect(link(festival + "Pay remaining balance", "/tickets") == .refuse)
+            #expect(link(festival + "Where to buy tickets", "/tickets") == .ask)
+            #expect(link(festival + "Schedule", "/checkout") == .refuse)
+        }
+        #expect(link("Read more", "/where-to-buy-tickets") == .ask)
         #expect(link("Where to buy", "/stores") == .ask)
         #expect(link("Where to buy Apple products", "/stores") == .ask)
         #expect(link("Read more", "/where-to-buy-google-pixel") == .ask)
