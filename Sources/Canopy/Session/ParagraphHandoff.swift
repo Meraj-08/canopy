@@ -85,7 +85,6 @@ final class ParagraphHandoff {
     var reference = ""
     var remaining: [String] = []
     var destination: ParagraphDocuments.Stamp?
-    var before: ParagraphDocuments?
     var createdWindow: AXUIElement?
     var gateToken: ReadContentGate.TaskToken?
     var confirmed = false
@@ -93,8 +92,7 @@ final class ParagraphHandoff {
     var choices: [AXUIElement: ParagraphDocuments.Stamp]?
     var resumeStamp: ParagraphDocuments.Stamp?
     var resumeCaret: NSRange?
-    var needsSourceCheck = false
-    var sourceCurrent: Bool { !needsSourceCheck || source.isCurrent() }
+    var sourceCurrent: Bool { source.reorder != nil || source.isCurrent() }
     fileprivate var approvedRange: NSRange?
     var reviewCurrent: Bool {
         guard let destination, let approvedRange else { return false }
@@ -143,9 +141,9 @@ final class ParagraphHandoff {
                   range.length == 0 || source.reorder == range else { return false }
             destination = stamp
             approvedRange = range
-            before = documents
             let ticket = transfer.ticket
-            executor.paragraphWrite = ParagraphWrite(source: source, destination: stamp, reference: reference,
+            executor.paragraphWrite = ParagraphWrite(source: source, destination: stamp, before: documents,
+                reference: reference,
                 current: { [weak self] in
                     guard let self else { return false }
                     return self.transfer.ticket == ticket && self.transfer.ready && self.sourceCurrent
@@ -157,9 +155,9 @@ final class ParagraphHandoff {
     }
 
     func settle(_ result: DesktopResult) {
-        transfer.settle(result.dispatchCertainty)
-        guard result.ok, result.verified, transfer.reachedDocument, let destination, let before else { return }
-        confirmed = before.verified(destination, text: source.text)
+        let verified = result.ok && result.verified && !result.partialChange && result.dispatchCertainty == .observedEffect
+        transfer.settle(verified ? .observedEffect : .possiblySent)
+        confirmed = verified && transfer.reachedDocument
     }
 }
 
@@ -198,7 +196,6 @@ extension LiveSessionController {
         let held = ParagraphHandoff(source: move.source, request: transfer.original)
         held.transfer = transfer
         held.gateToken = move.gateToken
-        held.needsSourceCheck = true
         held.excluded = move.excluded
         held.resumeStamp = move.destination ?? move.resumeStamp
         held.resumeCaret = move.approvedRange ?? move.resumeCaret
@@ -366,7 +363,6 @@ extension LiveSessionController {
         let ready = handoff.source.reorder == nil && handoff.transfer.redirect()
         let previous = handoff.destination?.identity.window ?? handoff.createdWindow
         if let previous { handoff.excluded.insert(previous) }
-        handoff.needsSourceCheck = true
         handoff.resumeStamp = nil
         handoff.resumeCaret = nil
         let ticket = handoff.transfer.ticket

@@ -35,8 +35,7 @@ package struct ParagraphTransfer {
         guard state == .sending else { return }
         switch outcome {
         case .observedEffect: state = .received
-        case .notSent: state = .ready
-        case .possiblySent, .dispatched: state = .uncertain
+        case .notSent, .possiblySent, .dispatched: state = .uncertain
         }
     }
 
@@ -243,14 +242,13 @@ package struct ParagraphDocuments {
         return Self(inventory: .init(values: stamps))
     }
 
-    package func verified(_ destination: Stamp, text: String) -> Bool {
+    func verified(_ destination: Stamp, expected: String, after: Self?) -> Bool {
         let key = destination.identity.window
-        guard let after = Self.observe()?.inventory.values, inventory.unchanged(except: key, current: after),
-              let current = after[key], !current.minimized, !destination.minimized,
-              current.identity == destination.identity, current.editor == destination.editor,
-              !current.editor.protectedParagraphField, let value = current.editor.editorText,
-              SHA256.hash(data: Data(value.utf8)) == current.digest else { return false }
-        return ParagraphTransfer.once(text, in: value)
+        guard inventory.values[key] == destination, let values = after?.inventory.values,
+              inventory.unchanged(except: key, current: values),
+              let current = values[key], !current.minimized, !destination.minimized,
+              current.identity == destination.identity, current.editor == destination.editor else { return false }
+        return current.digest == SHA256.hash(data: Data(expected.utf8))
     }
 }
 
@@ -260,17 +258,33 @@ package struct ParagraphDocuments {
 package struct ParagraphWrite {
     let source: ParagraphSource
     let destination: ParagraphDocuments.Stamp
+    let before: ParagraphDocuments
     let reference: String
     let current: @MainActor () -> Bool
     let begin: @MainActor () -> Bool
 
-    package init(source: ParagraphSource, destination: ParagraphDocuments.Stamp, reference: String,
+    package init(source: ParagraphSource, destination: ParagraphDocuments.Stamp, before: ParagraphDocuments, reference: String,
                  current: @escaping @MainActor () -> Bool, begin: @escaping @MainActor () -> Bool) {
         self.source = source
         self.destination = destination
+        self.before = before
         self.reference = reference
         self.current = current
         self.begin = begin
+    }
+
+    /// Field readback alone cannot settle the native command. Keep failed proof
+    /// unresolved in both the execution authority and the broker.
+    func reconcile(_ result: DesktopResult, expected: String, observe: () -> ParagraphDocuments?,
+                   stillFocused: () -> Bool) -> DesktopResult {
+        guard result.verified else { return result }
+        guard result.ok, !result.partialChange, result.dispatchCertainty == .observedEffect,
+              source.reorder != nil || source.isCurrent(),
+              before.verified(destination, expected: expected, after: observe()),
+              stillFocused() else {
+            return .failure("Could not confirm the paragraph transfer. Check TextEdit before continuing.")
+        }
+        return result
     }
 
     func matches(field: AXUIElement, destination identity: EditDestination<AXUIElement>?, prior: String) -> Bool {

@@ -1571,7 +1571,8 @@ extension InterruptRedirectTests {
             handoff.destination = stamp
             if operation == "move" {
                 session.paragraph = handoff
-                executor.paragraphWrite = ParagraphWrite(source: source, destination: stamp, reference: "fixture",
+                executor.paragraphWrite = ParagraphWrite(source: source, destination: stamp,
+                    before: ParagraphDocuments(inventory: .init(values: [stamp.identity.window: stamp])), reference: "fixture",
                     current: { handoff.transfer.ready }, begin: { handoff.transfer.begin(handoff.transfer.ticket) })
             } else if operation == "bold" {
                 executor.paragraphBold = ParagraphBold(document: stamp, range: NSRange(location: 0, length: 7))
@@ -1666,7 +1667,8 @@ extension InterruptRedirectTests {
         let executor = DesktopActionExecutor(ownerToken: "fixture", authority: gate)
         session.executor = executor
         if stage != "before" {
-            executor.paragraphWrite = ParagraphWrite(source: source, destination: old, reference: move.reference,
+            executor.paragraphWrite = ParagraphWrite(source: source, destination: old,
+                before: ParagraphDocuments(inventory: .init(values: [old.identity.window: old])), reference: move.reference,
                 current: { move.transfer.ready }, begin: { move.transfer.begin(move.transfer.ticket) })
         }
         if stage == "approval" { session.pendingApproval = "Review Old" }

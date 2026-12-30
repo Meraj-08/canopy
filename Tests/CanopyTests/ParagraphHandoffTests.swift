@@ -1,6 +1,7 @@
 import AppKit
 import CanopySpeech
 import Foundation
+import CryptoKit
 import Testing
 @testable import Canopy
 @testable import CanopyBrainClient
@@ -33,11 +34,28 @@ struct ParagraphHandoffTests {
             var flow = ParagraphTransfer(original: "request")
             #expect(flow.begin(flow.ticket) == true)
             flow.settle(outcome)
-            let redirected = flow.redirect()
-            #expect(redirected == (outcome == .notSent))
+            #expect(flow.uncertain)
+            #expect(flow.begin(flow.ticket) == false)
+            #expect(flow.redirect() == false)
+            flow.settle(.observedEffect)
+            #expect(!flow.reachedDocument)
             flow.cancel()
+            flow.settle(.observedEffect)
+            #expect(!flow.reachedDocument)
             #expect(flow.begin(flow.ticket) == false)
         }
+    }
+
+    @Test func stopDuringAttemptRejectsLateSuccess() {
+        var flow = ParagraphTransfer(original: "request")
+        let ticket = flow.ticket
+        var writes = 0
+        if flow.begin(ticket) { writes += 1 }
+        flow.cancel()
+        flow.settle(.observedEffect)
+        if flow.begin(ticket) { writes += 1 }
+        #expect(writes == 1)
+        #expect(!flow.reachedDocument && !flow.ready)
     }
 
     @Test func exactReadbackAndPrivacy() {
@@ -388,3 +406,97 @@ extension ParagraphHandoffTests {
         #expect(ParagraphHandoff.formattingNotice(for: "type", transfer: swap) == nil)
     }
 }
+
+extension ParagraphHandoffTests {
+    @MainActor @Test(arguments: ["com.apple.Notes", "com.apple.TextEdit"])
+    func reviewedCopyRequiresCurrentSource(_ bundle: String) throws {
+        let target = try #require(DesktopTarget(pid: 120001, bundle: bundle, window: AXUIElementCreateApplication(120001)))
+        for current in [true, false] {
+            let source = ParagraphSource(target: target, name: "Source", text: "Selected", isCurrent: { current })
+            let move = ParagraphHandoff(source: source, request: "Copy this paragraph")
+            #expect(move.sourceCurrent == current)
+            move.settle(.refused("Before input"))
+            #expect(move.transfer.redirect() == true)
+            try #require(move.transfer.begin(move.transfer.ticket) == true)
+            move.settle(.refused("Contradictory receipt"))
+            move.settle(.success("Late receipt"))
+            #expect(move.transfer.uncertain && !move.confirmed)
+            #expect(move.transfer.redirect() == false)
+        }
+    }
+}
+
+#if DEBUG
+extension ParagraphHandoffTests {
+    @MainActor @Test(arguments: ["exact", "source", "destination", "extra", "sibling", "missing", "focus", "stop", "contradiction"])
+    func paragraphProofPrecedesCommandSettlement(_ change: String) throws {
+        let window = AXUIElementCreateApplication(120001)
+        let sibling = AXUIElementCreateApplication(120002)
+        let notes = try #require(DesktopTarget(pid: 120003, bundle: "com.apple.Notes",
+                                               window: AXUIElementCreateApplication(120003)))
+        let source = ParagraphSource(target: notes, name: "Notes", text: "Private paragraph",
+                                     isCurrent: { change != "source" })
+        func stamp(_ key: AXUIElement, _ text: String, document: String = "") -> ParagraphDocuments.Stamp {
+            .init(identity: .init(pid: 120001, window: key, title: "Draft", document: document),
+                  editor: key, minimized: false, digest: SHA256.hash(data: Data(text.utf8)))
+        }
+        let original = stamp(window, "Prefix ")
+        let before = ParagraphDocuments(inventory: .init(values: [window: original, sibling: stamp(sibling, "Untouched")]))
+        let write = ParagraphWrite(source: source, destination: original, before: before, reference: "fixture",
+                                   current: { true }, begin: { true })
+        let expected = "Prefix " + source.text
+        let after = ParagraphDocuments(inventory: .init(values: [
+            window: stamp(window, change == "extra" ? expected + "!" : expected,
+                          document: change == "destination" ? "other" : ""),
+            sibling: stamp(sibling, change == "sibling" ? "Edited" : "Untouched")
+        ]))
+        let authority = LiveExecutionAuthority(mode: .drive)
+        let admitted = authority.admit(startMonitor: { { true } })
+        try #require(admitted)
+        let revision = try #require(authority.activeRevision)
+        try #require(authority.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 60))
+        try #require(authority.commitWrite())
+        let field = change == "contradiction" ? DesktopResult.inspection("Unsent") : .success("Field matched")
+        let result = write.reconcile(field, expected: expected, observe: {
+            if change == "stop" { authority.revoke() }
+            return change == "missing" ? nil : after
+        }, stillFocused: { change != "focus" })
+        let receipt = authority.endCommand(result)
+        let success = change == "exact"
+        #expect(receipt.ok == success && receipt.verified == success)
+        #expect(receipt.dispatchCertainty == (success ? .observedEffect : .possiblySent))
+        #expect(authority.hasUnresolvedWrite == !success)
+        #expect(!receipt.retryable)
+        let wire = receipt.wire(id: "paragraph-test")
+        #expect(wire["verified"] as? Bool == success)
+        #expect(!String(describing: wire).contains(source.text))
+
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = ConversationStore(fileURL: folder.appendingPathComponent("history.json"))
+        let turn = try #require(ConversationTurn(store: store, requestID: UUID(), goal: "Copy the paragraph",
+                                                 target: "com.apple.TextEdit", mode: .drive))
+        turn.record(id: "paragraph-test", kind: "type", result: receipt)
+        #expect(turn.hasVerifiedAction == success && turn.uncertain == !success)
+
+        let target = try #require(DesktopTarget(pid: 120001, bundle: "com.apple.TextEdit", window: window))
+        let display = DisplayGeometry(id: 1, widthPt: 1440, heightPt: 900, scale: 2, originX: 0, originY: 0)
+        let scope = WindowCaptureScope(pid: target.pid, bundle: target.bundle, windowID: 15,
+                                       bounds: CGRect(x: 10, y: 20, width: 800, height: 600), display: display)
+        let executor = DesktopActionExecutor(ownerToken: "fixture", authority: authority)
+        executor.generalActions = true
+        executor.generalConsent = { true }
+        let scan = DesktopObservation(bundleID: target.bundle, elements: [], scanStatus: "complete")
+        executor.syntheticWindow = .init(target: target, scope: scope, observation: scan, readScope: { scope })
+        _ = executor.observe(mediaRequirement: .axSufficient)
+        let command = """
+        {"session":"s","type":"action.execute","data":{"cmd_id":"paragraph-test","kind":"type","args":{},
+        "reference_owner":{"owner":"\(UUID())","task_id":"task","provider":"fixture"}}}
+        """
+        guard case .execute(let action) = BrainServerEvent.parse(jsonString: command, expectedSession: "s")
+        else { Issue.record("Action did not decode"); return }
+        let issued = executor.issueReference(action, result: receipt, sharingCurrent: { true })
+        #expect((issued != nil) == success)
+    }
+}
+#endif
