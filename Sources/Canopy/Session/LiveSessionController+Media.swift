@@ -19,6 +19,28 @@ extension LiveSessionController {
         else { emergencyStop(reason: reason) }
     }
 
+    var pipScreenOnly: Bool { screenCaptureEnabled && !micEnabled && !pipNeedsTaskStop }
+
+    var pipStopLabel: String {
+        if pipNeedsTaskStop { return "Stop task" }
+        if micEnabled { return screenCaptureEnabled ? "End live session" : "Turn off microphone" }
+        return pipScreenOnly ? "Stop sharing" : "Stop recording"
+    }
+
+    func stopPipMedia() {
+        if micEnabled { setMicrophoneEnabled(false) }
+        else if pipScreenOnly { setScreenCaptureEnabled(false) }
+    }
+
+    func stopPipActivity(on surface: ResponseTiming.PresentationSurface) {
+        if reviewedVoice.isActive { reviewedVoice.stop() }
+        if pipNeedsTaskStop {
+            stopTask(stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: surface))
+        } else {
+            stopPipMedia()
+        }
+    }
+
     private func watchVoiceConfirmation(_ route: VoiceRoute, timeout: Duration = .seconds(30)) {
         voiceWatch?.cancel()
         voiceWatch = Task { [weak self] in
