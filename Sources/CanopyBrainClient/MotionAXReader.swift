@@ -207,6 +207,12 @@ package struct MotionVisibility {
 
     func unobscured(at goal: CGPoint, scope: WindowCaptureScope) -> Bool {
         guard scope.bounds.contains(goal), let rows = windows() else { return false }
+        // A moved window can still contain the old goal. Check geometry and stacking in one snapshot.
+        let targets = rows.filter { $0[kCGWindowNumber as String] as? UInt32 == scope.windowID }
+        guard targets.count == 1, let target = targets.first,
+              target[kCGWindowOwnerPID as String] as? pid_t == scope.pid,
+              let bounds = target[kCGWindowBounds as String] as? NSDictionary,
+              CGRect(dictionaryRepresentation: bounds as CFDictionary) == scope.bounds else { return false }
         return GesturePreview.unobscured(at: goal, rows: rows, scope: scope, passiveOverlayID: passiveOverlayID())
     }
 }

@@ -96,23 +96,32 @@ struct MotionLoopback {
                     visibility.windows = {
                         samples += 1
                         let display = CGRect(x: -1440, y: 0, width: 1440, height: 900)
-                        func row(_ id: UInt32, _ pid: pid_t) -> [String: Any] {
+                        var target = CGRect(x: -450, y: 50, width: 300, height: 250)
+                        func row(_ id: UInt32, _ pid: pid_t, _ bounds: CGRect) -> [String: Any] {
                             [kCGWindowNumber as String: id, kCGWindowOwnerPID as String: pid,
-                             kCGWindowBounds as String: display.dictionaryRepresentation]
+                             kCGWindowBounds as String: bounds.dictionaryRepresentation]
                         }
                         if samples == 4 {
                             #expect(reviewHits() == 3 && MotionComparison.deadline != nil)
+                            if scenario == "moveVisibilityShift" { target.origin.x += 10 }
+                            if scenario == "moveVisibilityResize" { target.size.height -= 10 }
+                            #expect(target.contains(CGPoint(x: -410, y: 100)))
                             if scenario == "moveVisibilityStop" { authority.recordStopRequested() }
                             if scenario == "moveVisibilityCancel" { withUnsafeCurrentTask { $0?.cancel() } }
                             if scenario == "moveVisibilityLate" { Thread.sleep(forTimeInterval: 0.76) }
                         }
-                        if scenario == "moveBoundary" { return [row(51, 100)] }
-                        var rows = [row(decisions == 0 ? 72 : 73, getpid())]
+                        var window = row(51, 100, target)
+                        if samples == 4 {
+                            if scenario == "moveVisibilityMissing" { window[kCGWindowBounds as String] = nil }
+                            if scenario == "moveVisibilityInvalid" { window[kCGWindowBounds as String] = ["X": 0] }
+                        }
+                        if scenario == "moveBoundary" { return [window] }
+                        var rows = [row(decisions == 0 ? 72 : 73, getpid(), display)]
                         if (scenario == "movePanelCover" && samples == 3) ||
                             (scenario == "moveHitCover" && reviewHits() == 3) {
-                            rows.append(row(74, 101))
+                            rows.append(row(74, 101, display))
                         }
-                        return rows + [row(51, 100)]
+                        return rows + [window]
                     }
                     var deliveryTask: Task<Void, Never>?
                     var request: Task<DraftCorrectionReview.Outcome?, Never>?
@@ -206,6 +215,8 @@ struct MotionLoopbackTests {
     @Test(.enabled(if: python != nil, "Requires the brain test environment"),
           arguments: ["ok", "moveBoundary", "moveUnknown", "moveDelivery", "moveDeliveryStop",
                       "moveDeliveryScope", "moveDeliveryCancel", "moveDeliveryLate",
+                      "moveVisibilityMissing", "moveVisibilityInvalid",
+                      "moveVisibilityShift", "moveVisibilityResize",
                       "moveVisibilityStop", "moveVisibilityCancel", "moveVisibilityLate",
                       "moveHitCover", "movePanelCover", "movePanelStale", "movePanelNil",
                       "moveDeliveryTakeover", "moveDeliveryMissing", "moveFar", "movePeer", "moveLate", "moveTamper",
