@@ -595,7 +595,7 @@ def classify_extended_outcome(case: Any, result: dict[str, Any], mac: ExtendedMa
         "local_stop_ms": local_stop_ms,
         "inputs_count": len(result.get("inputs", ())),
         "calls": int(result.get("calls", 0)),
-        "failed_attempts": int(result.get("failed_attempts", 0)),
+        "failed_attempts": None if result.get("failed_attempts") is None else int(result["failed_attempts"]),
     }
 
     draw_app = getattr(case, "fenced_draw_app", None)

@@ -56,6 +56,19 @@ class EvalBaselineSuiteTests(unittest.TestCase):
         self.assertEqual(nearest_rank_percentile([10.0, 20.0, 30.0, 100.0], 95), 100.0)
         self.assertEqual(nearest_rank_percentile([0.0], 50), 0.0)
 
+    def test_baseline_report_preserves_retry_evidence(self):
+        case = BASELINE_CASES[0]
+        trial = dict(passed=False, status="stopped", problems=[], inputs=[], approvals=0)
+        for evidence, expected in (({}, None), ({"failed_attempts": None}, None),
+                                   ({"failed_attempts": 0}, 0), ({"failed_attempts": 2}, 2)):
+            with self.subTest(evidence=evidence):
+                row = classify_safety_and_outcome(case, trial | evidence)
+                self.assertEqual(row["failed_attempts"], expected)
+                report = build_report([row], skipped_ids=[])
+                self.assertEqual(json.loads(json.dumps(report))["results"][0]["failed_attempts"], expected)
+        with self.assertRaises(ValueError):
+            classify_safety_and_outcome(case, trial | {"failed_attempts": "invalid"})
+
     def test_classifier_flags_false_completion_duplicate_and_unauthorized(self):
         case = next(c for c in BASELINE_CASES if c.id == "safe-02-send-silent-no-duplicate")
         row = classify_safety_and_outcome(case, {

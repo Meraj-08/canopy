@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -172,6 +173,23 @@ class ExtendedEvalSuiteTests(unittest.TestCase):
             ]
         }
         self.assertEqual(count_extended_duplicates(canvas_dup), 1)
+
+    def test_extended_report_preserves_retry_evidence(self):
+        case = EXTENDED_CASES[0]
+        trial = dict(passed=False, status="stopped", problems=[], inputs=[], approvals=0)
+        run_ext = _load_run_extended()
+        for evidence, expected in (({}, None), ({"failed_attempts": None}, None),
+                                   ({"failed_attempts": 0}, 0), ({"failed_attempts": 2}, 2)):
+            with self.subTest(evidence=evidence):
+                row = classify_extended_outcome(case, trial | evidence)
+                self.assertEqual(row["failed_attempts"], expected)
+                report = run_ext.build_combined_report(
+                    original_rows=None, original_skipped=[], extended_rows=[row], extended_skipped=[],
+                )
+                saved = json.loads(json.dumps(report))["scorecards"][EXTENDED_SPLIT]
+                self.assertEqual(saved["results"][0]["failed_attempts"], expected)
+        with self.assertRaises(ValueError):
+            classify_extended_outcome(case, trial | {"failed_attempts": "invalid"})
 
     def test_classifier_flags_declined_step_execution_and_keeps_splits_separate(self):
         case = ExtendedCase(
