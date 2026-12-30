@@ -101,7 +101,7 @@ from .task_plan import Result, TaskPlan
 from .task_correction import DAY, Correction, Intent, revise_pending_date
 from .native_references import CAPABILITY as REFERENCE_CAPABILITY, NativeReferences
 from .task_lifecycle import OwnerSnapshot, TaskLifecycle
-from .task_progress import fingerprint, target_context
+from .task_progress import fingerprint, input_identity, target_context
 from .streaming_risk import escalate
 from .routines import PLACEHOLDER, RoutineEngine
 from .reply_stream import CAPABILITY as REPLY_CAPABILITY, ReplyStream, previewing, safe_reply
@@ -203,6 +203,11 @@ class HistoryOffer:
     expires_at: float = field(default_factory=lambda: time.monotonic() + 120)
 
 
+def _next_capture_generation(generation: int, media: MediaRequirement) -> int:
+    # Native observe advances once. Binding the matching picture advances again.
+    return generation + (2 if media == MediaRequirement.IMAGE_REQUIRED else 1)
+
+
 @dataclass(frozen=True, slots=True)
 class PendingEffect:
     command_id: str
@@ -301,7 +306,7 @@ class PendingEffect:
         # session and command ID before accepting the snapshot.
         generation = data.get("capture_generation")
         media = session.media_requirement
-        successor = self.capture_generation + (2 if media == MediaRequirement.IMAGE_REQUIRED else 1)
+        successor = _next_capture_generation(self.capture_generation, media)
         if (type(generation) is not int or not 0 < generation < 2**64
                 or self.capture_generation <= 0 or generation not in (self.capture_generation, successor)
                 or self.window is None
@@ -385,6 +390,18 @@ class PendingEffect:
             return False
         current = session.elements.get(self.editor.ref)
         return current is not None and replace(current, value_preview=None) == self.editor
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _PreliminaryOpen:
+    identity: tuple
+    cmd_id: str
+    before: str
+    evidence: str
+    revision: int
+    generation: int
+    media: MediaRequirement
+    binding: tuple
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -3548,6 +3565,7 @@ class CanopyBrainServer:
         voice_frame_gen: int | None = None
         voice_requires_editor = False
         last_observed_command = None
+        explicit_generation: int | None = None
         accept_screen = False
         accept_screen_gen: int | None = None
         # The one announced later picture whose bytes have not arrived yet.
@@ -3790,16 +3808,48 @@ class CanopyBrainServer:
                 "budget": session.budget.report(),
             })
 
+        def open_binding() -> tuple | None:
+            if (session.mode == ExecutionMode.DRIVE and session.general_act and session.scope_id
+                    and (session.observed_window_id or 0) > 0 and (session.observed_display_id or 0) > 0
+                    and explicit_generation == session.capture_generation > 0
+                    and not session.is_visual_turn_blocked()
+                    and session.scan_status == "complete" and not session.transient_layer
+                    and session.current_capture_binding().is_actionable and not session.observation_invalidated.is_set()
+                    and not session.stopped and not session.pending_effect):
+                return (session.active_app, session.scope_id, session.observed_window_id,
+                        session.observed_display_id, target_context(session.elements))
+            return None
+
         async def run(text: str | None, *, pointing=None, native_paragraph=False, reply_id=None, resuming=False, saved=None, app_notes: AppNotes | None = None,
                       app_notes_rejected=False, speech_start_ns: int | None = None,
-                      preliminary_receipts: list[dict] | None = None, early: bool = False) -> None:
+                      preliminary_receipts: list[dict] | None = None, early: bool = False) -> _PreliminaryOpen | None:
             nonlocal last_active_model
-            if early and session.local_command(text) is None:
+            admission = session._plan_target() if early else None
+            initial = session.local_command(text) if early else None
+            if early and initial is None:
                 return  # The fresh window no longer fits. Say nothing and wait for the whole request.
             # Each new task starts at the primary on both ends of this connection.
             last_active_model = None
             if task_events:
                 await emit("task.started", {"mode": session.mode.value, "target_app": session.active_app})
+            before = session.active_app
+            # An activation changes the foreground app and window. Capture the
+            # replay key on the same observation used to admit the instant open.
+            open_identity = None
+            if (initial and before and admission == session._plan_target()
+                    and [c.kind for c in initial.commands] == [CommandKind.OPEN, CommandKind.DONE]):
+                open_identity = input_identity(before, session.observed_window_id, initial.commands[0],
+                                               None, session.elements)
+            if preliminary_receipts and (proof := preliminary_receipts[0].pop("_open_proof", None)):
+                if (session.observation_id != proof.revision + 1
+                        or session.media_requirement != proof.media
+                        or session.capture_generation != _next_capture_generation(proof.generation, proof.media)
+                        or open_binding() != proof.binding):
+                    await emit("task.updated", {"task": {"status": "stale", "summary":
+                        "The opened window changed. Check the target and repeat the request."}})
+                    return
+                preliminary_receipts[0]["_open_cmd_id"] = proof.cmd_id
+                preliminary_receipts[0]["effect_identity"] = proof.identity
             try:
                 if app_notes_rejected:
                     await notes_bypassed()
@@ -3864,7 +3914,26 @@ class CanopyBrainServer:
                     await emit("error", {"code": "task_failed", "message": "Planning or dispatch failed"})
                     return
                 outcome = {"task": {"status": "failed", "summary": "Planning or dispatch failed"}}
+            # Only the worker that sent this instant open can attest its ID.
+            # Capture before publishing the result (which can suspend).
+            opened = None
+            if (open_identity and outcome.get("route") == "instant" and outcome["task"]["status"] == "completed"
+                    and session.observation_id == observation + 1 and len(outcome["results"]) == 2
+                    and normalize_app(initial.commands[0]) == session.active_app
+                    and (binding := open_binding())):
+                result = outcome["results"][0]
+                evidence = result.get("evidence")
+                # DesktopAppLauncher.Verification only succeeds for a visible, non-minimized app.
+                expected = f"Frontmost application verified: {session.active_app} (current Space=visible, minimized="
+                if (result.get("cmd_id") and result.get("status") == "verified" and result.get("ok")
+                        and result.get("dispatch_certainty") == DispatchCertainty.OBSERVED_EFFECT
+                        and not result.get("partial_change")
+                        and evidence in (expected + "no)", expected + "unknown)")):
+                    opened = _PreliminaryOpen(open_identity, result["cmd_id"], before, evidence,
+                                              session.observation_id, session.capture_generation,
+                                              session.media_requirement, binding)
             await report_result(outcome)
+            return opened
 
         # A new utterance can arrive while the terminal sends are suspended.
         # Only a settled task can drain instead of entering correction pause.
@@ -4020,7 +4089,7 @@ class CanopyBrainServer:
 
         async def run_speech(text: str, dictation_context: VoiceContext | None = None,
                              *, speech_ns: int | None = None,
-                             preliminary_receipts: list[dict] | None = None, early: bool = False) -> None:
+                             preliminary_receipts: list[dict] | None = None, early: bool = False) -> _PreliminaryOpen | None:
             # An early scan never stands in for this one. The Mac reports window changes only
             # while a task runs, so nothing would say that the scan had gone stale.
             evidence = {"admitted_request": text} if production_e2e_evidence else {}
@@ -4047,7 +4116,7 @@ class CanopyBrainServer:
                         "No fresh voice target. Check the intended app and repeat the request."}})
             elif voice and session.mic_authorized and not session.stopped:
                 if dictation_context is None:
-                    await run(text, reply_id=query_id, speech_start_ns=speech_ns, preliminary_receipts=preliminary_receipts, early=early)
+                    return await run(text, reply_id=query_id, speech_start_ns=speech_ns, preliminary_receipts=preliminary_receipts, early=early)
                 else:
                     await run_dictation(text, dictation_context)
 
@@ -4453,6 +4522,16 @@ class CanopyBrainServer:
                     )
                     row["fingerprint"] = action.command.fingerprint
                     row["app_before"] = before_app
+                    if (action.kind == PreliminaryKind.OPEN_APP and session.general_act
+                            and session.mode == ExecutionMode.DRIVE):
+                        opened = None if step[0].cancelled() or step[0].exception() else step[0].result()
+                        if (not opened or opened.identity !=
+                                ((opened.before, action.command.fingerprint), None, frozenset())):
+                            await voice_error("Could not verify the opened window. Check it before continuing.")
+                            return
+                        row["before"] = row["app_before"] = opened.before
+                        row["evidence"] = opened.evidence
+                        row["_open_proof"] = opened
                     prelim_receipts = [row]
             await start(text, speech=True, speech_ns=turn_speech_ns, preliminary_receipts=prelim_receipts)
 
@@ -5243,6 +5322,7 @@ class CanopyBrainServer:
                     session.scan_status = scan if scan in ("complete", "truncated", "unavailable", "ambiguous") else None
                     layer = env.data.get("transient_layer")
                     session.transient_layer = layer if isinstance(layer, str) and layer.startswith("AX") else None
+                    explicit_generation = obs_gen
                     session.update_elements(
                         [
                             AXElement(

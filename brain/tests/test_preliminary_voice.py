@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import math
 import struct
 import sys
+import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
+
+import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -26,12 +30,16 @@ from canopy_brain.preliminary import (
     extract_preliminary_action,
     is_reversible_command,
 )
-from canopy_brain.protocol import AXElement, ExecutionMode
-from canopy_brain.providers import ProviderSpec
+from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, MediaKind, encode_media_frame, make_owner_proof
+from canopy_brain.storage.checkpoints import CheckpointStore
+from canopy_brain.task_progress import fingerprint, input_identity
+from canopy_brain.providers import ProviderSpec, parse_provider_spec
+from canopy_brain.app_notes import AppNotesRouter
 from canopy_brain.recovery import run_live_plan
 from canopy_brain.server import BrainSession, TaskRecord
 from canopy_brain.telemetry import TelemetryRecorder, compute_milestone_ms
-from test_voice_session import VoiceSessionFixture
+from test_voice_session import Socket, VoiceSessionFixture
+from test_provider_streaming import Body, DONE, delta
 
 NOTE = struct.pack("<480h", *(int(14000 * math.sin(i * math.pi / 40)) for i in range(480)))
 SPEECH, QUIET = NOTE * 10, bytes(960)
@@ -732,6 +740,335 @@ class TestPreliminaryServerAndPlannerDedupe(VoiceSessionFixture):
             )
         self.assertEqual(outcome["task"]["status"], "completed")
         self.assertEqual(dispatched, [])  # Never duplicated `open "Safari"`.
+
+
+class PairedOpenFixture(VoiceSessionFixture):
+    options = {"mode": "drive", "drive_consent": True, "capabilities": [
+        "task.started", "voice.observe", "capture.invalidation", "act.general.v1",
+    ]}
+    pause_before_edit = False
+    literal = "amber"
+    app_objective = "TextEdit"
+    goal = "open TextEdit, type amber"
+    initial = dict(active_app="com.apple.Safari", window_id=11, display_id=1, capture_generation=1,
+                   scope_id="11111111-1111-1111-1111-111111111111", scan_status="complete", elements=[])
+    opened = dict(initial, active_app="com.apple.TextEdit", window_id=22, capture_generation=2,
+                  scope_id="33333333-3333-3333-3333-333333333333",
+                  elements=[dict(ref=1, label="Body", role="AXTextArea", focused=True)])
+
+    rescanned = dict(opened, capture_generation=3)
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.assertTrue(self.session.general_act)
+        self.prompts = []
+        self.waiting = asyncio.Event()
+        lines = iter(['plan 1 [[],[["app","{objective}",[]],["text","amber",[1]]]] :: open TextEdit',
+                      'node 2 :: type amber', 'say "Check the field"'])
+
+        async def respond(request):
+            if len(self.prompts) == 1 and self.pause_before_edit:
+                self.waiting.set()
+                await asyncio.Future()
+            content = json.loads(request.content)["messages"][-1]["content"]
+            self.prompts.append(content[0]["text"] if isinstance(content, list) else content)
+            line = next(lines).format(objective=self.app_objective).replace("amber", self.literal)
+            return httpx.Response(200, stream=Body(delta(line), DONE))
+
+        self.session.router = AppNotesRouter([parse_provider_spec("ollama:fixture")], budget=self.session.budget,
+                                              transport=httpx.MockTransport(respond))
+        self.observe = Mock(wraps=self.session.observe_task_plan)
+        self.session.observe_task_plan = self.observe
+
+    def share_frontmost_window(self):
+        self.initial = dict(self.opened, media_requirement="image_required", screen_authorized=True,
+                            window_shared=True, display_scale=2, window_bounds=[0, 0, 800, 600])
+        self.opened = dict(self.initial, capture_generation=4)
+        self.rescanned = dict(self.initial, capture_generation=6)
+
+    def observation(self, kind, data, **fields):
+        if data.get("media_requirement") == "image_required":
+            seq = data["capture_generation"]
+            self.submit(kind, frame_seq=seq, **fields, **data)
+            self.socket.inbox.put_nowait(encode_media_frame(MediaKind.SCREEN_FRAME, b"fixture", seq))
+        else:
+            self.submit(kind, **fields, **data)
+
+    def edited(self, cmd_id):
+        increment = 2 if self.opened.get("media_requirement") == "image_required" else 1
+        self.observation("ax.elements", dict(self.opened, capture_generation=self.session.capture_generation + increment),
+                         cmd_id=cmd_id)
+
+    async def begin(self, spoken, *, final=None, stop=False, fail=False, refused=False, wrong_app=False,
+                    invalid_identity=False, missing_picture=False):
+        if spoken:
+            stt = LocalScript("Canopy, open TextEdit", "Canopy, " + self.goal)
+            self.enterContext(patch("canopy_brain.server.route.prepare", return_value=stt))
+            await self.listen()
+            self.feed(1, SPEECH + PAUSE)
+            query = await self.read("ax.query")
+            self.observation("ax.result", self.initial, request_id=query.data["request_id"])
+        else:
+            self.submit("ax.elements", **self.initial)
+            self.submit("input.text.append", text=self.goal)
+        await self.read("task.started")
+        if self.pause_before_edit and not spoken:
+            await self.read("task.progress")
+        action = (await self.read("action.execute")).data
+        self.assertEqual(action["kind"], "open")
+        if fail:
+            self.submit("action.result", cmd_id=action["cmd_id"], ok=False, verified=False,
+                        dispatch_certainty="not_sent", reason="Open failed")
+            await self.read("task.updated")
+            await self.read("budget.update")
+            self.feed(2, SPEECH + QUIET * 26)
+            query = await self.read("ax.query")
+            self.observation("ax.result", self.initial, request_id=query.data["request_id"])
+            await self.read("task.started")
+            return action["cmd_id"]
+        if missing_picture:
+            self.submit("ax.elements", cmd_id=action["cmd_id"], **self.opened)
+        else:
+            self.observation("ax.elements", self.opened, cmd_id=action["cmd_id"])
+        bundle = "com.apple.Safari" if wrong_app else "com.apple.TextEdit"
+        self.submit("action.result", cmd_id=action["cmd_id"], ok=True, verified=True,
+                    evidence=f"Frontmost application verified: {bundle} (current Space=visible, minimized=no)")
+        if spoken:
+            self.assertEqual((await self.read("task.updated")).data["task"]["status"], "completed")
+            await self.read("budget.update")
+            self.feed(2, SPEECH + QUIET * 26)
+            if refused or wrong_app or invalid_identity or missing_picture:
+                self.assertEqual((await self.read("error")).data["code"], "voice_feedback" if refused else "voice_error")
+                return
+            query = await self.read("ax.query")
+            if stop:
+                self.submit("live.stop")
+                self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stopped")
+                await self.read("live.state")
+                return
+            self.observation("ax.result", final or self.rescanned, request_id=query.data["request_id"])
+            if not final:
+                await self.read("task.started")
+        return action["cmd_id"]
+
+
+@unittest.skipUnless(importlib.util.find_spec("cryptography"), "install checkpoints extra")
+class TestDurableOpen(PairedOpenFixture):
+    options = dict(PairedOpenFixture.options, confirmations=True, revoked_tasks=[],
+                   capabilities=[*PairedOpenFixture.options["capabilities"], "task.progress"])
+    literal = "Friday"
+    goal = "open TextEdit, type Friday"
+    pause_before_edit = True
+
+    async def resume_open(self, spoken):
+        db = Path(self.enterContext(tempfile.TemporaryDirectory())) / "pause.db"
+        self.server.checkpoints = CheckpointStore(db, "test-owner")
+        original = await self.begin(spoken)
+        progress = (await self.read("task.progress")).data
+        self.assertEqual([s["done"] for s in progress["steps"]], [True, False])
+        await asyncio.wait_for(self.waiting.wait(), 2)
+        self.submit("task.pause")
+        await self.read("task.pausing")
+        paused = (await self.read("task.paused")).data
+        self.assertEqual(paused, dict(resume_id=progress["id"], uncertain=False))
+        expected = input_identity(self.initial["active_app"], self.initial["window_id"],
+                                  parse_command("open TextEdit"), None, {})
+        task = next(reversed(self.session.tasks.values()))
+        self.assertEqual(task.verified_inputs, [expected])
+        self.assertEqual([r["action"] for r in task.verified_prefix], ["open"])
+        self.assertNotIn("effect_identity", task.verified_prefix[0])
+        self.assertNotIn(original, str(task.verified_prefix))
+
+        await self.disconnect()
+        self.server.checkpoints = CheckpointStore(db, "test-owner")
+        self.socket = Socket()
+        self.handler = asyncio.create_task(self.server.handle_connection(self.socket))
+        nonce = "voice-resume-session"
+        self.socket.inbox.put_nowait(Envelope("session.create", dict(
+            self.options, owner_nonce=nonce, owner_proof=make_owner_proof("test-owner", nonce))).to_json())
+        self.sid = (await self.read("session.created")).session
+        self.session = self.server.sessions[self.sid]
+        self.session.router = AppNotesRouter([parse_provider_spec("ollama:fixture")], budget=self.session.budget)
+        self.session.router.stream_plan = AsyncMock(side_effect=[
+            ("ollama:fixture", ["type Sunday"], 1), ("ollama:fixture", ['say "Check the field"'], 1)])
+        self.observation("ax.elements", self.opened)
+        self.submit("task.resume", text="resume", resume_id=progress["id"], correction="Actually, use Sunday",
+                    spoken_takeover=spoken, confirmed=False)
+        await self.read("task.started")
+        inspect = (await self.read("action.execute")).data
+        self.assertEqual(inspect["kind"], "inspect")
+        self.observation("ax.elements", self.rescanned, cmd_id=inspect["cmd_id"])
+        self.submit("action.result", cmd_id=inspect["cmd_id"], ok=True, verified=True, evidence="Inspected")
+        revised = (await self.read("task.progress")).data
+        self.assertEqual([(s["request"], s["done"]) for s in revised["steps"]],
+                         [("open TextEdit", True), ("type Sunday", False)])
+        restored = self.session.tasks[task.task_id]
+        self.assertEqual(restored.restored_effects, [fingerprint(expected[0])])
+        edit = (await self.read("action.execute")).data
+        self.assertEqual(edit["kind"], "type")
+        self.assertEqual(edit["args"], {"text": "Sunday", "review": "required"})
+        self.edited(edit["cmd_id"])
+        self.submit("action.result", cmd_id=edit["cmd_id"], ok=True, verified=True,
+                    evidence="AX selection replacement matched")
+        self.assertTrue(all(s["done"] for s in (await self.read("task.progress")).data["steps"]))
+        await self.read("task.updated")
+        self.assertIsNone(self.server.checkpoints.take(progress["id"], True))
+
+    async def test_typed_resume(self):
+        await self.resume_open(False)
+
+    async def test_picture_resume(self):
+        self.share_frontmost_window()
+        await self.resume_open(True)
+
+    async def test_spoken_resume(self):
+        await self.resume_open(True)
+
+
+class TestPairedOpen(PairedOpenFixture):
+    async def check_open(self, spoken):
+        key = await self.begin(spoken)
+        edit = (await self.read("action.execute")).data
+        self.assertEqual(edit["kind"], "type")
+        self.assertEqual(edit["args"]["text"], "amber")
+        self.assertNotEqual(edit["cmd_id"], key)
+        self.edited(edit["cmd_id"])
+        self.submit("action.result", cmd_id=edit["cmd_id"], ok=True, verified=True,
+                    evidence="AX selection replacement matched")
+        task = (await self.read("task.updated")).data["task"]
+        self.assertEqual([step["state"] for step in task["steps"]], ["verified", "verified"], task)
+        self.assertNotIn(key, str(self.prompts))
+        self.assertNotIn(key, str(self.session.tasks[task["task_id"]].verified_prefix))
+        prefix = json.loads(self.prompts[1])["task_plan"]
+        self.assertEqual(prefix["registry_actions"], [[1, "open"]])
+        self.assertEqual(prefix["steps"], [["app", self.app_objective, []], ["text", "amber", [1]]])
+        self.assertEqual(prefix["effects"], [[1, "app", 1]])
+        self.assertEqual(prefix["ready"], [2])
+        self.assertTrue(any(plan and plan.plan_revision == prefix["plan_revision"]
+                            and [[n.output, n.objective, list(n.needs)] for n in plan.steps] == prefix["steps"]
+                            and [result.cmd_id for result in plan.results] == [key, edit["cmd_id"]]
+                            for (_, plan, _), _ in self.observe.call_args_list))
+
+    async def assert_changed_target(self, **changes):
+        await self.begin(True, final=dict(self.rescanned, **changes))
+        await self.read("task.started")
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stale")
+        self.assertFalse(self.prompts)
+
+    async def test_changed_window(self):
+        await self.assert_changed_target(window_id=23)
+
+    async def reject_identity(self, identity):
+        with patch("canopy_brain.server.input_identity", return_value=identity) as capture:
+            await self.begin(True, invalid_identity=True)
+        capture.assert_called_once()
+        self.assertEqual(capture.call_args.args[:2], ("com.apple.Safari", 11))
+        self.assertFalse(self.prompts)
+        self.assertFalse(next(reversed(self.session.tasks.values())).verified_inputs)
+
+    async def test_missing_identity(self):
+        await self.reject_identity(None)
+
+    async def test_changed_identity_source(self):
+        await self.reject_identity(input_identity("com.apple.TextEdit", 22, parse_command("open TextEdit"), None, {}))
+
+    async def test_changed_identity_command(self):
+        await self.reject_identity(input_identity("com.apple.Safari", 11, parse_command("open Finder"), None, {}))
+
+    async def test_mismatched_native_readback(self):
+        await self.begin(True, wrong_app=True)
+        self.assertFalse(self.prompts)
+
+    async def test_changed_editor(self):
+        await self.assert_changed_target(elements=[dict(ref=1, label="Other", role="AXTextArea", focused=True)])
+
+    async def test_changed_scope(self):
+        await self.assert_changed_target(scope_id="22222222-2222-2222-2222-222222222222")
+
+    async def test_picture_open(self):
+        self.share_frontmost_window()
+        await self.check_open(True)
+
+    async def test_picture_missing_readback_frame(self):
+        self.share_frontmost_window()
+        await self.begin(True, missing_picture=True)
+        self.assertFalse(self.prompts)
+
+    async def test_picture_short_generation(self):
+        self.share_frontmost_window()
+        await self.assert_changed_target(capture_generation=5)
+
+    async def test_picture_skipped_generation(self):
+        self.share_frontmost_window()
+        await self.assert_changed_target(capture_generation=7)
+
+    async def test_picture_changed_window(self):
+        self.share_frontmost_window()
+        await self.assert_changed_target(window_id=23)
+
+    async def test_picture_to_ax(self):
+        self.share_frontmost_window()
+        await self.assert_changed_target(media_requirement="ax_sufficient")
+
+    async def test_ax_to_picture(self):
+        await self.assert_changed_target(media_requirement="image_required", screen_authorized=True,
+                                         window_shared=True, display_scale=2, window_bounds=[0, 0, 800, 600])
+
+    async def test_changed_display(self):
+        await self.assert_changed_target(display_id=2)
+
+    async def test_reused_generation(self):
+        await self.assert_changed_target(capture_generation=2)
+
+    async def test_skipped_generation(self):
+        await self.assert_changed_target(capture_generation=4)
+
+    async def test_missing_generation(self):
+        await self.assert_changed_target(capture_generation=None)
+
+    async def test_stale_scan(self):
+        await self.begin(True, final=dict(self.opened, capture_generation=1))
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stale")
+        self.assertFalse(self.prompts)
+
+    async def test_stop_during_final_scan(self):
+        await self.begin(True, stop=True)
+        self.assertFalse(self.prompts)
+
+    async def test_failed_open_has_no_credit(self):
+        failed = await self.begin(True, fail=True)
+        retry = (await self.read("action.execute")).data
+        self.assertEqual(retry["kind"], "open")
+        self.assertNotEqual(failed, retry["cmd_id"])
+        self.assertFalse(next(reversed(self.session.tasks.values())).verified_prefix)
+
+    async def test_compound_remains_refused(self):
+        self.goal = "open TextEdit then type amber"
+        await self.begin(True, refused=True)
+        self.assertFalse(self.prompts)
+
+    async def test_incidental_open_cannot_verify_a_combined_clause(self):
+        self.goal = "open TextEdit to type amber"
+        await self.begin(True)
+        edit = (await self.read("action.execute")).data
+        self.assertEqual(edit["kind"], "type")
+        self.assertNotIn("task_plan", json.loads(self.prompts[1]))
+        self.assertFalse(next(reversed(self.session.tasks.values())).verified_prefix)
+        self.assertFalse(next(reversed(self.session.tasks.values())).verified_inputs)
+
+    async def test_typed_full_open_clause(self):
+        self.app_objective = "open TextEdit"
+        await self.check_open(False)
+
+    async def test_spoken_full_open_clause(self):
+        self.app_objective = "open TextEdit"
+        await self.check_open(True)
+
+    async def test_typed_open(self):
+        await self.check_open(False)
+
+    async def test_spoken_preliminary_open(self):
+        await self.check_open(True)
 
 
 class TestPreliminaryTelemetryMilestone(unittest.TestCase):
