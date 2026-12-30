@@ -404,8 +404,9 @@ def row(product, number, verified=True, ended=1.0, **changes):
 
 
 class ReportTests(unittest.TestCase):
-    def report(self, rows, products=bench.PRODUCTS, unavailable=(), planner=None):
-        return bench.build_report(rows, products=products, unavailable=list(unavailable), seed=1, rounds=2,
+    def report(self, rows, products=bench.PRODUCTS, unavailable=(), planner=None, *, rounds=2, scheduled_tasks=None):
+        return bench.build_report(rows, products=products, unavailable=list(unavailable), seed=1, rounds=rounds,
+                                  scheduled_tasks=scheduled_tasks,
                                   planner=planner or dict(kind="policy", delay_ms=0),
                                   environment=dict(macos="1", apps={CHROME: "Google Chrome 1"}, load_start=(1, 1, 1),
                                                    load_end=(1, 1, 1), canopy="a" * 40, canopy_changed=False, harness="c" * 40, harness_changed=False, freefall="b" * 40))
@@ -474,9 +475,39 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(sorted(first), ["Canopy", "Canopy", "Freefall", "Freefall"])
 
 
+    def test_tool_schedule_rejects_unsupported_tasks(self):
+        supported = next(t for t in bench.TASKS if t.id == "wait-for-change-short")
+        unsupported = next(t for t in bench.TASKS if t.id == "target-moves")
+        ordinary = self.report([row(p, 1) for p in bench.PRODUCTS], rounds=1)
+        self.assertTrue(ordinary["comparison"]["complete_pair"])
+        for name in (bench.tools.BU, bench.tools.PW):
+            products = ("Canopy", name)
+            rows = [row(p, 1, task=supported.id) for p in products]
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, "Unsupported tool task"):
+                    self.report([row(p, 1) for p in products], products, rounds=1)
+                with self.assertRaisesRegex(ValueError, "Unsupported tool task"):
+                    self.report(rows, products, rounds=1, scheduled_tasks=[supported, unsupported])
+
+                report = self.report(rows, products, rounds=1)
+                report["environment"].update(tool=name, tool_version="fixture")
+                report["layers"] = {name: "tool-only"}
+                self.assertTrue(live_bench.normalize_paired_report(report)[1]["comparison"]["complete_pair"])
+                self.assertIn("Matched trials: 1/1", bench.markdown(report))
+                # A saved report can claim a complete pair even for an ineligible task.
+                measured = report["measured"]
+                measured["tasks"][0].update(task=unsupported.id, goal=unsupported.goal)
+                measured["paired"][0]["task"] = unsupported.id
+                for trial in measured["runs"]:
+                    trial["task"] = unsupported.id
+                for render in (bench.markdown, live_bench.normalize_paired_report):
+                    with self.assertRaisesRegex(ValueError, "Unsupported tool task"):
+                        render(report)
+
     def test_tool_pair_preserves_identity_in_scorecard(self):
         name = bench.tools.PW
-        report = self.report([row("Canopy", 1), row(name, 1)], ("Canopy", name))
+        products = ("Canopy", name)
+        report = self.report([row(p, 1, task="wait-for-change-short") for p in products], products)
         report["environment"].update(tool=name, tool_version="0.0.88")
         report["layers"] = {name: "tool-only"}
         pair, = report["measured"]["paired"]

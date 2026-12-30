@@ -1111,7 +1111,8 @@ def comparison(report):
             or (not policy and (not isinstance(planner.get("model"), str) or not planner["model"].strip()))):
         raise ValueError("Conflicting planner evidence")
     products = measured["products"]
-    if not policy and (tools.BU in products or tools.PW in products):
+    tool_campaign = tools.BU in products or tools.PW in products
+    if tool_campaign and not policy:
         raise ValueError("Tool campaigns require the fixed policy planner")
     if products and (not measured["tasks"] or not measured["runs"]):
         raise ValueError("Missing paired design or trials")
@@ -1123,6 +1124,8 @@ def comparison(report):
         task = tasks.get(item["task"])
         if not task or task.id in planned or (item["category"], item["goal"]) != (task.category, task.goal):
             raise ValueError("Unexpected or duplicate task design")
+        if tool_campaign and task.id not in tools.SUPPORTED:
+            raise ValueError("Unsupported tool task: " + task.id)
         planned[task.id] = task
     rounds = report["rounds"]
     found = index_trials(measured["runs"], products, planned, rounds)
