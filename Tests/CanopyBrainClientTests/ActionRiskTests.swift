@@ -989,6 +989,25 @@ struct ActionRiskTests {
                 #expect(link(prefix + "View receipt", "/checkout") == .refuse)
             }
         }
+        for update in ["delivered yesterday", "shipped on May 5", "dispatched on Monday", "in transit today",
+                       "ready for pickup tomorrow", "shipped last week", "delivered 2 days ago",
+                       "shipped on September 12 2026", "delivered on 5 May"] {
+            let title = "Order #42 " + update
+            let slug = "/account/order-42-" + update.lowercased().replacingOccurrences(of: " ", with: "-")
+            for suffix in ["", " — View receipt", " • Track package"] {
+                #expect(link(title + suffix, "/account/orders/42") == .ask)
+            }
+            #expect(link("Read more", slug) == .ask)
+            #expect(link(title + " and order 2 tickets", "/tickets") == .refuse)
+            #expect(link(title + " — Order 2 tickets", "/tickets") == .refuse)
+            #expect(link("Read more", slug + "-then-order-2-tickets") == .refuse)
+            #expect(link(title, "/checkout") == .refuse)
+            #expect(link("Order 2 " + update + " tickets", "/tickets") == .refuse)
+        }
+        for item in ["shipped on demand", "delivered yesterdaytickets", "shipped on May 5tickets",
+                     "shipped on 2 tickets", "shipped on May 52", "delivered 2 days"] {
+            #expect(link("Order 2 " + item, "/tickets") == .refuse)
+        }
         for subject in ["Order", "Order #42", "Your order 123"] {
             for predicate in ["is complete", "is now complete", "has shipped", "has been delivered",
                               "was cancelled", "is ready for pickup", "will arrive today",
