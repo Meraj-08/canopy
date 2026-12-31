@@ -904,6 +904,9 @@ extension GeneralActionTests {
             cases.append((label, "ax_press", QuietMenu.buttonRisk(button, appleSigned: true,
                 windowClear: true, windowTitle: "Checkout")))
         }
+        let orderLink = RiskControl(role: "AXLink", label: "Place an order at Best Buy", bundle: safari,
+                                    web: true, url: "https://shop.example/help")
+        cases.append(("Direct retailer order", "ax_press", .drivePress(orderLink)))
         let host = "https://checkout.shop.example/session/123"
         let nextLink = RiskControl(role: "AXLink", label: "Next", bundle: safari, web: true,
                                    url: host, page: "https://shop.example/")
@@ -1015,6 +1018,8 @@ extension GeneralActionTests {
         brandedSearch.page = base + "/search"
         brandedSearch.identifier = "payScaleSearch"
         let navigationLinks = [
+            ("How do I place an order at Best Buy?", "/help"),
+            ("Read more", "/help/how-do-i-place-an-order-at-best-buy"),
             ("Please check out our blog", "/blog"),
             ("How do I check out?", "/help/how-do-i-check-out"),
             ("Pay scales", "/hr"),
@@ -1093,7 +1098,7 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 45)
+        #expect(cases.count == 46)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()

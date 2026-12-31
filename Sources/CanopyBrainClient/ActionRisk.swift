@@ -481,6 +481,7 @@ extension ActionRisk {
                 guard let following = reference.dropFirst().first else { return true }
                 return ["and", "or", "then"].contains(following)
             }
+            var onlyRetailer = true
             var hasIndependentPaymentWord = false
             var questionTerms = Set<Int>()
             for index in terms.indices where paymentWords.contains(terms[index]) {
@@ -488,6 +489,8 @@ extension ActionRisk {
                 let after = terms.dropFirst(index + 1)
                 let previous = before.last ?? ""
                 let next = after.first ?? ""
+                let retailer = previous == "best" && terms[index] == "buy"
+                if !retailer { onlyRetailer = false }
                 if previous == "complete" && viewingHistory(terms, completeAt: index - 1) { continue }
                 // Qualify only this occurrence of “pay”. Other commands still count.
                 let compensationTopic = terms[index] == "pay" &&
@@ -502,7 +505,6 @@ extension ActionRisk {
                     if terms[index] == "buy" || (terms[index] == "pay" && !compensationTopic) { return true }
                 }
                 // A number after the retailer name can describe a product specification.
-                let retailer = previous == "best" && terms[index] == "buy"
                 let record = isRecord(at: index)
                 if !retailer && !compensationTopic && !record { hasIndependentPaymentWord = true }
                 // A product number or payment method can qualify a question.
@@ -539,6 +541,9 @@ extension ActionRisk {
                    ["continue", "press", "select", "swipe", "slide", "go", "ready", "click", "tap",
                     "proceed", "start"].contains(action) { return true }
             }
+            // A retailer name alone adds no payment instruction. Let the order
+            // rules distinguish “how to place an order” from “place an order”.
+            if onlyRetailer && (context == .link || context == .route) { return false }
             // Skip only the informational phrase. Another cue in the same
             // title or slug can still be a payment instruction.
             for index in terms.indices where ["purchase", "payment", "order"].contains(terms[index]) {

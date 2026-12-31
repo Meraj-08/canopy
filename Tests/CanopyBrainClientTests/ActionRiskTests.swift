@@ -946,6 +946,27 @@ struct ActionRiskTests {
         #expect(link("Track your order now", "/account/order-tracking") == .ask)
         #expect(link("View order history and order now", "/account/orders") == .refuse)
         #expect(link("View order history now", "/account/orders") == .ask)
+        for title in ["How do I place an order at Best Buy?", "Best Buy how to confirm an order",
+                      "Where can I submit my order at Best Buy?", "How to complete your order at Best Buy"] {
+            let slug = "/help/" + title.lowercased().replacingOccurrences(of: "?", with: "")
+                .replacingOccurrences(of: " ", with: "-")
+            #expect(link(title, "/help") == .ask)
+            #expect(link("Read more", slug) == .ask)
+            #expect(link(title, slug) == .ask)
+            #expect(link(title, "/checkout") == .refuse)
+            #expect(link(title, slug + "/checkouts/cn/abc123") == .refuse)
+            #expect(link(title, slug + "?action=pay") == .refuse)
+            #expect(link(title, slug + "-and-place-an-order") == .refuse)
+            #expect(link(title + " and pay now", slug) == .refuse)
+            #expect(link(title + " then confirm order", slug) == .refuse)
+            let button = RiskControl(role: "AXButton", label: title, bundle: "com.apple.Safari", web: true)
+            #expect(outcome(.drivePress(button)) == .refuse)
+        }
+        for command in ["Place an order at Best Buy", "Best Buy confirm your order", "Order now at Best Buy",
+                        "Pay for your order at Best Buy", "Buy now at Best Buy"] {
+            #expect(link(command, "/help") == .refuse)
+            #expect(link("Read more", "/" + command.lowercased().replacingOccurrences(of: " ", with: "-")) == .refuse)
+        }
         #expect(link("Best Buy", "/") == .ask)
         for subject in ["order", "purchase", "payment"] {
             let path = "/account/complete-\(subject)-history"
