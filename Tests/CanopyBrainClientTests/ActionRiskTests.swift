@@ -979,6 +979,16 @@ struct ActionRiskTests {
             }
         }
         let receipts = "/account/receipts"
+        for separator in [" — ", " - ", ", ", ": ", " • ", " / ", "\n"] {
+            for update in ["shipped", "delivered", "out for delivery"] {
+                let prefix = "Order #42 " + update + separator
+                #expect(link(prefix + "View receipt", "/account/orders/42") == .ask)
+                #expect(link(prefix + "Track package", "/account/orders/42") == .ask)
+                #expect(link(prefix + "Order 2 tickets", "/tickets") == .refuse)
+                #expect(link(prefix + "View receipt", "/order/2/tickets") == .refuse)
+                #expect(link(prefix + "View receipt", "/checkout") == .refuse)
+            }
+        }
         for subject in ["Order", "Order #42", "Your order 123"] {
             for predicate in ["is complete", "is now complete", "has shipped", "has been delivered",
                               "was cancelled", "is ready for pickup", "will arrive today",

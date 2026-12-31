@@ -607,11 +607,11 @@ extension ActionRisk {
         "in transit", "out for delivery", "ready for pickup", "awaiting shipment"
     ]
 
-    private static func orderInstruction(_ terms: [String]) -> Bool {
+    private static func orderInstruction(_ terms: [String], checkQuantity: Bool) -> Bool {
         for index in terms.indices where terms[index] == "order" {
             let after = terms.dropFirst(index + 1)
             // A quantity followed by an item starts an order, unlike a bare order ID.
-            if index == 0 || ["and", "then", "or", "please"].contains(terms[index - 1]),
+            if checkQuantity, index == 0 || ["and", "then", "or", "please"].contains(terms[index - 1]),
                after.first?.allSatisfy({ $0.isNumber }) == true, let item = after.dropFirst().first,
                !["and", "then", "or"].contains(item),
                !transactionRecords.contains(item), !orderLookups.contains(item) {
@@ -660,16 +660,18 @@ extension ActionRisk {
                 }
             }
             if tokens.contains("order") {
-                // Check both split routes like /order/now and commands following punctuation.
-                if sequences.contains(where: orderInstruction) ||
-                    instructionClauses(name).lazy.flatMap({ wordSequences(String($0)) }).contains(where: orderInstruction) {
-                    return true
+                // Only routes can join a quantity across boundaries (/order/2/tickets).
+                // Still check “Order: now” across punctuation in any context.
+                if sequences.contains(where: { orderInstruction($0, checkQuantity: context == .route) }) { return true }
+                let clauses = instructionClauses(name)
+                for terms in clauses.lazy.flatMap({ wordSequences(String($0)) }) {
+                    if orderInstruction(terms, checkQuantity: true) { return true }
                 }
                 let verbs: Set<String> = ["place", "confirm", "submit", "complete"]
                 if !tokens.isDisjoint(with: verbs) {
                     if context == .action { return true }
                     // Status and help phrases qualify only their own verb within one clause.
-                    for terms in instructionClauses(name).lazy.flatMap({ wordSequences(String($0)) }) {
+                    for terms in clauses.lazy.flatMap({ wordSequences(String($0)) }) {
                         for index in terms.indices where verbs.contains(terms[index]) {
                             if terms[index] == "complete" && viewingHistory(terms, completeAt: index) { continue }
                             guard context == .link || context == .route else { return true }
