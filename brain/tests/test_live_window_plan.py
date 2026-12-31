@@ -375,6 +375,22 @@ class TestPlacementFocus(WindowFixture):
         self.assertEqual([c.args[0].kind.value for c in self.process.await_args_list],
                          ["open", "done", "move_window"] if spoken else ["open", "move_window"])
 
+    async def test_typed_focus_depends_on_open_and_move(self):
+        self.script = (self.script[0].replace("[2]", "[1,2]"), *self.script[1:])
+        await self.check_chain(False)
+
+    async def test_typed_focus_depends_on_move_and_open(self):
+        self.script = (self.script[0].replace("[2]", "[2,1]"), *self.script[1:])
+        await self.check_chain(False)
+
+    async def test_spoken_focus_depends_on_open_and_move(self):
+        self.script = (self.script[0].replace("[2]", "[1,2]"), *self.script[1:])
+        await self.check_chain(True)
+
+    async def test_spoken_focus_depends_on_move_and_open(self):
+        self.script = (self.script[0].replace("[2]", "[2,1]"), *self.script[1:])
+        await self.check_chain(True)
+
     async def test_missing_move_dependency(self):
         self.script = (self.script[0].replace("[2]", "[1]"), *self.script[1:])
         await self.refused(False, "blocked")

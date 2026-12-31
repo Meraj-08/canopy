@@ -2175,7 +2175,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return ("stale", "Check the verified window placement before focusing.")
                 child = proposed.steps[2]
                 request = task.steps[2]["request"]
-                if (child.needs != (2,) or cmd.kind != K.FOCUS
+                if (2 not in child.needs or cmd.kind != K.FOCUS
                         or child.objective not in (focus_label, request)
                         or requested_input(request) != ("focus", focus_label)):
                     return ("blocked", "Check the requested focus step.")
