@@ -449,6 +449,11 @@ extension ActionRisk {
 
     private static let transactionRecords: Set<String> = ["history", "receipt", "receipts", "status"]
 
+    private static let payrollTerms: Set<String> = [
+        "gaps", "stub", "stubs", "slip", "slips", "period", "periods",
+        "scale", "scales", "rate", "rates", "band", "bands", "grade", "grades", "range", "ranges"
+    ]
+
     private static func paymentInstruction(_ name: String, context: RiskText) -> Bool {
         instructionClauses(name).lazy.flatMap { wordSequences(String($0)).enumerated() }.contains { spelling, terms in
             let tokens = Set(terms)
@@ -469,21 +474,21 @@ extension ActionRisk {
                 let previous = before.last ?? ""
                 let next = after.first ?? ""
                 if previous == "complete" && viewingHistory(terms, completeAt: index - 1) { continue }
+                // Qualify only this occurrence of “pay”. Other commands still count.
+                let compensationTopic = terms[index] == "pay" &&
+                    (["gap", "transparency", "equity", "parity"].contains(next) ||
+                     ((context == .link || context == .route) && payrollTerms.contains(next)))
                 // Only the original spelling establishes a standalone verb in search fields, links and routes.
                 // Camel-case splits still expose commands like buyTicketsNow and payWithCard.
-                let payrollRecord = (context == .link || context == .route) &&
-                    terms[index] == "pay" && (next == "stub" || next == "stubs")
                 let standalone = spelling == 0
                 let commandObject = ["tickets", "ticket", "remaining", "outstanding"].contains(next) ||
                     after.dropFirst().first == "now"
                 if (standalone || commandObject), before.isEmpty || ["and", "or", "then"].contains(previous) {
-                    // “Pay” can modify a compensation topic. Keep checking the rest of the clause.
-                    let compensationTopic = ["gap", "transparency", "equity", "parity"].contains(next)
-                    if terms[index] == "buy" || (terms[index] == "pay" && !compensationTopic && !payrollRecord) { return true }
+                    if terms[index] == "buy" || (terms[index] == "pay" && !compensationTopic) { return true }
                 }
                 // A number after the retailer name can describe a product specification.
                 let retailer = previous == "best" && terms[index] == "buy"
-                if !retailer && !payrollRecord && !isRecord(at: index) { hasIndependentPaymentWord = true }
+                if !retailer && !compensationTopic && !isRecord(at: index) { hasIndependentPaymentWord = true }
                 // A product number or payment method can qualify a question.
                 // Scope that reading to this verb so later instructions still count.
                 let question = helpQuestion(before)

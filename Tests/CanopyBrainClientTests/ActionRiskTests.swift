@@ -714,6 +714,20 @@ struct ActionRiskTests {
             #expect(link(title + " — Buy tickets now", path) == .refuse)
             #expect(link(title + ": Pay remaining balance", path) == .refuse)
         }
+        for noun in ["gap", "stub", "scale", "rate", "band", "grade", "range", "slip", "period"] {
+            for topic in [noun, noun + "s"] {
+                let title = "Pay " + topic
+                let path = "/hr/pay-" + topic
+                #expect(link(title, "/hr") == .ask, "\(title)")
+                #expect(link("Read more", path) == .ask, "\(path)")
+                #expect(link(title + " and pay now", path) == .refuse)
+                #expect(link(title, path + "-and-pay-jordan") == .refuse)
+                #expect(link(title, path + "/checkouts/cn/abc123") == .refuse)
+                #expect(link(title, path + "?action=pay") == .refuse)
+                let button = RiskControl(role: "AXButton", label: title, bundle: "com.apple.Safari", web: true)
+                #expect(outcome(.drivePress(button)) == .refuse)
+            }
+        }
         #expect(link("Pay stubs", "/employee") == .ask)
         #expect(link("Pay stubs and pay now", "/employee/pay-stubs") == .refuse)
         #expect(link("Pay stub", "/checkouts/cn/abc123") == .refuse)
