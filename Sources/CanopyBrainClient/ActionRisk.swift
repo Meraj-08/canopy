@@ -688,11 +688,17 @@ extension ActionRisk {
                 }
             }
             if tokens.contains("order") {
-                // Keep a hash-prefixed multipart order ID in one numeric slot before
-                // splitting the label. Leave any item or subsequent command intact.
-                let orderText = context == .link && name.contains("#") ? name.replacingOccurrences(
-                    of: #"(?i)\b(order[ \t]+#[0-9]+)(?:-[0-9]+)+\b"#, with: "$1", options: .regularExpression
-                ) : name
+                var orderText = name
+                if context == .link, name.contains("#") {
+                    // Keep multipart references in one numeric slot. For “Order #42 from Acme”,
+                    // retain the ID marker as a word before punctuation is discarded.
+                    orderText = name.replacingOccurrences(
+                        of: #"(?i)\b(order[ \t]+#[0-9]+)(?:-[0-9]+)+\b"#, with: "$1", options: .regularExpression
+                    ).replacingOccurrences(
+                        of: #"(?i)\b(order[ \t]+)#(?=[0-9]+[ \t]+from[ \t]+[\p{L}\p{N}])"#,
+                        with: "$1id ", options: .regularExpression
+                    )
+                }
                 let clauses = instructionClauses(orderText).map { wordSequences(String($0)) }
                 for terms in clauses.joined() {
                     if orderInstruction(terms) { return true }

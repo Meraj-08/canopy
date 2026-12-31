@@ -906,15 +906,21 @@ struct ActionRiskTests {
                 }
             }
             let path = "/account/orders/" + id
-            for suffix in ["", " details", " — View receipt", " shipped yesterday", " is complete"] {
+            for suffix in ["", " details", " — View receipt", " shipped yesterday", " is complete",
+                           " from Acme", " from North Star — View receipt", " from Best Buy", " from 3M"] {
                 #expect(link(title + suffix, path) == .ask)
                 #expect(link(title + suffix, "/checkout") == .refuse)
                 #expect(link(title + suffix + " — Pay now", path) == .refuse)
                 #expect(link(title + suffix + " and order 2 tickets", path) == .refuse)
             }
+            #expect(link(title + " from Acme", path + "?action=payVendor") == .refuse)
+            #expect(link(title + " from Acme — Order 2 tickets", path) == .refuse)
+            #expect(link(title + " from", path) == .refuse)
             #expect(link(title + " tickets", path) == .refuse)
             #expect(link(title, "/shop/order/2/tickets") == .refuse)
         }
+        #expect(link("Order 2 from Acme", "/tickets") == .refuse)
+        #expect(link("Order 2 tickets from Acme", "/tickets") == .refuse)
         #expect(link("Order 2-3 tickets", "/tickets") == .refuse)
         for path in ["/order/2-3/tickets", "/order/2-3-tickets", "/order/12-345/details/order/2/tickets",
                      "/track/order/now", "/track-your/order/now", "/track/your-order/now"] {
