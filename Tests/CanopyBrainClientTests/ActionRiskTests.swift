@@ -780,6 +780,8 @@ struct ActionRiskTests {
             ("Pay stub", "/employee/pay-stub"),
             ("Pay stubs", "/employee/pay-stubs"),
             ("Pay gap report", "/articles/42"),
+            ("Pay attention to road signs", "/articles/42"),
+            ("Please pay attention", "/articles/42"),
             ("Pay transparency report", "/reports/2026"),
             ("Pay equity", "/reports/2026"),
             ("Benefits and pay parity research", "/reports/2026"),
@@ -869,6 +871,27 @@ struct ActionRiskTests {
                                       web: true, url: "https://www.bestbuy.com" + path, page: "https://example.org/")
             return outcome(.drivePress(control))
         }
+        let article = "/articles/pay-attention-to-road-signs"
+        #expect(link("Read more", article) == .ask)
+        #expect(link("Read more", article + "-then-pay-now") == .refuse)
+        #expect(link("Read more", article + "/checkout") == .refuse)
+        #expect(link("Pay attention and pay now", article) == .refuse)
+        #expect(link("Pay attention — Order 2 tickets", article) == .refuse)
+        #expect(link("Pay attentionfees", article) == .refuse)
+        #expect(ActionRisk.requiresUser("Pay attention", bundle: "com.apple.Safari"))
+        for id in ["42", "12-345", "123-4567890-1234567"] {
+            let title = "Order #" + id
+            let path = "/account/orders/" + id
+            for suffix in ["", " details", " — View receipt", " shipped yesterday", " is complete"] {
+                #expect(link(title + suffix, path) == .ask)
+                #expect(link(title + suffix, "/checkout") == .refuse)
+                #expect(link(title + suffix + " — Pay now", path) == .refuse)
+                #expect(link(title + suffix + " and order 2 tickets", path) == .refuse)
+            }
+            #expect(link(title + " tickets", path) == .refuse)
+            #expect(link(title, "/shop/order/2/tickets") == .refuse)
+        }
+        #expect(link("Order 2-3 tickets", "/tickets") == .refuse)
         for boundary in [" and ", " then ", " or ", " — ", ", ", " / "] {
             let title = "View payment history" + boundary + "order 2 tickets"
             #expect(link(title, "/tickets") == .refuse)

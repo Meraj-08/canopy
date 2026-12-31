@@ -519,6 +519,7 @@ extension ActionRisk {
                 if !retailer { onlyRetailer = false }
                 if previous == "complete" && viewingHistory(terms, completeAt: index - 1) { continue }
                 // Qualify only this occurrence of “pay”. Other commands still count.
+                if (context == .link || context == .route), terms[index] == "pay", next == "attention" { continue }
                 let compensationTopic = terms[index] == "pay" &&
                     (["gap", "transparency", "equity", "parity"].contains(next) ||
                      ((context == .link || context == .route) && payrollTerms.contains(next)))
@@ -697,7 +698,12 @@ extension ActionRisk {
                     // Check “Order: now” across punctuation, but keep quantities local to each label clause.
                     return true
                 }
-                let clauses = instructionClauses(name)
+                // Keep a hash-prefixed multipart order ID in one numeric slot before
+                // splitting the label. Leave any item or subsequent command intact.
+                let orderText = context == .link && name.contains("#") ? name.replacingOccurrences(
+                    of: #"(?i)\b(order[ \t]+#[0-9]+)(?:-[0-9]+)+\b"#, with: "$1", options: .regularExpression
+                ) : name
+                let clauses = instructionClauses(orderText)
                 for terms in clauses.lazy.flatMap({ wordSequences(String($0)) }) {
                     if orderInstruction(terms, quantityStarts: [0]) { return true }
                 }
