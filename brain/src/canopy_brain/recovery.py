@@ -2174,8 +2174,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         or APP_NAMES.get(session.active_app, "").casefold() != placement_app.casefold()):
                     return ("stale", "Check the verified window placement before focusing.")
                 child = proposed.steps[2]
-                if (child.needs != (2,) or child.objective != focus_label or cmd.kind != K.FOCUS
-                        or requested_input(task.steps[2]["request"]) != ("focus", focus_label)):
+                request = task.steps[2]["request"]
+                if (child.needs != (2,) or cmd.kind != K.FOCUS
+                        or child.objective not in (focus_label, request)
+                        or requested_input(request) != ("focus", focus_label)):
                     return ("blocked", "Check the requested focus step.")
                 field = session.elements.get(cmd.element_ref)
                 if (not field or not field.enabled or field.secure or field.ambiguous

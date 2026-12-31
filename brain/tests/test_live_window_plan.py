@@ -350,6 +350,21 @@ class TestPlacementFocus(WindowFixture):
     async def test_spoken_chain(self):
         await self.check_chain(True)
 
+    def control_objective(self, objective):
+        self.script = (self.script[0].replace("Search", objective), *self.script[1:])
+
+    async def test_typed_exact_focus_clause(self):
+        self.control_objective(r'focus \"Search\"')
+        await self.check_chain(False)
+
+    async def test_spoken_exact_focus_clause(self):
+        self.control_objective(r'focus \"Search\"')
+        await self.check_chain(True)
+
+    async def test_partial_focus_clause(self):
+        self.control_objective("focus")
+        await self.refused(False, "blocked")
+
     async def refused(self, spoken, status=None, **outcome):
         await self.placed(spoken, **outcome)
         task = (await self.read("task.updated")).data["task"]
