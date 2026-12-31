@@ -268,6 +268,42 @@ struct ActionRiskTests {
         var link = RiskControl(role: "AXLink", label: "Check out our blog", bundle: "com.apple.Safari",
                                web: true, url: "https://shop.example/blog", page: "https://shop.example/")
         #expect(outcome(.drivePress(link)) == .ask)
+        let base = "https://shop.example"
+        for (title, path) in [
+            ("Please check out our blog", "/please-check-out-our-blog"),
+            ("Also check out these guides", "/also-check-out-these-guides"),
+            ("How do I check out?", "/help/how-do-i-check-out"),
+            ("Learn how to check out", "/help/learn-how-to-check-out"),
+            ("Where can I check out?", "/help/where-can-i-check-out")
+        ] {
+            var info = link
+            info.label = title
+            #expect(outcome(.drivePress(info)) == .ask)
+            info.label = "Read more"
+            info.url = base + path
+            #expect(outcome(.drivePress(info)) == .ask)
+            info.label = title
+            #expect(outcome(.drivePress(info)) == .ask)
+            for suffix in ["/checkout", "/checkouts/cn/abc123", "/check/out", "-and-check-out",
+                           "/pay", "?action=checkout", "#/check-out"] {
+                info.url = base + path + suffix
+                #expect(outcome(.drivePress(info)) == .refuse)
+            }
+            info.url = base + path
+            for command in [" and check out", " — Pay now", " then check out now"] {
+                info.label = title + command
+                #expect(outcome(.drivePress(info)) == .refuse)
+            }
+            let strict = RiskControl(role: "AXButton", label: title, bundle: "com.apple.Safari",
+                                     web: true, page: base + "/cart", form: .inside)
+            #expect(outcome(.drivePress(strict)) == .refuse)
+        }
+        for command in ["Please check out", "Please check out the cart", "How do I? Check out",
+                        "Check out now and check out our blog", "Please check out as guest"] {
+            var action = link
+            action.label = command
+            #expect(outcome(.drivePress(action)) == .refuse)
+        }
         let docs = "https://git-scm.com/docs/git-checkout"
         for (title, url) in [("git checkout", "https://example.org/guide"), ("Read more", docs),
                              ("git checkout", docs), ("Git checkout reference", docs)] {

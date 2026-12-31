@@ -634,21 +634,21 @@ extension ActionRisk {
                 }
             }
             guard tokens.contains("check"), tokens.contains("out") else { return false }
-            // An invitation must fit within one slug. Preserve a split /check/out
-            // command and check every later segment for a separate instruction.
-            let segments = context == .route ? name.components(separatedBy: "/") : [name]
+            // Qualify each pair within its own clause or slug. A split
+            // /check/out still names a command, even after a help question.
+            let navigation = context == .link || context == .route
             var previousCheck = false
-            for segment in segments {
-                let spellings = wordSequences(segment)
+            for clause in instructionClauses(name) {
+                let spellings = wordSequences(String(clause))
                 for terms in spellings {
                     if previousCheck && terms.first == "out" { return true }
-                    let invitation = (context == .link || context == .route) && terms.count >= 4 &&
-                        terms.starts(with: ["check", "out"]) &&
-                        ["our", "this", "the", "these"].contains(terms[2]) &&
-                        tokens.isDisjoint(with: ["cart", "basket", "order", "guest"])
-                    let remaining = terms.dropFirst(invitation ? 2 : 0)
-                    if zip(remaining, remaining.dropFirst()).contains(where: { $0 == "check" && $1 == "out" }) {
-                        return true
+                    for index in terms.indices.dropLast() where terms[index] == "check" && terms[index + 1] == "out" {
+                        guard navigation else { return true }
+                        if helpQuestion(terms.prefix(index)) { continue }
+                        let after = terms.dropFirst(index + 2)
+                        let invitation = after.count >= 2 && ["our", "this", "the", "these"].contains(after.first ?? "") &&
+                            tokens.isDisjoint(with: ["cart", "basket", "order", "guest"])
+                        if !invitation { return true }
                     }
                 }
                 if spellings.first?.isEmpty == false {

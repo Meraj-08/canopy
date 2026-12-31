@@ -1015,6 +1015,8 @@ extension GeneralActionTests {
         brandedSearch.page = base + "/search"
         brandedSearch.identifier = "payScaleSearch"
         let navigationLinks = [
+            ("Please check out our blog", "/blog"),
+            ("How do I check out?", "/help/how-do-i-check-out"),
             ("Pay scales", "/hr"),
             ("Read more", "/hr/pay-scales"),
             ("Pay stubs", "/employee/pay-stubs"),
