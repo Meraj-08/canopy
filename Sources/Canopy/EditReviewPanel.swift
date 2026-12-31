@@ -19,7 +19,16 @@ final class EditReviewPanel {
     #if canImport(CanopyBrainClient)
     private var cardPanel: ApprovalPanel?
     private(set) var outlineID: UInt32?
-    var canPresentAction: Bool { panel == nil && cardPanel == nil && !NSScreen.screens.isEmpty }
+    #if DEBUG
+    var offscreenHost: ((ApprovalSession, MotionPlacement?) -> Int)?
+    #endif
+    var canPresentAction: Bool {
+        guard panel == nil && cardPanel == nil else { return false }
+        #if DEBUG
+        if offscreenHost != nil { return true }
+        #endif
+        return !NSScreen.screens.isEmpty
+    }
     #endif
     var windowNumber: Int? { panel?.windowNumber }
     private var pointer: (any ApprovalWait)?
@@ -79,6 +88,9 @@ final class EditReviewPanel {
         guard canPresentAction else { return reply(false) }
         if let deadline, .now >= deadline { return reply(false) }
         let host = ApprovalPanel()
+        #if DEBUG
+        if let offscreenHost { host.syntheticHost = { offscreenHost($0, motion) } }
+        #endif
         cardPanel = host
         let complete: @MainActor (Bool) -> Void = { [weak self, weak host] allowed in
             guard let self, let host, self.cardPanel === host else { return }
