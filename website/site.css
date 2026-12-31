@@ -707,3 +707,19 @@ body:has(#home:not([hidden])) .nightfall::before{
   .nightfall :is(a:not(.brand),button){font-size:14px}
   .nightfall .brand{font-size:21px}
 }
+
+/* Mac public preview */
+#download,#setup{scroll-margin-top:28px}
+.hero-actions{flex-wrap:wrap}
+.release-info{display:grid;gap:4px;margin:20px auto 0;color:#203653;font-size:15px;line-height:1.5;text-wrap:balance}
+.release-links{display:flex;flex-wrap:wrap;justify-content:center;gap:12px 20px;margin-top:5px}
+.release-info :is(a,button),.setup-guide a{font-weight:600;text-decoration:underline;text-underline-offset:3px}
+.setup-guide{width:min(640px,90%);margin:auto;padding:clamp(18px,4vw,32px);border-radius:24px;background:#ffffffde;text-align:left;line-height:1.55;font-size:17px}
+.setup-guide ol{padding-left:1.4em}
+.setup-guide li{padding-left:4px;margin-block:12px}
+.setup-guide li::marker{font-weight:700}
+@media(max-width:440px){
+  .hero-actions{flex-direction:column}
+  .release-info{font-size:14px}
+  .setup-guide{font-size:16px}
+}
