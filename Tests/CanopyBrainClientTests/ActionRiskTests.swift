@@ -845,6 +845,19 @@ struct ActionRiskTests {
         for pair in ["and", "then", "or"] {
             #expect(link("Read more", "/view-payment-history-" + pair + "-order-2-tickets") == .refuse)
         }
+        for lookup in ["details", "tracking", "lookup", "status", "receipt", "history"] {
+            let label = "Order #42 " + lookup
+            let route = "/account/order/42/" + lookup
+            #expect(link(label, "/account") == .ask)
+            #expect(link("Read more", route) == .ask)
+            #expect(link("Read more", "/order-42-" + lookup) == .ask)
+            #expect(link("Read more", "/order/42/" + lookup) == .ask)
+            #expect(link(label + " and order 2 tickets", "/tickets") == .refuse)
+            #expect(link("Read more", route + "/order-2-tickets") == .refuse)
+            #expect(link(label, route + "?action=payVendor") == .refuse)
+        }
+        #expect(link("Order 2 tickets", "/tickets") == .refuse)
+        #expect(link("Read more", "/order/2/tickets") == .refuse)
         #expect(link("Order 42 and tracking details", "/account") == .ask)
         #expect(link("View payment history and order details", "/account") == .ask)
         #expect(link("View payment history and track my order", "/account") == .ask)

@@ -472,6 +472,7 @@ extension ActionRisk {
             ["method", "methods", "details", "information", "options", "settings"].contains(next)
     }
 
+    private static let orderLookups: Set<String> = ["tracking", "details", "lookup"]
     private static let transactionRecords: Set<String> = ["history", "receipt", "receipts", "status"]
 
     private static let payrollTerms: Set<String> = [
@@ -583,7 +584,7 @@ extension ActionRisk {
                     if prefix.suffix(2) == ["best", "buy"] { prefix = prefix.dropLast(2) }
                     if ["my", "your", "the", "this"].contains(prefix.last ?? "") { prefix = prefix.dropLast() }
                     let lookup = ["track", "view", "find", "check"].contains(prefix.last ?? "") ||
-                        next == "tracking" || next == "details" || next == "lookup"
+                        orderLookups.contains(next ?? "")
                     if lookup && !hasIndependentPaymentWord { continue }
                 }
                 return true
@@ -598,7 +599,8 @@ extension ActionRisk {
             // A quantity followed by an item starts an order, unlike a bare order ID.
             if index == 0 || ["and", "then", "or", "please"].contains(terms[index - 1]),
                after.first?.allSatisfy({ $0.isNumber }) == true, let item = after.dropFirst().first,
-               !["and", "then", "or"].contains(item), !transactionRecords.contains(item) { return true }
+               !["and", "then", "or"].contains(item),
+               !transactionRecords.contains(item), !orderLookups.contains(item) { return true }
             let object = ["it", "yours"].contains(after.first ?? "")
             let when = object ? after.dropFirst().first : after.first
             guard when == "now" || when == "today" else { continue }
