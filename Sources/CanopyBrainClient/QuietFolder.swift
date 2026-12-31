@@ -105,7 +105,7 @@ enum QuietMenu {
         init?(_ request: String, observation: UUID, revision: UInt64, now: ContinuousClock.Instant = .now) {
             guard request.utf8.allSatisfy({ $0 < 128 }) else { return nil }
             switch request.lowercased() {
-            case "show markup toolbar", "show markup toolbar in preview":
+            case "show markup toolbar", "show markup toolbar in preview", "show the markup toolbar in preview":
                 label = "Show Markup Toolbar"
                 inverse = "Hide Markup Toolbar"
             case "hide markup toolbar", "hide markup toolbar in preview":
