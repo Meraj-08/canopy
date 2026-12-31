@@ -4434,6 +4434,15 @@ public final class DesktopActionExecutor {
                                              observed: observed, current: current) != nil
     }
 
+    static func pressTargetMatches<Element: Equatable>(_ seen: RiskControl, chain: [Element],
+                                                       readPath: () -> [Element]?, facts: ([Element]) -> RiskControl) -> Bool {
+        guard ActionRisk.needsReturnBinding(seen.bundle) else { return true }
+        // Grounding may have blocked while the same control moved to another form.
+        guard let current = readPath(), current == chain else { return false }
+        // Reading the form and page can also outlast the current ancestry.
+        return facts(current) == seen && readPath() == current
+    }
+
     private func pressGeneral(_ action: DesktopAction, control: AXUIElement, snapshot: AXElementSnapshot, askAboutTwin: Bool,
                               in context: GeneralContext) async -> DesktopResult {
         guard action.args.x == nil, action.args.y == nil, action.args.button ?? "left" == "left",
@@ -4452,8 +4461,10 @@ public final class DesktopActionExecutor {
         guard !(prompt.needsReview || action.args.hasRepeat) || prompt.mark != nil else {
             return .refused("Pip couldn’t outline the button. Nothing was pressed.")
         }
-        func facts() -> RiskControl { RiskControl(control, chain: chain, window: window, bundle: context.bundle) }
-        let seen = facts()
+        func facts(_ path: [AXUIElement]) -> RiskControl {
+            RiskControl(control, chain: path, window: window, bundle: context.bundle)
+        }
+        let seen = facts(chain)
         func saveFacts() -> QuietSave.Facts? {
             guard generalActions, context.bundle == "com.apple.TextEdit", seen.surface == .dialog,
                   seen.role == "AXButton", label == "Save", let sheet = activeLayer,
@@ -4483,7 +4494,7 @@ public final class DesktopActionExecutor {
             )
         }
         func risk() -> ActionRisk {
-            let decision = gated(GeneralAction.recheck(seen, facts()) { item in
+            let decision = gated(GeneralAction.recheck(seen, facts(chain)) { item in
                 if let sf = saveFacts(), QuietSave.risk(sf) == .run { return .run }
                 return generalActions
                     ? QuietMenu.buttonRisk(item, among: twin, appleSigned: isAppleSigned(context.target, bundle: context.bundle),
@@ -4573,6 +4584,11 @@ public final class DesktopActionExecutor {
                 guard self.spokenTargetsCurrent() else { return .refused("Point again. The control changed.") }
                 return self.coverHold(control, role: role, observed: snapshot.frame, kind: action.kind,
                                mode: context.mode, window: window)
+            },
+            finalTargetMatches: {
+                Self.pressTargetMatches(seen, chain: chain, readPath: {
+                    self.path(control, through: self.activeLayer ?? window)
+                }, facts: facts)
             },
             write: {
                 guard field else { return control.pressOnce() }
@@ -5291,35 +5307,81 @@ public final class DesktopActionExecutor {
         }
         let editorKey = ActionRisk.editsWithKey(keys)
         let roleAtStart = editorKey ? field?.string(kAXRoleAttribute) : nil
-        let editsText = [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(roleAtStart ?? "")
+        let bindReturn = keys.split(separator: "+").last == "return" && ActionRisk.needsReturnBinding(context.bundle)
+        let editsText = ActionRisk.bindsShortcutEditor(role: roleAtStart, bindReturn: bindReturn)
+        let standaloneSearch = bindReturn && roleAtStart == "AXSearchField"
         func editorIdentity() -> AXEditorIdentity<AXUIElement>? {
-            guard editsText, let field, let text = field.editorText else { return nil }
+            guard editsText, let field else { return nil }
+            let text: String
+            if standaloneSearch {
+                // Read-only Return evidence. Do not make this role generally editable.
+                guard field.string(kAXRoleAttribute) == roleAtStart, !field.sensitive,
+                      field.bool(kAXEnabledAttribute) != false,
+                      let value = field.read(kAXValueAttribute) as? String else { return nil }
+                text = value
+            } else {
+                guard let value = field.editorText else { return nil }
+                text = value
+            }
+            let range = field.selectedRange
+            if standaloneSearch {
+                guard let range, AXPresentationPolicy.editorRange(range, in: text) != nil else { return nil }
+            }
             return AXEditorIdentity(pid: context.target.processIdentifier, scope: scopeID, window: window,
-                field: field, focus: focused, selection: field.selectedRange, text: text)
+                field: field, focus: focused, selection: range, text: text)
         }
         let original = editorIdentity()
         let destination = editsText ? editDestination : nil
+        func editorMatches() -> Bool {
+            guard editsText else { return true }
+            guard let destination, let original else { return false }
+            return editDestination == destination && editorIdentity() == original
+        }
         let selection = editsText ? original?.selection : (editorKey && field?.sensitive == false ? field?.selectedRange : nil)
         let approvedDest = context.authority.activeRevision.map {
             isApprovedSave(revision: $0, bundle: context.bundle, window: window)
         } ?? false
+        func returnBinding() -> ActionRisk.ReturnBinding<AXUIElement>? {
+            guard bindReturn, let field, context.owns(field) else { return nil }
+            let owner = activeLayer ?? window
+            guard let chain = path(field, through: owner) else { return nil }
+            let target = RiskControl(field, chain: chain, window: window, bundle: context.bundle)
+            let layer = RiskControl(owner, chain: [owner], window: window, bundle: context.bundle)
+            var button: AXUIElement?
+            var facts: RiskControl?
+            if layer.surface == .dialog || target.surface == .dialog {
+                guard let item = owner.element(kAXDefaultButtonAttribute), context.owns(item),
+                      let pathToOwner = path(item, through: owner) else { return nil }
+                button = item
+                facts = RiskControl(item, chain: pathToOwner, window: window, bundle: context.bundle)
+            }
+            guard context.root.element(kAXFocusedUIElementAttribute) == field,
+                  button == nil || owner.element(kAXDefaultButtonAttribute) == button else { return nil }
+            return .init(focus: field, target: target, owner: owner, layer: layer, button: button, buttonFacts: facts)
+        }
+        let originalReturn = returnBinding()
         func risk() -> ActionRisk {
             let owner = activeLayer ?? window
-            let layer = RiskControl(owner, chain: [owner], window: window, bundle: context.bundle)
+            let freshReturn = returnBinding()
+            if bindReturn && originalReturn?.matches(freshReturn) != true { return .unknownReturn }
+            let layer = freshReturn?.layer ?? RiskControl(owner, chain: [owner], window: window, bundle: context.bundle)
             let role = activeLayer?.string(kAXRoleAttribute)
             // Secure input belongs to whichever app is in front. It matters only when keys are sent.
             guard field.map({ !$0.sensitive }) ?? true, command != nil || !IsSecureEventInputEnabled() else {
                 return .refuse("Canopy does not type into secure fields.")
             }
             let editor = field.flatMap { field -> RiskControl? in
-                guard field.editable else { return nil }
-                return RiskControl(field, chain: path(field, through: owner) ?? [field], window: window, bundle: context.bundle)
+                guard standaloneSearch || field.editable else { return nil }
+                return freshReturn?.target ?? RiskControl(field, chain: path(field, through: owner) ?? [field],
+                                                           window: window, bundle: context.bundle)
             }
+            if freshReturn?.target.isSearchField == true && original?.selection == nil { return .unknownReturn }
             if editsText && (editor?.role != roleAtStart || original == nil || destination == nil) {
                 return .refuse("Canopy cannot verify the document and selection.")
             }
-            if keys == "return", returnNamesFolder(in: context) { return .run }
-            if let menuItem, command != nil {
+            if keys == "return", layer.surface == .window, editor?.surface == .window,
+               returnNamesFolder(in: context) { return .run }
+            if !bindReturn, let menuItem, command != nil {
                 let quiet = QuietMenu.risk(menuItem, parents: menuItem.menuParents,
                                            appleSigned: isAppleSigned(context.target, bundle: context.bundle),
                                            windowClear: windowIsClear(window),
@@ -5333,7 +5395,8 @@ public final class DesktopActionExecutor {
                 inMenu: role == kAXMenuRole || role == "AXPopover",
                 inDialog: layer.surface == .dialog || editor?.surface == .dialog, menuItem: menuItem,
                 selection: selection, nativeFocusRole: nativeFocus ? roleAtStart : nil,
-                approvedDestination: approvedDest)
+                approvedDestination: approvedDest, returnTarget: freshReturn?.target, layer: layer,
+                defaultButton: freshReturn?.buttonFacts)
             return gated(decision, .keys(keys), on: editor, chain: field.flatMap { path($0, through: owner) } ?? [])
         }
         let naming = keys == "return" && returnNamesFolder(in: context)
@@ -5398,7 +5461,7 @@ public final class DesktopActionExecutor {
                 context.sameFocus() && observationCurrent(identity) && (context.behind || context.target.isActive) &&
                     (field.map { context.owns($0) } ?? true) &&
                     (!editorKey || (field?.string(kAXRoleAttribute) == roleAtStart && field?.selectedRange == selection)) &&
-                    (!editsText || (editDestination == destination && editorIdentity() == original))
+                    editorMatches()
             },
             recheck: {
                 let now = find()
@@ -5425,6 +5488,11 @@ public final class DesktopActionExecutor {
                                           kind: action.kind, mode: context.mode, window: window)
                 }
                 return self.applyPinnedStale() ? .refused("Observed layout changed", refresh: true) : nil
+            },
+            finalTargetMatches: {
+                !bindReturn || originalReturn?.matchesForDispatch(stillCurrent: context.stillCurrent,
+                    readBinding: returnBinding, editorMatches: editorMatches,
+                    readFocus: { context.root.element(kAXFocusedUIElementAttribute) }) == true
             },
             write: {
                 guard matchesEdit() else { return .unknown }

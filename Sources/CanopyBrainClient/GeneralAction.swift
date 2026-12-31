@@ -266,6 +266,7 @@ enum GeneralAction {
                         requestDeadline: ContinuousClock.Instant? = nil,
                         grounded: () -> Bool = { true }, openedWindow: () -> Bool = { false },
                         precommit: () -> DesktopResult? = { nil },
+                        finalTargetMatches: () -> Bool = { true },
                         pixelImageMatches: (() -> Bool)? = nil,
                         write: () async -> Delivery, effect: () -> Effect,
                         evidence: String, timing: Timing = .init()) async -> DesktopResult {
@@ -367,6 +368,10 @@ enum GeneralAction {
         // cannot authorize a replacement control, window or document.
         guard current(), grounded() else {
             return .refused("The destination changed before the action. Nothing was sent.", refresh: !asked)
+        }
+        // A blocking window read can outlast the approved focus or dialog default.
+        guard finalTargetMatches() else {
+            return .refused("The target changed. Nothing was sent.")
         }
         guard let permit = action.permit, permit.cmdID == action.id,
               permit.expiresAt > Date().timeIntervalSince1970, authority.activeRevision == turn,
@@ -544,14 +549,27 @@ extension RiskControl {
             default: break
             }
         }
-        let dialog = window.bool(kAXModalAttribute) == true || (ancestors + [window]).contains {
+        let panel = (ancestors + [window]).first {
             ["AXSheet", "AXDialog"].contains($0.string(kAXRoleAttribute)) ||
                 ["AXDialog", "AXSystemDialog", "AXApplicationDialog", "AXApplicationAlertDialog", "AXApplicationAlert"]
                     .contains($0.string(kAXSubroleAttribute))
         }
+        let dialog = panel != nil || window.bool(kAXModalAttribute) == true
+        if dialog, ActionRisk.needsReturnBinding(bundle) {
+            let owner = panel ?? window
+            readDialog(owner, defaultButton: owner.element(kAXDefaultButtonAttribute)) { $0.string($1) }
+        }
         surface = roles.dropFirst().contains(kAXMenuRole) ? .menu : dialog ? .dialog : .window
         isDefault = (ancestors + [window]).contains { $0.element(kAXDefaultButtonAttribute) == element }
         readURL(element.read)
+    }
+
+    /// A visible title must not mask a warning on the dialog or its default action.
+    mutating func readDialog<Node>(_ owner: Node, defaultButton: Node?, string: (Node, String) -> String) {
+        let attributes = [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, kAXIdentifierAttribute]
+        userOnlyDialog = [owner, defaultButton].compactMap { $0 }.contains { node in
+            attributes.contains { ActionRisk.requiresUser(string(node, $0), bundle: bundle) }
+        }
     }
 
     /// Native buttons and menu items can expose a destination even without a link role.

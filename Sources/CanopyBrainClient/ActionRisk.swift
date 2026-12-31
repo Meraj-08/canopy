@@ -38,6 +38,7 @@ struct RiskControl: Equatable, Sendable {
     var surface = Surface.window
     var web = false
     var isDefault = false
+    var userOnlyDialog = false
     var secure = false
     /// A credential or privacy word on a control that takes no text.
     var sensitiveWord = false
@@ -48,6 +49,16 @@ struct RiskControl: Equatable, Sendable {
     var form = Form.unknown
     /// Native structure shows that a press only selects a tab or opens a section.
     var proven = false
+
+    var isSearchField: Bool {
+        role == "AXSearchField" || subrole == "AXSearchField"
+    }
+
+    var isNativeWindowTab: Bool {
+        proven && !web && surface == .window &&
+            (role == "AXTab" || (role == "AXRadioButton" && subrole == "AXTabButton"))
+    }
+
     /// An editable field: the executor only gives it the keyboard focus.
     var focusOnly = false
     /// The pop-up button a choice belongs to.
@@ -102,6 +113,11 @@ extension ActionRisk {
 
     /// Words of a label. "deleteButton" yields delete and button as well.
     static func words(_ text: String) -> [String] {
+        wordSequences(text).flatMap { $0 }
+    }
+
+    // Phrase checks must not join the end of one spelling to the start of another.
+    private static func wordSequences(_ text: String) -> [[String]] {
         var spaced = ""
         var previous: Character?
         for character in text {
@@ -113,7 +129,7 @@ extension ActionRisk {
             normalized(value).unicodeScalars.split { !isWord($0) }.map { String(String.UnicodeScalarView($0)) }
         }
         let plain = split(text), camel = split(spaced)
-        return plain == camel ? plain : plain + camel
+        return plain == camel ? [plain] : [plain, camel]
     }
 
     /// Lookalike letters, hidden characters and spaced-out words can disguise
@@ -398,6 +414,580 @@ extension ActionRisk {
             MailRequest.archiveUndoCount(item.label) != nil
     }
 
+    private static let paymentWords: Set<String> = ["pay", "payment", "purchase", "buy"]
+
+    // “Complete” describes the history only in a local view/show phrase.
+    private static func viewingHistory(_ terms: [String], completeAt index: Int) -> Bool {
+        let before = terms.prefix(index)
+        let verb = ["my", "your", "the"].contains(before.last ?? "") ? before.dropLast().last : before.last
+        guard let verb, ["view", "show"].contains(verb), index + 2 < terms.count else { return false }
+        return ["order", "payment", "purchase"].contains(terms[index + 1]) && terms[index + 2] == "history"
+    }
+
+    // For navigation, distinguish an instruction from a retailer name or a
+    // history page. A new clause or route segment can start an independent
+    // instruction, even when the preceding text is informational.
+    private static func instructionClauses(_ name: String) -> [Substring] {
+        // Keep hyphenated slugs and punctuation between digits (1,500.00) intact.
+        // Other commas, sentence stops and spaced dashes can start a new instruction.
+        let boundaries = #"\s-\s|(?<!\d)[,.]|[,.](?!\d)|[\p{Ps}\p{Pe}]"#
+        // Map compatibility punctuation before splitting, preserving case and line breaks.
+        let text = name.decomposedStringWithCompatibilityMapping
+            .replacingOccurrences(of: boundaries, with: "—", options: .regularExpression)
+        return text.split(whereSeparator: { "/:;!?…，。！？|—–•·▪‣&".contains($0) || $0.isNewline })
+    }
+
+    private static func helpQuestion(_ before: ArraySlice<String>) -> Bool {
+        // Match only the words immediately before this verb in the same clause.
+        let starters = ["how", "where"]
+        if before.last == "to" { return starters.contains(before.dropLast().last ?? "") }
+        guard let subject = before.last, ["i", "we"].contains(subject),
+              let auxiliary = before.dropLast().last, ["do", "can", "could", "should"].contains(auxiliary),
+              let starter = before.dropLast(2).last else { return false }
+        return starters.contains(starter)
+    }
+
+    // Match the noun back to its question verb without crossing another instruction.
+    private static func paymentHelp(_ before: ArraySlice<String>, noun: String, next: String,
+                                    context: RiskText) -> Bool {
+        guard noun == "payment" || noun == "purchase" else { return false }
+        var prefix = before
+        let navigation = context == .link || context == .route
+        if navigation {
+            if prefix.suffix(2) == ["one", "time"] {
+                prefix = prefix.dropLast(2)
+            } else if let modifier = prefix.last,
+                      ["online", "monthly", "recurring", "automatic", "default", "new", "saved"].contains(modifier) {
+                prefix = prefix.dropLast()
+            }
+        }
+        if let article = prefix.last, ["a", "the", "my", "your", "this"].contains(article) ||
+            (navigation && article == "an") {
+            prefix = prefix.dropLast()
+        }
+        guard let verb = prefix.last, helpQuestion(prefix.dropLast()) else { return false }
+        if verb == "make" { return true }
+        return navigation && noun == "payment" &&
+            ["change", "update", "add", "edit", "remove", "manage", "view"].contains(verb) &&
+            ["method", "methods", "details", "information", "options", "settings"].contains(next)
+    }
+
+    private static let orderRecordDescription = #"(?:tracking|shipping|delivery|shipment|billing)[ \t]+(?:number|details|information|status)"#
+    private static let orderLookups: Set<String> = ["tracking", "details", "lookup"]
+    private static let transactionRecords: Set<String> = ["history", "receipt", "receipts", "status"]
+
+    private static let payrollTerms: Set<String> = [
+        "gaps", "stub", "stubs", "slip", "slips", "period", "periods",
+        "scale", "scales", "rate", "rates", "band", "bands", "grade", "grades", "range", "ranges"
+    ]
+
+    private static func paymentInstruction(_ name: String, context: RiskText) -> Bool {
+        instructionClauses(name).lazy.flatMap { wordSequences(String($0)).enumerated() }.contains { spelling, terms in
+            let tokens = Set(terms)
+            guard !tokens.isDisjoint(with: paymentWords) else { return false }
+            // Match each instruction locally. A qualifier or price elsewhere in
+            // the title may describe a product or an unrelated article.
+            func isRecord(at index: Int) -> Bool {
+                guard ["payment", "purchase", "order"].contains(terms[index]),
+                      let next = terms.dropFirst(index + 1).first else { return false }
+                guard context == .link || context == .route else {
+                    return next == "history" || (terms[index] == "order" && next == "status")
+                }
+                if transactionRecords.contains(next) { return true }
+
+                // A reference like “receipt for purchase AB-42” qualifies only
+                // this transaction. A quantity with an object is not an ID.
+                guard index >= 2, terms[index - 1] == "for",
+                      transactionRecords.contains(terms[index - 2]) else { return false }
+                var reference = terms.dropFirst(index + 1)
+                if ["id", "number"].contains(next) { reference = reference.dropFirst() }
+                if let prefix = reference.first, prefix.allSatisfy({ $0.isLetter }) {
+                    reference = reference.dropFirst()
+                }
+                guard let id = reference.first, id.contains(where: { $0.isNumber }) else { return false }
+                guard let following = reference.dropFirst().first else { return true }
+                return ["and", "or", "then"].contains(following)
+            }
+            var onlyRetailer = true
+            var hasIndependentPaymentWord = false
+            var questionTerms = Set<Int>()
+            for index in terms.indices where paymentWords.contains(terms[index]) {
+                let before = terms.prefix(index)
+                let after = terms.dropFirst(index + 1)
+                let previous = before.last ?? ""
+                let next = after.first ?? ""
+                let retailer = previous == "best" && terms[index] == "buy"
+                if !retailer { onlyRetailer = false }
+                if previous == "complete" && viewingHistory(terms, completeAt: index - 1) { continue }
+                // Qualify only this occurrence of “pay”. Other commands still count.
+                if (context == .link || context == .route), terms[index] == "pay", next == "attention" { continue }
+                let compensationTopic = terms[index] == "pay" &&
+                    (["gap", "transparency", "equity", "parity"].contains(next) ||
+                     ((context == .link || context == .route) && payrollTerms.contains(next)))
+                // Only the original spelling establishes a standalone verb in search fields, links and routes.
+                // Camel-case splits still expose commands like buyTicketsNow and payWithCard.
+                let standalone = spelling == 0
+                let commandObject = ["tickets", "ticket", "remaining", "outstanding"].contains(next) ||
+                    after.dropFirst().first == "now"
+                if (standalone || commandObject), before.isEmpty || ["and", "or", "then"].contains(previous) {
+                    if terms[index] == "buy" || (terms[index] == "pay" && !compensationTopic) { return true }
+                }
+                // A number after the retailer name can describe a product specification.
+                let record = isRecord(at: index)
+                if !retailer && !compensationTopic && !record { hasIndependentPaymentWord = true }
+                // A product number or payment method can qualify a question.
+                // Scope that reading to this verb so later instructions still count.
+                let question = helpQuestion(before)
+                let buyQuestion = question && ["buy", "purchase"].contains(terms[index])
+                let nounQuestion = paymentHelp(before, noun: terms[index], next: next, context: context)
+                if nounQuestion || (buyQuestion && terms[index] == "purchase") { questionTerms.insert(index) }
+                let payQuestion = question && terms[index] == "pay"
+                // A trailing “pay” can end a help question or “equal pay”.
+                // A separate /pay segment still starts its own command.
+                if terms[index] == "pay" && after.isEmpty && !payQuestion && previous != "equal" { return true }
+                if (!retailer && !record && !buyQuestion && next.first?.isNumber == true) ||
+                    (!buyQuestion && !payQuestion && !nounQuestion && ["with", "via"].contains(next)) ||
+                    ["now", "securely", "button", "here", "express"].contains(next) ||
+                    ["confirm", "submit", "tap", "click", "complete", "proceed", "quick", "instant",
+                     "please", "start", "express", "securely", "continue"].contains(previous) ||
+                    (terms[index] == "pay" && ["apple", "google"].contains(previous)) { return true }
+
+                // “Pay for” and “make a payment for” qualify only the adjacent object.
+                let paymentFor = nounQuestion && terms[index] == "payment" && next == "for" &&
+                    (context == .link || context == .route)
+                let hasQuestionObject = payQuestion || paymentFor
+                var object = hasQuestionObject && next == "for" ? after.dropFirst() : after
+                if ["a", "an", "the", "my", "your", "this"].contains(object.first ?? "") {
+                    object = object.dropFirst()
+                }
+                if hasQuestionObject && (context == .link || context == .route),
+                   object.starts(with: ["best", "buy"]) {
+                    object = object.dropFirst(2)
+                }
+                if hasQuestionObject && object.first == "order" { questionTerms.insert(object.startIndex) }
+                if !hasQuestionObject, let noun = object.first, ["invoice", "bill", "balance", "total"].contains(noun) {
+                    return true
+                }
+                if previous == "to", let action = before.dropLast().last {
+                    if action == "here", ["click", "tap"].contains(before.dropLast(2).last ?? "") { return true }
+                    if ["continue", "press", "select", "swipe", "slide", "go", "ready", "click", "tap",
+                        "proceed", "start"].contains(action) { return true }
+                }
+            }
+            // A retailer name alone adds no payment instruction. Let the order
+            // rules distinguish “how to place an order” from “place an order”.
+            if onlyRetailer && (context == .link || context == .route) { return false }
+            // Skip only the informational phrase. Another cue in the same
+            // title or slug can still be a payment instruction.
+            for index in terms.indices where ["purchase", "payment", "order"].contains(terms[index]) {
+                if questionTerms.contains(index) || isRecord(at: index) { continue }
+                if terms[index] == "order" {
+                    let next = terms.dropFirst(index + 1).first
+                    // Only a lookup governing this order can qualify it.
+                    var prefix = terms.prefix(index)
+                    if prefix.suffix(2) == ["best", "buy"] { prefix = prefix.dropLast(2) }
+                    if ["my", "your", "the", "this"].contains(prefix.last ?? "") { prefix = prefix.dropLast() }
+                    let lookup = ["track", "view", "find", "check"].contains(prefix.last ?? "") ||
+                        orderLookups.contains(next ?? "")
+                    if lookup && !hasIndependentPaymentWord { continue }
+                }
+                return true
+            }
+            return false
+        }
+    }
+
+    // Match only the subject of this “complete”, within the current clause.
+    private static func describesCompletedOrder(_ before: ArraySlice<String>) -> Bool {
+        let predicate = before.last == "now" ? before.dropLast() : before
+        guard ["is", "was"].contains(predicate.last ?? "") else { return false }
+        var subject = predicate.dropLast()
+        if subject.last?.allSatisfy({ $0.isNumber }) == true { subject = subject.dropLast() }
+        return subject.last == "order"
+    }
+
+    private static let shippingUpdates: Set<String> = [
+        "confirmed", "placed", "shipped", "delivered", "dispatched", "delayed", "cancelled", "canceled", "returned",
+        "in transit", "out for delivery", "ready for pickup", "awaiting shipment"
+    ]
+
+    private static let shippingMonth = "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|" +
+        "aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+    private static let shippingMonthNumber = "(?:0?[1-9]|1[0-2])"
+    private static let shippingDay = "(?:0?[1-9]|[12][0-9]|3[01])"
+
+    // Preserve a complete date before splitting clauses or route segments. Only a numbered
+    // record supplies context. The existing status check still has to match the whole update.
+    private static func normalizeOrderDates(_ text: String, context: RiskText) -> String {
+        let prefix: String
+        switch context {
+        case .link where text.contains("#"): prefix = #"\border[ \t]+#[0-9]+[ \t]+[a-z][a-z \t]*[ \t]"#
+        case .route: prefix = #"(?:^|/)account/order[/-][0-9]+[/-][a-z][a-z /-]*[/-]"#
+        default: return text
+        }
+        let year = "[0-9]{4}", month = shippingMonthNumber, day = shippingDay
+        let formats = [(year, month, day, "$1$2 $4 $5"),
+                       (month, day, year, "$1$5 $2 $4"),
+                       (day, month, year, "$1$5 $4 $2")]
+        var result = text
+        for (first, middle, last, replacement) in formats {
+            // Require the same separator twice. Ambiguous dates need no locale decision.
+            let pattern = #"(?i)(\#(prefix))(\#(first))([./-])(\#(middle))\3(\#(last))\b"#
+            result = result.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
+        }
+        return result
+    }
+
+    // Accept one date and one carrier in either order, leaving the exact status to check.
+    private static let shippingDetailSuffix: String = {
+        let carrier = " via (?:ups|usps|dhl|fed ?ex)"
+        let date = "(?:on )?(?:\(shippingMonth) \(shippingDay)|\(shippingDay) \(shippingMonth))(?: [0-9]{4})?"
+        let numericDate = "(?:on )?[0-9]{4} \(shippingMonthNumber) \(shippingDay)"
+        let weekday = "(?:(?:on|last|this|next) )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
+        let relative = "today|yesterday|tomorrow|(?:last|this|next) week|[1-9][0-9]? (?:hours?|days?|weeks?) ago"
+        let when = " (?:" + relative + "|" + weekday + "|" + date + "|" + numericDate + ")"
+        return "(?:\(when)(?:\(carrier))?|\(carrier)(?:\(when))?)$"
+    }()
+
+    private static func orderInstruction(_ terms: [String], starts: Set<Int> = [0], checkItems: Bool = true) -> Bool {
+        for index in terms.indices where terms[index] == "order" {
+            let after = terms.dropFirst(index + 1)
+            let imperative = starts.contains(index) || ["and", "then", "or", "please"].contains(terms.prefix(index).last ?? "")
+            // A quantity followed by an item starts an order, unlike a bare order ID.
+            if checkItems, imperative,
+               after.first?.allSatisfy({ $0.isNumber }) == true, let item = after.dropFirst().first,
+               !["and", "then", "or"].contains(item) {
+                // “Order #42 tracking” names a record. “Order 2 tracking devices” names an item.
+                if item == "invoice" || transactionRecords.contains(item) || orderLookups.contains(item),
+                   after.count == 2 || starts.contains(index + 3) ||
+                   ["and", "then", "or"].contains(terms[index + 3]) { continue }
+                // Match the whole abbreviated update so “shipped tickets” still names an item.
+                let update = after.dropFirst().prefix { !["and", "then", "or"].contains($0) }
+                let status = update.joined(separator: " ")
+                    .replacingOccurrences(of: shippingDetailSuffix, with: "", options: .regularExpression)
+                if shippingUpdates.contains(status) { continue }
+                // A status verb after the ID introduces a predicate.
+                // Continue scanning for another order in the same clause.
+                if after.count > 2, ["is", "was", "has", "had", "will"].contains(item) { continue }
+                return true
+            }
+            // A time cue can follow a multiword item without a quantity. Keep it
+            // within the command so a later lookup cannot supply the cue.
+            if checkItems, imperative, let first = after.first,
+               !first.allSatisfy({ $0.isNumber }), !["is", "was", "has", "had", "will", "id"].contains(first) {
+                let item = after.prefix { !["now", "today", "and", "then", "or", "order"].contains($0) }
+                if !item.isEmpty, item.endIndex < terms.count, ["now", "today"].contains(terms[item.endIndex]) {
+                    let phrase = item.joined(separator: " ")
+                    if !transactionRecords.contains(phrase), !orderLookups.contains(phrase),
+                       !shippingUpdates.contains(phrase), phrase != "invoice" { return true }
+                }
+            }
+            let object = ["it", "yours"].contains(after.first ?? "")
+            let when = object ? after.dropFirst().first : after.first
+            guard when == "now" || when == "today" else { continue }
+            // “Track [your] order now” is a lookup only within one clause or route segment.
+            var before = terms.prefix(index)
+            if !object, !starts.contains(index) {
+                if ["my", "your", "the", "this"].contains(before.last ?? "") {
+                    if starts.contains(index - 1) { return true }
+                    before = before.dropLast()
+                }
+                if ["track", "view", "show", "find", "check"].contains(before.last ?? "") { continue }
+            }
+            return true
+        }
+        return false
+    }
+
+    enum RiskText { case action, search, link, route }
+
+    // AX names can require a handoff, never grant permission. Do not infer a
+    // destructive action from a generic key or a file name in the Finder window.
+    static func requiresUser(_ name: String, bundle: String, context: RiskText = .action) -> Bool {
+        let sequences = wordSequences(name)
+        let tokens = Set(sequences.joined())
+        switch bundle.lowercased() {
+        case "com.apple.finder":
+            return (tokens.contains("empty") && !tokens.isDisjoint(with: ["trash", "bin"])) ||
+                (!tokens.isDisjoint(with: ["delete", "deleting", "deleted", "erase"]) &&
+                 !tokens.isDisjoint(with: ["immediately", "permanently", "permanent"]))
+        case "com.apple.safari", "com.apple.safari.technologypreview":
+            if !tokens.isDisjoint(with: paymentWords),
+               context == .action || paymentInstruction(name, context: context) { return true }
+            if tokens.contains("checkout") {
+                // The Git command qualifies only its adjacent token within one clause or slug.
+                guard context == .link || context == .route, tokens.contains("git") else { return true }
+                for terms in instructionClauses(name).lazy.flatMap({ wordSequences(String($0)) }) {
+                    for index in terms.indices where terms[index] == "checkout" {
+                        if terms.prefix(index).last != "git" { return true }
+                    }
+                }
+            }
+            if tokens.contains("order") {
+                var orderText = name
+                if context == .link, name.contains("#") {
+                    // Keep multipart references in one numeric slot.
+                    orderText = name.replacingOccurrences(
+                        of: #"(?i)\b(order[ \t]+#[0-9]+)(?:-[0-9]+)+\b"#, with: "$1", options: .regularExpression
+                    )
+                    // Preserve date spans before periods and slashes split independent commands.
+                    orderText = orderText.replacingOccurrences(
+                        of: #"(?i)\b(\#(shippingMonth))\.(?=[ \t]+\#(shippingDay)\b)"#,
+                        with: "$1", options: .regularExpression
+                    )
+                }
+                orderText = normalizeOrderDates(orderText, context: context)
+                if context == .link, name.contains("#") {
+                    // Drop only the clock detail of a numbered update before the colon
+                    // splits it. The remaining status must still match in full.
+                    orderText = orderText.replacingOccurrences(
+                        of: #"(?i)(\border[ \t]+#[0-9]+\b[\p{L}0-9 \t]*?) +at +(?:[01]?[0-9]|2[0-3]):[0-5][0-9](?: *(?:am|pm))?\b"#,
+                        with: "$1", options: .regularExpression
+                    )
+                    // Preserve the ID marker for a seller or a complete record description.
+                    // “Order 2 tracking devices” must still be read as a quantity and item.
+                    let boundary = #"(?=[ \t]*(?:$|[^\p{L}\p{N}\s]|\R|(?:and|then|or)\b))"#
+                    orderText = orderText.replacingOccurrences(
+                        of: #"(?i)\b(order[ \t]+)#(?=[0-9]+[ \t]+(?:from[ \t]+[\p{L}\p{N}]|\#(orderRecordDescription)\#(boundary)))"#,
+                        with: "$1id ", options: .regularExpression
+                    )
+                }
+                let clauses = instructionClauses(orderText).map { wordSequences(String($0)) }
+                for terms in clauses.joined() {
+                    if orderInstruction(terms) { return true }
+                }
+                // Catch “Order: now” and split routes like /order/2/tickets without
+                // letting a lookup verb in an earlier clause qualify the command.
+                if clauses.count > 1 {
+                    // Only a slash starts a route segment. A dot can belong to a filename.
+                    let segments = context == .route ? orderText.split(separator: "/").map { wordSequences(String($0)) } : clauses
+                    for spelling in sequences.indices {
+                        var terms: [String] = []
+                        var starts = Set<Int>()
+                        for segment in segments {
+                            starts.insert(terms.count)
+                            terms += segment[min(spelling, segment.count - 1)]
+                        }
+                        if orderInstruction(terms, starts: starts, checkItems: context == .route) { return true }
+                    }
+                }
+                let verbs: Set<String> = ["place", "confirm", "submit", "complete"]
+                if !tokens.isDisjoint(with: verbs) {
+                    if context == .action { return true }
+                    // Status and help phrases qualify only their own verb within one clause.
+                    for terms in clauses.joined() {
+                        for index in terms.indices where verbs.contains(terms[index]) {
+                            if terms[index] == "complete" && viewingHistory(terms, completeAt: index) { continue }
+                            guard context == .link || context == .route else { return true }
+                            let before = terms.prefix(index)
+                            let after = terms.dropFirst(index + 1)
+                            // “Complete” modifies the next document noun, even when the topic is an order.
+                            // A bare verb in /order/complete still requires handoff.
+                            if terms[index] == "complete", let noun = after.first,
+                               ["guide", "overview", "instructions", "reference", "tutorial"].contains(noun) {
+                                continue
+                            }
+                            let article = ["an", "the", "my", "your", "this"].contains(after.first ?? "")
+                            let orderObject = after.dropFirst(article ? 1 : 0).first == "order"
+                            if terms[index] == "complete", !orderObject, describesCompletedOrder(before) {
+                                continue
+                            }
+                            guard helpQuestion(before), orderObject else { return true }
+                        }
+                    }
+                }
+            }
+            guard tokens.contains("check"), tokens.contains("out") else { return false }
+            // Qualify each pair within its own clause or slug. A split
+            // /check/out still names a command, even after a help question.
+            let navigation = context == .link || context == .route
+            var previousCheck = false
+            for clause in instructionClauses(name) {
+                let spellings = wordSequences(String(clause))
+                for terms in spellings {
+                    if previousCheck && terms.first == "out" { return true }
+                    for index in terms.indices.dropLast() where terms[index] == "check" && terms[index + 1] == "out" {
+                        guard navigation else { return true }
+                        if helpQuestion(terms.prefix(index)) { continue }
+                        let after = terms.dropFirst(index + 2)
+                        let invitation = after.count >= 2 && ["our", "this", "the", "these"].contains(after.first ?? "") &&
+                            tokens.isDisjoint(with: ["cart", "basket", "order", "guest"])
+                        if !invitation { return true }
+                    }
+                }
+                if spellings.first?.isEmpty == false {
+                    previousCheck = spellings.contains { $0.last == "check" }
+                }
+            }
+            return false
+        default: return false
+        }
+    }
+
+    static func bindsShortcutEditor(role: String?, bindReturn: Bool) -> Bool {
+        ["AXTextArea", "AXTextField", "AXComboBox"].contains(role ?? "") ||
+            (bindReturn && role == "AXSearchField")
+    }
+
+    static func needsReturnBinding(_ bundle: String) -> Bool {
+        ["com.apple.finder", "com.apple.safari", "com.apple.safari.technologypreview"].contains(bundle.lowercased())
+    }
+
+    // Compare element identity as well as readable facts. A replacement button
+    // can have the same name and the same general approval reason.
+    struct ReturnBinding<Element: Equatable>: Equatable {
+        let focus: Element
+        let target: RiskControl
+        let owner: Element
+        let layer: RiskControl
+        let button: Element?
+        let buttonFacts: RiskControl?
+
+        func matches(_ current: Self?) -> Bool { current == self }
+
+        // Editor reads can block while a sheet replaces its default without
+        // moving focus. Recheck the binding, then read live focus last.
+        func matchesForDispatch(stillCurrent: () -> Bool, readBinding: () -> Self?,
+                                editorMatches: () -> Bool, readFocus: () -> Element?) -> Bool {
+            guard stillCurrent(), matches(readBinding()), editorMatches() else { return false }
+            let finalBinding = readBinding()
+            return readFocus() == focus && matches(finalBinding)
+        }
+    }
+
+    static let unknownReturn = Self.refuse("I can’t verify what Return would confirm. Please do this step yourself.")
+
+    private static func nativeCancel(_ control: RiskControl) -> Bool {
+        control.surface == .dialog && control.role == "AXButton" && !control.web && !control.isDefault &&
+            cancels.contains(phrase(control.label)) && !([control.label] + control.hints).contains(where: disguised)
+    }
+
+    static func handoff(_ control: RiskControl, returning: Bool = false) -> Self? {
+        let bundle = control.bundle.lowercased()
+        guard needsReturnBinding(bundle) else { return nil }
+        let finder = bundle == "com.apple.finder"
+        let refusal = Self.refuse(finder ? "Only you can permanently delete items in Finder."
+                                         : "Complete checkout yourself in Safari.")
+        let names = [control.label, control.identifier] + control.hints
+        let renaming = finder && control.surface == .window && control.role == "AXTextField" &&
+            (returning || control.focusOnly)
+        // Selecting a proven native tab does not activate the page named by its title.
+        let selectingTab = !returning && control.isNativeWindowTab
+        let link: Bool = {
+            guard !returning, let url = control.url, let parts = URLComponents(string: url) else { return false }
+            if control.role == "AXLink" { return true }
+            // A native Safari bookmark navigates to its URL. Other menu commands
+            // retain the strict name check, even if they expose a URL.
+            guard !finder, !control.web, control.surface == .menu, control.role == "AXMenuItem",
+                  control.menuBar == "Bookmarks", ["http", "https"].contains(parts.scheme?.lowercased() ?? ""),
+                  parts.host?.isEmpty == false else { return false }
+            return true
+        }()
+        // Search editors and recognized search buttons can name a retailer.
+        // Only the editor can submit the current page by pressing Return.
+        let search = !finder && (returning || control.focusOnly) && control.surface == .window &&
+            control.isSearchField && ["AXSearchField", "AXTextField", "AXComboBox"].contains(control.role)
+        let searchButton = !finder && !returning && control.web && control.surface == .window &&
+            control.role == "AXButton" && control.form == .search && searchLabels.contains(phrase(control.label))
+        if !renaming && !selectingTab && names.contains(where: {
+            requiresUser($0, bundle: bundle, context: link ? .link : (search || searchButton ? .search : .action))
+        }) {
+            return refusal
+        }
+        let label = phrase(control.label)
+        let confirmation = ["ok", "delete", "confirm", "continue", "submit", "yes"].contains(label)
+        let activates = returning || control.isDefault || confirmation
+        if control.userOnlyDialog && (activates || (control.role == "AXButton" && !nativeCancel(control))) {
+            return refusal
+        }
+        if control.surface == .dialog && control.role == "AXButton" && (label.isEmpty || confirmation) {
+            return .refuse("I can’t verify what this dialog confirms. Please handle it yourself.")
+        }
+        if !finder {
+            func checkout(_ address: String?) -> Bool {
+                guard let address, let parts = URLComponents(string: address) else { return false }
+                if parts.host?.lowercased().split(separator: ".").contains("checkout") == true { return true }
+                func riskyRoute(_ route: String) -> Bool {
+                    // Join only adjacent record names like payment/receipt. Check
+                    // other segments independently for payment instructions.
+                    var segments: [String] = []
+                    for segment in route.components(separatedBy: "/") {
+                        let part = segment.lowercased()
+                        if part == "checkouts" { return true }
+                        // Keep a multipart reference in one numeric slot. The next segment
+                        // still decides whether this is a record or a quantity plus an item.
+                        if ["order", "orders"].contains(segments.last?.lowercased() ?? ""),
+                           part.range(of: #"^[0-9]+(?:-[0-9]+)+$"#, options: .regularExpression) != nil {
+                            segments.append(part.replacingOccurrences(of: "-", with: ""))
+                            continue
+                        }
+                        // An account order ID followed by a complete record segment is
+                        // equivalent to “Order #42 shipping details”. Keep later segments intact.
+                        if segments.count >= 3, segments[segments.count - 3].lowercased() == "account",
+                           segments[segments.count - 2].lowercased() == "order",
+                           let id = segments.last, !id.isEmpty, id.allSatisfy({ $0.isNumber }),
+                           part.replacingOccurrences(of: "-", with: " ").range(
+                               of: #"^\#(orderRecordDescription)$"#, options: .regularExpression
+                           ) != nil {
+                            segments[segments.count - 1] = "id-" + id
+                        }
+                        if transactionRecords.contains(part),
+                           ["purchase", "payment"].contains(segments.last?.lowercased() ?? "") {
+                            segments[segments.count - 1] += "-" + part
+                            continue
+                        }
+                        switch part {
+                        case "complete-order-history", "complete-payment-history", "complete-purchase-history":
+                            segments.append(String(segment.dropFirst("complete-".count)))
+                        default: segments.append(segment)
+                        }
+                    }
+                    // Ignore trailing slashes only when finding the terminal record name.
+                    if let last = segments.lastIndex(where: { !$0.isEmpty }) {
+                        switch segments[last].lowercased() {
+                        case "track": segments[last] = "tracking"
+                        case "invoice.pdf": segments[last] = "invoice"
+                        default: break
+                        }
+                    }
+                    return requiresUser(segments.joined(separator: "/"), bundle: bundle, context: .route)
+                }
+                func riskyLocation(_ location: URLComponents) -> Bool {
+                    if riskyRoute(location.path) { return true }
+                    return location.queryItems?.contains { item in
+                        let key = item.name.lowercased()
+                        guard let value = item.value,
+                              ["route", "path", "page", "action", "controller", "dispatch", "do"].contains(key)
+                        else { return false }
+                        // Explicit commands can be camel-cased (payVendor). Ordinary routes can name PayGuide.
+                        if key == "action" || key == "do" {
+                            let command = wordSequences(value).contains { terms in
+                                if terms.first == "purchase", terms.count == 2,
+                                   transactionRecords.contains(terms[1]) { return false }
+                                return ["pay", "buy", "purchase"].contains(terms.first ?? "")
+                            }
+                            if command { return true }
+                        }
+                        return riskyRoute(value)
+                    } == true
+                }
+                if riskyLocation(parts) { return true }
+                guard let fragment = parts.percentEncodedFragment else { return false }
+                // Parse as a relative path before decoding so escaped query separators stay data.
+                guard let route = URLComponents(string: "./" + fragment) else { return riskyRoute(parts.fragment ?? "") }
+                return riskyLocation(route)
+            }
+            // An incomplete AX walk cannot rule out submission by a non-default web button.
+            let formButton = control.role == "AXButton" &&
+                (control.form == .inside || (control.web && control.form == .unknown))
+            if checkout(control.url) ||
+                ((activates || search || formButton) && checkout(control.page)) {
+                return refusal
+            }
+        }
+        return nil
+    }
+
     static func press(_ control: RiskControl) -> Self {
         let decision = control.frameSite.review(known(control))
         if control.bundle.lowercased() == "com.apple.mail", namesArchive(control) {
@@ -424,10 +1014,7 @@ extension ActionRisk {
             return .refuse("Complete human verification yourself.")
         }
         let label = phrase(control.label)
-        if control.bundle == "com.apple.finder",
-           ["empty trash", "empty bin", "delete immediately", "delete permanently"].contains(label) {
-            return .refuse("Canopy cannot permanently delete items.")
-        }
+        if let refusal = handoff(control) { return refusal }
         if control.bundle == "com.apple.Notes", names.contains(where: { words($0).contains("locked") }) {
             return .refuse("This note is locked.")
         }
@@ -450,7 +1037,7 @@ extension ActionRisk {
             return .run
         }
         if control.surface == .dialog, control.role == "AXButton" {
-            if cancels.contains(label), !control.web, !control.isDefault, !names.contains(where: disguised) { return .run }
+            if nativeCancel(control) { return .run }
             return .ask(names.lazy.compactMap(danger).first ?? "This button answers a dialog.")
         }
         guard control.label.count <= 512, !names.contains(where: disguised) else {
@@ -494,13 +1081,15 @@ extension ActionRisk {
         return .ask("Canopy cannot be sure what this control does.")
     }
 
+    private static let searchLabels = ["search", "खोजें", "खोज"].map(normalized)
+
     /// The page chooses every role and name here, so a role never helps.
     private static func page(_ control: RiskControl, label: String) -> Self {
         if control.role == "AXLink" { return link(control, label: label) }
         guard control.role == "AXButton" else { return .ask("Canopy cannot be sure what this control does.") }
         switch control.form {
         case .outside: if pageButtons.contains(label) { return .run }
-        case .search: if ["search", "खोजें", "खोज"].map(normalized).contains(label) { return .run }
+        case .search: if searchLabels.contains(label) { return .run }
         case .inside: return .ask("This button is in a form and may submit it.")
         case .unknown: break
         }
@@ -761,7 +1350,8 @@ extension ActionRisk {
     static func shortcut(_ keys: String, bundle: String, field: RiskControl?, inMenu: Bool = false,
                          inDialog: Bool = false, menuItem: RiskControl? = nil,
                          selection: NSRange? = nil, nativeFocusRole: String? = nil,
-                         approvedDestination: Bool = false) -> Self {
+                         approvedDestination: Bool = false, returnTarget: RiskControl? = nil,
+                         layer: RiskControl? = nil, defaultButton: RiskControl? = nil) -> Self {
         guard let keys = canonicalKeys(keys) else { return .refuse("Unknown shortcut.") }
         guard !protected(bundle) else { return .refuse("Canopy does not operate this app.") }
         guard field?.secure != true else { return .refuse("Canopy does not type into secure fields.") }
@@ -778,6 +1368,29 @@ extension ActionRisk {
         if id == "com.apple.finder", key == "backspace", keys.contains("cmd+"),
            keys.contains("shift+") || keys.contains("alt+") {
             return .refuse("Canopy cannot permanently delete items.")
+        }
+        if key == "return", needsReturnBinding(bundle) {
+            guard let target = returnTarget ?? field, target.bundle == bundle, !target.secure,
+                  field == nil || field == target,
+                  ["AXButton", "AXMenuButton", "AXLink", "AXTextField", "AXTextArea", "AXComboBox",
+                   "AXMenuItem", "AXSearchField"].contains(target.role) else { return unknownReturn }
+            if ["AXButton", "AXLink", "AXMenuButton", "AXMenuItem"].contains(target.role),
+               phrase(target.label).isEmpty { return unknownReturn }
+            if let refusal = handoff(target, returning: true) { return refusal }
+            // An ordinary URL doesn't identify the implicit submit action of a web form.
+            // Keep a grounded search eligible for the existing review, never auto-submit.
+            if target.web || target.page != nil {
+                guard let page = target.page, let url = URLComponents(string: page),
+                      ["https", "http"].contains(url.scheme?.lowercased() ?? ""), url.host?.isEmpty == false,
+                      target.isSearchField else { return unknownReturn }
+            }
+            if inDialog || layer?.surface == .dialog || target.surface == .dialog {
+                guard target.surface == .dialog, let layer, layer.bundle == bundle, layer.surface == .dialog,
+                      let button = defaultButton, button.bundle == bundle, button.isDefault,
+                      button.role == "AXButton", button.surface == .dialog, !button.secure,
+                      !phrase(button.label).isEmpty else { return unknownReturn }
+                if let refusal = handoff(layer, returning: true) ?? handoff(button, returning: true) { return refusal }
+            }
         }
         if key == "return" || (key == "tab" && editsWithKey(keys)) {
             if ["tab", "shift+tab"].contains(keys), field == nil, tabMovesFocus(nativeFocusRole),

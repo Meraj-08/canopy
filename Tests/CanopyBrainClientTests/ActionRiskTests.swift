@@ -2,6 +2,13 @@ import Foundation
 import Testing
 @testable import CanopyBrainClient
 
+// Shared by policy and synthetic Drive checks for all three date orders.
+let numberedDeliveryDates = [["2026", "05", "21"], ["05", "21", "2026"], ["21", "05", "2026"]].flatMap { parts in
+    ["/", ".", "-"].flatMap { separator in
+        ["", " at 3:00 PM"].map { parts.joined(separator: separator) + $0 }
+    }
+}
+
 @Suite("Native action risk")
 struct ActionRiskTests {
     enum Outcome: String { case run, ask, refuse }
@@ -141,6 +148,1277 @@ struct ActionRiskTests {
         #expect(press("Back") { $0.hints = ["back-button", "Go to the last page"] } == .run)
     }
 
+    @Test func directDialogPressChecksEachOwnerAndDefaultName() {
+        for (bundle, warning) in [("com.apple.Safari", "Confirm purchase"), ("com.apple.finder", "Empty Trash")] {
+            for attribute in ["AXTitle", "AXDescription", "AXHelp", "AXIdentifier"] {
+                for onDefault in [false, true] {
+                    var owner = ["AXTitle": "Store"]
+                    var button = ["AXTitle": "Proceed"]
+                    if onDefault { button[attribute] = warning } else { owner[attribute] = warning }
+                    var target = RiskControl(role: "AXButton", label: "Proceed", bundle: bundle,
+                                             surface: .dialog, isDefault: !onDefault)
+                    target.readDialog(owner, defaultButton: button) { $0[$1] ?? "" }
+                    #expect(outcome(.drivePress(target)) == .refuse)
+                    target.isDefault = false
+                    target.label = "Cancel"
+                    #expect(ActionRisk.handoff(target) == nil)
+                }
+            }
+            var neutral = RiskControl(role: "AXButton", label: "Proceed", bundle: bundle,
+                                      surface: .dialog, isDefault: true)
+            neutral.readDialog(["AXTitle": "Store"], defaultButton: ["AXTitle": "Proceed"]) { $0[$1] ?? "" }
+            #expect(outcome(.drivePress(neutral)) == .ask)
+            neutral.readDialog(["AXTitle": "Store", "AXHelp": warning], defaultButton: nil) { $0[$1] ?? "" }
+            #expect(outcome(.drivePress(neutral)) == .refuse)
+        }
+    }
+
+    @Test func flaggedFinderSheetAllowsOnlyDirectNativeCancel() {
+        let finder = "com.apple.finder"
+        let cancel = RiskControl(role: "AXButton", label: "Cancel", bundle: finder, surface: .dialog,
+                                 userOnlyDialog: true)
+        let empty = RiskControl(role: "AXButton", label: "Empty Trash", bundle: finder, surface: .dialog,
+                                isDefault: true, userOnlyDialog: true)
+        let sheet = RiskControl(role: "AXSheet", bundle: finder, surface: .dialog, userOnlyDialog: true)
+        #expect(ActionRisk.drivePress(cancel) == .run)
+        #expect(outcome(.drivePress(empty)) == .refuse)
+        #expect(outcome(.shortcut("return", bundle: finder, field: nil, inDialog: true,
+                                  returnTarget: cancel, layer: sheet, defaultButton: empty)) == .refuse)
+        var ambiguous = cancel
+        ambiguous.isDefault = true
+        #expect(outcome(.drivePress(ambiguous)) == .refuse)
+        ambiguous = cancel
+        ambiguous.web = true
+        #expect(outcome(.drivePress(ambiguous)) == .refuse)
+        ambiguous = cancel
+        ambiguous.label = "Cancel Order"
+        #expect(outcome(.drivePress(ambiguous)) == .refuse)
+        ambiguous = cancel
+        ambiguous.hints = ["Can\u{200B}cel"]
+        #expect(outcome(.drivePress(ambiguous)) == .refuse)
+        ambiguous.hints = ["Empty Trash"]
+        #expect(outcome(.drivePress(ambiguous)) == .refuse)
+    }
+
+    @Test(arguments: ["com.apple.Safari", "com.apple.finder"])
+    func nativeTabSelectionDoesNotActivateItsTitle(bundle: String) {
+        let title = bundle == "com.apple.finder" ? "Empty Trash Reports" : "Best Buy"
+        for (role, subrole) in [("AXTab", ""), ("AXRadioButton", "AXTabButton")] {
+            var tab = RiskControl(role: role, subrole: subrole, label: title, bundle: bundle, proven: true)
+            #expect(outcome(.drivePress(tab)) == .ask)
+            #expect(outcome(.shortcut("return", bundle: bundle, field: nil, returnTarget: tab)) == .refuse)
+            tab.label = "Layout"
+            #expect(outcome(.drivePress(tab)) == .run)
+            tab.label = title
+            tab.proven = false
+            #expect(outcome(.drivePress(tab)) == .refuse)
+            tab.proven = true
+            tab.web = true
+            #expect(outcome(.drivePress(tab)) == .refuse)
+            tab.web = false
+            tab.surface = .dialog
+            #expect(outcome(.drivePress(tab)) == .refuse)
+        }
+        let item = RiskControl(role: "AXMenuItem", label: title, bundle: bundle, surface: .menu)
+        #expect(outcome(.press(item)) == .refuse)
+        let radio = RiskControl(role: "AXRadioButton", label: bundle == "com.apple.finder" ? title : "Buy now",
+                                bundle: bundle, proven: true)
+        #expect(outcome(.drivePress(radio)) == .refuse)
+    }
+
+    @Test func safariSearchFocusAndReturnReviewBrandedHints() {
+        let safari = "com.apple.Safari"
+        let search = RiskControl(role: "AXTextField", subrole: "AXSearchField", label: "Search",
+                                 hints: ["Search Best Buy"], bundle: safari, web: true,
+                                 page: "https://www.bestbuy.com/search", focusOnly: true)
+        func check(_ field: RiskControl, _ expected: Outcome) {
+            #expect(outcome(.drivePress(field)) == expected)
+            #expect(outcome(.shortcut("return", bundle: safari, field: field)) == expected)
+        }
+        for (role, subrole) in [("AXSearchField", ""), ("AXTextField", "AXSearchField"), ("AXComboBox", "AXSearchField")] {
+            var branded = RiskControl(role: role, subrole: subrole, label: "Search", bundle: safari,
+                                      web: true, page: "https://shop.example/search", focusOnly: true)
+            for identifier in ["payScaleSearch", "payPalHelpSearch", "buyGuideSearch"] {
+                branded.identifier = identifier
+                check(branded, .ask)
+                var checkout = branded
+                checkout.page = "https://shop.example/checkout"
+                check(checkout, .refuse)
+            }
+            for command in ["payNow", "payWithCard", "buyTicketsNow", "Pay vendor", "payScaleSearchAndPayNow"] {
+                branded.identifier = command
+                check(branded, .refuse)
+            }
+        }
+        check(search, .ask)
+        var field = search
+        field.label = "Search Best Buy"
+        field.hints = []
+        check(field, .ask)
+        field = search
+        field.hints.append("Pay now")
+        check(field, .refuse)
+        field = search
+        field.surface = .dialog
+        check(field, .refuse)
+        field = search
+        field.focusOnly = false
+        #expect(outcome(.drivePress(field)) == .refuse)
+        field = search
+        field.page = nil
+        #expect(outcome(.shortcut("return", bundle: safari, field: field)) == .refuse)
+        field.page = "https://shop.example/account/purchase-history"
+        check(field, .ask)
+        field.page = "https://shop.example/account/purchase-history/checkout"
+        check(field, .refuse)
+        field.page = "https://shop.example/search?q=checkout"
+        check(field, .ask)
+        for path in ["/checkout", "/pay", "/search#/checkout", "/?route=search&route=%2Fpay"] {
+            field.page = "https://shop.example" + path
+            check(field, .refuse)
+        }
+    }
+
+    @Test func safariSearchReturnChecksThePageRoute() {
+        let safari = "com.apple.Safari"
+        for (role, subrole) in [("AXSearchField", ""), ("AXTextField", "AXSearchField"), ("AXComboBox", "AXSearchField")] {
+            var field = RiskControl(role: role, subrole: subrole, label: "Search", bundle: safari, web: true)
+            #expect(outcome(.shortcut("return", bundle: safari, field: field)) == .refuse)
+            field.page = "https://shop.example/account/purchase-history"
+            #expect(outcome(.shortcut("return", bundle: safari, field: field)) == .ask)
+            field.label = "Pay now"
+            #expect(outcome(.shortcut("return", bundle: safari, field: field)) == .refuse)
+            field.label = "Search"
+            for path in ["/checkout", "/pay", "/account/payment/start", "/account/purchase-history#/checkout"] {
+                field.page = "https://shop.example" + path
+                #expect(outcome(.shortcut("return", bundle: safari, field: field)) == .refuse, "\(path)")
+            }
+        }
+    }
+
+    @Test func safariBlogNavigationStillAsksWhileCheckoutIsRefused() {
+        var link = RiskControl(role: "AXLink", label: "Check out our blog", bundle: "com.apple.Safari",
+                               web: true, url: "https://shop.example/blog", page: "https://shop.example/")
+        #expect(outcome(.drivePress(link)) == .ask)
+        let base = "https://shop.example"
+        for (title, path) in [
+            ("Please check out our blog", "/please-check-out-our-blog"),
+            ("Also check out these guides", "/also-check-out-these-guides"),
+            ("How do I check out?", "/help/how-do-i-check-out"),
+            ("Learn how to check out", "/help/learn-how-to-check-out"),
+            ("Where can I check out?", "/help/where-can-i-check-out")
+        ] {
+            var info = link
+            info.label = title
+            #expect(outcome(.drivePress(info)) == .ask)
+            info.label = "Read more"
+            info.url = base + path
+            #expect(outcome(.drivePress(info)) == .ask)
+            info.label = title
+            #expect(outcome(.drivePress(info)) == .ask)
+            for suffix in ["/checkout", "/checkouts/cn/abc123", "/check/out", "-and-check-out",
+                           "/pay", "?action=checkout", "#/check-out"] {
+                info.url = base + path + suffix
+                #expect(outcome(.drivePress(info)) == .refuse)
+            }
+            info.url = base + path
+            for command in [" and check out", " — Pay now", " then check out now"] {
+                info.label = title + command
+                #expect(outcome(.drivePress(info)) == .refuse)
+            }
+            let strict = RiskControl(role: "AXButton", label: title, bundle: "com.apple.Safari",
+                                     web: true, page: base + "/cart", form: .inside)
+            #expect(outcome(.drivePress(strict)) == .refuse)
+        }
+        for command in ["Please check out", "Please check out the cart", "How do I? Check out",
+                        "Check out now and check out our blog", "Please check out as guest"] {
+            var action = link
+            action.label = command
+            #expect(outcome(.drivePress(action)) == .refuse)
+        }
+        let docs = "https://git-scm.com/docs/git-checkout"
+        for (title, url) in [("git checkout", "https://example.org/guide"), ("Read more", docs),
+                             ("git checkout", docs), ("Git checkout reference", docs)] {
+            var documentation = RiskControl(role: "AXLink", label: title, bundle: "com.apple.Safari",
+                                            web: true, url: url, page: "https://example.org/")
+            #expect(outcome(.drivePress(documentation)) == .ask)
+            for suffix in ["/checkout", "-checkout", "?action=checkout", "#/checkout", "#/help?do=pay"] {
+                documentation.url = url + suffix
+                #expect(outcome(.drivePress(documentation)) == .refuse)
+            }
+            documentation.url = url
+            documentation.hints = ["Checkout"]
+            #expect(outcome(.drivePress(documentation)) == .refuse)
+        }
+        link.url = docs
+        for title in ["git checkout and checkout", "git checkout — Pay now", "Git: Checkout", "Checkout"] {
+            link.label = title
+            #expect(outcome(.drivePress(link)) == .refuse)
+        }
+        link.label = "git checkout"
+        link.url = "https://git-scm.com/docs/git/checkout"
+        #expect(outcome(.drivePress(link)) == .refuse)
+        let button = RiskControl(role: "AXButton", label: "git checkout", bundle: "com.apple.Safari",
+                                 web: true, page: "https://shop.example/cart", form: .inside)
+        #expect(outcome(.drivePress(button)) == .refuse)
+        for title in ["Check out our MacBook guide", "Check out this iPhone guide", "Check out the SwiftUI docs"] {
+            link.label = title
+            link.url = "https://shop.example/blog"
+            #expect(outcome(.drivePress(link)) == .ask)
+            for command in [" and check out", " (CheckOut now)", " (Buy tickets now)"] {
+                link.label = title + command
+                #expect(outcome(.drivePress(link)) == .refuse)
+            }
+            link.label = title
+            link.url = "https://shop.example/pay"
+            #expect(outcome(.drivePress(link)) == .refuse)
+        }
+        link.label = "Check out our blog"
+        for url in ["https://shop.example/news", "https://blog.example/"] {
+            link.url = url
+            #expect(outcome(.drivePress(link)) == .ask)
+        }
+        for path in ["/checkout", "/check-out/our-blog", "/check/out", "/cart/check-out/start", "/#/checkout", "/pay", "/news?do=buy_now"] {
+            link.url = "https://shop.example" + path
+            #expect(outcome(.drivePress(link)) == .refuse)
+        }
+        link.url = "https://shop.example/cart"
+        for label in ["Checkout", "Check out", "Proceed to check out", "Check out now", "Check out today", "Check out as guest",
+                      "Check out the cart", "Check out our blog and pay now", "Check out our blog and check out"] {
+            link.label = label
+            #expect(outcome(.drivePress(link)) == .refuse)
+        }
+    }
+
+    @Test func safariHashRoutesSeparateSearchTermsFromCheckout() {
+        let safari = "com.apple.Safari", base = "https://shop.example/"
+        var link = RiskControl(role: "AXLink", label: "Next", bundle: safari, web: true, page: base)
+        var field = RiskControl(role: "AXSearchField", label: "Search", bundle: safari, web: true, focusOnly: true)
+        var button = RiskControl(role: "AXButton", label: "Next", bundle: safari, web: true, form: .unknown)
+        for (route, expected) in [
+            ("item?do=buy_now", Outcome.refuse), ("item?do=search&q=buy_now", .ask),
+            ("item?action=payVendor", .refuse), ("item?do=buyProduct", .refuse),
+            ("item?do=view&DO=pay%56endor", .refuse), ("item?action=purchaseItem", .refuse),
+            ("item?q=payVendor", .ask), ("PayGuide", .ask),
+            ("account?action=purchaseHistory", .ask), ("account?do=purchase_history", .ask),
+            ("account?ACTION=purchase%48istory", .ask), ("account?do=purchaseReceipt", .ask),
+            ("account?action=purchase-status", .ask), ("account?action=purchaseReceipts", .ask),
+            ("account?action=purchase", .refuse), ("account?do=purchaseItem", .refuse),
+            ("account?action=purchaseHistoryNow", .refuse), ("account?do=purchaseHistory&do=purchaseItem", .refuse),
+            ("account?action=purchaseHistory&route=checkout", .refuse), ("checkout?action=purchaseHistory", .refuse),
+            ("item?action=paymentHistory", .ask), ("item?do=search&q=payVendor", .ask),
+            ("search?q=checkout", .ask), ("search?q=pay%26route%3Dcheckout", .ask),
+            ("articles/equal-pay", .ask), ("articles/equal-pay/pay", .refuse),
+            ("articles/pay-transparency-report", .ask), ("articles/pay-equity", .ask),
+            ("articles/pay-equity/pay", .refuse), ("articles/pay-transparency-report/checkout", .refuse),
+            ("articles/pay-gap-report", .ask), ("articles/pay-gap-report/pay", .refuse),
+            ("articles/pay-gap-report/checkout", .refuse), ("?route=articles%2Fpay-gap-report", .ask),
+            ("account/complete-order-history", .ask), ("?route=account%2Fcomplete-order-history", .ask),
+            ("account/complete-order-history/checkout", .refuse),
+            ("account/complete-order-history/complete-order", .refuse),
+            ("complete-order/account/complete-order-history", .refuse),
+            ("account/complete-order-history-and-complete-order", .refuse),
+            ("account/complete-order-history?action=complete_order", .refuse),
+            ("account/purchase/history", .ask), ("account/payment/history", .ask),
+            ("?route=account%2Fpurchase%2Fhistory", .ask), ("?path=account%2Fpayment%2Fhistory", .ask),
+            ("account/payment/history/pay", .refuse), ("account/purchase/history/purchase", .refuse),
+            ("account/payment/history?action=pay", .refuse), ("account/purchase/history?do=order_now", .refuse),
+            ("purchase/account/history", .refuse), ("payment/history-now", .refuse),
+            ("account/purchase-history?q=checkout", .ask), ("account/purchase-history/checkout", .refuse),
+            ("track-your/order-now", .refuse), ("cart/order/now", .refuse),
+            ("account/track-your-order-now", .ask), ("account/order-lookup", .ask),
+            ("cart/order-yours-now", .refuse), ("cart/order-now", .refuse), ("cart?action=order_now", .refuse),
+            ("account/order-history", .ask), ("account/order-tracking", .ask),
+            ("checkouts/cn/abc123", .refuse), ("store/CHECKOUTS/cn/abc123", .refuse),
+            ("?route=%2Fcheckouts%2Fcn%2Fabc123", .refuse), ("check%6Futs", .refuse),
+            ("search?q=checkouts", .ask), ("articles/checkouts-report", .ask),
+            ("employee/pay-stub", .ask), ("employee/pay-stubs", .ask),
+            ("employee/pay-stubs/checkouts/cn/abc123", .refuse), ("employee/pay-stub?action=pay", .refuse),
+            ("checkout", .refuse), ("search?route=checkout", .refuse),
+            ("search?q=cart&route=help&Route=%2Fpa%79", .refuse), ("check%6Fut?q=help", .refuse)
+        ] {
+            for prefix in ["", "#/"] {
+                let address = base + prefix + route
+                link.url = address
+                field.page = address
+                button.page = address
+                #expect(outcome(.drivePress(link)) == expected, "\(address)")
+                #expect(outcome(.drivePress(field)) == expected, "\(address)")
+                #expect(outcome(.shortcut("return", bundle: safari, field: field)) == expected, "\(address)")
+                #expect(outcome(.drivePress(button)) == expected, "\(address)")
+            }
+        }
+        link.url = base + "?route=checkout#/search?q=cart"
+        #expect(outcome(.drivePress(link)) == .refuse)
+    }
+
+    @Test func safariRoutesDistinguishCheckoutFromSearchTerms() {
+        let base = "https://shop.example/index.php?"
+        var link = RiskControl(role: "AXLink", label: "Next", bundle: "com.apple.Safari", web: true, page: base)
+        var button = RiskControl(role: "AXButton", label: "Next", bundle: "com.apple.Safari", web: true)
+        for (query, expected) in [
+            ("route=checkout/checkout", Outcome.refuse), ("route=cart&route=%2Fcheck%6Fut", .refuse),
+            ("Route=%2Fpay&route=cart", .refuse), ("page=checkout", .refuse), ("action=pay", .refuse),
+            ("route=cart&q=checkout", .ask), ("search=pay&query=checkout", .ask), ("page=2", .ask)
+        ] {
+            link.url = base + query
+            #expect(outcome(.drivePress(link)) == expected, "\(query)")
+            button.page = link.url
+            for form in [RiskControl.Form.inside, .unknown, .outside, .search] {
+                button.form = form
+                let result = form == .inside || form == .unknown ? expected : .ask
+                #expect(outcome(.drivePress(button)) == result, "\(query) / \(form)")
+            }
+        }
+    }
+
+    @Test func safariPurchaseHistoryFiltersKeepReview() {
+        let base = "https://shop.example/"
+        var recordRoutes: [(String, String)] = []
+        for subject in ["purchase", "payment"] {
+            for record in ["history", "receipt", "receipts", "status"] {
+                for separator in ["-", "/"] {
+                    recordRoutes.append((subject.capitalized + " " + record, "account/" + subject + separator + record))
+                }
+            }
+        }
+        for (title, slug) in recordRoutes + [
+            ("View complete order history", "account/complete-order-history"),
+            ("Check out our blog", "check-out-our-blog"),
+            ("Check out this guide", "articles/check-out-this-guide"),
+            ("How to pay with a gift card", "help/how-to-pay-with-a-gift-card")
+        ] {
+            let address = base + slug
+            var link = RiskControl(role: "AXLink", label: title, bundle: "com.apple.Safari",
+                                   web: true, url: address, page: base)
+            var filter = RiskControl(role: "AXButton", label: "Apply filters", bundle: "com.apple.Safari",
+                                     web: true, page: address, form: .inside)
+            #expect(outcome(.drivePress(link)) == .ask)
+            link.label = "Order now"
+            #expect(outcome(.drivePress(link)) == .refuse)
+            link.label = title
+            #expect(outcome(.drivePress(filter)) == .ask)
+            filter.url = address
+            #expect(outcome(.drivePress(filter)) == .ask)
+            filter.label = title
+            #expect(outcome(.drivePress(filter)) == .refuse)
+            filter.label = "Apply filters"
+            for suffix in ["/checkout", "/check-out", "/purchase", "?action=purchase", "?route=/checkout",
+                           "#/checkout", "-and-pay-now"] {
+                link.url = address + suffix
+                #expect(outcome(.drivePress(link)) == .refuse)
+                filter.url = address + suffix
+                #expect(outcome(.drivePress(filter)) == .refuse)
+                filter.url = address
+                filter.page = address + suffix
+                #expect(outcome(.drivePress(filter)) == .refuse)
+                filter.page = address
+            }
+        }
+        for form in [RiskControl.Form.inside, .unknown] {
+            var button = RiskControl(role: "AXButton", label: "Apply filters", bundle: "com.apple.Safari",
+                                     web: true, form: form)
+            for route in ["account/purchase-history", "#/account/purchase-history", "?route=account%2Fpurchase-history"] {
+                button.page = base + route
+                #expect(outcome(.drivePress(button)) == .ask)
+                for action in ["/checkout", "/pay", "/buy", "/purchase"] {
+                    button.page = base + route + action
+                    #expect(outcome(.drivePress(button)) == .refuse)
+                }
+            }
+            button.page = base + "account/purchase-history"
+            button.url = base + "checkout"
+            #expect(outcome(.drivePress(button)) == .refuse)
+            button.url = nil
+            for label in ["Purchase", "Complete order", "Buy now", "Pay"] {
+                button.label = label
+                #expect(outcome(.drivePress(button)) == .refuse)
+            }
+        }
+    }
+
+    @Test func safariSearchButtonChecksHintsAndDestination() {
+        let search = RiskControl(role: "AXButton", label: "Search", hints: ["Search Best Buy"],
+                                 bundle: "com.apple.Safari", web: true, page: "https://shop.example/search", form: .search)
+        #expect(outcome(.drivePress(search)) == .ask)
+        for form in [RiskControl.Form.unknown, .inside, .outside] {
+            var other = search
+            other.form = form
+            #expect(outcome(.drivePress(other)) == .refuse)
+        }
+        for instruction in ["Buy now", "Pay remaining balance", "Complete order", "Search and buy tickets now",
+                            "Check out our blog"] {
+            var other = search
+            other.hints.append(instruction)
+            #expect(outcome(.drivePress(other)) == .refuse)
+            other = search
+            other.label = instruction
+            #expect(outcome(.drivePress(other)) == .refuse)
+        }
+        for path in ["/checkout", "/pay", "/item?do=buy_now"] {
+            var other = search
+            other.url = "https://shop.example" + path
+            #expect(outcome(.drivePress(other)) == .refuse)
+        }
+    }
+
+    @Test func safariFormButtonsUseCheckoutPageEvidence() {
+        var button = RiskControl(role: "AXButton", label: "Next", bundle: "com.apple.Safari", web: true,
+                                 page: "https://shop.example/cart", form: .inside)
+        #expect(outcome(.drivePress(button)) == .ask)
+        for (host, expected) in [
+            ("checkout.shop.example", Outcome.refuse), ("shop.CHECKOUT.example", .refuse),
+            ("mycheckout.shop.example", .ask), ("checkout-help.example", .ask), ("shop.example", .ask)
+        ] {
+            let address = "https://" + host + "/session/123"
+            let link = RiskControl(role: "AXLink", label: "Next", bundle: "com.apple.Safari",
+                                   web: true, url: address, page: "https://shop.example/")
+            #expect(outcome(.drivePress(link)) == expected)
+            button.page = address
+            #expect(outcome(.drivePress(button)) == expected)
+            let field = RiskControl(role: "AXSearchField", label: "Search", bundle: "com.apple.Safari",
+                                    web: true, page: address, focusOnly: true)
+            #expect(outcome(.shortcut("return", bundle: "com.apple.Safari", field: field)) == expected)
+        }
+        button.page = "https://shop.example/cart"
+        for label in ["Order now", "ORDER NOW!", "OrderNow", "Review cart — Order now",
+                      "Order now", "Order：now", "Ｏｒｄｅｒ　Ｎｏｗ", "Order yours now", "Order it now",
+                      "Order today", "Order yours today", "Track your order now and order now"] {
+            button.label = label
+            #expect(outcome(.drivePress(button)) == .refuse)
+        }
+        for label in ["Order history", "Order tracking", "Order lookup", "Order information",
+                      "Track your order now", "View order history now", "Next"] {
+            button.label = label
+            #expect(outcome(.drivePress(button)) == .ask)
+        }
+        button.page = "https://shop.example/#/checkout"
+        #expect(outcome(.drivePress(button)) == .refuse)
+        button.form = .outside
+        #expect(outcome(.drivePress(button)) == .ask)
+        button.form = .search
+        button.label = "Search"
+        #expect(outcome(.drivePress(button)) == .ask)
+    }
+
+    @Test func safariInformationalLinksAskButPaymentActionsAndRoutesRefuse() {
+        func link(_ label: String, _ path: String) -> Outcome {
+            let control = RiskControl(role: "AXLink", label: label, bundle: "com.apple.Safari",
+                                      web: true, url: "https://example.org" + path, page: "https://example.org/")
+            return outcome(.drivePress(control))
+        }
+        for (title, path) in [
+            ("PayScale Salary Calculator", "/salary-calculator"), ("PayPal Help Center", "/help"),
+            ("PayGuide Reports", "/PayGuide"), ("BuyGuide Research", "/BuyGuide"),
+            ("OrderTracker Help", "/OrderTracker"), ("Benefits and PayScale", "/benefits")
+        ] {
+            #expect(link(title, path) == .ask)
+            #expect(link("Read more", "/" + title.replacingOccurrences(of: " ", with: "-")) == .ask)
+            #expect(link(title + " and pay now", path) == .refuse)
+            #expect(link(title, "/checkout") == .refuse)
+            #expect(link(title, path + "?action=payNow") == .refuse)
+        }
+        for action in ["buy tickets", "pay vendor", "purchase tickets"] {
+            for prompt in ["Click to ", "Click here to ", "Tap to ", "Tap here to "] {
+                let title = prompt + action
+                let slug = title.lowercased().replacingOccurrences(of: " ", with: "-")
+                #expect(link(title, "/tickets") == .refuse)
+                #expect(link("Where to buy tickets — " + title, "/tickets") == .refuse)
+                #expect(link("Read more", "/events/" + slug) == .refuse)
+                #expect(link("Read more", "/#/events/" + slug) == .refuse)
+            }
+        }
+        for title in ["Where to buy tickets", "How to purchase tickets", "Click here to see where to buy tickets",
+                      "Tap here for details — Where to buy tickets"] {
+            #expect(link(title, "/tickets") == .ask)
+            #expect(link(title, "/checkout") == .refuse)
+        }
+        for command in ["Pay", "Pay remaining balance", "Pay vendor", "payNow", "payWithCard",
+                        "buyNow", "buyTicketsNow", "Buy tickets", "orderNow"] {
+            #expect(link(command, "/help") == .refuse)
+            #expect(link("PayPal Help Center", "/" + command.replacingOccurrences(of: " ", with: "-")) == .refuse)
+        }
+        for separator in [", ", ",", ". ", "! ", "? ", "… ", "，", "。", "！", "？", ": ", "; ", " | ", "\n", "\r\n",
+                          ":", "：", "﹕", ";", "；", "|", "｜", "/", "／", "&", "＆", ".", "．", " － ",
+                          " • ", " · ", " ▪ ", " ‣ ", " - ", " – ", " — ", "  -  ", "\t-\t"] {
+            let festival = "Summer festival" + separator
+            #expect(link(festival + "buy tickets now", "/tickets") == .refuse)
+            #expect(link(festival + "Buy tickets now", "/tickets") == .refuse)
+            #expect(link(festival + "buyTicketsNow", "/tickets") == .refuse)
+            #expect(link(festival + "Pay remaining balance", "/tickets") == .refuse)
+            #expect(link(festival + "Where to buy tickets", "/tickets") == .ask)
+            #expect(link(festival + "Schedule", "/checkout") == .refuse)
+        }
+        for (open, close) in [("(", ")"), ("[", "]"), ("{", "}"), ("（", "）"), ("【", "】")] {
+            func festival(_ clause: String) -> String { "Summer festival " + open + clause + close }
+            #expect(link(festival("Buy tickets now"), "/tickets") == .refuse)
+            #expect(link(festival("Pay remaining balance"), "/tickets") == .refuse)
+            #expect(link(festival("Where to buy tickets"), "/tickets") == .ask)
+            #expect(link(festival("Schedule"), "/checkout") == .refuse)
+        }
+        for conjunction in ["and", "or", "then", "and then", "&"] {
+            let prefix = "Select seats " + conjunction + " "
+            #expect(link(prefix + "buy tickets now", "/tickets") == .refuse)
+            #expect(link(prefix + "pay remaining balance", "/tickets") == .refuse)
+            #expect(link(prefix + "where to buy tickets", "/tickets") == .ask)
+            #expect(link(prefix + "pay gap report", "/articles") == .ask)
+            #expect(link(prefix + "where to buy tickets", "/checkout") == .refuse)
+        }
+        #expect(link("Read more", "/where-to-buy-tickets") == .ask)
+        #expect(link("Best Buy laptops under $1,500", "/laptops") == .ask)
+        #expect(link("Summer festival, pay $1,500.00", "/tickets") == .refuse)
+        #expect(link("Festival, where to buy tickets", "/tickets?do=buy_now") == .refuse)
+        #expect(link("Where to buy", "/stores") == .ask)
+        #expect(link("Where to buy Apple products", "/stores") == .ask)
+        #expect(link("Read more", "/where-to-buy-google-pixel") == .ask)
+        #expect(link("Where to buy Apple products", "/checkout") == .refuse)
+        #expect(link("Apple Pay options", "/stores") == .refuse)
+        #expect(link("Read more", "/google-pay-options") == .refuse)
+        for wallet in ["Apple Pay", "Google Pay"] {
+            let button = RiskControl(role: "AXButton", label: wallet, bundle: "com.apple.Safari",
+                                     web: true, page: "https://example.org/stores")
+            #expect(outcome(.drivePress(button)) == .refuse)
+        }
+        let buying = ["4K TVs", "65 inch TVs", "with a gift card", "via bank transfer"]
+        let paying = ["with a gift card", "via bank transfer", "your bill", "my invoice", "the balance", "this total",
+                      "for your order", "for my order", "for an order", "for the order", "for this order", "your order"]
+        let questions = [("buy", buying), ("purchase", buying + ["tickets"]), ("pay", paying)].flatMap { verb, items in
+            ([""] + items).flatMap { item in
+                let phrase = item.isEmpty ? verb : verb + " " + item
+                return ["How to " + phrase, "Where to " + phrase].map { ($0, phrase) }
+            }
+        }
+        let orderQuestions = ["place an order", "confirm your order", "submit my order", "complete the order",
+                              "place order"].flatMap { phrase in
+            ["How to " + phrase, "Where to " + phrase].map { ($0, phrase) }
+        }
+        for (question, phrase) in questions + orderQuestions {
+            let path = "/help"
+            let command = phrase.prefix(1).uppercased() + phrase.dropFirst()
+            let slug = "/" + question.lowercased().replacingOccurrences(of: " ", with: "-")
+            #expect(link(question, path) == .ask)
+            #expect(link(question, "/stores") == .ask)
+            #expect(link(question, path + slug) == .ask)
+            #expect(link(question, "/pay") == .refuse)
+            #expect(link(question, path + slug + "/pay") == .refuse)
+            #expect(link("Read more", path + slug + "/checkout") == .refuse)
+            #expect(link("Read more", "/help" + slug) == .ask)
+            #expect(link("Read more", "/help" + slug + "/buy-now") == .refuse)
+            #expect(link(question + " and pay now", path) == .refuse)
+            #expect(link("Read more", slug) == .ask)
+            #expect(link(command, path) == .refuse)
+            #expect(link(question + " then " + command, path) == .refuse)
+            #expect(link(question, "/checkout") == .refuse)
+            #expect(link("Read more", slug + "/checkout") == .refuse)
+        }
+        for prefix in ["How to", "Where to", "How do I", "Where do I", "How can I", "Where can I",
+                       "How do we", "Where could I", "How should I", "Where can we"] {
+            for phrase in ["pay my bill", "pay for my order", "buy 4K TVs", "purchase tickets", "place an order",
+                           "make a payment", "make my payment", "make a purchase", "make a payment with a card",
+                           "make a payment for my order", "make a payment for an order",
+                           "make a payment for my Best Buy order", "pay for your Best Buy order",
+                           "make an online payment for your order", "make a one-time payment for this order",
+                           "make a payment for order #42", "make my payment for the order",
+                           "make an online payment", "make a one-time payment", "make my monthly payment",
+                           "make an online payment with a card", "change your payment method",
+                           "update my default payment method", "add a new payment method",
+                           "manage payment methods", "edit your payment details"] {
+                let question = prefix + " " + phrase
+                let slug = "/help/" + question.lowercased().replacingOccurrences(of: " ", with: "-")
+                #expect(link(question + "?", "/help") == .ask)
+                #expect(link("Read more", slug) == .ask)
+                #expect(link(question, slug) == .ask)
+                #expect(link(phrase, slug) == .refuse)
+                #expect(link(question + "? Pay now", slug) == .refuse)
+                #expect(link(question + " then " + phrase, slug) == .refuse)
+                #expect(link(question, slug + "/checkout") == .refuse)
+                #expect(link(question, slug + "?action=pay") == .refuse)
+                let button = RiskControl(role: "AXButton", label: question, bundle: "com.apple.Safari",
+                                         web: true, page: "https://shop.example/cart", form: .inside)
+                #expect(outcome(.drivePress(button)) == .refuse)
+            }
+        }
+        #expect(link("How to change your payment method", "/help") == .ask)
+        #expect(link("How to change your payment method and make a payment", "/help") == .refuse)
+        #expect(link("Read more", "/help/how-to-make-an-online-payment-and-pay-now") == .refuse)
+        #expect(link("Read more", "/help/how-to/change-your-payment-method") == .refuse)
+        #expect(link("How to change your password then confirm payment", "/help") == .refuse)
+        let paymentOrderHelp = "How to make a payment for my order"
+        let orderPath = "/help/how-to-make-a-payment-for-my-order"
+        #expect(link(paymentOrderHelp + " and place an order", orderPath) == .refuse)
+        #expect(link(paymentOrderHelp + " then order now", orderPath) == .refuse)
+        #expect(link(paymentOrderHelp, orderPath + "-and-confirm-order") == .refuse)
+        #expect(link(paymentOrderHelp, orderPath + "/payment") == .refuse)
+        #expect(link("How to make a payment then order tickets", "/help") == .refuse)
+        let paymentHelp = "/help/how-to-make-a-payment"
+        #expect(link("Make a payment", paymentHelp) == .refuse)
+        #expect(link("How do I make a payment? Make a purchase", paymentHelp) == .refuse)
+        #expect(link("How to make a payment and confirm payment", paymentHelp) == .refuse)
+        #expect(link("Read more", paymentHelp + "/make-a-payment") == .refuse)
+        #expect(link("Read more", "/help/how-to/make-a-payment") == .refuse)
+        #expect(link("Read more", paymentHelp + "?action=make_payment") == .refuse)
+        #expect(link("Read more", "/help/how-do-i/pay-my-bill") == .refuse)
+        #expect(link("Where can I — Pay my bill", "/help") == .refuse)
+        #expect(link("How do I continue to pay my bill?", "/help") == .refuse)
+        #expect(link("Can I pay my bill", "/help/checkout") == .refuse)
+        let orderHelp = "/help/how-to-pay-for-your-order"
+        let payButton = RiskControl(role: "AXButton", label: "How to pay for your order", bundle: "com.apple.Safari",
+                                    web: true, page: "https://shop.example/cart", form: .inside)
+        #expect(outcome(.drivePress(payButton)) == .refuse)
+        #expect(link("How to pay for your order or click to pay for another order", orderHelp) == .refuse)
+        #expect(link("How to pay for your order then place an order", orderHelp) == .refuse)
+        #expect(link("How to pay for your order then order now", orderHelp) == .refuse)
+        #expect(link("How to pay for your order", orderHelp + "?action=pay") == .refuse)
+        #expect(link("Read more", orderHelp + "/pay-for-your-order") == .refuse)
+        #expect(link("Read more", "/help/how-to/pay-for-your-order") == .refuse)
+        for (question, phrase) in orderQuestions {
+            let slug = "/help/" + question.lowercased().replacingOccurrences(of: " ", with: "-")
+            #expect(link(question + " — Place order", slug) == .refuse)
+            #expect(link(question, slug + "/order-now") == .refuse)
+            #expect(link("Read more", slug + "?action=place_order") == .refuse)
+            #expect(link("Read more", "/how-to/" + phrase.replacingOccurrences(of: " ", with: "-")) == .refuse)
+            let button = RiskControl(role: "AXButton", label: question, bundle: "com.apple.Safari",
+                                     web: true, page: "https://shop.example/cart", form: .inside)
+            #expect(outcome(.drivePress(button)) == .refuse)
+        }
+        for prefix in ["How to ", "Where to "] {
+            #expect(link(prefix + "pay 500", "/help") == .refuse)
+            #expect(link(prefix + "buy now", "/help") == .refuse)
+        }
+        #expect(link("Read more", "/help/how-to-pay-your-bill") == .ask)
+        #expect(link("Read more", "/help/how-to-pay-your-bill/pay-your-bill") == .refuse)
+        #expect(link("How to pay your bill — Pay your invoice", "/help") == .refuse)
+        #expect(link("Click to pay", "/help/how-to-pay") == .refuse)
+        #expect(link("Press to buy", "/stores") == .refuse)
+        #expect(link("Read more", "/press-to-buy") == .refuse)
+        #expect(link("Guide to the gender pay gap", "/articles/42") == .ask)
+        #expect(link("Read more", "/where-to-buy") == .ask)
+        #expect(link("Read more", "/articles/guide-to-the-gender-pay-gap") == .ask)
+        #expect(link("Where to buy", "/checkout") == .refuse)
+        #expect(link("Guide to the gender pay gap", "/pay") == .refuse)
+        for (title, path) in [
+            ("Equal pay", "/articles/42"),
+            ("A guide to equal pay", "/articles/42"),
+            ("Pay stub", "/employee/pay-stub"),
+            ("Pay stubs", "/employee/pay-stubs"),
+            ("Pay gap report", "/articles/42"),
+            ("Pay attention to road signs", "/articles/42"),
+            ("Please pay attention", "/articles/42"),
+            ("Pay transparency report", "/reports/2026"),
+            ("Pay equity", "/reports/2026"),
+            ("Benefits and pay parity research", "/reports/2026"),
+            ("Best Buy 4K TVs", "/tvs"),
+            ("Best Buy 65 inch TVs", "/tvs"),
+            ("Check if an item is out of stock", "/availability"),
+            ("Out of stock check", "/availability"),
+            ("Best Buy laptops under $500", "/laptops"),
+            ("Interview with researchers about the gender pay gap", "/articles/42"),
+            ("Quick guide to the gender pay gap", "/articles/42"),
+            ("Best Buy laptops with discounts", "/laptops")
+        ] {
+            let slug = title.lowercased().replacingOccurrences(of: " ", with: "-")
+            #expect(link(title, path) == .ask, "\(title)")
+            #expect(link("Read more", "/" + slug) == .ask, "\(slug)")
+            #expect(link(title, "/checkout") == .refuse)
+            #expect(link(title, "/pay") == .refuse)
+            #expect(link(title, "/check-out/start") == .refuse)
+            #expect(link(title + " and check out", path) == .refuse)
+            #expect(link(title + " and buy 2 tickets", path) == .refuse)
+            #expect(link(title + " and pay 500", path) == .refuse)
+            #expect(link(title + " — Pay $500", path) == .refuse)
+            #expect(link(title + " — Buy tickets now", path) == .refuse)
+            #expect(link(title + ": Pay remaining balance", path) == .refuse)
+        }
+        for noun in ["gap", "stub", "scale", "rate", "band", "grade", "range", "slip", "period"] {
+            for topic in [noun, noun + "s"] {
+                let title = "Pay " + topic
+                let path = "/hr/pay-" + topic
+                #expect(link(title, "/hr") == .ask, "\(title)")
+                #expect(link("Read more", path) == .ask, "\(path)")
+                #expect(link(title + " and pay now", path) == .refuse)
+                #expect(link(title, path + "-and-pay-jordan") == .refuse)
+                #expect(link(title, path + "/checkouts/cn/abc123") == .refuse)
+                #expect(link(title, path + "?action=pay") == .refuse)
+                let button = RiskControl(role: "AXButton", label: title, bundle: "com.apple.Safari", web: true)
+                #expect(outcome(.drivePress(button)) == .refuse)
+            }
+        }
+        #expect(link("Pay stubs", "/employee") == .ask)
+        #expect(link("Pay stubs and pay now", "/employee/pay-stubs") == .refuse)
+        #expect(link("Pay stub", "/checkouts/cn/abc123") == .refuse)
+        for topic in ["pay-transparency-report", "pay-equity", "pay-parity-research"] {
+            let path = "/articles/" + topic
+            #expect(link("Read more", path) == .ask)
+            #expect(link("Pay Jordan", path) == .refuse)
+            #expect(link("Pay transparency report and pay Jordan", path) == .refuse)
+            #expect(link("Read more", path + "/pay-jordan") == .refuse)
+        }
+        #expect(link("Read more", "/articles/equal-pay") == .ask)
+        #expect(link("Equal pay", "/") == .ask)
+        #expect(link("A guide to equal pay", "/articles/equal-pay") == .ask)
+        #expect(link("Equal pay", "/articles/equal-pay/pay") == .refuse)
+        #expect(link("Pay now — Equal pay", "/articles/equal-pay") == .refuse)
+        let report = "/articles/pay-gap-report"
+        #expect(link("Read more", report) == .ask)
+        #expect(link("Pay gap report", report) == .ask)
+        #expect(link("Pay gap report", report + "/pay") == .refuse)
+        #expect(link("Read more", report + "-pay-now") == .refuse)
+        #expect(link("Pay now — Pay gap report", report) == .refuse)
+        let article = "/articles/gender-pay-gap"
+        #expect(link("The gender pay gap", article) == .ask)
+        #expect(link("The gender pay gap", "/articles/42") == .ask)
+        #expect(link("Read more", article) == .ask)
+        let datedArticle = "/articles/gender-pay-gap-2025"
+        #expect(link("The gender pay gap 2025", "/articles/42") == .ask)
+        #expect(link("Read more", datedArticle) == .ask)
+        #expect(link("The gender pay gap 2025", datedArticle) == .ask)
+        #expect(link("Equal pay report, edition 3", "/articles/42") == .ask)
+        #expect(link("The 12% pay gap", "/articles/42") == .ask)
+        #expect(link("Read more", "/articles/17-equal-pay-studies") == .ask)
+        for label in ["Pay", "Pay now", "Pay ₹500", "Continue: pay 500", "Continue: pay ₹500",
+                      "Click to pay", "Click to pay now", "Continue to buy", "Tap to buy", "Make a payment", "Buy now",
+                      "Apple Pay Express", "Tap Pay here", "Continue: pay with card", "Continue: pay via bank",
+                      "Continue: buy now", "Click to buy tickets", "Continue: pay your bill", "Continue: pay $500"] {
+            #expect(link(label, article) == .refuse, "\(label)")
+        }
+        for path in ["/pay", "/pay-now", "/continue-pay-500", "/account/payment/start", "/account/pay/start", "/checkout",
+                     "/#/pay", "/click-to-pay", "/continue-to-buy", "/orders/confirm-payment", "/apple-pay-express"] {
+            #expect(link("Read more", path) == .refuse, "\(path)")
+        }
+    }
+
+    @Test func safariRetailAndHistoryLinksKeepNavigationReview() {
+        func link(_ label: String, _ path: String) -> Outcome {
+            let control = RiskControl(role: "AXLink", label: label, bundle: "com.apple.Safari",
+                                      web: true, url: "https://www.bestbuy.com" + path, page: "https://example.org/")
+            return outcome(.drivePress(control))
+        }
+        let article = "/articles/pay-attention-to-road-signs"
+        #expect(link("Read more", article) == .ask)
+        #expect(link("Read more", article + "-then-pay-now") == .refuse)
+        #expect(link("Read more", article + "/checkout") == .refuse)
+        #expect(link("Pay attention and pay now", article) == .refuse)
+        #expect(link("Pay attention — Order 2 tickets", article) == .refuse)
+        #expect(link("Pay attentionfees", article) == .refuse)
+        #expect(ActionRisk.requiresUser("Pay attention", bundle: "com.apple.Safari"))
+        for id in ["42", "12-345", "123-4567890-1234567"] {
+            let title = "Order #" + id
+            for root in ["/account/order/", "/account/orders/"] {
+                for record in ["details", "lookup", "track", "tracking", "status", "receipt", "invoice.pdf"] {
+                    let route = root + id + "/" + record
+                    #expect(link(title, route) == .ask)
+                    #expect(link("Read more", "/#" + route) == .ask)
+                    #expect(link(title, route + "?action=payVendor") == .refuse)
+                    #expect(link(title, "/checkout" + route) == .refuse)
+                }
+            }
+            let path = "/account/orders/" + id
+            for suffix in ["", " details", " — View receipt", " shipped yesterday", " is complete",
+                           " from Acme", " from North Star — View receipt", " from Best Buy", " from 3M"] {
+                #expect(link(title + suffix, path) == .ask)
+                #expect(link(title + suffix, "/checkout") == .refuse)
+                #expect(link(title + suffix + " — Pay now", path) == .refuse)
+                #expect(link(title + suffix + " and order 2 tickets", path) == .refuse)
+            }
+            #expect(link(title + " from Acme", path + "?action=payVendor") == .refuse)
+            #expect(link(title + " from Acme — Order 2 tickets", path) == .refuse)
+            #expect(link(title + " from", path) == .refuse)
+            #expect(link(title + " tickets", path) == .refuse)
+            #expect(link(title, "/shop/order/2/tickets") == .refuse)
+        }
+        #expect(link("Order 2 from Acme", "/tickets") == .refuse)
+        #expect(link("Order 2 tickets from Acme", "/tickets") == .refuse)
+        #expect(link("Order 2-3 tickets", "/tickets") == .refuse)
+        for path in ["/order/2-3/tickets", "/order/2-3-tickets", "/order/12-345/details/order/2/tickets",
+                     "/track/order/now", "/track-your/order/now", "/track/your-order/now"] {
+            #expect(link("Read more", path) == .refuse)
+        }
+        for boundary in [" and ", " then ", " or ", " — ", ", ", " / "] {
+            let title = "View payment history" + boundary + "order 2 tickets"
+            #expect(link(title, "/tickets") == .refuse)
+        }
+        for pair in ["and", "then", "or"] {
+            #expect(link("Read more", "/view-payment-history-" + pair + "-order-2-tickets") == .refuse)
+        }
+        for prefix in ["/", "/shop/", "/en-US/", "/fr/store/events/", "/account/order/42/invoice/"] {
+            for path in ["order/2/tickets", "order-2/tickets", "order/2-tickets"] {
+                let route = prefix + path
+                #expect(link("Read more", route) == .refuse)
+                #expect(link("Read more", "/#" + route) == .refuse)
+                #expect(link("Read more", "/?route=" + route.replacingOccurrences(of: "/", with: "%2F")) == .refuse)
+            }
+            for record in ["invoice", "invoice.pdf", "receipt", "track", "tracking", "details"] {
+                let route = prefix + "order/42/" + record
+                #expect(link("Read more", route) == .ask)
+                #expect(link("Read more", "/#" + route) == .ask)
+            }
+        }
+        for ending in ["", "/", "//"] {
+            #expect(link("Read more", "/order/2/tickets" + ending) == .refuse)
+            #expect(link("Read more", "/order/2/track/tickets" + ending) == .refuse)
+            #expect(link("Read more", "/order/2/invoice.pdf/books" + ending) == .refuse)
+            for record in ["track", "tracking", "lookup", "details", "status", "receipt", "invoice", "invoice.pdf"] {
+                let path = "/account/order/42/" + record + ending
+                let encoded = "/?route=" + path.replacingOccurrences(of: "/", with: "%2F")
+                for route in [path, "/#" + path, encoded] {
+                    #expect(link("Track your order", route) == .ask)
+                    #expect(link("Pay now", route) == .refuse)
+                }
+                #expect(link("Read more", path + "?action=payVendor") == .refuse)
+                #expect(link("Read more", path + "/checkout") == .refuse)
+            }
+        }
+        for lookup in ["track", "tracking", "lookup", "details", "status"] {
+            let path = "/account/order/42/" + lookup
+            #expect(link("Track your order", path) == .ask)
+            #expect(link("Read more", "/?route=account%2Forder%2F42%2F" + lookup) == .ask)
+            #expect(link("Pay now", path) == .refuse)
+            #expect(link("Track your order", path + "?action=payVendor") == .refuse)
+            #expect(link("Track your order", "/checkout" + path) == .refuse)
+            #expect(link("Track your order", path + "/order/2/tickets") == .refuse)
+        }
+        #expect(link("Order 2 track tickets", "/account/order/42/track") == .refuse)
+        #expect(link("Read more", "/shop/order/2/track-tickets") == .refuse)
+        #expect(link("Read more", "/shop/order/2/track/tickets") == .refuse)
+        for route in ["/account/order/42/invoice.pdf", "/account/order/42/Invoice.PDF",
+                      "/account/order/42/invoice%2Epdf", "/?route=account%2Forder%2F42%2Finvoice.pdf"] {
+            #expect(link("Read more", route) == .ask)
+            #expect(link("Pay now", route) == .refuse)
+        }
+        for file in ["invoice-books", "invoice-books.pdf", "invoice-pdf", "invoice.pdf/books",
+                     "invoice.pdfx", "invoice.pdf?action=payVendor", "invoice.pdf/checkout"] {
+            #expect(link("Read more", "/account/order/42/" + file) == .refuse)
+        }
+        let invoice = "/account/orders/42/invoice"
+        #expect(link("Order #42 invoice", invoice) == .ask)
+        #expect(link("Order 2 invoice books", "/shop") == .refuse)
+        #expect(link("Read more", "/shop/order/2/invoice-books") == .refuse)
+        #expect(link("Order #42 invoice — Pay now", invoice) == .refuse)
+        #expect(link("Order #42 invoice", "/checkout") == .refuse)
+        #expect(link("Read more", "/account?action=purchaseInvoice") == .refuse)
+        for lookup in ["details", "tracking", "lookup", "status", "receipt", "invoice", "history"] {
+            let label = "Order #42 " + lookup
+            let route = "/account/order/42/" + lookup
+            #expect(link(label, "/account") == .ask)
+            #expect(link("Read more", route) == .ask)
+            #expect(link("Read more", "/order-42-" + lookup) == .ask)
+            #expect(link("Read more", "/order/42/" + lookup) == .ask)
+            #expect(link(label + " and order 2 tickets", "/tickets") == .refuse)
+            #expect(link("Read more", route + "/order-2-tickets") == .refuse)
+            #expect(link(label, route + "?action=payVendor") == .refuse)
+        }
+        let descriptions = ["tracking", "shipping", "delivery", "shipment", "billing"].flatMap { subject in
+            ["number", "details", "information", "status"].map { subject + " " + $0 }
+        }
+        for description in descriptions {
+            let title = "Order #42 " + description
+            let slug = description.replacingOccurrences(of: " ", with: "-")
+            let path = "/account/order/42/" + slug
+            for route in [path, "/#" + path, "/?route=" + path.replacingOccurrences(of: "/", with: "%2F")] {
+                #expect(link(title, route) == .ask)
+                #expect(link("Order 2 tracking devices", route) == .refuse)
+            }
+            #expect(link(title, path + "/checkout") == .refuse)
+            #expect(link(title, path + "/pay-now") == .refuse)
+            #expect(link(title, path + "/order/2/tickets") == .refuse)
+            #expect(link(title, path + "?action=payVendor") == .refuse)
+            #expect(link(title, path + "-devices") == .refuse)
+            #expect(link(title, "/shop/order/2/" + slug) == .refuse)
+            #expect(link(title, "/account/order/12-345/" + slug + "/") == .ask)
+            #expect(link(title, "/account/orders/42") == .ask)
+            #expect(link(title, "/checkout") == .refuse)
+            #expect(link(title + " — Pay now", "/account/orders/42") == .refuse)
+            #expect(link(title + " and order 2 tracking devices", "/shop") == .refuse)
+            #expect(link("Order 2 " + description, "/shop") == .refuse)
+        }
+        for item in ["tracking devices", "history books", "receipt printers", "status lights", "lookup tables",
+                     "details cards", "receipts books", "invoice books"] {
+            #expect(link("Order 2 " + item, "/shop") == .refuse)
+            let slug = item.replacingOccurrences(of: " ", with: "-")
+            #expect(link("Read more", "/shop/order-2-" + slug) == .refuse)
+            #expect(link("Read more", "/shop/order/2/" + slug) == .refuse)
+        }
+        for date in ["13/21/2026", "05/32/2026", "00/12/2026", "21/05", "05/21-2026",
+                     "05/21/20261", "05/21/2026 tickets"] {
+            #expect(link("Order #42 delivered on " + date, "/account/orders/42") == .refuse)
+        }
+        for date in numberedDeliveryDates {
+            let title = "Order #42 delivered on " + date
+            let path = "/account/order/42/delivered-on-" + String(date.prefix { $0 != " " })
+            #expect(link(title, "/account/orders/42") == .ask)
+            #expect(link(title, path) == .ask)
+            #expect(link(title, path + "/checkout") == .refuse)
+            #expect(link(title, path + "/order/2/tickets") == .refuse)
+            #expect(link(title + " — Pay now", "/account/orders/42") == .refuse)
+            #expect(link(title + " and order 2 tickets", "/shop") == .refuse)
+            #expect(link("Order 2 delivered on " + date + " tickets", "/shop") == .refuse)
+        }
+        for update in ["shipped on 5/9/2026", "delivered on 21/5/2026 at 3:00 PM",
+                       "shipped via UPS on 5/21/2026", "delivered on 05-21-2026 via DHL",
+                       "shipped on Sept. 12", "delivered on 2026/05/05", "shipped via UPS on Jan. 3",
+                       "shipped on Dec. 31 at 14:20", "delivered on 2026.05.05", "shipped on Feb. 1",
+                       "delivered on 2026/5/5 at 3:00 PM", "shipped on Sep. 12 via FedEx",
+                       "delivered today at 3:00 PM", "shipped yesterday at 14:20", "out for delivery at 09:30"] {
+            let title = "Order #42 " + update
+            #expect(link(title, "/account/orders/42") == .ask)
+            #expect(link(title, "/checkout") == .refuse)
+            #expect(link(title + " — Pay now", "/account/orders/42") == .refuse)
+            #expect(link(title + " / Order 2 tickets", "/shop") == .refuse)
+            #expect(link(title + " and order 2 tracking devices", "/shop") == .refuse)
+        }
+        #expect(link("Order 2 tickets", "/tickets") == .refuse)
+        #expect(link("Order 2 shipped tickets", "/tickets") == .refuse)
+        #expect(link("Read more", "/order/2/tickets") == .refuse)
+        #expect(link("Order 42 and tracking details", "/account") == .ask)
+        #expect(link("View payment history and order details", "/account") == .ask)
+        #expect(link("View payment history and track my order", "/account") == .ask)
+        #expect(link("PayGuide", "/guides/PayGuide") == .ask)
+        #expect(link("PayGuide", "/item?action=payVendor") == .refuse)
+        #expect(link("How do I make a payment for my Best Buy order and order 2 tickets", "/help") == .refuse)
+        #expect(link("Read more", "/help/how-to-make-a-payment-for-my-best-buy-order-and-place-order") == .refuse)
+        for (title, path) in [
+            ("A complete guide to order tracking", "/help/complete-guide-to-order-tracking"),
+            ("A complete overview of order history", "/complete-overview-of-order-history"),
+            ("Complete instructions for order lookup", "/complete-instructions-for-order-lookup"),
+            ("Order tracking complete reference", "/order-tracking-complete-reference"),
+            ("Complete tutorial on order status", "/complete-tutorial-on-order-status"),
+            ("Order history — A complete guide", "/order-history/complete-guide"),
+            ("Order tracking: Complete instructions", "/order-tracking/complete-instructions"),
+            ("A complete overview • Order history", "/complete-overview/order-history")
+        ] {
+            #expect(link(title, "/help") == .ask)
+            #expect(link("Read more", path) == .ask)
+            #expect(link(title, path) == .ask)
+            #expect(link(title + " — Complete your order", path) == .refuse)
+            #expect(link(title + " and complete your order", path) == .refuse)
+            #expect(link("Place order then read " + title, path) == .refuse)
+            #expect(link("Read more", path + "-and-complete-order") == .refuse)
+            #expect(link(title, path + "/checkout") == .refuse)
+            #expect(link(title, path + "/pay-now") == .refuse)
+            #expect(link(title, path + "/order/complete") == .refuse)
+            #expect(link(title, path + "?action=complete_order") == .refuse)
+            #expect(link(title, "/checkout") == .refuse)
+            let button = RiskControl(role: "AXButton", label: title, bundle: "com.apple.Safari",
+                                     web: true, page: "https://shop.example/cart", form: .inside)
+            #expect(outcome(.drivePress(button)) == .refuse)
+        }
+        for verb in ["place", "submit", "confirm", "complete"] {
+            #expect(link("Read more", "/order/" + verb) == .refuse)
+            #expect(link("Read more", "/" + verb + "/order") == .refuse)
+            #expect(link("Order history — " + verb + " now", "/help") == .refuse)
+        }
+        #expect(link("Where can I purchase tickets? Purchase tickets", "/help") == .refuse)
+        #expect(link("Read more", "/help/how-to-purchase-tickets/purchase") == .refuse)
+        for subject in ["payment", "purchase", "order"] {
+            let title = "Download " + subject + " receipt"
+            let path = "/account/" + subject + "-receipt"
+            #expect(link(title, "/receipts/42") == .ask)
+            #expect(link("View receipt", path) == .ask)
+            #expect(link(title, path) == .ask)
+            #expect(link("Make a payment", path) == .refuse)
+            #expect(link("Pay now — " + title, path) == .refuse)
+            #expect(link(title + " and make a payment", path) == .refuse)
+            #expect(link(title, path + "/checkout") == .refuse)
+            #expect(link(title, path + "/pay-now") == .refuse)
+            #expect(link(title, path + "?action=pay") == .refuse)
+            let checkout = RiskControl(role: "AXLink", label: title, bundle: "com.apple.Safari",
+                                       web: true, url: "https://checkout.shop.example" + path)
+            #expect(outcome(.drivePress(checkout)) == .refuse)
+        }
+        for (record, reference, slug) in [
+            ("receipt", "purchase AB-42", "purchase-ab-42"),
+            ("receipt", "payment AB-42", "payment-ab-42"),
+            ("receipt", "purchase #42", "purchase-42"),
+            ("receipt", "payment #42", "payment-42"),
+            ("payment history", "purchase ID 42", "purchase-id-42"),
+            ("purchase receipt", "payment number A42", "payment-number-a42"),
+            ("payment receipt", "order #42", "order-42"),
+            ("purchase receipt", "order AB-42", "order-ab-42"),
+            ("payment history", "order ID 42", "order-id-42"),
+            ("payment status", "order number A42", "order-number-a42")
+        ] {
+            let title = "Download " + record + " for " + reference
+            let path = "/account/" + record.replacingOccurrences(of: " ", with: "-") + "-for-" + slug
+            #expect(link(title, "/receipts/42") == .ask)
+            #expect(link("Read more", path) == .ask)
+            #expect(link(title + " and pay now", path) == .refuse)
+            #expect(link(title, path + "-and-order-now") == .refuse)
+            #expect(link(title + " and purchase 2 tickets", path) == .refuse)
+            #expect(link(title, path + "-then-confirm-payment") == .refuse)
+            #expect(link(title, path + "/checkout") == .refuse)
+            #expect(link(title, path + "/pay-now") == .refuse)
+            #expect(link(title, path + "?action=pay") == .refuse)
+            let button = RiskControl(role: "AXButton", label: title, bundle: "com.apple.Safari", web: true)
+            #expect(outcome(.drivePress(button)) == .refuse)
+        }
+        #expect(link("Receipt for purchase 2 tickets", "/receipts") == .refuse)
+        #expect(link("Receipt for purchase now", "/receipts") == .refuse)
+        #expect(link("Receipt for payment with card", "/receipts") == .refuse)
+        #expect(link("Download receipt for payment #42 and view order details", "/receipts") == .ask)
+        #expect(link("Download payment receipt and order 42 tickets", "/receipts") == .refuse)
+        #expect(link("Download payment receipt for order #42 and place order", "/receipts") == .refuse)
+        #expect(link("Read more", "/payment-receipt-and-order-42-tickets") == .refuse)
+        #expect(link("Confirm payment receipt", "/receipts/42") == .refuse)
+        #expect(link("View receipt", "/payment/confirm/receipt") == .refuse)
+        let statusHelp = "/help/how-to-check-payment-status"
+        #expect(link("How to check payment status", "/help") == .ask)
+        #expect(link("Read more", statusHelp) == .ask)
+        #expect(link("Check payment status and make a payment", statusHelp) == .refuse)
+        #expect(link("Read more", statusHelp + "-and-confirm-payment") == .refuse)
+        #expect(link("Check payment status", "/payment/confirm/status") == .refuse)
+        for record in ["payment history", "purchase history", "payment receipt", "purchase receipts",
+                       "payment status", "purchase status"] {
+            for title in ["View order details and " + record, "View " + record + " and order details"] {
+                let slug = "/account/" + title.lowercased().replacingOccurrences(of: " ", with: "-")
+                #expect(link(title, "/account/orders") == .ask)
+                #expect(link("View records", slug) == .ask)
+                #expect(link(title + " and pay now", slug) == .refuse)
+                #expect(link(title + " and confirm payment", slug) == .refuse)
+                #expect(link(title, slug + "-and-pay-now") == .refuse)
+                #expect(link(title, slug + "/checkout") == .refuse)
+                #expect(link(title, slug + "?action=pay") == .refuse)
+                var control = RiskControl(role: "AXLink", label: title, bundle: "com.apple.Safari",
+                                          web: true, url: "https://checkout.shop.example" + slug)
+                #expect(outcome(.drivePress(control)) == .refuse)
+                control.role = "AXButton"
+                control.url = nil
+                #expect(outcome(.drivePress(control)) == .refuse)
+            }
+        }
+        let receipts = "/account/receipts"
+        for separator in [" — ", " - ", ", ", ": ", " • ", " / ", "\n"] {
+            for update in ["shipped", "delivered", "out for delivery"] {
+                let prefix = "Order #42 " + update + separator
+                #expect(link(prefix + "View receipt", "/account/orders/42") == .ask)
+                #expect(link(prefix + "Track package", "/account/orders/42") == .ask)
+                #expect(link(prefix + "Order 2 tickets", "/tickets") == .refuse)
+                #expect(link(prefix + "View receipt", "/order/2/tickets") == .refuse)
+                #expect(link(prefix + "View receipt", "/checkout") == .refuse)
+            }
+        }
+        for update in ["confirmed", "placed", "confirmed yesterday", "placed on May 5",
+                       "shipped", "delivered", "dispatched", "delayed", "cancelled", "canceled", "returned",
+                       "in transit", "out for delivery", "ready for pickup", "awaiting shipment",
+                       "delivered yesterday", "shipped on May 5", "dispatched on Monday", "in transit today",
+                       "ready for pickup tomorrow", "shipped last week", "delivered 2 days ago",
+                       "shipped on September 12 2026", "delivered on 5 May", "shipped via UPS",
+                       "delivered on 2026-05-05", "shipped via DHL yesterday", "delivered via FedEx"] {
+            let title = "Order #42 " + update
+            let slug = "/account/order-42-" + update.lowercased().replacingOccurrences(of: " ", with: "-")
+            for suffix in ["", " — View receipt", " • Track package"] {
+                #expect(link(title + suffix, "/account/orders/42") == .ask)
+                #expect(link(title + suffix, "/checkout") == .refuse)
+            }
+            #expect(link("Read more", slug) == .ask)
+            #expect(link(title + " and order 2 tickets", "/tickets") == .refuse)
+            #expect(link(title + " — Order 2 tickets", "/tickets") == .refuse)
+            #expect(link("Read more", slug + "-then-order-2-tickets") == .refuse)
+            #expect(link("Order 2 " + update + " tickets", "/tickets") == .refuse)
+        }
+        for date in ["yesterday", "on May 5", "on 2026-05-05"] {
+            for carrier in ["via UPS", "via DHL", "via FedEx", "via USPS"] {
+                for details in [date + " " + carrier, carrier + " " + date] {
+                    let title = "Order #42 shipped " + details
+                    let slug = "/account/order-42-shipped-" + details.lowercased().replacingOccurrences(of: " ", with: "-")
+                    #expect(link(title, "/account/orders/42") == .ask)
+                    #expect(link("Read more", slug) == .ask)
+                    #expect(link(title, "/checkout") == .refuse)
+                    #expect(link(title + " and order 2 tickets", "/tickets") == .refuse)
+                    #expect(link("Order 2 shipped " + details + " tickets", "/tickets") == .refuse)
+                }
+            }
+        }
+        for item in ["shipped yesterday via UPS today", "shipped via UPS via DHL", "shipped tickets yesterday via UPS",
+                     "shipped via tickets", "delivered on 2026-13-05", "shipped on demand", "delivered yesterdaytickets", "shipped on May 5tickets",
+                     "shipped on 2 tickets", "shipped on May 52", "delivered 2 days"] {
+            #expect(link("Order 2 " + item, "/tickets") == .refuse)
+        }
+        for subject in ["Order", "Order #42", "Your order 123"] {
+            for predicate in ["is complete", "is now complete", "has shipped", "has been delivered",
+                              "was cancelled", "is ready for pickup", "will arrive today",
+                              "shipped", "delivered", "dispatched", "delayed", "cancelled", "in transit",
+                              "out for delivery", "ready for pickup"] {
+                let status = subject + " " + predicate
+                let slug = "/account/" + status.lowercased().replacingOccurrences(of: "#", with: "")
+                    .replacingOccurrences(of: " ", with: "-")
+                #expect(link(status, "/account/orders/42") == .ask)
+                #expect(link("Read more", slug) == .ask)
+                #expect(link(status + " and order 2 tickets", "/tickets") == .refuse)
+                #expect(link(status + " — Complete your order", receipts) == .refuse)
+                #expect(link("Read more", slug + "-then-order-2-tickets") == .refuse)
+                #expect(link(status, "/checkout") == .refuse)
+            }
+        }
+        #expect(link("Order #42 is complete your order", receipts) == .refuse)
+        #expect(link("Order #42 is — Complete", receipts) == .refuse)
+        for status in ["Your order is complete", "Order is complete", "Your order is now complete"] {
+            let title = status + " — View receipt"
+            let slug = "/account/" + status.lowercased().replacingOccurrences(of: " ", with: "-")
+            #expect(link(title, receipts) == .ask)
+            #expect(link("View receipt", slug) == .ask)
+            #expect(link(status, slug) == .ask)
+            #expect(link("Complete your order", slug) == .refuse)
+            #expect(link(title + " — Complete your order", receipts) == .refuse)
+            #expect(link(status + " and order now", receipts) == .refuse)
+            #expect(link(title, slug + "/complete-your-order") == .refuse)
+            #expect(link(title, "/checkout") == .refuse)
+            #expect(link(title, receipts + "?action=place_order") == .refuse)
+            let button = RiskControl(role: "AXButton", label: title, bundle: "com.apple.Safari",
+                                     web: true, page: "https://shop.example/cart", form: .inside)
+            #expect(outcome(.drivePress(button)) == .refuse)
+        }
+        #expect(link("Complete your order", receipts) == .refuse)
+        #expect(link("Your order is — Complete your order", receipts) == .refuse)
+        #expect(link("View receipt", "/order-is/complete-your-order") == .refuse)
+        for command in ["Order now", "Order yours now", "Order it today", "Order：now"] {
+            #expect(link(command, "/cart") == .refuse)
+        }
+        for when in ["now", "today"] {
+            for item in ["tickets", "pizza", "flowers", "your tickets", "a pass", "concert tickets", "2 tickets"] {
+                let command = "Order " + item + " " + when
+                let slug = command.lowercased().replacingOccurrences(of: " ", with: "-")
+                #expect(link(command, "/tickets") == .refuse)
+                #expect(link("Track your order and " + command, "/tickets") == .refuse)
+                #expect(link("Summer festival — " + command, "/tickets") == .refuse)
+                #expect(link("Read more", "/shop/" + slug) == .refuse)
+                #expect(link("Read more", "/#/shop/" + slug) == .refuse)
+            }
+            for label in ["Order history", "Order details", "Order tracking", "Order status", "Order shipped",
+                          "Track your order", "View order history", "Where to order tickets"] {
+                #expect(link(label + " " + when, "/account/orders") == .ask)
+                #expect(link(label + " " + when, "/checkout") == .refuse)
+            }
+        }
+        #expect(link("Track — Order: now", "/account/orders") == .refuse)
+        #expect(link("Track your — Order: now", "/account/orders") == .refuse)
+        for verb in ["Track", "View", "Show", "Find", "Check"] {
+            for determiner in ["", "my ", "your ", "the ", "this "] {
+                let title = verb + " " + determiner + "order now"
+                let slug = "/account/" + title.lowercased().replacingOccurrences(of: " ", with: "-")
+                #expect(link(title, "/account/orders") == .ask)
+                #expect(link("Read more", slug) == .ask)
+                #expect(link(title, "/checkout") == .refuse)
+                #expect(link(title + " and order now", "/account/orders") == .refuse)
+                #expect(link(verb + " — Order now", "/account/orders") == .refuse)
+            }
+        }
+        #expect(link("Track your order now", "/account/order-tracking") == .ask)
+        #expect(link("View order history and order now", "/account/orders") == .refuse)
+        #expect(link("View order history now", "/account/orders") == .ask)
+        for title in ["How do I place an order at Best Buy?", "Best Buy how to confirm an order",
+                      "Where can I submit my order at Best Buy?", "How to complete your order at Best Buy"] {
+            let slug = "/help/" + title.lowercased().replacingOccurrences(of: "?", with: "")
+                .replacingOccurrences(of: " ", with: "-")
+            #expect(link(title, "/help") == .ask)
+            #expect(link("Read more", slug) == .ask)
+            #expect(link(title, slug) == .ask)
+            #expect(link(title, "/checkout") == .refuse)
+            #expect(link(title, slug + "/checkouts/cn/abc123") == .refuse)
+            #expect(link(title, slug + "?action=pay") == .refuse)
+            #expect(link(title, slug + "-and-place-an-order") == .refuse)
+            #expect(link(title + " and pay now", slug) == .refuse)
+            #expect(link(title + " then confirm order", slug) == .refuse)
+            let button = RiskControl(role: "AXButton", label: title, bundle: "com.apple.Safari", web: true)
+            #expect(outcome(.drivePress(button)) == .refuse)
+        }
+        for command in ["Place an order at Best Buy", "Best Buy confirm your order", "Order now at Best Buy",
+                        "Pay for your order at Best Buy", "Buy now at Best Buy"] {
+            #expect(link(command, "/help") == .refuse)
+            #expect(link("Read more", "/" + command.lowercased().replacingOccurrences(of: " ", with: "-")) == .refuse)
+        }
+        #expect(link("Best Buy", "/") == .ask)
+        for subject in ["order", "purchase", "payment"] {
+            let path = "/account/complete-\(subject)-history"
+            for verb in ["View", "Show", "View my", "Show the"] {
+                let title = "\(verb) complete \(subject) history"
+                let slug = title.lowercased().replacingOccurrences(of: " ", with: "-")
+                #expect(link(title, "/account/orders") == .ask)
+                #expect(link(title, "/account/\(subject)-history") == .ask)
+                #expect(link(title, path) == .ask)
+                #expect(link("Read more", "/account/" + slug) == .ask)
+                #expect(link(title, path + "/checkout") == .refuse)
+            #expect(link(title, path + "/pay-now") == .refuse)
+                #expect(link(title, "/checkout") == .refuse)
+                #expect(link(title + " and complete order", path) == .refuse)
+                #expect(link(title + " and complete your order", "/account/orders") == .refuse)
+                #expect(link("Place order — " + title, "/account/orders") == .refuse)
+                #expect(link(title + " and pay now", "/account/orders") == .refuse)
+            }
+            #expect(link("Complete " + subject, path) == .refuse)
+            #expect(link("Read more", path + "/complete-" + subject) == .refuse)
+            #expect(link("Read more", path + "?action=pay") == .refuse)
+        }
+        for noun in ["Lookup", "Tracking", "Details"] {
+            for prefix in ["", "Best Buy "] {
+                let title = prefix + "Order " + noun
+                let slug = "/account/" + title.lowercased().replacingOccurrences(of: " ", with: "-")
+                #expect(link(title, "/account/orders") == .ask)
+                #expect(link("Read more", slug) == .ask)
+                #expect(link(title, slug + "/checkout") == .refuse)
+                #expect(link(title + " and pay now", slug) == .refuse)
+                #expect(link("Pay for " + title, slug) == .refuse)
+                #expect(link(title + " to pay for it", slug) == .refuse)
+            }
+        }
+        #expect(link("Complete order", "/account/orders") == .refuse)
+        for lookup in ["Track your order", "View my order", "View order history", "Check order status", "Find order details"] {
+            for title in ["Best Buy \(lookup)", lookup.replacingOccurrences(of: "order", with: "Best Buy order"),
+                          "\(lookup) at Best Buy"] {
+                let slug = "/" + title.lowercased().replacingOccurrences(of: " ", with: "-")
+                #expect(link(title, "/account/orders") == .ask, "\(title)")
+                #expect(link("Read more", slug) == .ask, "\(slug)")
+                #expect(link(title, "/checkout") == .refuse)
+                #expect(link("Read more", slug + "/pay") == .refuse)
+                #expect(link(title + " and pay now", "/account/orders") == .refuse)
+                #expect(link("Read more", slug + "-and-place-order") == .refuse)
+            }
+        }
+        #expect(link("Track your order at Best Buy and pay for it", "/account/orders") == .refuse)
+        for title in ["Best Buy order history", "Best Buy order status", "Track your Best Buy order",
+                      "View my Best Buy order", "Best Buy order tracking", "Best Buy order details",
+                      "Track your order", "View my order", "Order history", "Order status", "Order details"] {
+            let slug = title.lowercased().replacingOccurrences(of: " ", with: "-")
+            #expect(link(title, "/account/orders") == .ask, "\(title)")
+            #expect(link("Read more", "/account/\(slug)") == .ask, "\(title)")
+            for path in ["/checkout", "/account/pay", "/google-pay-options"] {
+                #expect(link(title, path) == .refuse)
+            }
+            for action in ["Buy now", "Complete order", "Pay now", "Confirm purchase", "Pay order", "Apple Pay options",
+                           "Pay for your order", "Buy order", "Place order"] {
+                #expect(link(title + " — " + action, "/account/orders") == .refuse)
+            }
+            let button = RiskControl(role: "AXButton", label: title, bundle: "com.apple.Safari",
+                                     web: true, page: "https://shop.example/checkout", form: .inside)
+            #expect(outcome(.drivePress(button)) == .refuse)
+        }
+        #expect(link("Purchase history", "/account") == .ask)
+        #expect(link("Purchase history", "/account/purchase-history") == .ask)
+        #expect(link("View account", "/account/purchase-history") == .ask)
+        #expect(link("View purchase history", "/account/purchase-history") == .ask)
+        #expect(link("View account", "/account/purchase-history/buy") == .refuse)
+        #expect(link("Purchase history", "/checkout") == .refuse)
+        for label in ["Buy", "Buy now", "Quick buy", "Purchase", "Confirm purchase", "Complete purchase"] {
+            #expect(link(label, "/account/purchase-history") == .refuse, "\(label)")
+        }
+        for path in ["/buy", "/purchase", "/buy-now", "/account/purchase-history/checkout", "/#/purchase"] {
+            #expect(link("Best Buy", path) == .refuse, "\(path)")
+        }
+    }
+
+    @Test func finderRenameFocusDoesNotActivateTheFileName() {
+        let finder = "com.apple.finder"
+        var field = RiskControl(role: "AXTextField", label: "Empty Trash.txt", bundle: finder, focusOnly: true)
+        #expect(outcome(.drivePress(field)) == .ask)
+        #expect(outcome(.shortcut("return", bundle: finder, field: field)) == .run)
+        field.focusOnly = false
+        #expect(outcome(.drivePress(field)) == .refuse)
+        field.focusOnly = true
+        field.surface = .dialog
+        #expect(outcome(.drivePress(field)) == .refuse)
+        let item = RiskControl(role: "AXMenuItem", label: "Empty Trash", bundle: finder, surface: .menu)
+        #expect(outcome(.press(item)) == .refuse)
+    }
+
     @Test func dialogsAskExceptForAnExactNativeCancel() {
         for label in ["OK", "Don't Save", "Next", "Back", "Show Details", "Zoom In", "ठीक", "haan", "Cancel Order", ""] {
             #expect(press(label) { $0.surface = .dialog } == .ask, "\(label)")
@@ -253,6 +1531,45 @@ struct ActionRiskTests {
             var secure = control
             secure.secure = true
             #expect(ActionRisk.drivePress(secure) == ActionRisk.press(secure))
+        }
+    }
+
+    @Test func safariBookmarksAndLinksCheckActionQueries() {
+        let safari = "com.apple.Safari"
+        var item = RiskControl(role: "AXMenuItem", label: "Best Buy", bundle: safari, surface: .menu,
+                               url: "https://www.bestbuy.com/", menuBar: "Bookmarks")
+        func menu() -> Outcome {
+            outcome(QuietMenu.risk(item, appleSigned: true, windowClear: true, privateFolder: false))
+        }
+        #expect(menu() == .ask)
+        item.menuBar = "Edit"
+        #expect(menu() == .refuse)
+        item.menuBar = "Bookmarks"
+        item.web = true
+        #expect(menu() == .refuse)
+        item.web = false
+        item.url = nil
+        #expect(menu() == .refuse)
+        item.url = "javascript:void(0)"
+        #expect(menu() == .refuse)
+        item.url = "https://example.com/"
+        item.label = "Buy now"
+        #expect(menu() == .refuse)
+        item.label = "Best Buy"
+        var link = RiskControl(role: "AXLink", label: "Read more", bundle: safari, web: true,
+                               page: "https://example.com/start")
+        for (route, expected) in [
+            ("item?do=buy_now", Outcome.refuse), ("item?do=view&DO=buy%5Fnow", .refuse),
+            ("checkout", .refuse), ("item?action=pay", .refuse), ("item?do=search&q=buy_now", .ask),
+            ("item?q=checkout", .ask), ("?action=logout", .ask), ("account/close", .ask)
+        ] {
+            for prefix in ["", "#/"] {
+                let url = "https://example.com/" + prefix + route
+                item.url = url
+                link.url = url
+                #expect(menu() == expected, "\(url)")
+                #expect(outcome(.drivePress(link)) == expected, "\(url)")
+            }
         }
     }
 
@@ -398,7 +1715,9 @@ struct ActionRiskTests {
             }
             for action in ["Submit", "Post", "Buy now", "Log in", "Sign in"] {
                 let button = RiskControl(role: "AXButton", label: action, bundle: bundle, web: true, form: .inside)
-                #expect(ActionRisk.press(button).asks, "\(bundle) \(action)")
+                let safari = ["com.apple.Safari", "com.apple.Safari.TechnologyPreview"].contains(bundle)
+                let expected: Outcome = safari && action == "Buy now" ? .refuse : .ask
+                #expect(outcome(.press(button)) == expected, "\(bundle) \(action)")
             }
         }
     }
@@ -599,6 +1918,39 @@ struct ActionRiskTests {
         }
     }
 
+    @Test func returnRequiresGroundedFocusAndDefault() {
+        let safari = "com.apple.Safari", finder = "com.apple.finder"
+        var field = RiskControl(role: "AXTextField", label: "Quantity", bundle: safari, web: true)
+        #expect(outcome(.shortcut("return", bundle: safari, field: field)) == .refuse)
+        field.page = "https://shop.example/cart"
+        #expect(outcome(.shortcut("enter", bundle: safari, field: field)) == .refuse)
+        field.subrole = "AXSearchField"
+        #expect(outcome(.shortcut("return", bundle: finder, field: field)) == .refuse)
+        field.page = "https://shop.example/checkout"
+        #expect(outcome(.shortcut("cmd+return", bundle: safari, field: field)) == .refuse)
+        let unnamed = RiskControl(role: "AXButton", bundle: safari)
+        #expect(outcome(.shortcut("return", bundle: safari, field: nil, returnTarget: unnamed)) == .refuse)
+        let link = RiskControl(role: "AXLink", label: "Permanently Delete", bundle: finder)
+        #expect(outcome(.shortcut("return", bundle: finder, field: nil, returnTarget: link)) == .refuse)
+        let rename = RiskControl(role: "AXTextField", label: "Delete Immediately", bundle: finder, focusOnly: true)
+        #expect(ActionRisk.shortcut("return", bundle: finder, field: rename) == .run)
+        let layer = RiskControl(role: "AXSheet", bundle: finder, surface: .dialog)
+        var button = RiskControl(role: "AXButton", label: "Rename", bundle: finder, surface: .dialog, isDefault: true)
+        let target = RiskControl(role: "AXTextField", bundle: finder, surface: .dialog)
+        func check(_ item: RiskControl?) -> Outcome {
+            outcome(.shortcut("return", bundle: finder, field: target, inDialog: true, layer: layer, defaultButton: item))
+        }
+        #expect(check(nil) == .refuse)
+        button.bundle = safari
+        #expect(check(button) == .refuse)
+        button.bundle = finder
+        button.label = "OK"
+        #expect(check(button) == .refuse)
+        button.label = "Empty Trash"
+        #expect(check(button) == .refuse)
+        #expect(outcome(.press(RiskControl(role: "AXMenuItem", label: "Move to Trash", bundle: finder))) == .ask)
+    }
+
     @Test func modifiedReturnChordsAlwaysAsk() {
         let targets: [(String, String, String)] = [
             ("com.apple.TextEdit", "AXTextArea", ""),
@@ -651,7 +2003,9 @@ struct ActionRiskTests {
         #expect(keys("return", "com.example.chat", note) == .ask)
         var search = RiskControl(role: "AXTextField", subrole: "AXSearchField", bundle: "com.apple.finder")
         #expect(keys("return", "com.apple.finder", search) == .ask)
+        search.bundle = "com.apple.Safari"
         search.web = true
+        search.page = "https://search.example/"
         #expect(keys("return", "com.apple.Safari", search) == .ask)
         search.secure = true
         #expect(keys("tab", "com.apple.Safari", search) == .refuse)
