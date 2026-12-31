@@ -657,7 +657,11 @@ struct ActionRiskTests {
         for prefix in ["How to", "Where to", "How do I", "Where do I", "How can I", "Where can I",
                        "How do we", "Where could I", "How should I", "Where can we"] {
             for phrase in ["pay my bill", "pay for my order", "buy 4K TVs", "purchase tickets", "place an order",
-                           "make a payment", "make my payment", "make a purchase", "make a payment with a card"] {
+                           "make a payment", "make my payment", "make a purchase", "make a payment with a card",
+                           "make an online payment", "make a one-time payment", "make my monthly payment",
+                           "make an online payment with a card", "change your payment method",
+                           "update my default payment method", "add a new payment method",
+                           "manage payment methods", "edit your payment details"] {
                 let question = prefix + " " + phrase
                 let slug = "/help/" + question.lowercased().replacingOccurrences(of: " ", with: "-")
                 #expect(link(question + "?", "/help") == .ask)
@@ -673,6 +677,11 @@ struct ActionRiskTests {
                 #expect(outcome(.drivePress(button)) == .refuse)
             }
         }
+        #expect(link("How to change your payment method", "/help") == .ask)
+        #expect(link("How to change your payment method and make a payment", "/help") == .refuse)
+        #expect(link("Read more", "/help/how-to-make-an-online-payment-and-pay-now") == .refuse)
+        #expect(link("Read more", "/help/how-to/change-your-payment-method") == .refuse)
+        #expect(link("How to change your password then confirm payment", "/help") == .refuse)
         let paymentHelp = "/help/how-to-make-a-payment"
         #expect(link("Make a payment", paymentHelp) == .refuse)
         #expect(link("How do I make a payment? Make a purchase", paymentHelp) == .refuse)

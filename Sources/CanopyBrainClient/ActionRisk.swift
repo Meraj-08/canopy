@@ -447,6 +447,31 @@ extension ActionRisk {
         return starters.contains(starter)
     }
 
+    // Match the noun back to its question verb without crossing another instruction.
+    private static func paymentHelp(_ before: ArraySlice<String>, noun: String, next: String,
+                                    context: RiskText) -> Bool {
+        guard noun == "payment" || noun == "purchase" else { return false }
+        var prefix = before
+        let navigation = context == .link || context == .route
+        if navigation {
+            if prefix.suffix(2) == ["one", "time"] {
+                prefix = prefix.dropLast(2)
+            } else if let modifier = prefix.last,
+                      ["online", "monthly", "recurring", "automatic", "default", "new", "saved"].contains(modifier) {
+                prefix = prefix.dropLast()
+            }
+        }
+        if let article = prefix.last, ["a", "the", "my", "your", "this"].contains(article) ||
+            (navigation && article == "an") {
+            prefix = prefix.dropLast()
+        }
+        guard let verb = prefix.last, helpQuestion(prefix.dropLast()) else { return false }
+        if verb == "make" { return true }
+        return navigation && noun == "payment" &&
+            ["change", "update", "add", "edit", "remove", "manage", "view"].contains(verb) &&
+            ["method", "methods", "details", "information", "options", "settings"].contains(next)
+    }
+
     private static let transactionRecords: Set<String> = ["history", "receipt", "receipts", "status"]
 
     private static let payrollTerms: Set<String> = [
@@ -511,18 +536,14 @@ extension ActionRisk {
                 // Scope that reading to this verb so later instructions still count.
                 let question = helpQuestion(before)
                 let buyQuestion = question && ["buy", "purchase"].contains(terms[index])
-                // In “how do I make a payment”, the question qualifies “make”.
-                // Carry only its noun into the second pass as informational.
-                let verbPrefix = ["a", "the", "my", "your", "this"].contains(previous) ? before.dropLast() : before
-                let makeQuestion = ["payment", "purchase"].contains(terms[index]) &&
-                    verbPrefix.last == "make" && helpQuestion(verbPrefix.dropLast())
-                if makeQuestion || (buyQuestion && terms[index] == "purchase") { questionTerms.insert(index) }
+                let nounQuestion = paymentHelp(before, noun: terms[index], next: next, context: context)
+                if nounQuestion || (buyQuestion && terms[index] == "purchase") { questionTerms.insert(index) }
                 let payQuestion = question && terms[index] == "pay"
                 // A trailing “pay” can end a help question or “equal pay”.
                 // A separate /pay segment still starts its own command.
                 if terms[index] == "pay" && after.isEmpty && !payQuestion && previous != "equal" { return true }
                 if (!retailer && !record && !buyQuestion && next.first?.isNumber == true) ||
-                    (!buyQuestion && !payQuestion && !makeQuestion && ["with", "via"].contains(next)) ||
+                    (!buyQuestion && !payQuestion && !nounQuestion && ["with", "via"].contains(next)) ||
                     ["now", "securely", "button", "here", "express"].contains(next) ||
                     ["confirm", "submit", "tap", "click", "complete", "proceed", "quick", "instant",
                      "please", "start", "express", "securely", "continue"].contains(previous) ||
