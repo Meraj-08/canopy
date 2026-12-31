@@ -851,7 +851,27 @@ struct ActionRiskTests {
         for pair in ["and", "then", "or"] {
             #expect(link("Read more", "/view-payment-history-" + pair + "-order-2-tickets") == .refuse)
         }
-        for lookup in ["details", "tracking", "lookup", "status", "receipt", "history"] {
+        for prefix in ["/", "/shop/", "/en-US/", "/fr/store/events/", "/account/order/42/invoice/"] {
+            for path in ["order/2/tickets", "order-2/tickets", "order/2-tickets"] {
+                let route = prefix + path
+                #expect(link("Read more", route) == .refuse)
+                #expect(link("Read more", "/#" + route) == .refuse)
+                #expect(link("Read more", "/?route=" + route.replacingOccurrences(of: "/", with: "%2F")) == .refuse)
+            }
+            for record in ["invoice", "receipt", "tracking", "details"] {
+                let route = prefix + "order/42/" + record
+                #expect(link("Read more", route) == .ask)
+                #expect(link("Read more", "/#" + route) == .ask)
+            }
+        }
+        let invoice = "/account/orders/42/invoice"
+        #expect(link("Order #42 invoice", invoice) == .ask)
+        #expect(link("Order 2 invoice books", "/shop") == .refuse)
+        #expect(link("Read more", "/shop/order/2/invoice-books") == .refuse)
+        #expect(link("Order #42 invoice — Pay now", invoice) == .refuse)
+        #expect(link("Order #42 invoice", "/checkout") == .refuse)
+        #expect(link("Read more", "/account?action=purchaseInvoice") == .refuse)
+        for lookup in ["details", "tracking", "lookup", "status", "receipt", "invoice", "history"] {
             let label = "Order #42 " + lookup
             let route = "/account/order/42/" + lookup
             #expect(link(label, "/account") == .ask)

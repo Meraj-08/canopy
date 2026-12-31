@@ -618,14 +618,18 @@ extension ActionRisk {
         return " (?:" + relative + "|" + weekday + "|" + date + ")$"
     }()
 
-    private static func orderInstruction(_ terms: [String], checkQuantity: Bool) -> Bool {
+    private static func orderInstruction(_ terms: [String], quantityStarts: Set<Int>?) -> Bool {
         for index in terms.indices where terms[index] == "order" {
             let after = terms.dropFirst(index + 1)
             // A quantity followed by an item starts an order, unlike a bare order ID.
-            if checkQuantity, index == 0 || ["and", "then", "or", "please"].contains(terms[index - 1]),
+            if let quantityStarts,
+               quantityStarts.contains(index) || ["and", "then", "or", "please"].contains(terms.prefix(index).last ?? ""),
                after.first?.allSatisfy({ $0.isNumber }) == true, let item = after.dropFirst().first,
                !["and", "then", "or"].contains(item),
                !transactionRecords.contains(item), !orderLookups.contains(item) {
+                // “Order #42 invoice” names a record. “Order 2 invoice books” names an item.
+                if item == "invoice", after.count == 2 || quantityStarts.contains(index + 3) ||
+                    ["and", "then", "or"].contains(terms[index + 3]) { continue }
                 // Match the whole abbreviated update so “shipped tickets” still names an item.
                 let update = after.dropFirst().prefix { !["and", "then", "or"].contains($0) }
                 let status = update.joined(separator: " ")
@@ -673,12 +677,26 @@ extension ActionRisk {
                 }
             }
             if tokens.contains("order") {
-                // Only routes can join a quantity across boundaries (/order/2/tickets).
-                // Still check “Order: now” across punctuation in any context.
-                if sequences.contains(where: { orderInstruction($0, checkQuantity: context == .route) }) { return true }
+                // A route can split an instruction across segments (/shop/order/2/tickets).
+                // Preserve each segment start in both plain and camel-case tokenizations.
+                if context == .route {
+                    let segments = name.split(separator: "/").map { wordSequences(String($0)) }
+                    for spelling in sequences.indices {
+                        var terms: [String] = []
+                        var starts = Set<Int>()
+                        for segment in segments {
+                            starts.insert(terms.count)
+                            terms += segment[min(spelling, segment.count - 1)]
+                        }
+                        if orderInstruction(terms, quantityStarts: starts) { return true }
+                    }
+                } else if sequences.contains(where: { orderInstruction($0, quantityStarts: nil) }) {
+                    // Check “Order: now” across punctuation, but keep quantities local to each label clause.
+                    return true
+                }
                 let clauses = instructionClauses(name)
                 for terms in clauses.lazy.flatMap({ wordSequences(String($0)) }) {
-                    if orderInstruction(terms, checkQuantity: true) { return true }
+                    if orderInstruction(terms, quantityStarts: [0]) { return true }
                 }
                 let verbs: Set<String> = ["place", "confirm", "submit", "complete"]
                 if !tokens.isDisjoint(with: verbs) {
