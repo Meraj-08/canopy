@@ -826,6 +826,12 @@ struct ActionRiskTests {
             #expect(outcome(.drivePress(checkout)) == .refuse)
         }
         for (record, reference, slug) in [
+            ("receipt", "purchase AB-42", "purchase-ab-42"),
+            ("receipt", "payment AB-42", "payment-ab-42"),
+            ("receipt", "purchase #42", "purchase-42"),
+            ("receipt", "payment #42", "payment-42"),
+            ("payment history", "purchase ID 42", "purchase-id-42"),
+            ("purchase receipt", "payment number A42", "payment-number-a42"),
             ("payment receipt", "order #42", "order-42"),
             ("purchase receipt", "order AB-42", "order-ab-42"),
             ("payment history", "order ID 42", "order-id-42"),
@@ -837,11 +843,17 @@ struct ActionRiskTests {
             #expect(link("Read more", path) == .ask)
             #expect(link(title + " and pay now", path) == .refuse)
             #expect(link(title, path + "-and-order-now") == .refuse)
+            #expect(link(title + " and purchase 2 tickets", path) == .refuse)
+            #expect(link(title, path + "-then-confirm-payment") == .refuse)
             #expect(link(title, path + "/checkout") == .refuse)
             #expect(link(title, path + "?action=pay") == .refuse)
             let button = RiskControl(role: "AXButton", label: title, bundle: "com.apple.Safari", web: true)
             #expect(outcome(.drivePress(button)) == .refuse)
         }
+        #expect(link("Receipt for purchase 2 tickets", "/receipts") == .refuse)
+        #expect(link("Receipt for purchase now", "/receipts") == .refuse)
+        #expect(link("Receipt for payment with card", "/receipts") == .refuse)
+        #expect(link("Download receipt for payment #42 and view order details", "/receipts") == .ask)
         #expect(link("Download payment receipt and order 42 tickets", "/receipts") == .refuse)
         #expect(link("Download payment receipt for order #42 and place order", "/receipts") == .refuse)
         #expect(link("Read more", "/payment-receipt-and-order-42-tickets") == .refuse)

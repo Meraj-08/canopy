@@ -463,8 +463,23 @@ extension ActionRisk {
             func isRecord(at index: Int) -> Bool {
                 guard ["payment", "purchase", "order"].contains(terms[index]),
                       let next = terms.dropFirst(index + 1).first else { return false }
-                if context == .link || context == .route { return transactionRecords.contains(next) }
-                return next == "history" || (terms[index] == "order" && next == "status")
+                guard context == .link || context == .route else {
+                    return next == "history" || (terms[index] == "order" && next == "status")
+                }
+                if transactionRecords.contains(next) { return true }
+
+                // A reference like “receipt for purchase AB-42” qualifies only
+                // this transaction. A quantity with an object is not an ID.
+                guard index >= 2, terms[index - 1] == "for",
+                      transactionRecords.contains(terms[index - 2]) else { return false }
+                var reference = terms.dropFirst(index + 1)
+                if ["id", "number"].contains(next) { reference = reference.dropFirst() }
+                if let prefix = reference.first, prefix.allSatisfy({ $0.isLetter }) {
+                    reference = reference.dropFirst()
+                }
+                guard let id = reference.first, id.contains(where: { $0.isNumber }) else { return false }
+                guard let following = reference.dropFirst().first else { return true }
+                return ["and", "or", "then"].contains(following)
             }
             var hasIndependentPaymentWord = false
             var questionTerms = Set<Int>()
@@ -488,7 +503,8 @@ extension ActionRisk {
                 }
                 // A number after the retailer name can describe a product specification.
                 let retailer = previous == "best" && terms[index] == "buy"
-                if !retailer && !compensationTopic && !isRecord(at: index) { hasIndependentPaymentWord = true }
+                let record = isRecord(at: index)
+                if !retailer && !compensationTopic && !record { hasIndependentPaymentWord = true }
                 // A product number or payment method can qualify a question.
                 // Scope that reading to this verb so later instructions still count.
                 let question = helpQuestion(before)
@@ -503,7 +519,7 @@ extension ActionRisk {
                 // A trailing “pay” can end a help question or “equal pay”.
                 // A separate /pay segment still starts its own command.
                 if terms[index] == "pay" && after.isEmpty && !payQuestion && previous != "equal" { return true }
-                if (!retailer && !buyQuestion && next.first?.isNumber == true) ||
+                if (!retailer && !record && !buyQuestion && next.first?.isNumber == true) ||
                     (!buyQuestion && !payQuestion && !makeQuestion && ["with", "via"].contains(next)) ||
                     ["now", "securely", "button", "here", "express"].contains(next) ||
                     ["confirm", "submit", "tap", "click", "complete", "proceed", "quick", "instant",
@@ -530,11 +546,6 @@ extension ActionRisk {
                 if terms[index] == "order" {
                     let next = terms.dropFirst(index + 1).first
                     let prefix = terms.prefix(index)
-                    // “Receipt for order #42” names the record's subject. Qualify
-                    // only this order, never a later command or another segment.
-                    if (context == .link || context == .route), prefix.last == "for",
-                       let record = prefix.dropLast().last, transactionRecords.contains(record),
-                       !hasIndependentPaymentWord { continue }
                     let lookup = prefix.contains(where: ["track", "view", "find", "check"].contains) ||
                         next == "tracking" || next == "details" || next == "lookup"
                     // The retailer can appear anywhere in an order lookup.
