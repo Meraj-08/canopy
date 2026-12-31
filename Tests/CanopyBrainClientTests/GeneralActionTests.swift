@@ -929,6 +929,8 @@ extension GeneralActionTests {
             }
         }
         for (title, path) in [("Order 2 tickets", "/tickets"),
+                              ("Order #42 shipping details", "/account/order/42/shipping-details/order/2/tickets"),
+                              ("Order #42 tracking number", "/account/order/42/tracking-number?action=payVendor"),
                               ("Order #42 tracking number — Pay now", "/account/orders/42"),
                               ("Order #42 shipping details and order 2 tracking devices", "/shop"),
                               ("Order 2 tracking devices", "/shop"), ("Order 2 history books", "/shop"),
@@ -1097,6 +1099,8 @@ extension GeneralActionTests {
             ("Order #42 delivered on 2026/5/5 at 3:00 PM", "/account/orders/42"),
             ("Order #42 shipped on Sept. 12", "/account/orders/42"),
             ("Order #42 delivered on 2026/05/05", "/account/orders/42"),
+            ("Order #42 shipping details", "/account/order/42/shipping-details"),
+            ("Order #42 tracking number", "/account/order/42/tracking-number"),
             ("Order #42 tracking number", "/account/orders/42"),
             ("Order #42 shipping details", "/account/orders/42"),
             ("Order #42 tracking", "/account/orders/42"),
@@ -1267,7 +1271,7 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 119)
+        #expect(cases.count == 121)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()

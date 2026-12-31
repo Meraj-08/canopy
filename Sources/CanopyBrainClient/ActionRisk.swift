@@ -472,6 +472,7 @@ extension ActionRisk {
             ["method", "methods", "details", "information", "options", "settings"].contains(next)
     }
 
+    private static let orderRecordDescription = #"(?:tracking|shipping|delivery|shipment|billing)[ \t]+(?:number|details|information|status)"#
     private static let orderLookups: Set<String> = ["tracking", "details", "lookup"]
     private static let transactionRecords: Set<String> = ["history", "receipt", "receipts", "status"]
 
@@ -723,10 +724,9 @@ extension ActionRisk {
                     )
                     // Preserve the ID marker for a seller or a complete record description.
                     // “Order 2 tracking devices” must still be read as a quantity and item.
-                    let record = #"(?:tracking|shipping|delivery|shipment|billing)[ \t]+(?:number|details|information|status)"#
                     let boundary = #"(?=[ \t]*(?:$|[^\p{L}\p{N}\s]|\R|(?:and|then|or)\b))"#
                     orderText = orderText.replacingOccurrences(
-                        of: #"(?i)\b(order[ \t]+)#(?=[0-9]+[ \t]+(?:from[ \t]+[\p{L}\p{N}]|\#(record)\#(boundary)))"#,
+                        of: #"(?i)\b(order[ \t]+)#(?=[0-9]+[ \t]+(?:from[ \t]+[\p{L}\p{N}]|\#(orderRecordDescription)\#(boundary)))"#,
                         with: "$1id ", options: .regularExpression
                     )
                 }
@@ -898,6 +898,16 @@ extension ActionRisk {
                            part.range(of: #"^[0-9]+(?:-[0-9]+)+$"#, options: .regularExpression) != nil {
                             segments.append(part.replacingOccurrences(of: "-", with: ""))
                             continue
+                        }
+                        // An account order ID followed by a complete record segment is
+                        // equivalent to “Order #42 shipping details”. Keep later segments intact.
+                        if segments.count >= 3, segments[segments.count - 3].lowercased() == "account",
+                           segments[segments.count - 2].lowercased() == "order",
+                           let id = segments.last, !id.isEmpty, id.allSatisfy({ $0.isNumber }),
+                           part.replacingOccurrences(of: "-", with: " ").range(
+                               of: #"^\#(orderRecordDescription)$"#, options: .regularExpression
+                           ) != nil {
+                            segments[segments.count - 1] = "id-" + id
                         }
                         if transactionRecords.contains(part),
                            ["purchase", "payment"].contains(segments.last?.lowercased() ?? "") {

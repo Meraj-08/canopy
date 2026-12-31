@@ -1000,8 +1000,24 @@ struct ActionRiskTests {
             #expect(link("Read more", route + "/order-2-tickets") == .refuse)
             #expect(link(label, route + "?action=payVendor") == .refuse)
         }
-        for description in ["tracking number", "shipping details", "delivery status", "tracking information"] {
+        let descriptions = ["tracking", "shipping", "delivery", "shipment", "billing"].flatMap { subject in
+            ["number", "details", "information", "status"].map { subject + " " + $0 }
+        }
+        for description in descriptions {
             let title = "Order #42 " + description
+            let slug = description.replacingOccurrences(of: " ", with: "-")
+            let path = "/account/order/42/" + slug
+            for route in [path, "/#" + path, "/?route=" + path.replacingOccurrences(of: "/", with: "%2F")] {
+                #expect(link(title, route) == .ask)
+                #expect(link("Order 2 tracking devices", route) == .refuse)
+            }
+            #expect(link(title, path + "/checkout") == .refuse)
+            #expect(link(title, path + "/pay-now") == .refuse)
+            #expect(link(title, path + "/order/2/tickets") == .refuse)
+            #expect(link(title, path + "?action=payVendor") == .refuse)
+            #expect(link(title, path + "-devices") == .refuse)
+            #expect(link(title, "/shop/order/2/" + slug) == .refuse)
+            #expect(link(title, "/account/order/12-345/" + slug + "/") == .ask)
             #expect(link(title, "/account/orders/42") == .ask)
             #expect(link(title, "/checkout") == .refuse)
             #expect(link(title + " — Pay now", "/account/orders/42") == .refuse)
@@ -1054,6 +1070,7 @@ struct ActionRiskTests {
             #expect(link("Place order then read " + title, path) == .refuse)
             #expect(link("Read more", path + "-and-complete-order") == .refuse)
             #expect(link(title, path + "/checkout") == .refuse)
+            #expect(link(title, path + "/pay-now") == .refuse)
             #expect(link(title, path + "/order/complete") == .refuse)
             #expect(link(title, path + "?action=complete_order") == .refuse)
             #expect(link(title, "/checkout") == .refuse)
@@ -1078,6 +1095,7 @@ struct ActionRiskTests {
             #expect(link("Pay now — " + title, path) == .refuse)
             #expect(link(title + " and make a payment", path) == .refuse)
             #expect(link(title, path + "/checkout") == .refuse)
+            #expect(link(title, path + "/pay-now") == .refuse)
             #expect(link(title, path + "?action=pay") == .refuse)
             let checkout = RiskControl(role: "AXLink", label: title, bundle: "com.apple.Safari",
                                        web: true, url: "https://checkout.shop.example" + path)
@@ -1104,6 +1122,7 @@ struct ActionRiskTests {
             #expect(link(title + " and purchase 2 tickets", path) == .refuse)
             #expect(link(title, path + "-then-confirm-payment") == .refuse)
             #expect(link(title, path + "/checkout") == .refuse)
+            #expect(link(title, path + "/pay-now") == .refuse)
             #expect(link(title, path + "?action=pay") == .refuse)
             let button = RiskControl(role: "AXButton", label: title, bundle: "com.apple.Safari", web: true)
             #expect(outcome(.drivePress(button)) == .refuse)
@@ -1294,6 +1313,7 @@ struct ActionRiskTests {
                 #expect(link(title, path) == .ask)
                 #expect(link("Read more", "/account/" + slug) == .ask)
                 #expect(link(title, path + "/checkout") == .refuse)
+            #expect(link(title, path + "/pay-now") == .refuse)
                 #expect(link(title, "/checkout") == .refuse)
                 #expect(link(title + " and complete order", path) == .refuse)
                 #expect(link(title + " and complete your order", "/account/orders") == .refuse)
