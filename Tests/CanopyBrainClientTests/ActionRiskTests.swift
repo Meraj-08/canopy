@@ -1204,6 +1204,22 @@ struct ActionRiskTests {
         for command in ["Order now", "Order yours now", "Order it today", "Order：now"] {
             #expect(link(command, "/cart") == .refuse)
         }
+        for when in ["now", "today"] {
+            for item in ["tickets", "pizza", "flowers", "your tickets", "a pass", "concert tickets", "2 tickets"] {
+                let command = "Order " + item + " " + when
+                let slug = command.lowercased().replacingOccurrences(of: " ", with: "-")
+                #expect(link(command, "/tickets") == .refuse)
+                #expect(link("Track your order and " + command, "/tickets") == .refuse)
+                #expect(link("Summer festival — " + command, "/tickets") == .refuse)
+                #expect(link("Read more", "/shop/" + slug) == .refuse)
+                #expect(link("Read more", "/#/shop/" + slug) == .refuse)
+            }
+            for label in ["Order history", "Order details", "Order tracking", "Order status", "Order shipped",
+                          "Track your order", "View order history", "Where to order tickets"] {
+                #expect(link(label + " " + when, "/account/orders") == .ask)
+                #expect(link(label + " " + when, "/checkout") == .refuse)
+            }
+        }
         #expect(link("Track — Order: now", "/account/orders") == .refuse)
         #expect(link("Track your — Order: now", "/account/orders") == .refuse)
         for verb in ["Track", "View", "Show", "Find", "Check"] {

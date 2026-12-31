@@ -624,12 +624,12 @@ extension ActionRisk {
         return "(?:\(when)(?:\(carrier))?|\(carrier)(?:\(when))?)$"
     }()
 
-    private static func orderInstruction(_ terms: [String], starts: Set<Int> = [0], checkQuantity: Bool = true) -> Bool {
+    private static func orderInstruction(_ terms: [String], starts: Set<Int> = [0], checkItems: Bool = true) -> Bool {
         for index in terms.indices where terms[index] == "order" {
             let after = terms.dropFirst(index + 1)
+            let imperative = starts.contains(index) || ["and", "then", "or", "please"].contains(terms.prefix(index).last ?? "")
             // A quantity followed by an item starts an order, unlike a bare order ID.
-            if checkQuantity,
-               starts.contains(index) || ["and", "then", "or", "please"].contains(terms.prefix(index).last ?? ""),
+            if checkItems, imperative,
                after.first?.allSatisfy({ $0.isNumber }) == true, let item = after.dropFirst().first,
                !["and", "then", "or"].contains(item),
                !transactionRecords.contains(item), !orderLookups.contains(item) {
@@ -645,6 +645,17 @@ extension ActionRisk {
                 // Continue scanning for another order in the same clause.
                 if after.count > 2, ["is", "was", "has", "had", "will"].contains(item) { continue }
                 return true
+            }
+            // A time cue can follow a multiword item without a quantity. Keep it
+            // within the command so a later lookup cannot supply the cue.
+            if checkItems, imperative, let first = after.first,
+               !first.allSatisfy({ $0.isNumber }), !["is", "was", "has", "had", "will", "id"].contains(first) {
+                let item = after.prefix { !["now", "today", "and", "then", "or", "order"].contains($0) }
+                if !item.isEmpty, item.endIndex < terms.count, ["now", "today"].contains(terms[item.endIndex]) {
+                    let phrase = item.joined(separator: " ")
+                    if !transactionRecords.contains(phrase), !orderLookups.contains(phrase),
+                       !shippingUpdates.contains(phrase), phrase != "invoice" { return true }
+                }
             }
             let object = ["it", "yours"].contains(after.first ?? "")
             let when = object ? after.dropFirst().first : after.first
@@ -715,7 +726,7 @@ extension ActionRisk {
                             starts.insert(terms.count)
                             terms += segment[min(spelling, segment.count - 1)]
                         }
-                        if orderInstruction(terms, starts: starts, checkQuantity: context == .route) { return true }
+                        if orderInstruction(terms, starts: starts, checkItems: context == .route) { return true }
                     }
                 }
                 let verbs: Set<String> = ["place", "confirm", "submit", "complete"]
