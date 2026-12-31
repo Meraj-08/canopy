@@ -703,8 +703,7 @@ extension ActionRisk {
             if tokens.contains("order") {
                 var orderText = name
                 if context == .link, name.contains("#") {
-                    // Keep multipart references in one numeric slot. For “Order #42 from Acme”,
-                    // retain the ID marker as a word before punctuation is discarded.
+                    // Keep multipart references in one numeric slot.
                     orderText = name.replacingOccurrences(
                         of: #"(?i)\b(order[ \t]+#[0-9]+)(?:-[0-9]+)+\b"#, with: "$1", options: .regularExpression
                     )
@@ -721,8 +720,13 @@ extension ActionRisk {
                     orderText = orderText.replacingOccurrences(
                         of: #"(?i)(\border[ \t]+#[0-9]+\b[\p{L}0-9 \t]*?) +at +(?:[01]?[0-9]|2[0-3]):[0-5][0-9](?: *(?:am|pm))?\b"#,
                         with: "$1", options: .regularExpression
-                    ).replacingOccurrences(
-                        of: #"(?i)\b(order[ \t]+)#(?=[0-9]+[ \t]+from[ \t]+[\p{L}\p{N}])"#,
+                    )
+                    // Preserve the ID marker for a seller or a complete record description.
+                    // “Order 2 tracking devices” must still be read as a quantity and item.
+                    let record = #"(?:tracking|shipping|delivery|shipment|billing)[ \t]+(?:number|details|information|status)"#
+                    let boundary = #"(?=[ \t]*(?:$|[^\p{L}\p{N}\s]|\R|(?:and|then|or)\b))"#
+                    orderText = orderText.replacingOccurrences(
+                        of: #"(?i)\b(order[ \t]+)#(?=[0-9]+[ \t]+(?:from[ \t]+[\p{L}\p{N}]|\#(record)\#(boundary)))"#,
                         with: "$1id ", options: .regularExpression
                     )
                 }

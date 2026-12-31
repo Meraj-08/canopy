@@ -1000,6 +1000,14 @@ struct ActionRiskTests {
             #expect(link("Read more", route + "/order-2-tickets") == .refuse)
             #expect(link(label, route + "?action=payVendor") == .refuse)
         }
+        for description in ["tracking number", "shipping details", "delivery status", "tracking information"] {
+            let title = "Order #42 " + description
+            #expect(link(title, "/account/orders/42") == .ask)
+            #expect(link(title, "/checkout") == .refuse)
+            #expect(link(title + " — Pay now", "/account/orders/42") == .refuse)
+            #expect(link(title + " and order 2 tracking devices", "/shop") == .refuse)
+            #expect(link("Order 2 " + description, "/shop") == .refuse)
+        }
         for item in ["tracking devices", "history books", "receipt printers", "status lights", "lookup tables",
                      "details cards", "receipts books", "invoice books"] {
             #expect(link("Order 2 " + item, "/shop") == .refuse)

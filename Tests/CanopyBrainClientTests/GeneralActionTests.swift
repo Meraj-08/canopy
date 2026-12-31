@@ -929,6 +929,8 @@ extension GeneralActionTests {
             }
         }
         for (title, path) in [("Order 2 tickets", "/tickets"),
+                              ("Order #42 tracking number — Pay now", "/account/orders/42"),
+                              ("Order #42 shipping details and order 2 tracking devices", "/shop"),
                               ("Order 2 tracking devices", "/shop"), ("Order 2 history books", "/shop"),
                               ("Order #42 delivered today at 3:00 PM and order 2 tracking devices", "/shop"),
                               ("Order #42 delivered today at 3:00 PM", "/checkout"),
@@ -1095,6 +1097,8 @@ extension GeneralActionTests {
             ("Order #42 delivered on 2026/5/5 at 3:00 PM", "/account/orders/42"),
             ("Order #42 shipped on Sept. 12", "/account/orders/42"),
             ("Order #42 delivered on 2026/05/05", "/account/orders/42"),
+            ("Order #42 tracking number", "/account/orders/42"),
+            ("Order #42 shipping details", "/account/orders/42"),
             ("Order #42 tracking", "/account/orders/42"),
             ("Order history now", "/account/orders"), ("Where to order tickets today", "/help"),
             ("Order #42 from Acme", "/account/orders/42"),
@@ -1207,9 +1211,63 @@ extension GeneralActionTests {
         }
     }
 
+    @Test(arguments: ["same", "checkout", "missing", "replacement", "owner", "form", "duringFacts"])
+    func pressAfterFinalWindowRead(scenario: String) async throws {
+        let chain = [1, 2, 3]
+        var live: [Int]? = chain
+        var moved = false, covered = false
+        func facts(_ path: [Int]) -> RiskControl {
+            RiskControl(role: "AXButton", label: "Next", bundle: "com.apple.Safari", web: true,
+                        page: "https://shop.example/checkout", form: path.contains(4) || moved ? .inside : .outside)
+        }
+        let seen = facts(chain)
+        let risk = ActionRisk.drivePress(seen)
+        guard case .ask = risk, case .refuse = ActionRisk.drivePress(facts([1, 4, 3])) else {
+            Issue.record("Expected review outside the form and handoff inside it")
+            return
+        }
+        let authority = try gate()
+        let revision = try #require(authority.activeRevision)
+        try #require(authority.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 60))
+        var approvals = 0, writes = 0, effects = 0
+        let result = await GeneralAction.perform(try action(), authority: authority, risk: risk,
+            confirm: { _ in approvals += 1; return true },
+            current: { live == chain }, recheck: { risk },
+            grounded: {
+                if covered {
+                    switch scenario {
+                    case "checkout": live = [1, 4, 3]
+                    case "missing": live = nil
+                    case "replacement": live = [1, 5, 3]
+                    case "owner": live = [1, 2, 6]
+                    case "form": moved = true
+                    default: break
+                    }
+                }
+                return true
+            }, precommit: { covered = true; return nil },
+            finalTargetMatches: {
+                DesktopActionExecutor.pressTargetMatches(seen, chain: chain, readPath: { live }) { path in
+                    let current = facts(path)
+                    if scenario == "duringFacts" { live = [1, 4, 3] }
+                    return current
+                }
+            },
+            write: { writes += 1; return .delivered },
+            effect: { effects += 1; return .changed },
+            evidence: "Synthetic Next", timing: .init(settle: .zero))
+        let ended = authority.endCommand(result)
+        #expect(covered && approvals == 1)
+        if scenario == "same" {
+            #expect(ended.ok && writes == 1 && effects > 0)
+        } else {
+            #expect(ended.dispatchCertainty == .notSent && writes == 0 && effects == 0)
+        }
+    }
+
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 117)
+        #expect(cases.count == 119)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()

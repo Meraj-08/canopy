@@ -4434,6 +4434,15 @@ public final class DesktopActionExecutor {
                                              observed: observed, current: current) != nil
     }
 
+    static func pressTargetMatches<Element: Equatable>(_ seen: RiskControl, chain: [Element],
+                                                       readPath: () -> [Element]?, facts: ([Element]) -> RiskControl) -> Bool {
+        guard ActionRisk.needsReturnBinding(seen.bundle) else { return true }
+        // Grounding may have blocked while the same control moved to another form.
+        guard let current = readPath(), current == chain else { return false }
+        // Reading the form and page can also outlast the current ancestry.
+        return facts(current) == seen && readPath() == current
+    }
+
     private func pressGeneral(_ action: DesktopAction, control: AXUIElement, snapshot: AXElementSnapshot, askAboutTwin: Bool,
                               in context: GeneralContext) async -> DesktopResult {
         guard action.args.x == nil, action.args.y == nil, action.args.button ?? "left" == "left",
@@ -4452,8 +4461,10 @@ public final class DesktopActionExecutor {
         guard !(prompt.needsReview || action.args.hasRepeat) || prompt.mark != nil else {
             return .refused("Pip couldn’t outline the button. Nothing was pressed.")
         }
-        func facts() -> RiskControl { RiskControl(control, chain: chain, window: window, bundle: context.bundle) }
-        let seen = facts()
+        func facts(_ path: [AXUIElement]) -> RiskControl {
+            RiskControl(control, chain: path, window: window, bundle: context.bundle)
+        }
+        let seen = facts(chain)
         func saveFacts() -> QuietSave.Facts? {
             guard generalActions, context.bundle == "com.apple.TextEdit", seen.surface == .dialog,
                   seen.role == "AXButton", label == "Save", let sheet = activeLayer,
@@ -4483,7 +4494,7 @@ public final class DesktopActionExecutor {
             )
         }
         func risk() -> ActionRisk {
-            let decision = gated(GeneralAction.recheck(seen, facts()) { item in
+            let decision = gated(GeneralAction.recheck(seen, facts(chain)) { item in
                 if let sf = saveFacts(), QuietSave.risk(sf) == .run { return .run }
                 return generalActions
                     ? QuietMenu.buttonRisk(item, among: twin, appleSigned: isAppleSigned(context.target, bundle: context.bundle),
@@ -4574,7 +4585,11 @@ public final class DesktopActionExecutor {
                 return self.coverHold(control, role: role, observed: snapshot.frame, kind: action.kind,
                                mode: context.mode, window: window)
             },
-            finalTargetMatches: { !ActionRisk.needsReturnBinding(context.bundle) || facts() == seen },
+            finalTargetMatches: {
+                Self.pressTargetMatches(seen, chain: chain, readPath: {
+                    self.path(control, through: self.activeLayer ?? window)
+                }, facts: facts)
+            },
             write: {
                 guard field else { return control.pressOnce() }
                 return AXUIElementSetAttributeValue(control, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
