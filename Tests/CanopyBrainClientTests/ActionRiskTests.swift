@@ -883,11 +883,20 @@ struct ActionRiskTests {
                 #expect(link("Read more", "/#" + route) == .refuse)
                 #expect(link("Read more", "/?route=" + route.replacingOccurrences(of: "/", with: "%2F")) == .refuse)
             }
-            for record in ["invoice", "receipt", "tracking", "details"] {
+            for record in ["invoice", "invoice.pdf", "receipt", "tracking", "details"] {
                 let route = prefix + "order/42/" + record
                 #expect(link("Read more", route) == .ask)
                 #expect(link("Read more", "/#" + route) == .ask)
             }
+        }
+        for route in ["/account/order/42/invoice.pdf", "/account/order/42/Invoice.PDF",
+                      "/account/order/42/invoice%2Epdf", "/?route=account%2Forder%2F42%2Finvoice.pdf"] {
+            #expect(link("Read more", route) == .ask)
+            #expect(link("Pay now", route) == .refuse)
+        }
+        for file in ["invoice-books", "invoice-books.pdf", "invoice-pdf", "invoice.pdf/books",
+                     "invoice.pdfx", "invoice.pdf?action=payVendor", "invoice.pdf/checkout"] {
+            #expect(link("Read more", "/account/order/42/" + file) == .refuse)
         }
         let invoice = "/account/orders/42/invoice"
         #expect(link("Order #42 invoice", invoice) == .ask)
@@ -1053,7 +1062,21 @@ struct ActionRiskTests {
             #expect(link("Read more", slug + "-then-order-2-tickets") == .refuse)
             #expect(link("Order 2 " + update + " tickets", "/tickets") == .refuse)
         }
-        for item in ["shipped via tickets", "delivered on 2026-13-05", "shipped on demand", "delivered yesterdaytickets", "shipped on May 5tickets",
+        for date in ["yesterday", "on May 5", "on 2026-05-05"] {
+            for carrier in ["via UPS", "via DHL", "via FedEx", "via USPS"] {
+                for details in [date + " " + carrier, carrier + " " + date] {
+                    let title = "Order #42 shipped " + details
+                    let slug = "/account/order-42-shipped-" + details.lowercased().replacingOccurrences(of: " ", with: "-")
+                    #expect(link(title, "/account/orders/42") == .ask)
+                    #expect(link("Read more", slug) == .ask)
+                    #expect(link(title, "/checkout") == .refuse)
+                    #expect(link(title + " and order 2 tickets", "/tickets") == .refuse)
+                    #expect(link("Order 2 shipped " + details + " tickets", "/tickets") == .refuse)
+                }
+            }
+        }
+        for item in ["shipped yesterday via UPS today", "shipped via UPS via DHL", "shipped tickets yesterday via UPS",
+                     "shipped via tickets", "delivered on 2026-13-05", "shipped on demand", "delivered yesterdaytickets", "shipped on May 5tickets",
                      "shipped on 2 tickets", "shipped on May 52", "delivered 2 days"] {
             #expect(link("Order 2 " + item, "/tickets") == .refuse)
         }

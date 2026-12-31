@@ -607,10 +607,9 @@ extension ActionRisk {
         "in transit", "out for delivery", "ready for pickup", "awaiting shipment"
     ]
 
-    // Strip only recognized shipping details. The remaining words must still be an exact status.
-    private static let shippingCarrierSuffix = " via (?:ups|usps|dhl|fed ?ex)$"
-
-    private static let shippingDateSuffix: String = {
+    // Accept one date and one carrier in either order, leaving the exact status to check.
+    private static let shippingDetailSuffix: String = {
+        let carrier = " via (?:ups|usps|dhl|fed ?ex)"
         let month = "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|" +
             "aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
         let day = "(?:0?[1-9]|[12][0-9]|3[01])"
@@ -618,7 +617,8 @@ extension ActionRisk {
         let numericDate = "(?:on )?[0-9]{4} (?:0?[1-9]|1[0-2]) " + day
         let weekday = "(?:(?:on|last|this|next) )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
         let relative = "today|yesterday|tomorrow|(?:last|this|next) week|[1-9][0-9]? (?:hours?|days?|weeks?) ago"
-        return " (?:" + relative + "|" + weekday + "|" + date + "|" + numericDate + ")$"
+        let when = " (?:" + relative + "|" + weekday + "|" + date + "|" + numericDate + ")"
+        return "(?:\(when)(?:\(carrier))?|\(carrier)(?:\(when))?)$"
     }()
 
     private static func orderInstruction(_ terms: [String], quantityStarts: Set<Int>?) -> Bool {
@@ -636,8 +636,7 @@ extension ActionRisk {
                 // Match the whole abbreviated update so “shipped tickets” still names an item.
                 let update = after.dropFirst().prefix { !["and", "then", "or"].contains($0) }
                 let status = update.joined(separator: " ")
-                    .replacingOccurrences(of: shippingDateSuffix, with: "", options: .regularExpression)
-                    .replacingOccurrences(of: shippingCarrierSuffix, with: "", options: .regularExpression)
+                    .replacingOccurrences(of: shippingDetailSuffix, with: "", options: .regularExpression)
                 if shippingUpdates.contains(status) { continue }
                 // A status verb after the ID introduces a predicate.
                 // Continue scanning for another order in the same clause.
@@ -855,6 +854,10 @@ extension ActionRisk {
                             segments.append(String(segment.dropFirst("complete-".count)))
                         default: segments.append(segment)
                         }
+                    }
+                    // Preserve the exact filename before tokenization erases the dot.
+                    if segments.last?.lowercased() == "invoice.pdf" {
+                        segments[segments.count - 1] = "invoice"
                     }
                     return requiresUser(segments.joined(separator: "/"), bundle: bundle, context: .route)
                 }

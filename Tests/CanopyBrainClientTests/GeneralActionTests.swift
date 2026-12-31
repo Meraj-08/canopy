@@ -926,6 +926,9 @@ extension GeneralActionTests {
                               ("Read more", "/shop/order/2/tickets"),
                               ("Read more", "/#/en/shop/order/2/tickets"),
                               ("Order #42 invoice — Pay now", "/account/orders/42/invoice"),
+                              ("Read more", "/account/order/42/invoice-books"),
+                              ("Read more", "/account/order/42/invoice.pdf?action=payVendor"),
+                              ("Order #42 shipped yesterday via UPS and order 2 tickets", "/tickets"),
                               ("Order #42 invoice", "/checkout"),
                               ("Order #42 confirmed — View receipt", "/checkout"),
                               ("Order #42 placed and order 2 tickets", "/tickets"),
@@ -1061,6 +1064,9 @@ extension GeneralActionTests {
         brandedSearch.page = base + "/search"
         brandedSearch.identifier = "payScaleSearch"
         let navigationLinks = [
+            ("Read more", "/account/order/42/invoice.pdf"),
+            ("Order #42 shipped yesterday via UPS", "/account/orders/42"),
+            ("Order #42 shipped via UPS yesterday", "/account/orders/42"),
             ("Order #42 shipped via UPS", "/account/orders/42"),
             ("Order #42 delivered on 2026-05-05", "/account/orders/42"),
             ("Order #42 invoice", "/account/orders/42/invoice"), ("Read more", "/#/en/shop/order/42/receipt"),
@@ -1162,7 +1168,7 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 79)
+        #expect(cases.count == 82)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()
