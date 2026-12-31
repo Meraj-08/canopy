@@ -910,6 +910,9 @@ extension GeneralActionTests {
                               ("Read more", "/#/en/shop/order/2/tickets"),
                               ("Order #42 invoice — Pay now", "/account/orders/42/invoice"),
                               ("Order #42 invoice", "/checkout"),
+                              ("Order #42 confirmed — View receipt", "/checkout"),
+                              ("Order #42 placed and order 2 tickets", "/tickets"),
+                              ("Order 2 confirmed tickets", "/tickets"),
                               ("Order 2 shipped tickets", "/tickets"),
                               ("Order #42 delivered yesterday and order 2 tickets", "/tickets"),
                               ("Order #42 shipped on May 5", "/checkout"),
@@ -1045,6 +1048,8 @@ extension GeneralActionTests {
             ("Order #42 delivered yesterday", "/account/orders/42"),
             ("Order #42 shipped on May 5 — View receipt", "/account/orders/42"),
             ("Read more", "/account/order-42-shipped-on-may-5"),
+            ("Order #42 confirmed — View receipt", "/account/orders/42"),
+            ("Order #42 placed • Track package", "/account/orders/42"),
             ("Order #42 shipped — View receipt", "/account/orders/42"),
             ("Order #42 shipped", "/account/orders/42"), ("Read more", "/account/order-42-delivered"),
             ("View records", "/account?action=purchaseHistory"), ("View records", "/#/account?do=purchaseHistory"),
@@ -1138,7 +1143,7 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 66)
+        #expect(cases.count == 69)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()

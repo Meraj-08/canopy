@@ -603,7 +603,7 @@ extension ActionRisk {
     }
 
     private static let shippingUpdates: Set<String> = [
-        "shipped", "delivered", "dispatched", "delayed", "cancelled", "canceled", "returned",
+        "confirmed", "placed", "shipped", "delivered", "dispatched", "delayed", "cancelled", "canceled", "returned",
         "in transit", "out for delivery", "ready for pickup", "awaiting shipment"
     ]
 
