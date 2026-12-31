@@ -301,3 +301,181 @@ class TestDirectionalClicks(WindowFixture):
 
     async def test_spoken_left_space(self):
         await self.check_click("left click", True)
+
+
+class TestPlacementFocus(WindowFixture):
+    preliminary_app = "Safari"
+    initial = TestDirectionalFocus.initial
+    opened = TestDirectionalFocus.opened
+    rescanned = TestDirectionalFocus.rescanned
+    goal = 'open Safari, move Safari left, focus "Search"'
+    script = ('plan 1 [[],[["app","Safari",[]],["window","move Safari left",[1]],'
+              '["control","Search",[2]]]] :: open Safari',
+              'node 2 :: move_window Safari left', 'node 3 :: focus #2', 'done "Focused"', 'complete')
+
+    fields = [dict(ref=2, role="AXTextField", label="Search")]
+
+    async def placed(self, spoken, **outcome):
+        opened = await self.begin(spoken)
+        move = (await self.read("action.execute")).data
+        self.assertEqual(move["kind"], "move_window")
+        self.assertIn("permit", move)
+        self.opened = dict(self.opened, elements=self.fields)
+        self.edited(move["cmd_id"])
+        self.submit("action.result", cmd_id=move["cmd_id"], **(outcome or dict(
+            ok=True, verified=True, evidence="AX position and size matched")))
+        return opened, move["cmd_id"]
+
+    async def check_chain(self, spoken):
+        opened, moved = await self.placed(spoken)
+        focus = (await self.read("action.execute")).data
+        self.assertEqual((focus["kind"], focus["element"]), ("focus", 2))
+        self.assertIn("permit", focus)
+        self.opened = dict(self.opened, elements=[dict(self.opened["elements"][0], focused=True)])
+        self.edited(focus["cmd_id"])
+        self.submit("action.result", cmd_id=focus["cmd_id"], ok=True, verified=True,
+                    evidence="AX focus matched")
+        task = (await self.read("task.updated")).data["task"]
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual([c.args[0].kind.value for c in self.process.await_args_list],
+                         ["open", "done", "move_window", "focus"] if spoken else ["open", "move_window", "focus"])
+        self.assertEqual([c.args[0]["kind"] for c in self.validate.call_args_list],
+                         ["move_window", "focus"] if spoken else ["open", "move_window", "focus"])
+        self.assertTrue(any(plan and [r.cmd_id for r in plan.results] == [opened, moved, focus["cmd_id"]]
+                            for (_, plan, _), _ in self.observe.call_args_list))
+
+    async def test_typed_chain(self):
+        await self.check_chain(False)
+
+    async def test_spoken_chain(self):
+        await self.check_chain(True)
+
+    def control_objective(self, objective):
+        self.script = (self.script[0].replace("Search", objective), *self.script[1:])
+
+    async def test_typed_exact_focus_clause(self):
+        self.control_objective(r'focus \"Search\"')
+        await self.check_chain(False)
+
+    async def test_spoken_exact_focus_clause(self):
+        self.control_objective(r'focus \"Search\"')
+        await self.check_chain(True)
+
+    async def test_partial_focus_clause(self):
+        self.control_objective("focus")
+        await self.refused(False, "blocked")
+
+    async def refused(self, spoken, status=None, **outcome):
+        await self.placed(spoken, **outcome)
+        task = (await self.read("task.updated")).data["task"]
+        if status:
+            self.assertEqual(task["status"], status, task)
+        self.assertNotEqual(task["status"], "completed")
+        self.assertFalse(task["steps"][2]["done"])
+        self.assertEqual([c.args[0].kind.value for c in self.process.await_args_list],
+                         ["open", "done", "move_window"] if spoken else ["open", "move_window"])
+
+    async def test_typed_focus_depends_on_open_and_move(self):
+        self.script = (self.script[0].replace("[2]", "[1,2]"), *self.script[1:])
+        await self.check_chain(False)
+
+    async def test_typed_focus_depends_on_move_and_open(self):
+        self.script = (self.script[0].replace("[2]", "[2,1]"), *self.script[1:])
+        await self.check_chain(False)
+
+    async def test_spoken_focus_depends_on_open_and_move(self):
+        self.script = (self.script[0].replace("[2]", "[1,2]"), *self.script[1:])
+        await self.check_chain(True)
+
+    async def test_spoken_focus_depends_on_move_and_open(self):
+        self.script = (self.script[0].replace("[2]", "[2,1]"), *self.script[1:])
+        await self.check_chain(True)
+
+    async def test_missing_move_dependency(self):
+        self.script = (self.script[0].replace("[2]", "[1]"), *self.script[1:])
+        await self.refused(False, "blocked")
+
+    async def test_spoken_missing_move_dependency(self):
+        self.script = (self.script[0].replace("[2]", "[]"), *self.script[1:])
+        await self.refused(True, "blocked")
+
+    async def test_plain_focus_after_structured_move(self):
+        self.script = (*self.script[:2], "focus #2")
+        await self.refused(False, "blocked")
+
+    async def test_wrong_field(self):
+        self.fields = [dict(self.fields[0], label="Other")]
+        await self.refused(True, "stale")
+
+    async def test_duplicate_field(self):
+        self.fields = [*self.fields, dict(self.fields[0], ref=3)]
+        await self.refused(False, "stale")
+
+    def after_move(self, change):
+        publish = self.session.on_progress
+
+        async def changed(task):
+            if publish:
+                await publish(task)
+            if len(task.verified_prefix) == 2:
+                change(task)
+
+        self.session.on_progress = changed
+
+    async def test_spoken_window_drift(self):
+        self.after_move(lambda task: setattr(self.session, "observed_window_id", 99))
+        await self.refused(True, "stale")
+
+    async def test_scope_drift(self):
+        self.after_move(lambda task: setattr(self.session, "scope_id", self.initial["scope_id"]))
+        await self.refused(False, "stale")
+
+    async def test_lost_move_evidence(self):
+        self.after_move(lambda task: task.verified_prefix[1].update(evidence=""))
+        await self.refused(False, "stale")
+
+    async def test_stop(self):
+        self.after_move(lambda task: setattr(self.session, "stopped", True))
+        await self.refused(True, "stopped")
+
+    async def test_denied_move(self):
+        await self.refused(False, ok=False, verified=False, dispatch_certainty="not_sent",
+                           reason="You did not approve this step.")
+
+    async def test_uncertain_move(self):
+        await self.refused(True, ok=False, verified=False, dispatch_certainty="possibly_sent")
+
+    async def test_unverified_move(self):
+        await self.refused(False, ok=True, verified=False, dispatch_certainty="dispatched")
+
+    def change_registry_after_move(self, **changes):
+        context = self.session.capability_execution_context
+
+        def change(task):
+            self.session.capability_execution_context = lambda **kwargs: replace(context(**kwargs), **changes)
+
+        self.after_move(change)
+
+    async def test_live_registry_lost_window(self):
+        self.change_registry_after_move(observed_facts=frozenset())
+        await self.refused(False, "stale")
+        self.assertEqual(self.validate.call_args.args[0]["kind"], "focus")
+
+    async def test_registry_window_drift(self):
+        self.change_registry_after_move(window_id=99)
+        await self.refused(True, "stale")
+
+    async def test_unrelated_move_evidence(self):
+        await self.refused(False, ok=True, verified=True, evidence="AX focus matched")
+
+    async def test_focus_denial_does_not_replay(self):
+        await self.placed(True)
+        focus = (await self.read("action.execute")).data
+        self.assertEqual(focus["kind"], "focus")
+        self.submit("action.result", cmd_id=focus["cmd_id"], ok=False, verified=False,
+                    dispatch_certainty="not_sent", reason="You did not approve this step.")
+        task = (await self.read("task.updated")).data["task"]
+        self.assertNotEqual(task["status"], "completed")
+        self.assertEqual([step["done"] for step in task["steps"]], [True, True, False])
+        self.assertEqual([c.args[0].kind.value for c in self.process.await_args_list],
+                         ["open", "done", "move_window", "focus"])

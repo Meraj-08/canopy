@@ -2086,7 +2086,17 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     ambiguous_changes = set()
     prior_inputs = tuple(task.verified_inputs) if resuming else ()
     placement = opened_window_scope(goal, task.steps) if not resuming or cursor == 1 else None
+    focus_label = None
+    if not resuming and step_masks and len(step_masks) == 3:
+        followup = requested_input(task.steps[2]["request"])
+        opened_app = requested_app(task.steps[0]["request"])
+        if (opened_app and followup and followup[0] == "focus"
+                and _places_opened_window(step_masks[1], opened_app)):
+            placement = opened_app, _extract_display_id(step_masks[1])
+            focus_label = followup[1]
     placement_app = placement[0] if placement else None
+    placed_plan = None
+    placed_receipts = ()
     # A checkpoint carries evidence, never a live plan, window binding or permit.
     resumed_move = resuming and placement is not None
     placement_target = None
@@ -2123,8 +2133,14 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         if refusal := check(turn, cmd, destination):
             return refusal
         try:
-            validate_registered_command(cmd.to_wire("candidate"),
-                                        context=session.capability_execution_context())
+            context = session.capability_execution_context()
+            if focus_label and cursor and (
+                    context.active_app != session.active_app or context.scope_id != session.scope_id
+                    or context.window_id != session.observed_window_id
+                    or context.observation_id != session.observation_id
+                    or context.capture_generation != session.capture_generation):
+                return ("stale", "Check the current window before continuing.")
+            validate_registered_command(cmd.to_wire("candidate"), context=context)
         except CapabilityRejection as exc:
             return ("stale" if exc.status == "stale" else "blocked",
                     "The current window step isn't available.")
@@ -2133,7 +2149,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     def structured_placement_refusal(turn: _LiveTurn, cmd: Command, destination: str | None) -> tuple[str, str] | None:
         proposed = turn.plan
         if (not proposed or proposed.goal != goal or proposed.sent or proposed.obstacle
-                or tuple(n.output for n in proposed.steps) != ("app", "window")
+                or task.text != goal
+                or tuple(n.output for n in proposed.steps) != (
+                    ("app", "window", "control") if focus_label else ("app", "window"))
                 or turn.node not in proposed.ready or turn.node != cursor + 1
                 or len(proposed.results) != cursor or len(receipts) != cursor
                 or sent or unproven):
@@ -2148,9 +2166,25 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             # tagged readback, never from projecting the two steps.
             if (placement_target != session._plan_target() or not session.scope_id
                     or not session.observed_window_id
-                    or session.scan_status != "complete" or len(task.verified_prefix) != 1
+                    or session.scan_status != "complete" or len(task.verified_prefix) != cursor
                     or not session._verified_plan_prefix(task, proposed)):
-                return ("stale", "Check the opened window before moving it.")
+                return ("stale", "Check the opened window before continuing.")
+            if cursor == 2 and focus_label:
+                if (proposed != placed_plan or tuple(task.verified_prefix) != placed_receipts
+                        or APP_NAMES.get(session.active_app, "").casefold() != placement_app.casefold()):
+                    return ("stale", "Check the verified window placement before focusing.")
+                child = proposed.steps[2]
+                request = task.steps[2]["request"]
+                if (2 not in child.needs or cmd.kind != K.FOCUS
+                        or child.objective not in (focus_label, request)
+                        or requested_input(request) != ("focus", focus_label)):
+                    return ("blocked", "Check the requested focus step.")
+                field = session.elements.get(cmd.element_ref)
+                if (not field or not field.enabled or field.secure or field.ambiguous
+                        or field.same_label is not None or field.label != focus_label
+                        or sum(e.label.casefold() == focus_label.casefold() for e in session.elements.values()) != 1):
+                    return ("stale", "Check the requested control in the placed window.")
+                return None
             if (cmd.kind != K.MOVE_WINDOW or destination != session.active_app
                     or APP_NAMES.get(session.active_app, "").casefold() != placement_app.casefold()
                     or proposed.steps[1].needs != (1,) or proposed.results[0].node != 1
@@ -3703,6 +3737,18 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         plan = turn.plan.after_progress().observe(turn.node, receipts, clause, cmd_id=cmd_id)
                         if len(plan.results) > prior_results:
                             stalled = 0
+                        # A static open -> move projection lacks WINDOW. Keep the
+                        # actual verified chain separate and bind only the fresh
+                        # post-move observation for the next live registry check.
+                        if (focus_label and cmd.kind == K.MOVE_WINDOW and prior_cursor == 1
+                                and cursor == len(plan.results) == len(task.verified_prefix) == 2
+                                and safe in ("AX position and size matched", "AX position and size matched; Undo unavailable")
+                                and cmd_id and cmd_id != plan.results[0].cmd_id
+                                and session.active_app == app and session.capture_generation > binding.capture_generation
+                                and session._verified_plan_prefix(task, plan)):
+                            placed_plan = plan
+                            placed_receipts = tuple(row.copy() for row in task.verified_prefix)
+                            placement_target = session._plan_target()
                         notify_plan(plan)
                         if not sent and cmd_id and len(receipts) == len(plan.results):
                             projection = plan.project(
