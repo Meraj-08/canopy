@@ -2,11 +2,17 @@
 
 [Back to the Canopy README](../README.md)
 
-## Install (once a release is published)
+<a id="install-once-a-release-is-published"></a>
 
-> **No published release exists yet.** Until a release is published on [GitHub Releases](https://github.com/Meraj-08/canopy/releases), `install.sh` exits with a clear message pointing back to [Build from source](#build-from-source).
+## Install Canopy v0.1.0 Public Preview
 
-On **macOS 14+ (Apple silicon)**, start with a trusted copy of `install.sh`. Obtain the public ten-character Canopy Developer ID team ID from the maintainer through a trusted channel independent of the download and set `CANOPY_TEAM_ID` to it. Until that ID and a notarized, signed image are available, use the source build. Intel Macs need a matching Intel or universal image.
+On Apple silicon with macOS 14+, [download the DMG](https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-adhoc.dmg) and follow the [checksum and first-open instructions](../README.md#install) before opening it. This preview is ad-hoc signed only, without an Apple Developer ID signature or notarization. Install and update manually. On Intel Macs, [build from source](#build-from-source).
+
+## Future Developer ID releases
+
+The installer and automatic updates below require a Developer ID signed and notarized release. They do not apply to the preview.
+
+On **macOS 14+ (Apple silicon)**, start with a trusted copy of `install.sh`. Obtain the public ten-character Canopy Developer ID team ID from the maintainer through a trusted channel independent of the download and set `CANOPY_TEAM_ID` to it. Intel Macs need a matching Intel or universal image.
 
 ```sh
 bash install.sh --team-id "${CANOPY_TEAM_ID:?Set the trusted public Canopy team ID}"
@@ -21,8 +27,6 @@ Open `~/Applications/Canopy.app`. No developer tools or administrator privileges
 In **Settings > General**, **Check for updates** lets you review a release. **Install updates automatically** is off by default. A writable Developer ID installation can check GitHub when Canopy opens or becomes active, at most once per day. When you quit, Canopy downloads and verifies a newer stable release, then installs it in place. Leave Canopy closed until the install finishes. Turning the switch off before quitting cancels the pending update. **Keep everything on this Mac** pauses checks and installation.
 
 If an update fails, check free disk space and close other Canopy copies. Check again in Settings or run the installer from a trusted checkout for a detailed error. See [recovery](packaging.md#installer-and-update-recovery). Settings, history and login Keychain items stay in place.
-
-**First-open steps for ad-hoc signed builds (`-adhoc.dmg`):** Developer ID signing and notarization are optional and stay off unless signing secrets are configured. On first open, right-click `Canopy.app` in Finder and choose **Open** (or use **System Settings > Privacy & Security > Open Anyway**). Grant **Accessibility** to `Canopy.app` (and **Screen Recording** only if you use window sharing).
 
 ## Build from source
 

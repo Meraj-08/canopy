@@ -3,6 +3,13 @@
 <p align="center">Ask Pip by voice or text. Get a written answer, follow on-screen guidance, or let Canopy act in a window you choose.</p>
 
 <p align="center">
+  <a href="https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-adhoc.dmg"><img src="docs/images/download-macos.svg" alt="Download for macOS (Canopy v0.1.0 DMG)" width="260"></a><br>
+  <strong>Canopy v0.1.0 Public Preview</strong> · Apple silicon · macOS 14+ · 54.3 MB<br>
+  <strong>Ad-hoc signed only. No Apple Developer ID signature or notarization.</strong><br>
+  Manual installation and updates · <a href="https://github.com/Meraj-08/canopy/releases/tag/v0.1.0">Changelog, checksums and instructions</a>
+</p>
+
+<p align="center">
   <a href="#install">Install</a> ·
   <a href="#build-and-verify-from-source">Build from source</a> ·
   <a href="#features">Features</a> ·
@@ -24,28 +31,16 @@
 
 ## Install
 
-There is no published Canopy release yet. Today, use [Build and verify from source](#build-and-verify-from-source). The installer exits without changing your Mac until a release is available.
+1. Save the DMG above to Downloads. Before opening it, run this in Terminal. **Stop unless the result says OK.**
 
-For the first **signed and notarized** Apple silicon release on macOS 14+, use a trusted checkout and the public Canopy Developer ID team ID obtained independently from the release owner. See [installation and updates](docs/setup.md#install-once-a-release-is-published). Intel users should build from source until an Intel DMG is available.
+   ```sh
+   cd ~/Downloads && echo 'a96a5836151454f4668cf58957fa39651e000791ac0b9646ffa25f66511105f3  Canopy-0.1.0-arm64-adhoc.dmg' | shasum -a 256 -c -
+   ```
 
-```sh
-bash install.sh --team-id "${CANOPY_TEAM_ID:?Set the trusted public Canopy team ID}"
-```
+2. Quit any older copy of Canopy. Double-click the DMG, drag Canopy to Applications, eject the disk, then open Canopy from Applications.
+3. If macOS warns that the developer is unverified, proceed only if you trust the source and verified the checksum. Follow [Apple’s guidance](https://support.apple.com/en-us/102445) and choose **System Settings > Privacy & Security > Open Anyway** for Canopy after the first attempt. **Never bypass damage or malware warnings or disable security protections.**
 
-The installer:
-
-- Downloads only from `github.com/Meraj-08/canopy/releases`.
-- Verifies `SHA256SUMS`, the app bundle ID, its strict code signature, and its signing identity before replacing anything.
-- Authenticates the DMG before mounting and checks the staged app with macOS. Upgrades require the same Developer ID team and designated requirement, a newer version and a higher build number.
-- Installs into `~/Applications/Canopy.app` by default (pass `--install-dir <dir>` for another writable folder; never uses `sudo`).
-- Refuses to replace a running Canopy app or `canopy_brain` process silently.
-- Keeps existing settings, conversation history, and login Keychain items.
-
-**Install updates automatically** is off by default in **Settings > General**. Enable it to check GitHub on launch or activation at most once a day and install stable updates after you quit. Local-only mode pauses updates.
-
-Release workflows also generate an SPDX JSON SBOM and a GitHub build provenance attestation alongside the DMG and `SHA256SUMS`.
-
-For an explicitly labeled ad-hoc development DMG, open `~/Applications` in Finder, right-click `Canopy.app`, and choose **Open** (or use **System Settings > Privacy & Security > Open Anyway**). Then grant **Accessibility** to `Canopy.app`, and **Screen Recording** only if you use window sharing. Ad-hoc upgrades can require those permissions again.
+Update manually using the new release’s checksum and instructions. You may need to grant permissions again. The [Developer ID installer](docs/setup.md#future-developer-id-releases) and automatic updates are for future signed and notarized releases only. On Intel Macs, [build from source](#build-and-verify-from-source).
 
 ## Build and verify from source
 
