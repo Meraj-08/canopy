@@ -607,15 +607,18 @@ extension ActionRisk {
         "in transit", "out for delivery", "ready for pickup", "awaiting shipment"
     ]
 
-    // Strip at most one trailing date. The remaining words must still be an exact status.
+    // Strip only recognized shipping details. The remaining words must still be an exact status.
+    private static let shippingCarrierSuffix = " via (?:ups|usps|dhl|fed ?ex)$"
+
     private static let shippingDateSuffix: String = {
         let month = "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|" +
             "aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
         let day = "(?:0?[1-9]|[12][0-9]|3[01])"
         let date = "(?:on )?(?:" + month + " " + day + "|" + day + " " + month + ")(?: [0-9]{4})?"
+        let numericDate = "(?:on )?[0-9]{4} (?:0?[1-9]|1[0-2]) " + day
         let weekday = "(?:(?:on|last|this|next) )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
         let relative = "today|yesterday|tomorrow|(?:last|this|next) week|[1-9][0-9]? (?:hours?|days?|weeks?) ago"
-        return " (?:" + relative + "|" + weekday + "|" + date + ")$"
+        return " (?:" + relative + "|" + weekday + "|" + date + "|" + numericDate + ")$"
     }()
 
     private static func orderInstruction(_ terms: [String], quantityStarts: Set<Int>?) -> Bool {
@@ -634,6 +637,7 @@ extension ActionRisk {
                 let update = after.dropFirst().prefix { !["and", "then", "or"].contains($0) }
                 let status = update.joined(separator: " ")
                     .replacingOccurrences(of: shippingDateSuffix, with: "", options: .regularExpression)
+                    .replacingOccurrences(of: shippingCarrierSuffix, with: "", options: .regularExpression)
                 if shippingUpdates.contains(status) { continue }
                 // A status verb after the ID introduces a predicate.
                 // Continue scanning for another order in the same clause.

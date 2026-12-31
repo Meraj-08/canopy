@@ -898,6 +898,23 @@ extension GeneralActionTests {
         let safari = "com.apple.Safari", finder = "com.apple.finder"
         let checkout = "https://shop.example/checkout"
         var cases: [(String, String, ActionRisk)] = []
+        for (bundle, warning) in [(safari, "Confirm purchase"), (finder, "Empty Trash")] {
+            var other = RiskControl(role: "AXButton", label: "Proceed", bundle: bundle, surface: .dialog)
+            other.readDialog(["AXTitle": "Store"], defaultButton: ["AXTitle": "Next", "AXHelp": warning]) {
+                $0[$1] ?? ""
+            }
+            cases.append(("Default help " + warning, "ax_press", .drivePress(other)))
+            for role in ["AXSheet", "AXDialog"] {
+                let owner = ["AXTitle": "Store", "AXDescription": warning]
+                var proceed = RiskControl(role: "AXButton", label: "Proceed", bundle: bundle,
+                                          surface: .dialog, isDefault: true)
+                proceed.readDialog(owner, defaultButton: ["AXTitle": "Proceed"]) { $0[$1] ?? "" }
+                let layer = RiskControl(role: role, label: "Store", hints: [warning], bundle: bundle, surface: .dialog)
+                cases.append((role + warning, "ax_press", .drivePress(proceed)))
+                cases.append((role + warning, "press", .shortcut("return", bundle: bundle, field: nil,
+                    inDialog: true, returnTarget: proceed, layer: layer, defaultButton: proceed)))
+            }
+        }
         for label in ["Checkout", "Place order", "Pay ₹500", "Buy now", "Complete order", "Next", "How to pay"] {
             let button = RiskControl(role: "AXButton", label: label, bundle: safari, web: true,
                                      page: checkout, form: .inside)
@@ -1044,6 +1061,8 @@ extension GeneralActionTests {
         brandedSearch.page = base + "/search"
         brandedSearch.identifier = "payScaleSearch"
         let navigationLinks = [
+            ("Order #42 shipped via UPS", "/account/orders/42"),
+            ("Order #42 delivered on 2026-05-05", "/account/orders/42"),
             ("Order #42 invoice", "/account/orders/42/invoice"), ("Read more", "/#/en/shop/order/42/receipt"),
             ("Order #42 delivered yesterday", "/account/orders/42"),
             ("Order #42 shipped on May 5 — View receipt", "/account/orders/42"),
@@ -1143,7 +1162,7 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 69)
+        #expect(cases.count == 79)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()

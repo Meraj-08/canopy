@@ -141,6 +141,31 @@ struct ActionRiskTests {
         #expect(press("Back") { $0.hints = ["back-button", "Go to the last page"] } == .run)
     }
 
+    @Test func directDialogPressChecksEachOwnerAndDefaultName() {
+        for (bundle, warning) in [("com.apple.Safari", "Confirm purchase"), ("com.apple.finder", "Empty Trash")] {
+            for attribute in ["AXTitle", "AXDescription", "AXHelp", "AXIdentifier"] {
+                for onDefault in [false, true] {
+                    var owner = ["AXTitle": "Store"]
+                    var button = ["AXTitle": "Proceed"]
+                    if onDefault { button[attribute] = warning } else { owner[attribute] = warning }
+                    var target = RiskControl(role: "AXButton", label: "Proceed", bundle: bundle,
+                                             surface: .dialog, isDefault: !onDefault)
+                    target.readDialog(owner, defaultButton: button) { $0[$1] ?? "" }
+                    #expect(outcome(.drivePress(target)) == .refuse)
+                    target.isDefault = false
+                    target.label = "Cancel"
+                    #expect(ActionRisk.handoff(target) == nil)
+                }
+            }
+            var neutral = RiskControl(role: "AXButton", label: "Proceed", bundle: bundle,
+                                      surface: .dialog, isDefault: true)
+            neutral.readDialog(["AXTitle": "Store"], defaultButton: ["AXTitle": "Proceed"]) { $0[$1] ?? "" }
+            #expect(outcome(.drivePress(neutral)) == .ask)
+            neutral.readDialog(["AXTitle": "Store", "AXHelp": warning], defaultButton: nil) { $0[$1] ?? "" }
+            #expect(outcome(.drivePress(neutral)) == .refuse)
+        }
+    }
+
     @Test func flaggedFinderSheetAllowsOnlyDirectNativeCancel() {
         let finder = "com.apple.finder"
         let cancel = RiskControl(role: "AXButton", label: "Cancel", bundle: finder, surface: .dialog,
@@ -1014,7 +1039,8 @@ struct ActionRiskTests {
                        "in transit", "out for delivery", "ready for pickup", "awaiting shipment",
                        "delivered yesterday", "shipped on May 5", "dispatched on Monday", "in transit today",
                        "ready for pickup tomorrow", "shipped last week", "delivered 2 days ago",
-                       "shipped on September 12 2026", "delivered on 5 May"] {
+                       "shipped on September 12 2026", "delivered on 5 May", "shipped via UPS",
+                       "delivered on 2026-05-05", "shipped via DHL yesterday", "delivered via FedEx"] {
             let title = "Order #42 " + update
             let slug = "/account/order-42-" + update.lowercased().replacingOccurrences(of: " ", with: "-")
             for suffix in ["", " — View receipt", " • Track package"] {
@@ -1027,7 +1053,7 @@ struct ActionRiskTests {
             #expect(link("Read more", slug + "-then-order-2-tickets") == .refuse)
             #expect(link("Order 2 " + update + " tickets", "/tickets") == .refuse)
         }
-        for item in ["shipped on demand", "delivered yesterdaytickets", "shipped on May 5tickets",
+        for item in ["shipped via tickets", "delivered on 2026-13-05", "shipped on demand", "delivered yesterdaytickets", "shipped on May 5tickets",
                      "shipped on 2 tickets", "shipped on May 52", "delivered 2 days"] {
             #expect(link("Order 2 " + item, "/tickets") == .refuse)
         }

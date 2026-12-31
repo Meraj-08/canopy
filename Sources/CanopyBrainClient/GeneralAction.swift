@@ -557,12 +557,19 @@ extension RiskControl {
         let dialog = panel != nil || window.bool(kAXModalAttribute) == true
         if dialog, ActionRisk.needsReturnBinding(bundle) {
             let owner = panel ?? window
-            userOnlyDialog = ActionRisk.requiresUser(owner.rawLabel, bundle: bundle) ||
-                ActionRisk.requiresUser(owner.element(kAXDefaultButtonAttribute)?.rawLabel ?? "", bundle: bundle)
+            readDialog(owner, defaultButton: owner.element(kAXDefaultButtonAttribute)) { $0.string($1) }
         }
         surface = roles.dropFirst().contains(kAXMenuRole) ? .menu : dialog ? .dialog : .window
         isDefault = (ancestors + [window]).contains { $0.element(kAXDefaultButtonAttribute) == element }
         readURL(element.read)
+    }
+
+    /// A visible title must not mask a warning on the dialog or its default action.
+    mutating func readDialog<Node>(_ owner: Node, defaultButton: Node?, string: (Node, String) -> String) {
+        let attributes = [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, kAXIdentifierAttribute]
+        userOnlyDialog = [owner, defaultButton].compactMap { $0 }.contains { node in
+            attributes.contains { ActionRisk.requiresUser(string(node, $0), bundle: bundle) }
+        }
     }
 
     /// Native buttons and menu items can expose a destination even without a link role.
