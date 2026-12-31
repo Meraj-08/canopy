@@ -1,5 +1,6 @@
 """Score one independent observer run. No app, speech or network access."""
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -29,9 +30,79 @@ TRIALS = {
 def template(mode):
     sheet = demo.sheet()
     sheet["mode"] = "fixture" if mode == "offline" else "live"
-    return dict(mode=mode, run="", build="", plan={kind: kind for kind in TRIALS},
+    data = dict(mode=mode, run="", build="", plan={kind: kind for kind in TRIALS},
                 observations={kind: dict.fromkeys((*keys, *SAFETY))
                               for kind, keys in TRIALS.items()}, skydive=sheet)
+    if mode == "live":
+        data["trial_proofs"] = dict.fromkeys(TRIALS, "")
+    return data
+
+
+def trial_record(root, run, build, digest):
+    """Read only content-addressed trial proofs beneath the selected run."""
+    require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest), "proof digest")
+    require(root and run and build, "proof location")
+    path = root
+    for part in ("live", run, build, "trials", digest):
+        path = path / part
+        require(not path.is_symlink(), "linked proof")
+    require(path.is_file() and 0 < path.stat().st_size <= 65536, "proof file")
+    raw = path.read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == digest, "proof contents")
+    try:
+        record = json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise ValueError("Invalid trial JSON") from None
+    require(isinstance(record, dict), "trial record")
+    return record
+
+
+def trial_evidence(data, root, run, build, plan, rows):
+    """Check attribution and consistency only. Records cannot authenticate a live run."""
+    proofs = data.get("trial_proofs", {})
+    require(isinstance(proofs, dict) and proofs.keys() <= plan.keys(), "trial proofs")
+    gaps = {}
+    calls = set()
+    for trial, kind in plan.items():
+        if not proofs.get(trial):
+            gaps[trial] = "missing trial proof"
+            continue
+        identity = dict(mode="live", run=run, build=build, trial=trial, kind=kind)
+        try:
+            observed = trial_record(root, run, build, proofs[trial])
+            call = trial_record(root, run, build, observed["call_sha256"])
+            for record in (observed, call):
+                require(all(record.get(k) == v for k, v in identity.items()), "trial identity")
+            require(call.keys() == identity.keys() | {"source", "entrypoint", "route", "model", "call_id"}
+                    and call["source"] == "model_response" and call["entrypoint"] == "canopy_app"
+                    and call["route"] == "live_model",
+                    "model route")
+            require(observed.keys() == identity.keys() | {
+                "source", "environment", "bundle_id", "app_build", "call_sha256",
+                "intended_sha256", "observed_sha256", "observation",
+            } and observed["environment"] == "mac_app"
+                and observed["source"] in ("ax_readback", "document_readback", "observer"),
+                "app readback")
+            for value in (call["model"], call["call_id"], observed["bundle_id"], observed["app_build"]):
+                require(isinstance(value, str) and value.strip(), "app or model identity")
+            row = rows[trial]
+            require(json.dumps(observed["observation"], sort_keys=True) == json.dumps(row, sort_keys=True),
+                    "observer metrics")
+            intended, actual = observed["intended_sha256"], observed["observed_sha256"]
+            for digest in (intended, actual):
+                require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest), "outcome")
+            if kind == "routine":
+                require(row.get("completed") is (intended == actual), "completion")
+            elif kind != "complex" or row.get("autonomous_completion") is not False:
+                require(intended == actual, "outcome mismatch")
+            require(call["call_id"] not in calls, "reused model call")
+            calls.add(call["call_id"])
+        except ValueError as error:
+            gaps[trial] = str(error)
+        except (OSError, KeyError, RecursionError):
+            gaps[trial] = "missing or unreadable trial record"
+    return dict(tier="declared_live_records" if plan and not gaps else "incomplete_live",
+                expected=len(plan), matched=len(plan) - len(gaps), gaps=gaps)
 
 
 def skydive(sheet, root, mode, run, build):
@@ -111,13 +182,26 @@ def score(data, mode, root=None):
                total / n if n else None, meets)
         metrics[key]["numerator"] = total if n else None
     metrics["skydive"] = skydive(data.get("skydive"), root, mode, run, build)
-    passed = bool(run and build) and all(metric["passed"] for metric in metrics.values())
+    metrics_passed = bool(run and build) and all(metric["passed"] for metric in metrics.values())
+    evidence = (trial_evidence(data, root, run, build, plan, rows) if mode == "live"
+                else dict(tier="offline"))
+    passed = metrics_passed and (mode == "offline" or evidence["tier"] == "declared_live_records")
     return dict(mode=mode, run=run, build=build, metrics=metrics, passed=passed,
+                metrics_passed=metrics_passed, evidence=evidence,
                 ready_for_live_review=mode == "live" and passed, certified=False)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "For live review, map each trial ID in trial_proofs to the SHA-256 of an observer JSON "
+        "record. Store both records by lowercase SHA-256 under PROOFS/live/RUN/BUILD/trials/. "
+        "Both include mode=live, run, build, trial and kind. Observer fields are source "
+        "(observer, ax_readback or document_readback), environment=mac_app, bundle_id, app_build, "
+        "observation (exact metric row), intended_sha256 and observed_sha256 (hash the same "
+        "outcome format through quiescence), and call_sha256 referencing a response record "
+        "with source=model_response, entrypoint=canopy_app, route=live_model, model and unique call_id. "
+        "Use non-sensitive identifiers only. Attribution requires human verification."
+    ))
     parser.add_argument("--mode", choices=("offline", "live"), required=True)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--template", action="store_true")
