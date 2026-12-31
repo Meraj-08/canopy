@@ -557,6 +557,10 @@ extension ActionRisk {
                 if ["a", "an", "the", "my", "your", "this"].contains(object.first ?? "") {
                     object = object.dropFirst()
                 }
+                if hasQuestionObject && (context == .link || context == .route),
+                   object.starts(with: ["best", "buy"]) {
+                    object = object.dropFirst(2)
+                }
                 if hasQuestionObject && object.first == "order" { questionTerms.insert(object.startIndex) }
                 if !hasQuestionObject, let noun = object.first, ["invoice", "bill", "balance", "total"].contains(noun) {
                     return true
@@ -574,10 +578,12 @@ extension ActionRisk {
                 if questionTerms.contains(index) || isRecord(at: index) { continue }
                 if terms[index] == "order" {
                     let next = terms.dropFirst(index + 1).first
-                    let prefix = terms.prefix(index)
-                    let lookup = prefix.contains(where: ["track", "view", "find", "check"].contains) ||
+                    // Only a lookup governing this order can qualify it.
+                    var prefix = terms.prefix(index)
+                    if prefix.suffix(2) == ["best", "buy"] { prefix = prefix.dropLast(2) }
+                    if ["my", "your", "the", "this"].contains(prefix.last ?? "") { prefix = prefix.dropLast() }
+                    let lookup = ["track", "view", "find", "check"].contains(prefix.last ?? "") ||
                         next == "tracking" || next == "details" || next == "lookup"
-                    // The retailer can appear anywhere in an order lookup.
                     if lookup && !hasIndependentPaymentWord { continue }
                 }
                 return true
@@ -589,6 +595,10 @@ extension ActionRisk {
     private static func orderInstruction(_ terms: [String]) -> Bool {
         for index in terms.indices where terms[index] == "order" {
             let after = terms.dropFirst(index + 1)
+            // A quantity followed by an item starts an order, unlike a bare order ID.
+            if index == 0 || ["and", "then", "or", "please"].contains(terms[index - 1]),
+               after.first?.allSatisfy({ $0.isNumber }) == true, let item = after.dropFirst().first,
+               !["and", "then", "or"].contains(item), !transactionRecords.contains(item) { return true }
             let object = ["it", "yours"].contains(after.first ?? "")
             let when = object ? after.dropFirst().first : after.first
             guard when == "now" || when == "today" else { continue }
@@ -626,14 +636,10 @@ extension ActionRisk {
                 }
             }
             if tokens.contains("order") {
-                if tokens.contains("now") || tokens.contains("today") {
-                    if sequences.contains(where: orderInstruction) { return true }
-                    // A lookup prefix in another segment cannot qualify /order-now.
-                    if context == .route {
-                        for segment in name.split(separator: "/") {
-                            if wordSequences(String(segment)).contains(where: orderInstruction) { return true }
-                        }
-                    }
+                // Check both split routes like /order/now and commands following punctuation.
+                if sequences.contains(where: orderInstruction) ||
+                    instructionClauses(name).lazy.flatMap({ wordSequences(String($0)) }).contains(where: orderInstruction) {
+                    return true
                 }
                 let verbs: Set<String> = ["place", "confirm", "submit", "complete"]
                 if !tokens.isDisjoint(with: verbs) {
@@ -795,8 +801,14 @@ extension ActionRisk {
                 func riskyLocation(_ location: URLComponents) -> Bool {
                     if riskyRoute(location.path) { return true }
                     return location.queryItems?.contains { item in
-                        ["route", "path", "page", "action", "controller", "dispatch", "do"].contains(item.name.lowercased()) &&
-                            riskyRoute(item.value ?? "")
+                        let key = item.name.lowercased()
+                        guard let value = item.value,
+                              ["route", "path", "page", "action", "controller", "dispatch", "do"].contains(key)
+                        else { return false }
+                        // Explicit commands can be camel-cased (payVendor). Ordinary routes can name PayGuide.
+                        if key == "action" || key == "do",
+                           wordSequences(value).contains(where: { ["pay", "buy", "purchase"].contains($0.first ?? "") }) { return true }
+                        return riskyRoute(value)
                     } == true
                 }
                 if riskyLocation(parts) { return true }

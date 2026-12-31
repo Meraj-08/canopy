@@ -904,6 +904,12 @@ extension GeneralActionTests {
             cases.append((label, "ax_press", QuietMenu.buttonRisk(button, appleSigned: true,
                 windowClear: true, windowTitle: "Checkout")))
         }
+        for (title, path) in [("View payment history and order 2 tickets", "/tickets"),
+                              ("Read more", "/item?action=payVendor"), ("Read more", "/#/item?do=payVendor")] {
+            let link = RiskControl(role: "AXLink", label: title, bundle: safari, web: true,
+                                   url: "https://shop.example" + path)
+            cases.append((title + path, "ax_press", .drivePress(link)))
+        }
         let orderLink = RiskControl(role: "AXLink", label: "Place an order at Best Buy", bundle: safari,
                                     web: true, url: "https://shop.example/help")
         cases.append(("Direct retailer order", "ax_press", .drivePress(orderLink)))
@@ -1018,6 +1024,9 @@ extension GeneralActionTests {
         brandedSearch.page = base + "/search"
         brandedSearch.identifier = "payScaleSearch"
         let navigationLinks = [
+            ("View payment history and order details", "/account"),
+            ("How do I make a payment for my Best Buy order?", "/help"),
+            ("Read more", "/help/how-to-make-a-payment-for-my-best-buy-order"),
             ("How do I make a payment for my order?", "/help"),
             ("Read more", "/help/how-to-make-a-payment-for-my-order"),
             ("How to change your payment method", "/help"),
@@ -1102,7 +1111,7 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 46)
+        #expect(cases.count == 49)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()

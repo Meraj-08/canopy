@@ -365,6 +365,10 @@ struct ActionRiskTests {
         var button = RiskControl(role: "AXButton", label: "Next", bundle: safari, web: true, form: .unknown)
         for (route, expected) in [
             ("item?do=buy_now", Outcome.refuse), ("item?do=search&q=buy_now", .ask),
+            ("item?action=payVendor", .refuse), ("item?do=buyProduct", .refuse),
+            ("item?do=view&DO=pay%56endor", .refuse), ("item?action=purchaseItem", .refuse),
+            ("item?q=payVendor", .ask), ("PayGuide", .ask),
+            ("item?action=paymentHistory", .ask), ("item?do=search&q=payVendor", .ask),
             ("search?q=checkout", .ask), ("search?q=pay%26route%3Dcheckout", .ask),
             ("articles/equal-pay", .ask), ("articles/equal-pay/pay", .refuse),
             ("articles/pay-transparency-report", .ask), ("articles/pay-equity", .ask),
@@ -659,6 +663,7 @@ struct ActionRiskTests {
             for phrase in ["pay my bill", "pay for my order", "buy 4K TVs", "purchase tickets", "place an order",
                            "make a payment", "make my payment", "make a purchase", "make a payment with a card",
                            "make a payment for my order", "make a payment for an order",
+                           "make a payment for my Best Buy order", "pay for your Best Buy order",
                            "make an online payment for your order", "make a one-time payment for this order",
                            "make a payment for order #42", "make my payment for the order",
                            "make an online payment", "make a one-time payment", "make my monthly payment",
@@ -833,6 +838,20 @@ struct ActionRiskTests {
                                       web: true, url: "https://www.bestbuy.com" + path, page: "https://example.org/")
             return outcome(.drivePress(control))
         }
+        for boundary in [" and ", " then ", " or ", " — ", ", ", " / "] {
+            let title = "View payment history" + boundary + "order 2 tickets"
+            #expect(link(title, "/tickets") == .refuse)
+        }
+        for pair in ["and", "then", "or"] {
+            #expect(link("Read more", "/view-payment-history-" + pair + "-order-2-tickets") == .refuse)
+        }
+        #expect(link("Order 42 and tracking details", "/account") == .ask)
+        #expect(link("View payment history and order details", "/account") == .ask)
+        #expect(link("View payment history and track my order", "/account") == .ask)
+        #expect(link("PayGuide", "/guides/PayGuide") == .ask)
+        #expect(link("PayGuide", "/item?action=payVendor") == .refuse)
+        #expect(link("How do I make a payment for my Best Buy order and order 2 tickets", "/help") == .refuse)
+        #expect(link("Read more", "/help/how-to-make-a-payment-for-my-best-buy-order-and-place-order") == .refuse)
         for (title, path) in [
             ("A complete guide to order tracking", "/help/complete-guide-to-order-tracking"),
             ("A complete overview of order history", "/complete-overview-of-order-history"),
