@@ -69,7 +69,7 @@ struct MotionLoopback {
                     let revision = try #require(authority.activeRevision)
                     let reference = try #require(witness)
                     let deadline = try #require(refusal.reviewDeadline)
-                    func current() -> Bool {
+                    let current: @MainActor @Sendable () -> Bool = {
                         refusal.reviewCurrent(authorityCurrent: {
                             broker.motionWriterCurrent(grant.id) &&
                                 refusal.writerCurrent(authority, revision: revision)
