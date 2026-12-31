@@ -351,6 +351,11 @@ struct ActionRiskTests {
             ("account/track-your-order-now", .ask), ("account/order-lookup", .ask),
             ("cart/order-yours-now", .refuse), ("cart/order-now", .refuse), ("cart?action=order_now", .refuse),
             ("account/order-history", .ask), ("account/order-tracking", .ask),
+            ("checkouts/cn/abc123", .refuse), ("store/CHECKOUTS/cn/abc123", .refuse),
+            ("?route=%2Fcheckouts%2Fcn%2Fabc123", .refuse), ("check%6Futs", .refuse),
+            ("search?q=checkouts", .ask), ("articles/checkouts-report", .ask),
+            ("employee/pay-stub", .ask), ("employee/pay-stubs", .ask),
+            ("employee/pay-stubs/checkouts/cn/abc123", .refuse), ("employee/pay-stub?action=pay", .refuse),
             ("checkout", .refuse), ("search?route=checkout", .refuse),
             ("search?q=cart&route=help&Route=%2Fpa%79", .refuse), ("check%6Fut?q=help", .refuse)
         ] {
@@ -681,6 +686,8 @@ struct ActionRiskTests {
         for (title, path) in [
             ("Equal pay", "/articles/42"),
             ("A guide to equal pay", "/articles/42"),
+            ("Pay stub", "/employee/pay-stub"),
+            ("Pay stubs", "/employee/pay-stubs"),
             ("Pay gap report", "/articles/42"),
             ("Pay transparency report", "/reports/2026"),
             ("Pay equity", "/reports/2026"),
@@ -707,6 +714,9 @@ struct ActionRiskTests {
             #expect(link(title + " — Buy tickets now", path) == .refuse)
             #expect(link(title + ": Pay remaining balance", path) == .refuse)
         }
+        #expect(link("Pay stubs", "/employee") == .ask)
+        #expect(link("Pay stubs and pay now", "/employee/pay-stubs") == .refuse)
+        #expect(link("Pay stub", "/checkouts/cn/abc123") == .refuse)
         for topic in ["pay-transparency-report", "pay-equity", "pay-parity-research"] {
             let path = "/articles/" + topic
             #expect(link("Read more", path) == .ask)

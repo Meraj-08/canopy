@@ -911,6 +911,16 @@ extension GeneralActionTests {
                                      page: host, form: .inside)
         cases.append(("Checkout host link", "ax_press", .drivePress(nextLink)))
         cases.append(("Checkout host form", "ax_press", .drivePress(nextButton)))
+        let session = "https://shop.example/checkouts/cn/abc123"
+        var sessionLink = nextLink
+        sessionLink.url = session
+        var sessionButton = nextButton
+        sessionButton.page = session
+        let sessionField = RiskControl(role: "AXSearchField", label: "Search", bundle: safari,
+                                       web: true, page: session, focusOnly: true)
+        cases.append(("Checkout session link", "ax_press", .drivePress(sessionLink)))
+        cases.append(("Checkout session form", "ax_press", .drivePress(sessionButton)))
+        cases.append(("Checkout session Return", "press", .shortcut("return", bundle: safari, field: sessionField)))
         let route = "https://shop.example/index.php?route=checkout/checkout"
         for page in [checkout, route] {
             let next = RiskControl(role: "AXButton", label: "Next", bundle: safari, web: true,
@@ -1005,6 +1015,7 @@ extension GeneralActionTests {
         brandedSearch.page = base + "/search"
         brandedSearch.identifier = "payScaleSearch"
         let navigationLinks = [
+            ("Pay stubs", "/employee/pay-stubs"),
             ("How to check payment status", "/help"),
             ("Read more", "/help/how-to-check-payment-status"),
             ("PayScale Salary Calculator", "/salary-calculator"),
@@ -1074,7 +1085,7 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 42)
+        #expect(cases.count == 45)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()

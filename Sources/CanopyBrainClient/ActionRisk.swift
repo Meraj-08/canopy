@@ -471,17 +471,19 @@ extension ActionRisk {
                 if previous == "complete" && viewingHistory(terms, completeAt: index - 1) { continue }
                 // Only the original spelling establishes a standalone verb in search fields, links and routes.
                 // Camel-case splits still expose commands like buyTicketsNow and payWithCard.
+                let payrollRecord = (context == .link || context == .route) &&
+                    terms[index] == "pay" && (next == "stub" || next == "stubs")
                 let standalone = spelling == 0
                 let commandObject = ["tickets", "ticket", "remaining", "outstanding"].contains(next) ||
                     after.dropFirst().first == "now"
                 if (standalone || commandObject), before.isEmpty || ["and", "or", "then"].contains(previous) {
                     // “Pay” can modify a compensation topic. Keep checking the rest of the clause.
                     let compensationTopic = ["gap", "transparency", "equity", "parity"].contains(next)
-                    if terms[index] == "buy" || (terms[index] == "pay" && !compensationTopic) { return true }
+                    if terms[index] == "buy" || (terms[index] == "pay" && !compensationTopic && !payrollRecord) { return true }
                 }
                 // A number after the retailer name can describe a product specification.
                 let retailer = previous == "best" && terms[index] == "buy"
-                if !retailer && !isRecord(at: index) { hasIndependentPaymentWord = true }
+                if !retailer && !payrollRecord && !isRecord(at: index) { hasIndependentPaymentWord = true }
                 // A product number or payment method can qualify a question.
                 // Scope that reading to this verb so later instructions still count.
                 let question = helpQuestion(before)
@@ -726,6 +728,7 @@ extension ActionRisk {
                     var segments: [String] = []
                     for segment in route.components(separatedBy: "/") {
                         let part = segment.lowercased()
+                        if part == "checkouts" { return true }
                         if transactionRecords.contains(part),
                            ["purchase", "payment"].contains(segments.last?.lowercased() ?? "") {
                             segments[segments.count - 1] += "-" + part
