@@ -567,9 +567,11 @@ extension ActionRisk {
                 if !hasQuestionObject, let noun = object.first, ["invoice", "bill", "balance", "total"].contains(noun) {
                     return true
                 }
-                if previous == "to", let action = before.dropLast().last,
-                   ["continue", "press", "select", "swipe", "slide", "go", "ready", "click", "tap",
-                    "proceed", "start"].contains(action) { return true }
+                if previous == "to", let action = before.dropLast().last {
+                    if action == "here", ["click", "tap"].contains(before.dropLast(2).last ?? "") { return true }
+                    if ["continue", "press", "select", "swipe", "slide", "go", "ready", "click", "tap",
+                        "proceed", "start"].contains(action) { return true }
+                }
             }
             // A retailer name alone adds no payment instruction. Let the order
             // rules distinguish “how to place an order” from “place an order”.

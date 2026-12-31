@@ -611,6 +611,21 @@ struct ActionRiskTests {
             #expect(link(title, "/checkout") == .refuse)
             #expect(link(title, path + "?action=payNow") == .refuse)
         }
+        for action in ["buy tickets", "pay vendor", "purchase tickets"] {
+            for prompt in ["Click to ", "Click here to ", "Tap to ", "Tap here to "] {
+                let title = prompt + action
+                let slug = title.lowercased().replacingOccurrences(of: " ", with: "-")
+                #expect(link(title, "/tickets") == .refuse)
+                #expect(link("Where to buy tickets — " + title, "/tickets") == .refuse)
+                #expect(link("Read more", "/events/" + slug) == .refuse)
+                #expect(link("Read more", "/#/events/" + slug) == .refuse)
+            }
+        }
+        for title in ["Where to buy tickets", "How to purchase tickets", "Click here to see where to buy tickets",
+                      "Tap here for details — Where to buy tickets"] {
+            #expect(link(title, "/tickets") == .ask)
+            #expect(link(title, "/checkout") == .refuse)
+        }
         for command in ["Pay", "Pay remaining balance", "Pay vendor", "payNow", "payWithCard",
                         "buyNow", "buyTicketsNow", "Buy tickets", "orderNow"] {
             #expect(link(command, "/help") == .refuse)
