@@ -25,7 +25,8 @@ struct RoutineApprovalTests {
                         request: QuietMenu.RequestedView? = nil, flagged: Bool = false,
                         repeated: Bool = false, stop: Bool = false,
                         liveEnabled: Bool = false, focus: ViewState = ViewState(), afterReady: ViewState? = nil,
-                        deadline: ContinuousClock.Instant? = nil) async throws -> (questions: Int, writes: Int) {
+                        deadline: ContinuousClock.Instant? = nil,
+                        inverse: String? = nil) async throws -> (questions: Int, writes: Int, verified: Bool) {
         let gate = LiveExecutionAuthority(mode: .drive)
         let admitted = gate.admit(startMonitor: { { true } })
         try #require(admitted)
@@ -75,11 +76,42 @@ struct RoutineApprovalTests {
                 if let afterReady { currentFocus = afterReady }
                 if moved { live.label = "Delete" }
                 return true
-            }, requestDeadline: deadline, write: { writes += 1; return .delivered }, effect: { .verified("Fixture changed") }, evidence: "")
+            }, requireVerification: inverse != nil, requestDeadline: deadline ?? view?.deadline,
+            write: {
+                writes += 1
+                if let inverse { live.label = inverse }
+                return .delivered
+            }, effect: {
+                if let inverse {
+                    guard live.label == inverse else { return .none }
+                    if let view, view.uniqueIndex(in: [live.label], after: true) != 0 { return .none }
+                }
+                return .verified("Fixture changed")
+            }, evidence: "")
         let outcome = gate.endCommand(result)
         #expect(outcome.verified == (writes == 1))
         if writes == 0 { #expect(outcome.dispatchCertainty == .notSent) }
-        return (questions, writes)
+        return (questions, writes, outcome.verified)
+    }
+
+    @Test func explicitMarkupToolbarRequestWithArticle() async throws {
+        let item = menu("com.apple.Preview", "View", "Show Markup Toolbar")
+        let inverse = "Hide Markup Toolbar"
+        let text = "Show the Markup Toolbar in Preview"
+        let request = QuietMenu.RequestedView(text, observation: UUID(), revision: 1)
+        let reviewed = try await replay(item, allow: true, inverse: inverse)
+        let typed = try await replay(item, allow: true, request: request, inverse: inverse)
+        #expect(reviewed.questions == 1)
+        #expect(typed.questions == 0)
+        #expect(reviewed.writes == 1 && typed.writes == 1)
+        #expect(reviewed.verified && typed.verified)
+        let denied = try await replay(item, request: request, flagged: true)
+        #expect(denied.questions == 1 && denied.writes == 0)
+        let stopped = try await replay(item, request: request, stop: true)
+        #expect(stopped.writes == 0)
+        for other in ["Don't " + text, text + "?", text + " and Save", "Show the Markup Toolbar in Finder"] {
+            #expect(QuietMenu.RequestedView(other, observation: UUID(), revision: 1) == nil)
+        }
     }
 
     @Test func requestedViewIsSpentEvenOnGrantMismatchOrCancellation() throws {
