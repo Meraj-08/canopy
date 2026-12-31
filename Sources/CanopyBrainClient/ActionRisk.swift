@@ -593,6 +593,15 @@ extension ActionRisk {
         }
     }
 
+    // Match only the subject of this “complete”, within the current clause.
+    private static func describesCompletedOrder(_ before: ArraySlice<String>) -> Bool {
+        let predicate = before.last == "now" ? before.dropLast() : before
+        guard ["is", "was"].contains(predicate.last ?? "") else { return false }
+        var subject = predicate.dropLast()
+        if subject.last?.allSatisfy({ $0.isNumber }) == true { subject = subject.dropLast() }
+        return subject.last == "order"
+    }
+
     private static func orderInstruction(_ terms: [String]) -> Bool {
         for index in terms.indices where terms[index] == "order" {
             let after = terms.dropFirst(index + 1)
@@ -600,7 +609,12 @@ extension ActionRisk {
             if index == 0 || ["and", "then", "or", "please"].contains(terms[index - 1]),
                after.first?.allSatisfy({ $0.isNumber }) == true, let item = after.dropFirst().first,
                !["and", "then", "or"].contains(item),
-               !transactionRecords.contains(item), !orderLookups.contains(item) { return true }
+               !transactionRecords.contains(item), !orderLookups.contains(item) {
+                // A status verb after the ID introduces a predicate.
+                // Continue scanning for another order in the same clause.
+                if after.count > 2, ["is", "was", "has", "had", "will"].contains(item) { continue }
+                return true
+            }
             let object = ["it", "yours"].contains(after.first ?? "")
             let when = object ? after.dropFirst().first : after.first
             guard when == "now" || when == "today" else { continue }
@@ -661,8 +675,7 @@ extension ActionRisk {
                             }
                             let article = ["an", "the", "my", "your", "this"].contains(after.first ?? "")
                             let orderObject = after.dropFirst(article ? 1 : 0).first == "order"
-                            if terms[index] == "complete", !orderObject,
-                               before.suffix(2) == ["order", "is"] || before.suffix(3) == ["order", "is", "now"] {
+                            if terms[index] == "complete", !orderObject, describesCompletedOrder(before) {
                                 continue
                             }
                             guard helpQuestion(before), orderObject else { return true }

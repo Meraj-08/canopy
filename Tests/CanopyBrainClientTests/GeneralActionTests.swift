@@ -905,6 +905,8 @@ extension GeneralActionTests {
                 windowClear: true, windowTitle: "Checkout")))
         }
         for (title, path) in [("Order 2 tickets", "/tickets"),
+                              ("Order #42 is complete and order 2 tickets", "/tickets"),
+                              ("Order #42 has shipped", "/checkout"),
                               ("Order #42 details and order 2 tickets", "/tickets"),
                               ("Read more", "/account/order/42/tracking/checkout"),
                               ("View payment history and order 2 tickets", "/tickets"),
@@ -1027,6 +1029,8 @@ extension GeneralActionTests {
         brandedSearch.page = base + "/search"
         brandedSearch.identifier = "payScaleSearch"
         let navigationLinks = [
+            ("Order #42 is complete", "/account/orders/42"), ("Order #42 has shipped", "/account/orders/42"),
+            ("Read more", "/account/order-42-is-now-complete"), ("Read more", "/account/order-42-has-shipped"),
             ("Order #42 details", "/account"), ("Read more", "/account/order/42/tracking"),
             ("View payment history and order details", "/account"),
             ("How do I make a payment for my Best Buy order?", "/help"),
@@ -1115,7 +1119,7 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 52)
+        #expect(cases.count == 54)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()

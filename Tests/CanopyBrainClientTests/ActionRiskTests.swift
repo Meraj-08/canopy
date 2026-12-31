@@ -972,6 +972,22 @@ struct ActionRiskTests {
             }
         }
         let receipts = "/account/receipts"
+        for subject in ["Order", "Order #42", "Your order 123"] {
+            for predicate in ["is complete", "is now complete", "has shipped", "has been delivered",
+                              "was cancelled", "is ready for pickup", "will arrive today"] {
+                let status = subject + " " + predicate
+                let slug = "/account/" + status.lowercased().replacingOccurrences(of: "#", with: "")
+                    .replacingOccurrences(of: " ", with: "-")
+                #expect(link(status, "/account/orders/42") == .ask)
+                #expect(link("Read more", slug) == .ask)
+                #expect(link(status + " and order 2 tickets", "/tickets") == .refuse)
+                #expect(link(status + " — Complete your order", receipts) == .refuse)
+                #expect(link("Read more", slug + "-then-order-2-tickets") == .refuse)
+                #expect(link(status, "/checkout") == .refuse)
+            }
+        }
+        #expect(link("Order #42 is complete your order", receipts) == .refuse)
+        #expect(link("Order #42 is — Complete", receipts) == .refuse)
         for status in ["Your order is complete", "Order is complete", "Your order is now complete"] {
             let title = status + " — View receipt"
             let slug = "/account/" + status.lowercased().replacingOccurrences(of: " ", with: "-")
