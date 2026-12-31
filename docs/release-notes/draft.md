@@ -4,7 +4,7 @@ Canopy brings Pip to your Mac. Type a request or use your voice to get help in t
 
 ## Three things to try
 
-- **Make room beside your notes.** Bring TextEdit forward, choose **Act** and type “Move TextEdit left”. With Accessibility permission, Pip can move the window locally without a model or internet connection.
+- **Make room beside your notes.** For **Act**, allow pointer and keyboard control in Canopy and grant Canopy **Accessibility** and **Input Monitoring** in macOS. Bring TextEdit forward and type “Move TextEdit left” in Act. This runs locally without a model or internet connection.
 - **Find your way around an app.** Choose **Guide** and ask where to click next. Pip can point to a control or give written directions while you do the clicking and typing.
 - **Step away from a progress bar.** Type “Tell me when my download finishes”, choose the window showing progress and click **Start**. Watch looks for signs of completion or failure and gives you a written notice. Check the app before closing it, since Watch can miss a change or misread the result.
 
@@ -12,7 +12,7 @@ Canopy brings Pip to your Mac. Type a request or use your voice to get help in t
 
 If a window changes after Pip takes a look, a button may have moved. Pip checks the target again and stops if it can’t confirm where to click. An expired approval can’t authorize another click or keystroke.
 
-Click **Stop** or press **Esc** twice to take over. Open **History** to see which steps Pip could verify and where it stopped.
+Click **Stop** to take over. With **Input Monitoring** enabled, you can also press **Esc** twice from any app. Open **History** to see which steps Pip could verify and where it stopped.
 
 ## Availability
 
