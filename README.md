@@ -6,7 +6,7 @@
   <a href="https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-sky-adhoc.dmg"><img src="docs/images/download-macos.svg" alt="Download for macOS (Canopy v0.1.0 DMG)" width="260"></a><br>
   <strong>Canopy v0.1.0 Public Preview</strong> · Apple silicon · macOS 14+ · 41.9 MB<br>
   <strong>Ad-hoc signed only. No Apple Developer ID signature or notarization.</strong><br>
-  Manual installation and updates · <a href="https://github.com/Meraj-08/canopy/releases/tag/v0.1.0">Changelog, checksums and instructions</a>
+  Manual installation and updates · <a href="#install">Verify and install</a> · <a href="https://github.com/Meraj-08/canopy/releases/tag/v0.1.0">Changelog</a>
 </p>
 
 <p align="center">
