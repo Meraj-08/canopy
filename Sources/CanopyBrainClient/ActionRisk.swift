@@ -873,11 +873,13 @@ extension ActionRisk {
                         default: segments.append(segment)
                         }
                     }
-                    // Resolve exact terminal record names before tokenization loses segment boundaries.
-                    switch segments.last?.lowercased() {
-                    case "track": segments[segments.count - 1] = "tracking"
-                    case "invoice.pdf": segments[segments.count - 1] = "invoice"
-                    default: break
+                    // Ignore trailing slashes only when finding the terminal record name.
+                    if let last = segments.lastIndex(where: { !$0.isEmpty }) {
+                        switch segments[last].lowercased() {
+                        case "track": segments[last] = "tracking"
+                        case "invoice.pdf": segments[last] = "invoice"
+                        default: break
+                        }
                     }
                     return requiresUser(segments.joined(separator: "/"), bundle: bundle, context: .route)
                 }

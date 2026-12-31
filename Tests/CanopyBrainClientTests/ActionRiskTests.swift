@@ -940,6 +940,21 @@ struct ActionRiskTests {
                 #expect(link("Read more", "/#" + route) == .ask)
             }
         }
+        for ending in ["", "/", "//"] {
+            #expect(link("Read more", "/order/2/tickets" + ending) == .refuse)
+            #expect(link("Read more", "/order/2/track/tickets" + ending) == .refuse)
+            #expect(link("Read more", "/order/2/invoice.pdf/books" + ending) == .refuse)
+            for record in ["track", "tracking", "lookup", "details", "status", "receipt", "invoice", "invoice.pdf"] {
+                let path = "/account/order/42/" + record + ending
+                let encoded = "/?route=" + path.replacingOccurrences(of: "/", with: "%2F")
+                for route in [path, "/#" + path, encoded] {
+                    #expect(link("Track your order", route) == .ask)
+                    #expect(link("Pay now", route) == .refuse)
+                }
+                #expect(link("Read more", path + "?action=payVendor") == .refuse)
+                #expect(link("Read more", path + "/checkout") == .refuse)
+            }
+        }
         for lookup in ["track", "tracking", "lookup", "details", "status"] {
             let path = "/account/order/42/" + lookup
             #expect(link("Track your order", path) == .ask)
