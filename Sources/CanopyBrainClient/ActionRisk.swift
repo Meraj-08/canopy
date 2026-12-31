@@ -616,6 +616,28 @@ extension ActionRisk {
     private static let shippingMonthNumber = "(?:0?[1-9]|1[0-2])"
     private static let shippingDay = "(?:0?[1-9]|[12][0-9]|3[01])"
 
+    // Preserve a complete date before splitting clauses or route segments. Only a numbered
+    // record supplies context. The existing status check still has to match the whole update.
+    private static func normalizeOrderDates(_ text: String, context: RiskText) -> String {
+        let prefix: String
+        switch context {
+        case .link where text.contains("#"): prefix = #"\border[ \t]+#[0-9]+[ \t]+[a-z][a-z \t]*[ \t]"#
+        case .route: prefix = #"(?:^|/)account/order[/-][0-9]+[/-][a-z][a-z /-]*[/-]"#
+        default: return text
+        }
+        let year = "[0-9]{4}", month = shippingMonthNumber, day = shippingDay
+        let formats = [(year, month, day, "$1$2 $4 $5"),
+                       (month, day, year, "$1$5 $2 $4"),
+                       (day, month, year, "$1$5 $4 $2")]
+        var result = text
+        for (first, middle, last, replacement) in formats {
+            // Require the same separator twice. Ambiguous dates need no locale decision.
+            let pattern = #"(?i)(\#(prefix))(\#(first))([./-])(\#(middle))\3(\#(last))\b"#
+            result = result.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
+        }
+        return result
+    }
+
     // Accept one date and one carrier in either order, leaving the exact status to check.
     private static let shippingDetailSuffix: String = {
         let carrier = " via (?:ups|usps|dhl|fed ?ex)"
@@ -712,10 +734,10 @@ extension ActionRisk {
                     orderText = orderText.replacingOccurrences(
                         of: #"(?i)\b(\#(shippingMonth))\.(?=[ \t]+\#(shippingDay)\b)"#,
                         with: "$1", options: .regularExpression
-                    ).replacingOccurrences(
-                        of: #"\b([0-9]{4})/(\#(shippingMonthNumber))/(\#(shippingDay))\b"#,
-                        with: "$1 $2 $3", options: .regularExpression
                     )
+                }
+                orderText = normalizeOrderDates(orderText, context: context)
+                if context == .link, name.contains("#") {
                     // Drop only the clock detail of a numbered update before the colon
                     // splits it. The remaining status must still match in full.
                     orderText = orderText.replacingOccurrences(
@@ -738,7 +760,7 @@ extension ActionRisk {
                 // letting a lookup verb in an earlier clause qualify the command.
                 if clauses.count > 1 {
                     // Only a slash starts a route segment. A dot can belong to a filename.
-                    let segments = context == .route ? name.split(separator: "/").map { wordSequences(String($0)) } : clauses
+                    let segments = context == .route ? orderText.split(separator: "/").map { wordSequences(String($0)) } : clauses
                     for spelling in sequences.indices {
                         var terms: [String] = []
                         var starts = Set<Int>()

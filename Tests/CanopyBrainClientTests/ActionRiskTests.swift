@@ -2,6 +2,13 @@ import Foundation
 import Testing
 @testable import CanopyBrainClient
 
+// Shared by policy and synthetic Drive checks for all three date orders.
+let numberedDeliveryDates = [["2026", "05", "21"], ["05", "21", "2026"], ["21", "05", "2026"]].flatMap { parts in
+    ["/", ".", "-"].flatMap { separator in
+        ["", " at 3:00 PM"].map { parts.joined(separator: separator) + $0 }
+    }
+}
+
 @Suite("Native action risk")
 struct ActionRiskTests {
     enum Outcome: String { case run, ask, refuse }
@@ -1031,7 +1038,24 @@ struct ActionRiskTests {
             #expect(link("Read more", "/shop/order-2-" + slug) == .refuse)
             #expect(link("Read more", "/shop/order/2/" + slug) == .refuse)
         }
-        for update in ["shipped on Sept. 12", "delivered on 2026/05/05", "shipped via UPS on Jan. 3",
+        for date in ["13/21/2026", "05/32/2026", "00/12/2026", "21/05", "05/21-2026",
+                     "05/21/20261", "05/21/2026 tickets"] {
+            #expect(link("Order #42 delivered on " + date, "/account/orders/42") == .refuse)
+        }
+        for date in numberedDeliveryDates {
+            let title = "Order #42 delivered on " + date
+            let path = "/account/order/42/delivered-on-" + String(date.prefix { $0 != " " })
+            #expect(link(title, "/account/orders/42") == .ask)
+            #expect(link(title, path) == .ask)
+            #expect(link(title, path + "/checkout") == .refuse)
+            #expect(link(title, path + "/order/2/tickets") == .refuse)
+            #expect(link(title + " — Pay now", "/account/orders/42") == .refuse)
+            #expect(link(title + " and order 2 tickets", "/shop") == .refuse)
+            #expect(link("Order 2 delivered on " + date + " tickets", "/shop") == .refuse)
+        }
+        for update in ["shipped on 5/9/2026", "delivered on 21/5/2026 at 3:00 PM",
+                       "shipped via UPS on 5/21/2026", "delivered on 05-21-2026 via DHL",
+                       "shipped on Sept. 12", "delivered on 2026/05/05", "shipped via UPS on Jan. 3",
                        "shipped on Dec. 31 at 14:20", "delivered on 2026.05.05", "shipped on Feb. 1",
                        "delivered on 2026/5/5 at 3:00 PM", "shipped on Sep. 12 via FedEx",
                        "delivered today at 3:00 PM", "shipped yesterday at 14:20", "out for delivery at 09:30"] {

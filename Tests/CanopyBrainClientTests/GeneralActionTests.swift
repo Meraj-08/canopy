@@ -928,6 +928,11 @@ extension GeneralActionTests {
                 cases.append((link.label, "ax_press", .drivePress(link)))
             }
         }
+        for date in numberedDeliveryDates {
+            let link = RiskControl(role: "AXLink", label: "Order #42 delivered on " + date + " — Pay now",
+                                   bundle: safari, web: true, url: "https://shop.example/account/orders/42")
+            cases.append((link.label, "ax_press", .drivePress(link)))
+        }
         for (title, path) in [("Order 2 tickets", "/tickets"),
                               ("Order #42 shipping details", "/account/order/42/shipping-details/order/2/tickets"),
                               ("Order #42 tracking number", "/account/order/42/tracking-number?action=payVendor"),
@@ -1093,7 +1098,8 @@ extension GeneralActionTests {
         var brandedSearch = field
         brandedSearch.page = base + "/search"
         brandedSearch.identifier = "payScaleSearch"
-        let navigationLinks = [
+        let deliveries = numberedDeliveryDates.map { ("Order #42 delivered on " + $0, "/account/orders/42") }
+        let navigationLinks = (deliveries + [
             ("Order #42 delivered today at 3:00 PM", "/account/orders/42"),
             ("Order #42 shipped on Dec. 31 at 14:20", "/account/orders/42"),
             ("Order #42 delivered on 2026/5/5 at 3:00 PM", "/account/orders/42"),
@@ -1183,7 +1189,7 @@ extension GeneralActionTests {
             ("View complete payment history", "/account/payment-history"),
             ("Order tracking", "/account/order-tracking"),
             ("Best Buy Order Lookup", "/account/orders")
-        ].map { title, path in
+        ]).map { title, path in
             RiskControl(role: "AXLink", label: title, bundle: "com.apple.Safari",
                         web: true, url: base + path, page: base)
         }
@@ -1271,7 +1277,7 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 121)
+        #expect(cases.count == 121 + numberedDeliveryDates.count)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()
