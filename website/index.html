@@ -28,16 +28,22 @@
       <nav id="navigation" aria-label="Page"><a href="#demo">Demo</a><a href="#overview">How it works</a><a href="#compare">Compare</a><a href="#faq">FAQ</a></nav>
       <div class="tools">
         <a class="repo" href="https://github.com/Meraj-08/canopy" aria-label="Canopy on GitHub" title="Canopy on GitHub"><svg aria-hidden="true"><use href="#git"/></svg></a>
-        <button class="pill small" data-install>Get started <svg aria-hidden="true"><use href="#up"/></svg></button>
+        <a class="pill small" href="#download">Get Canopy <svg aria-hidden="true"><use href="#up"/></svg></a>
         <button class="burger" aria-label="Navigation menu" aria-controls="navigation" aria-expanded="false"><span></span><span></span></button>
       </div>
     </header>
     <div class="intro">
       <h1>Your Mac, <em>in your words.</em></h1>
       <p>Ask Canopy to open apps, move windows or edit text. <br>Type or speak in English or Hindi. Preview before you run.</p>
-      <div class="hero-actions">
-        <button class="pill" data-install><svg aria-hidden="true"><use href="#apple"/></svg>Build for Mac</button>
+      <div class="hero-actions" id="download">
+        <a class="pill" aria-describedby="release signing" href="https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-adhoc.dmg"><svg aria-hidden="true"><use href="#apple"/></svg>Download for macOS</a>
         <button class="pill play" id="play-demo"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 4.6c0-1.4 1-2.1 2.2-1.4l9.1 5.5c1.1.65 1.1 1.95 0 2.6l-9.1 5.5C6 17.5 5 16.8 5 15.4Z"/></svg>Play demo</button>
+      </div>
+      <div class="release-info">
+        <strong id="release">Canopy v0.1.0 Public Preview · Apple silicon · macOS 14+ · 54.3 MB</strong>
+        <span id="signing">Ad-hoc signed only. No Apple Developer ID signature or notarization.</span>
+        <span>Manual installation and updates.</span>
+        <span class="release-links"><a href="#setup">Verify and install</a> <button data-install>Build from source</button></span>
       </div>
     </div>
     <div id="demo" tabindex="-1" role="region" aria-label="Interactive Mac demo">
@@ -338,7 +344,7 @@
           <thead>
             <tr>
               <td></td>
-              <th scope="col">Canopy<span>Build from source</span></th>
+              <th scope="col">Canopy<span>Public Preview</span></th>
               <th scope="col">Freefall<span>Mac download</span></th>
               <th scope="col">Skydive<span>In ChatGPT</span></th>
             </tr>
@@ -346,7 +352,7 @@
           <tbody>
             <tr>
               <th scope="row"><span class="key"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8m-4-3v3"/></svg>Mac support</span></th>
-              <td>macOS 14+</td><td>macOS 14+<br>Apple silicon</td><td>macOS 26+</td>
+              <td>macOS 14+<br>Apple silicon (DMG)</td><td>macOS 14+<br>Apple silicon</td><td>macOS 26+</td>
             </tr>
             <tr>
               <th scope="row"><span class="key"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10a7 7 0 0 0 14 0m-7 7v5m-4 0h8"/></svg>How you ask</span></th>
@@ -420,10 +426,18 @@
   </section>
   <section class="closing">
     <img src="assets/pip.png" alt="">
-    <h2>Make your Mac <em>your own.</em></h2>
-    <p>Build Canopy from source for macOS 14 or later.</p>
+    <h2 id="setup" tabindex="-1">Install <em>Canopy.</em></h2>
+    <div class="setup-guide">
+      <a href="https://github.com/Meraj-08/canopy/releases/tag/v0.1.0">v0.1.0 changelog, checksums and instructions</a>
+      <ol>
+        <li>Save the <a href="#download">Mac download</a> in Downloads. Before opening the DMG, run the checksum command from the release page in Terminal. Stop unless it says <strong>OK</strong>.</li>
+        <li>Quit any older copy of Canopy. Open the DMG, drag Canopy to Applications, eject the disk and launch Canopy from Applications.</li>
+        <li>Only if macOS warns about an unverified developer on first launch and you trust the verified download, follow <a href="https://support.apple.com/en-us/102445">Apple’s guidance</a>. In System Settings → Privacy &amp; Security, choose Open Anyway for Canopy.</li>
+      </ol>
+      <strong>Never bypass damage or malware warnings or disable security protections.</strong>
+    </div>
     <div class="end-actions">
-      <button class="pill" data-install><svg aria-hidden="true"><use href="#apple"/></svg>Build for Mac</button>
+      <button class="pill" data-install><svg aria-hidden="true"><use href="#apple"/></svg>Build from source</button>
       <a href="https://github.com/Meraj-08/canopy#try-it-offline">Try the offline demo <svg aria-hidden="true"><use href="#up"/></svg></a>
     </div>
   </section>
@@ -431,7 +445,7 @@
   <section id="handbook" hidden>
     <header class="mast">
       <a class="brand" href="#top"><img src="assets/pip.png" alt="">Canopy</a>
-      <button class="pill small" data-install>Build for Mac</button>
+      <button class="pill small" data-install>Build from source</button>
     </header>
     <div class="reading">
       <a href="#top">← Back to Canopy</a>
@@ -493,7 +507,7 @@
     </nav>
     <nav aria-labelledby="foot-guides">
       <h3 id="foot-guides">Guides</h3>
-      <button type="button" data-install>Build for Mac</button>
+      <button type="button" data-install>Build from source</button>
       <a href="#shortcuts-guide">Keyboard shortcuts</a>
       <a href="#control">Control modes</a>
       <a href="https://github.com/Meraj-08/canopy#connect-an-agent">Connect an agent <svg aria-hidden="true"><use href="#up"/></svg></a>
@@ -510,7 +524,7 @@
 <dialog id="install" aria-labelledby="install-title">
   <button class="dismiss" aria-label="Close guide" autofocus>×</button>
   <p class="overline">From source</p>
-  <h2 id="install-title">Build for Mac</h2>
+  <h2 id="install-title">Build from source</h2>
   <p>You’ll need macOS 14 or later, Git, Swift 6 and Python 3.11 or later. This developer build includes Pip, Workspace and task history.</p>
   <h3>1. Build in Terminal</h3>
   <p>Start in a folder without an existing canopy checkout. Use an internet connection to clone the source and install dependencies.</p>
