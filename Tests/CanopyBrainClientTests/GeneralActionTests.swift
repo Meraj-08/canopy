@@ -1025,6 +1025,8 @@ extension GeneralActionTests {
             ("View order details and payment history", "/account/orders"),
             ("View records", "/account/view-order-details-and-payment-history"),
             ("Download payment receipt", "/receipts/42"),
+            ("Download payment receipt for order #42", "/receipts/42"),
+            ("Read more", "/account/payment-receipt-for-order-42"),
             ("View receipt", "/account/payment-receipt"),
             ("How do I make a payment?", "/help"),
             ("Read more", "/help/how-to-make-a-payment"),

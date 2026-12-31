@@ -530,6 +530,11 @@ extension ActionRisk {
                 if terms[index] == "order" {
                     let next = terms.dropFirst(index + 1).first
                     let prefix = terms.prefix(index)
+                    // “Receipt for order #42” names the record's subject. Qualify
+                    // only this order, never a later command or another segment.
+                    if (context == .link || context == .route), prefix.last == "for",
+                       let record = prefix.dropLast().last, transactionRecords.contains(record),
+                       !hasIndependentPaymentWord { continue }
                     let lookup = prefix.contains(where: ["track", "view", "find", "check"].contains) ||
                         next == "tracking" || next == "details" || next == "lookup"
                     // The retailer can appear anywhere in an order lookup.

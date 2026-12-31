@@ -825,6 +825,26 @@ struct ActionRiskTests {
                                        web: true, url: "https://checkout.shop.example" + path)
             #expect(outcome(.drivePress(checkout)) == .refuse)
         }
+        for (record, reference, slug) in [
+            ("payment receipt", "order #42", "order-42"),
+            ("purchase receipt", "order AB-42", "order-ab-42"),
+            ("payment history", "order ID 42", "order-id-42"),
+            ("payment status", "order number A42", "order-number-a42")
+        ] {
+            let title = "Download " + record + " for " + reference
+            let path = "/account/" + record.replacingOccurrences(of: " ", with: "-") + "-for-" + slug
+            #expect(link(title, "/receipts/42") == .ask)
+            #expect(link("Read more", path) == .ask)
+            #expect(link(title + " and pay now", path) == .refuse)
+            #expect(link(title, path + "-and-order-now") == .refuse)
+            #expect(link(title, path + "/checkout") == .refuse)
+            #expect(link(title, path + "?action=pay") == .refuse)
+            let button = RiskControl(role: "AXButton", label: title, bundle: "com.apple.Safari", web: true)
+            #expect(outcome(.drivePress(button)) == .refuse)
+        }
+        #expect(link("Download payment receipt and order 42 tickets", "/receipts") == .refuse)
+        #expect(link("Download payment receipt for order #42 and place order", "/receipts") == .refuse)
+        #expect(link("Read more", "/payment-receipt-and-order-42-tickets") == .refuse)
         #expect(link("Confirm payment receipt", "/receipts/42") == .refuse)
         #expect(link("View receipt", "/payment/confirm/receipt") == .refuse)
         let statusHelp = "/help/how-to-check-payment-status"
