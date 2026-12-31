@@ -1018,6 +1018,8 @@ extension GeneralActionTests {
         brandedSearch.page = base + "/search"
         brandedSearch.identifier = "payScaleSearch"
         let navigationLinks = [
+            ("How do I make a payment for my order?", "/help"),
+            ("Read more", "/help/how-to-make-a-payment-for-my-order"),
             ("How to change your payment method", "/help"),
             ("Read more", "/help/how-to-make-an-online-payment"),
             ("How do I place an order at Best Buy?", "/help"),

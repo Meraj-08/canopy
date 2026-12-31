@@ -658,6 +658,9 @@ struct ActionRiskTests {
                        "How do we", "Where could I", "How should I", "Where can we"] {
             for phrase in ["pay my bill", "pay for my order", "buy 4K TVs", "purchase tickets", "place an order",
                            "make a payment", "make my payment", "make a purchase", "make a payment with a card",
+                           "make a payment for my order", "make a payment for an order",
+                           "make an online payment for your order", "make a one-time payment for this order",
+                           "make a payment for order #42", "make my payment for the order",
                            "make an online payment", "make a one-time payment", "make my monthly payment",
                            "make an online payment with a card", "change your payment method",
                            "update my default payment method", "add a new payment method",
@@ -682,6 +685,13 @@ struct ActionRiskTests {
         #expect(link("Read more", "/help/how-to-make-an-online-payment-and-pay-now") == .refuse)
         #expect(link("Read more", "/help/how-to/change-your-payment-method") == .refuse)
         #expect(link("How to change your password then confirm payment", "/help") == .refuse)
+        let paymentOrderHelp = "How to make a payment for my order"
+        let orderPath = "/help/how-to-make-a-payment-for-my-order"
+        #expect(link(paymentOrderHelp + " and place an order", orderPath) == .refuse)
+        #expect(link(paymentOrderHelp + " then order now", orderPath) == .refuse)
+        #expect(link(paymentOrderHelp, orderPath + "-and-confirm-order") == .refuse)
+        #expect(link(paymentOrderHelp, orderPath + "/payment") == .refuse)
+        #expect(link("How to make a payment then order tickets", "/help") == .refuse)
         let paymentHelp = "/help/how-to-make-a-payment"
         #expect(link("Make a payment", paymentHelp) == .refuse)
         #expect(link("How do I make a payment? Make a purchase", paymentHelp) == .refuse)

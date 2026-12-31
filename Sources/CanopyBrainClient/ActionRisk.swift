@@ -549,13 +549,16 @@ extension ActionRisk {
                      "please", "start", "express", "securely", "continue"].contains(previous) ||
                     (terms[index] == "pay" && ["apple", "google"].contains(previous)) { return true }
 
-                // Bind only the object of this question, as in “how to pay for your order”.
-                var object = payQuestion && next == "for" ? after.dropFirst() : after
+                // “Pay for” and “make a payment for” qualify only the adjacent object.
+                let paymentFor = nounQuestion && terms[index] == "payment" && next == "for" &&
+                    (context == .link || context == .route)
+                let hasQuestionObject = payQuestion || paymentFor
+                var object = hasQuestionObject && next == "for" ? after.dropFirst() : after
                 if ["a", "an", "the", "my", "your", "this"].contains(object.first ?? "") {
                     object = object.dropFirst()
                 }
-                if payQuestion && object.first == "order" { questionTerms.insert(object.startIndex) }
-                if !payQuestion, let noun = object.first, ["invoice", "bill", "balance", "total"].contains(noun) {
+                if hasQuestionObject && object.first == "order" { questionTerms.insert(object.startIndex) }
+                if !hasQuestionObject, let noun = object.first, ["invoice", "bill", "balance", "total"].contains(noun) {
                     return true
                 }
                 if previous == "to", let action = before.dropLast().last,
