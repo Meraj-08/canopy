@@ -92,11 +92,15 @@ For an authorized installation, place the host executable in a trusted, stable l
 }
 ```
 
-Chrome launches the relay for one popup. A one-use code selects an ephemeral Unix socket in the user's home directory. Only the same OS user can connect and the app accepts one client. Trust the local user account, native host and extension installation. There is no network listener, saved pairing, profile enumeration or daemon. Removing this host registration and the extension disconnects the integration.
+Chrome launches the relay for one popup. Before reading a pairing frame, the relay checks the registration above. It requires the name `dev.canopy.tab`, type `stdio`, an absolute path to the running host file and exactly one allowed origin equal to Chrome’s sole launch argument (`chrome-extension://`, 32 lowercase letters a through p, then `/`). Missing or ambiguous registrations stop pairing for every action. Page text and popup message fields cannot establish the caller’s origin.
+
+This check assumes a trusted local installation and Chrome launch. A local process can supply launch arguments. The check does not authenticate the receiving Canopy process or map a Chrome window to a native window. Before chart bytes could leave the popup, the extension would need to verify the intended Canopy recipient for that exchange. A transfer would also need a fresh, separate user grant for the exact Keynote document and slide. Placing the result in a specific Mail draft would require its own destination grant. Neither identification nor draft creation permits sending mail.
+
+A one-use code selects an ephemeral Unix socket in the user's home directory. Only the same OS user can connect and the app accepts one client. Trust the local user account, native host and extension installation. There is no network listener, saved pairing, profile enumeration or daemon. Removing this host registration and the extension disconnects the integration.
 
 ### Offline checks
 
-Run `node --test integrations/chrome/tests/tab.test.mjs` with Node 22+ and `swift test -j 1 --filter ChromeTabTests` with Python 3 available. The Node tests use synthetic extension API, popup and DOM fixtures. The Swift tests cover policy, state transitions and a disposable socket round trip with the real relay and a synthetic messaging client. These tests do not validate Chrome installation, live browser permissions, actual site behavior or a signed release.
+Run `node --test integrations/chrome/tests/tab.test.mjs` with Node 22+, `python3 integrations/chrome/tests/test_native_host.py` and `swift test -j 1 --filter ChromeTabTests` with Python 3 available. The Python tests use temporary registrations and a synthetic socket listener to check refusals before connection and exercise the relay protocol. The Node tests use synthetic extension API, popup and DOM fixtures. The Swift tests cover policy, state transitions and a disposable socket round trip with the real relay and a synthetic messaging client. These tests do not validate Chrome installation, live browser permissions, actual site behavior or a signed release.
 
 ## Act (Safari / Chrome-family) vs Canopy Browser Pane
 

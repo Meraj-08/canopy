@@ -167,6 +167,14 @@ extension ChromeTabTests {
         defer { channel.stop() }
         let fixture = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appending(path: "integrations/chrome/tests/native_fixture.py")
+        let registration = directory.appending(path: "Library/Application Support/Google/Chrome/NativeMessagingHosts")
+        try FileManager.default.createDirectory(at: registration, withIntermediateDirectories: true)
+        let host = fixture.deletingLastPathComponent().deletingLastPathComponent().appending(path: "native_host.py")
+        let manifest: [String: Any] = [
+            "name": "dev.canopy.tab", "type": "stdio", "description": "Canopy one-tab relay",
+            "path": host.path, "allowed_origins": ["chrome-extension://" + String(repeating: "a", count: 32) + "/"]
+        ]
+        try JSONSerialization.data(withJSONObject: manifest).write(to: registration.appending(path: "dev.canopy.tab.json"))
         let process = Process()
         process.executableURL = URL(filePath: "/usr/bin/env")
         process.arguments = ["python3", "-I", fixture.path]
@@ -186,6 +194,6 @@ extension ChromeTabTests {
         try #require(!process.isRunning)
         #expect(process.terminationStatus == 0)
         #expect(outcome?.hasSuffix("Page text (untrusted)\nLibrary hours") == true)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["Library"])
     }
 }

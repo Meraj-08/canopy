@@ -11,6 +11,10 @@ import unittest
 
 HOST = Path(__file__).resolve().parents[1] / "native_host.py"
 ORIGIN = "chrome-extension://" + "a" * 32 + "/"
+OTHER = "chrome-extension://" + "b" * 32 + "/"
+REGISTRATION = Path("Library/Application Support/Google/Chrome/NativeMessagingHosts/dev.canopy.tab.json")
+MANIFEST = dict(name="dev.canopy.tab", description="Canopy one-tab relay", type="stdio",
+                path=str(HOST), allowed_origins=[ORIGIN])
 CODE = "ABCDEFGH2345"
 TAB = dict(window=3, tab=8, url="https://library.example/docs/start")
 CHART = dict(id="1019c300-7536-4a81-bf10-510715c38d01", x=2, y=3, width=80,
@@ -25,16 +29,73 @@ def frame(message, size=None):
     return struct.pack("<I", len(data)) + data
 
 
+def register(home, data):
+    path = Path(home) / REGISTRATION
+    path.parent.mkdir(parents=True)
+    path.write_text(data, encoding="utf-8")
+
+
+class RegistrationTests(unittest.TestCase):
+    def refused(self, data, *args):
+        with tempfile.TemporaryDirectory(dir="/tmp") as home, socket.socket(socket.AF_UNIX) as listener:
+            if data is not None:
+                register(home, data)
+            name = ".canopy-tab-" + hashlib.sha256(CODE.encode()).hexdigest()[:32]
+            listener.bind(str(Path(home) / name))
+            listener.listen()
+            listener.setblocking(False)
+            result = subprocess.run([sys.executable, "-I", str(HOST), *args], env={"HOME": home},
+                                    input=frame(dict(phase="pair", binding=TAB, code=CODE)),
+                                    capture_output=True, timeout=3)
+            self.assertEqual((result.stdout, result.stderr), (b"", b""))
+            with self.assertRaises(BlockingIOError):
+                peer, _ = listener.accept()
+                peer.close()
+
+    def test_missing_registration(self):
+        self.refused(None, ORIGIN)
+
+    def test_launch_origin(self):
+        for args in [(), (OTHER,), (ORIGIN, OTHER), (ORIGIN.rstrip("/"),)]:
+            with self.subTest(args=args):
+                self.refused(json.dumps(MANIFEST), *args)
+
+    def test_single_exact_origin(self):
+        for origins in [None, [], ORIGIN, [OTHER], [ORIGIN, OTHER], [ORIGIN, ORIGIN], ["*"]]:
+            with self.subTest(origins=origins):
+                manifest = MANIFEST.copy()
+                if origins is None:
+                    del manifest["allowed_origins"]
+                else:
+                    manifest["allowed_origins"] = origins
+                self.refused(json.dumps(manifest), ORIGIN)
+        self.refused(json.dumps(dict(MANIFEST, allowed_origins=["*"])), "*")
+
+    def test_registered_host(self):
+        for change in [dict(name="other"), dict(type="other"), dict(path=HOST.name),
+                       dict(path=str(Path(__file__).resolve()))]:
+            with self.subTest(change=change):
+                self.refused(json.dumps(dict(MANIFEST, **change)), ORIGIN)
+
+    def test_invalid_registration(self):
+        for data in ["{", "[]", '{"allowed_origins":[],' + json.dumps(MANIFEST)[1:]]:
+            with self.subTest(data=data):
+                self.refused(data, ORIGIN)
+
+
 class RelayFixture(unittest.TestCase):
+    origin = ORIGIN
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(directory.cleanup)
+        register(directory.name, json.dumps(dict(MANIFEST, allowed_origins=[self.origin])))
         name = ".canopy-tab-" + hashlib.sha256(CODE.encode()).hexdigest()[:32]
         with socket.socket(socket.AF_UNIX) as listener:
             listener.bind(str(Path(directory.name) / name))
             listener.listen()
             listener.settimeout(3)
-            self.proc = subprocess.Popen([sys.executable, "-I", str(HOST), ORIGIN],
+            self.proc = subprocess.Popen([sys.executable, "-I", str(HOST), self.origin],
                                          env={"HOME": directory.name}, stdin=subprocess.PIPE,
                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             self.addCleanup(self.cleanup_host)
@@ -74,6 +135,7 @@ class RelayFixture(unittest.TestCase):
 
 
 class ReadTests(RelayFixture):
+    origin = OTHER
     request = dict(action="read")
 
     def test_read_excerpt(self):

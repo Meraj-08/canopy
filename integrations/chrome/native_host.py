@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import select
 import socket
@@ -71,8 +72,25 @@ def read_frame(fd, other, phase, fields):
     return header + data, message
 
 
+def registered_caller(args):
+    # Chrome supplies the caller at launch, outside the popup message stream.
+    if len(args) != 1 or not re.fullmatch(r"chrome-extension://[a-p]{32}/", args[0]):
+        return False
+    registration = Path.home() / "Library/Application Support/Google/Chrome/NativeMessagingHosts/dev.canopy.tab.json"
+    with registration.open(encoding="utf-8") as stream:
+        manifest = json.load(stream, object_pairs_hook=unique_fields)
+    if not isinstance(manifest, dict):
+        return False
+    path = manifest.get("path")
+    return (manifest.get("name") == "dev.canopy.tab"
+            and manifest.get("type") == "stdio"
+            and manifest.get("allowed_origins") == args
+            and isinstance(path, str) and os.path.isabs(path)
+            and os.path.samefile(path, __file__))
+
+
 def main():
-    if not re.fullmatch(r"chrome-extension://[a-p]{32}/", sys.argv[1]):
+    if not registered_caller(sys.argv[1:]):
         return
     action = None
     with socket.socket(socket.AF_UNIX) as channel:
