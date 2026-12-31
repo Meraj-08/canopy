@@ -881,6 +881,15 @@ struct ActionRiskTests {
         #expect(ActionRisk.requiresUser("Pay attention", bundle: "com.apple.Safari"))
         for id in ["42", "12-345", "123-4567890-1234567"] {
             let title = "Order #" + id
+            for root in ["/account/order/", "/account/orders/"] {
+                for record in ["details", "lookup", "track", "tracking", "status", "receipt", "invoice.pdf"] {
+                    let route = root + id + "/" + record
+                    #expect(link(title, route) == .ask)
+                    #expect(link("Read more", "/#" + route) == .ask)
+                    #expect(link(title, route + "?action=payVendor") == .refuse)
+                    #expect(link(title, "/checkout" + route) == .refuse)
+                }
+            }
             let path = "/account/orders/" + id
             for suffix in ["", " details", " — View receipt", " shipped yesterday", " is complete"] {
                 #expect(link(title + suffix, path) == .ask)
@@ -892,6 +901,10 @@ struct ActionRiskTests {
             #expect(link(title, "/shop/order/2/tickets") == .refuse)
         }
         #expect(link("Order 2-3 tickets", "/tickets") == .refuse)
+        for path in ["/order/2-3/tickets", "/order/2-3-tickets", "/order/12-345/details/order/2/tickets",
+                     "/track/order/now", "/track-your/order/now", "/track/your-order/now"] {
+            #expect(link("Read more", path) == .refuse)
+        }
         for boundary in [" and ", " then ", " or ", " — ", ", ", " / "] {
             let title = "View payment history" + boundary + "order 2 tickets"
             #expect(link(title, "/tickets") == .refuse)
@@ -1154,6 +1167,19 @@ struct ActionRiskTests {
         #expect(link("View receipt", "/order-is/complete-your-order") == .refuse)
         for command in ["Order now", "Order yours now", "Order it today", "Order：now"] {
             #expect(link(command, "/cart") == .refuse)
+        }
+        #expect(link("Track — Order: now", "/account/orders") == .refuse)
+        #expect(link("Track your — Order: now", "/account/orders") == .refuse)
+        for verb in ["Track", "View", "Show", "Find", "Check"] {
+            for determiner in ["", "my ", "your ", "the ", "this "] {
+                let title = verb + " " + determiner + "order now"
+                let slug = "/account/" + title.lowercased().replacingOccurrences(of: " ", with: "-")
+                #expect(link(title, "/account/orders") == .ask)
+                #expect(link("Read more", slug) == .ask)
+                #expect(link(title, "/checkout") == .refuse)
+                #expect(link(title + " and order now", "/account/orders") == .refuse)
+                #expect(link(verb + " — Order now", "/account/orders") == .refuse)
+            }
         }
         #expect(link("Track your order now", "/account/order-tracking") == .ask)
         #expect(link("View order history and order now", "/account/orders") == .refuse)

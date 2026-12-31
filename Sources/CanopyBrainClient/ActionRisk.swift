@@ -622,17 +622,17 @@ extension ActionRisk {
         return "(?:\(when)(?:\(carrier))?|\(carrier)(?:\(when))?)$"
     }()
 
-    private static func orderInstruction(_ terms: [String], quantityStarts: Set<Int>?) -> Bool {
+    private static func orderInstruction(_ terms: [String], starts: Set<Int> = [0], checkQuantity: Bool = true) -> Bool {
         for index in terms.indices where terms[index] == "order" {
             let after = terms.dropFirst(index + 1)
             // A quantity followed by an item starts an order, unlike a bare order ID.
-            if let quantityStarts,
-               quantityStarts.contains(index) || ["and", "then", "or", "please"].contains(terms.prefix(index).last ?? ""),
+            if checkQuantity,
+               starts.contains(index) || ["and", "then", "or", "please"].contains(terms.prefix(index).last ?? ""),
                after.first?.allSatisfy({ $0.isNumber }) == true, let item = after.dropFirst().first,
                !["and", "then", "or"].contains(item),
                !transactionRecords.contains(item), !orderLookups.contains(item) {
                 // “Order #42 invoice” names a record. “Order 2 invoice books” names an item.
-                if item == "invoice", after.count == 2 || quantityStarts.contains(index + 3) ||
+                if item == "invoice", after.count == 2 || starts.contains(index + 3) ||
                     ["and", "then", "or"].contains(terms[index + 3]) { continue }
                 // Match the whole abbreviated update so “shipped tickets” still names an item.
                 let update = after.dropFirst().prefix { !["and", "then", "or"].contains($0) }
@@ -647,10 +647,15 @@ extension ActionRisk {
             let object = ["it", "yours"].contains(after.first ?? "")
             let when = object ? after.dropFirst().first : after.first
             guard when == "now" || when == "today" else { continue }
-            // In “track your order now”, order is the object of the lookup.
-            let before = terms.prefix(index)
-            if !object, ["my", "your", "the", "this"].contains(before.last ?? ""),
-               ["track", "view", "show", "find", "check"].contains(before.dropLast().last ?? "") { continue }
+            // “Track [your] order now” is a lookup only within one clause or route segment.
+            var before = terms.prefix(index)
+            if !object, !starts.contains(index) {
+                if ["my", "your", "the", "this"].contains(before.last ?? "") {
+                    if starts.contains(index - 1) { return true }
+                    before = before.dropLast()
+                }
+                if ["track", "view", "show", "find", "check"].contains(before.last ?? "") { continue }
+            }
             return true
         }
         return false
@@ -681,10 +686,20 @@ extension ActionRisk {
                 }
             }
             if tokens.contains("order") {
-                // A route can split an instruction across segments (/shop/order/2/tickets).
-                // Preserve each segment start in both plain and camel-case tokenizations.
-                if context == .route {
-                    let segments = name.split(separator: "/").map { wordSequences(String($0)) }
+                // Keep a hash-prefixed multipart order ID in one numeric slot before
+                // splitting the label. Leave any item or subsequent command intact.
+                let orderText = context == .link && name.contains("#") ? name.replacingOccurrences(
+                    of: #"(?i)\b(order[ \t]+#[0-9]+)(?:-[0-9]+)+\b"#, with: "$1", options: .regularExpression
+                ) : name
+                let clauses = instructionClauses(orderText).map { wordSequences(String($0)) }
+                for terms in clauses.joined() {
+                    if orderInstruction(terms) { return true }
+                }
+                // Catch “Order: now” and split routes like /order/2/tickets without
+                // letting a lookup verb in an earlier clause qualify the command.
+                if clauses.count > 1 {
+                    // Only a slash starts a route segment. A dot can belong to a filename.
+                    let segments = context == .route ? name.split(separator: "/").map { wordSequences(String($0)) } : clauses
                     for spelling in sequences.indices {
                         var terms: [String] = []
                         var starts = Set<Int>()
@@ -692,26 +707,14 @@ extension ActionRisk {
                             starts.insert(terms.count)
                             terms += segment[min(spelling, segment.count - 1)]
                         }
-                        if orderInstruction(terms, quantityStarts: starts) { return true }
+                        if orderInstruction(terms, starts: starts, checkQuantity: context == .route) { return true }
                     }
-                } else if sequences.contains(where: { orderInstruction($0, quantityStarts: nil) }) {
-                    // Check “Order: now” across punctuation, but keep quantities local to each label clause.
-                    return true
-                }
-                // Keep a hash-prefixed multipart order ID in one numeric slot before
-                // splitting the label. Leave any item or subsequent command intact.
-                let orderText = context == .link && name.contains("#") ? name.replacingOccurrences(
-                    of: #"(?i)\b(order[ \t]+#[0-9]+)(?:-[0-9]+)+\b"#, with: "$1", options: .regularExpression
-                ) : name
-                let clauses = instructionClauses(orderText)
-                for terms in clauses.lazy.flatMap({ wordSequences(String($0)) }) {
-                    if orderInstruction(terms, quantityStarts: [0]) { return true }
                 }
                 let verbs: Set<String> = ["place", "confirm", "submit", "complete"]
                 if !tokens.isDisjoint(with: verbs) {
                     if context == .action { return true }
                     // Status and help phrases qualify only their own verb within one clause.
-                    for terms in clauses.lazy.flatMap({ wordSequences(String($0)) }) {
+                    for terms in clauses.joined() {
                         for index in terms.indices where verbs.contains(terms[index]) {
                             if terms[index] == "complete" && viewingHistory(terms, completeAt: index) { continue }
                             guard context == .link || context == .route else { return true }
@@ -850,6 +853,13 @@ extension ActionRisk {
                     for segment in route.components(separatedBy: "/") {
                         let part = segment.lowercased()
                         if part == "checkouts" { return true }
+                        // Keep a multipart reference in one numeric slot. The next segment
+                        // still decides whether this is a record or a quantity plus an item.
+                        if ["order", "orders"].contains(segments.last?.lowercased() ?? ""),
+                           part.range(of: #"^[0-9]+(?:-[0-9]+)+$"#, options: .regularExpression) != nil {
+                            segments.append(part.replacingOccurrences(of: "-", with: ""))
+                            continue
+                        }
                         if transactionRecords.contains(part),
                            ["purchase", "payment"].contains(segments.last?.lowercased() ?? "") {
                             segments[segments.count - 1] += "-" + part
