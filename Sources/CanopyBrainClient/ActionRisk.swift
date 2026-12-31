@@ -861,9 +861,11 @@ extension ActionRisk {
                         default: segments.append(segment)
                         }
                     }
-                    // Preserve the exact filename before tokenization erases the dot.
-                    if segments.last?.lowercased() == "invoice.pdf" {
-                        segments[segments.count - 1] = "invoice"
+                    // Resolve exact terminal record names before tokenization loses segment boundaries.
+                    switch segments.last?.lowercased() {
+                    case "track": segments[segments.count - 1] = "tracking"
+                    case "invoice.pdf": segments[segments.count - 1] = "invoice"
+                    default: break
                     }
                     return requiresUser(segments.joined(separator: "/"), bundle: bundle, context: .route)
                 }

@@ -906,12 +906,24 @@ struct ActionRiskTests {
                 #expect(link("Read more", "/#" + route) == .refuse)
                 #expect(link("Read more", "/?route=" + route.replacingOccurrences(of: "/", with: "%2F")) == .refuse)
             }
-            for record in ["invoice", "invoice.pdf", "receipt", "tracking", "details"] {
+            for record in ["invoice", "invoice.pdf", "receipt", "track", "tracking", "details"] {
                 let route = prefix + "order/42/" + record
                 #expect(link("Read more", route) == .ask)
                 #expect(link("Read more", "/#" + route) == .ask)
             }
         }
+        for lookup in ["track", "tracking", "lookup", "details", "status"] {
+            let path = "/account/order/42/" + lookup
+            #expect(link("Track your order", path) == .ask)
+            #expect(link("Read more", "/?route=account%2Forder%2F42%2F" + lookup) == .ask)
+            #expect(link("Pay now", path) == .refuse)
+            #expect(link("Track your order", path + "?action=payVendor") == .refuse)
+            #expect(link("Track your order", "/checkout" + path) == .refuse)
+            #expect(link("Track your order", path + "/order/2/tickets") == .refuse)
+        }
+        #expect(link("Order 2 track tickets", "/account/order/42/track") == .refuse)
+        #expect(link("Read more", "/shop/order/2/track-tickets") == .refuse)
+        #expect(link("Read more", "/shop/order/2/track/tickets") == .refuse)
         for route in ["/account/order/42/invoice.pdf", "/account/order/42/Invoice.PDF",
                       "/account/order/42/invoice%2Epdf", "/?route=account%2Forder%2F42%2Finvoice.pdf"] {
             #expect(link("Read more", route) == .ask)
