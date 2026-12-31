@@ -1000,6 +1000,20 @@ struct ActionRiskTests {
             #expect(link("Read more", route + "/order-2-tickets") == .refuse)
             #expect(link(label, route + "?action=payVendor") == .refuse)
         }
+        for item in ["tracking devices", "history books", "receipt printers", "status lights", "lookup tables",
+                     "details cards", "receipts books", "invoice books"] {
+            #expect(link("Order 2 " + item, "/shop") == .refuse)
+            let slug = item.replacingOccurrences(of: " ", with: "-")
+            #expect(link("Read more", "/shop/order-2-" + slug) == .refuse)
+            #expect(link("Read more", "/shop/order/2/" + slug) == .refuse)
+        }
+        for update in ["delivered today at 3:00 PM", "shipped yesterday at 14:20", "out for delivery at 09:30"] {
+            let title = "Order #42 " + update
+            #expect(link(title, "/account/orders/42") == .ask)
+            #expect(link(title, "/checkout") == .refuse)
+            #expect(link(title + " — Pay now", "/account/orders/42") == .refuse)
+            #expect(link(title + " and order 2 tracking devices", "/shop") == .refuse)
+        }
         #expect(link("Order 2 tickets", "/tickets") == .refuse)
         #expect(link("Order 2 shipped tickets", "/tickets") == .refuse)
         #expect(link("Read more", "/order/2/tickets") == .refuse)

@@ -631,11 +631,11 @@ extension ActionRisk {
             // A quantity followed by an item starts an order, unlike a bare order ID.
             if checkItems, imperative,
                after.first?.allSatisfy({ $0.isNumber }) == true, let item = after.dropFirst().first,
-               !["and", "then", "or"].contains(item),
-               !transactionRecords.contains(item), !orderLookups.contains(item) {
-                // “Order #42 invoice” names a record. “Order 2 invoice books” names an item.
-                if item == "invoice", after.count == 2 || starts.contains(index + 3) ||
-                    ["and", "then", "or"].contains(terms[index + 3]) { continue }
+               !["and", "then", "or"].contains(item) {
+                // “Order #42 tracking” names a record. “Order 2 tracking devices” names an item.
+                if item == "invoice" || transactionRecords.contains(item) || orderLookups.contains(item),
+                   after.count == 2 || starts.contains(index + 3) ||
+                   ["and", "then", "or"].contains(terms[index + 3]) { continue }
                 // Match the whole abbreviated update so “shipped tickets” still names an item.
                 let update = after.dropFirst().prefix { !["and", "then", "or"].contains($0) }
                 let status = update.joined(separator: " ")
@@ -705,6 +705,12 @@ extension ActionRisk {
                     // retain the ID marker as a word before punctuation is discarded.
                     orderText = name.replacingOccurrences(
                         of: #"(?i)\b(order[ \t]+#[0-9]+)(?:-[0-9]+)+\b"#, with: "$1", options: .regularExpression
+                    )
+                    // Drop only the clock detail of a numbered update before the colon
+                    // splits it. The remaining status must still match in full.
+                    orderText = orderText.replacingOccurrences(
+                        of: #"(?i)(\border[ \t]+#[0-9]+\b[\p{L}0-9 \t]*?) +at +(?:[01]?[0-9]|2[0-3]):[0-5][0-9](?: *(?:am|pm))?\b"#,
+                        with: "$1", options: .regularExpression
                     ).replacingOccurrences(
                         of: #"(?i)\b(order[ \t]+)#(?=[0-9]+[ \t]+from[ \t]+[\p{L}\p{N}])"#,
                         with: "$1id ", options: .regularExpression
