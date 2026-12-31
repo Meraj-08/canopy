@@ -602,6 +602,11 @@ extension ActionRisk {
         return subject.last == "order"
     }
 
+    private static let shippingUpdates: Set<String> = [
+        "shipped", "delivered", "dispatched", "delayed", "cancelled", "canceled", "returned",
+        "in transit", "out for delivery", "ready for pickup", "awaiting shipment"
+    ]
+
     private static func orderInstruction(_ terms: [String]) -> Bool {
         for index in terms.indices where terms[index] == "order" {
             let after = terms.dropFirst(index + 1)
@@ -610,6 +615,9 @@ extension ActionRisk {
                after.first?.allSatisfy({ $0.isNumber }) == true, let item = after.dropFirst().first,
                !["and", "then", "or"].contains(item),
                !transactionRecords.contains(item), !orderLookups.contains(item) {
+                // Match the whole abbreviated update so “shipped tickets” still names an item.
+                let update = after.dropFirst().prefix { !["and", "then", "or"].contains($0) }
+                if shippingUpdates.contains(update.joined(separator: " ")) { continue }
                 // A status verb after the ID introduces a predicate.
                 // Continue scanning for another order in the same clause.
                 if after.count > 2, ["is", "was", "has", "had", "will"].contains(item) { continue }
@@ -821,8 +829,14 @@ extension ActionRisk {
                               ["route", "path", "page", "action", "controller", "dispatch", "do"].contains(key)
                         else { return false }
                         // Explicit commands can be camel-cased (payVendor). Ordinary routes can name PayGuide.
-                        if key == "action" || key == "do",
-                           wordSequences(value).contains(where: { ["pay", "buy", "purchase"].contains($0.first ?? "") }) { return true }
+                        if key == "action" || key == "do" {
+                            let command = wordSequences(value).contains { terms in
+                                if terms.first == "purchase", terms.count == 2,
+                                   transactionRecords.contains(terms[1]) { return false }
+                                return ["pay", "buy", "purchase"].contains(terms.first ?? "")
+                            }
+                            if command { return true }
+                        }
                         return riskyRoute(value)
                     } == true
                 }

@@ -368,6 +368,12 @@ struct ActionRiskTests {
             ("item?action=payVendor", .refuse), ("item?do=buyProduct", .refuse),
             ("item?do=view&DO=pay%56endor", .refuse), ("item?action=purchaseItem", .refuse),
             ("item?q=payVendor", .ask), ("PayGuide", .ask),
+            ("account?action=purchaseHistory", .ask), ("account?do=purchase_history", .ask),
+            ("account?ACTION=purchase%48istory", .ask), ("account?do=purchaseReceipt", .ask),
+            ("account?action=purchase-status", .ask), ("account?action=purchaseReceipts", .ask),
+            ("account?action=purchase", .refuse), ("account?do=purchaseItem", .refuse),
+            ("account?action=purchaseHistoryNow", .refuse), ("account?do=purchaseHistory&do=purchaseItem", .refuse),
+            ("account?action=purchaseHistory&route=checkout", .refuse), ("checkout?action=purchaseHistory", .refuse),
             ("item?action=paymentHistory", .ask), ("item?do=search&q=payVendor", .ask),
             ("search?q=checkout", .ask), ("search?q=pay%26route%3Dcheckout", .ask),
             ("articles/equal-pay", .ask), ("articles/equal-pay/pay", .refuse),
@@ -857,6 +863,7 @@ struct ActionRiskTests {
             #expect(link(label, route + "?action=payVendor") == .refuse)
         }
         #expect(link("Order 2 tickets", "/tickets") == .refuse)
+        #expect(link("Order 2 shipped tickets", "/tickets") == .refuse)
         #expect(link("Read more", "/order/2/tickets") == .refuse)
         #expect(link("Order 42 and tracking details", "/account") == .ask)
         #expect(link("View payment history and order details", "/account") == .ask)
@@ -974,7 +981,9 @@ struct ActionRiskTests {
         let receipts = "/account/receipts"
         for subject in ["Order", "Order #42", "Your order 123"] {
             for predicate in ["is complete", "is now complete", "has shipped", "has been delivered",
-                              "was cancelled", "is ready for pickup", "will arrive today"] {
+                              "was cancelled", "is ready for pickup", "will arrive today",
+                              "shipped", "delivered", "dispatched", "delayed", "cancelled", "in transit",
+                              "out for delivery", "ready for pickup"] {
                 let status = subject + " " + predicate
                 let slug = "/account/" + status.lowercased().replacingOccurrences(of: "#", with: "")
                     .replacingOccurrences(of: " ", with: "-")
