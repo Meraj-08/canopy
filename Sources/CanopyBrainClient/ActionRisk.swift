@@ -610,14 +610,16 @@ extension ActionRisk {
         "in transit", "out for delivery", "ready for pickup", "awaiting shipment"
     ]
 
+    private static let shippingMonth = "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|" +
+        "aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+    private static let shippingMonthNumber = "(?:0?[1-9]|1[0-2])"
+    private static let shippingDay = "(?:0?[1-9]|[12][0-9]|3[01])"
+
     // Accept one date and one carrier in either order, leaving the exact status to check.
     private static let shippingDetailSuffix: String = {
         let carrier = " via (?:ups|usps|dhl|fed ?ex)"
-        let month = "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|" +
-            "aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
-        let day = "(?:0?[1-9]|[12][0-9]|3[01])"
-        let date = "(?:on )?(?:" + month + " " + day + "|" + day + " " + month + ")(?: [0-9]{4})?"
-        let numericDate = "(?:on )?[0-9]{4} (?:0?[1-9]|1[0-2]) " + day
+        let date = "(?:on )?(?:\(shippingMonth) \(shippingDay)|\(shippingDay) \(shippingMonth))(?: [0-9]{4})?"
+        let numericDate = "(?:on )?[0-9]{4} \(shippingMonthNumber) \(shippingDay)"
         let weekday = "(?:(?:on|last|this|next) )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
         let relative = "today|yesterday|tomorrow|(?:last|this|next) week|[1-9][0-9]? (?:hours?|days?|weeks?) ago"
         let when = " (?:" + relative + "|" + weekday + "|" + date + "|" + numericDate + ")"
@@ -705,6 +707,14 @@ extension ActionRisk {
                     // retain the ID marker as a word before punctuation is discarded.
                     orderText = name.replacingOccurrences(
                         of: #"(?i)\b(order[ \t]+#[0-9]+)(?:-[0-9]+)+\b"#, with: "$1", options: .regularExpression
+                    )
+                    // Preserve date spans before periods and slashes split independent commands.
+                    orderText = orderText.replacingOccurrences(
+                        of: #"(?i)\b(\#(shippingMonth))\.(?=[ \t]+\#(shippingDay)\b)"#,
+                        with: "$1", options: .regularExpression
+                    ).replacingOccurrences(
+                        of: #"\b([0-9]{4})/(\#(shippingMonthNumber))/(\#(shippingDay))\b"#,
+                        with: "$1 $2 $3", options: .regularExpression
                     )
                     // Drop only the clock detail of a numbered update before the colon
                     // splits it. The remaining status must still match in full.

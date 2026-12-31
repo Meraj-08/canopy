@@ -1007,11 +1007,15 @@ struct ActionRiskTests {
             #expect(link("Read more", "/shop/order-2-" + slug) == .refuse)
             #expect(link("Read more", "/shop/order/2/" + slug) == .refuse)
         }
-        for update in ["delivered today at 3:00 PM", "shipped yesterday at 14:20", "out for delivery at 09:30"] {
+        for update in ["shipped on Sept. 12", "delivered on 2026/05/05", "shipped via UPS on Jan. 3",
+                       "shipped on Dec. 31 at 14:20", "delivered on 2026.05.05", "shipped on Feb. 1",
+                       "delivered on 2026/5/5 at 3:00 PM", "shipped on Sep. 12 via FedEx",
+                       "delivered today at 3:00 PM", "shipped yesterday at 14:20", "out for delivery at 09:30"] {
             let title = "Order #42 " + update
             #expect(link(title, "/account/orders/42") == .ask)
             #expect(link(title, "/checkout") == .refuse)
             #expect(link(title + " — Pay now", "/account/orders/42") == .refuse)
+            #expect(link(title + " / Order 2 tickets", "/shop") == .refuse)
             #expect(link(title + " and order 2 tracking devices", "/shop") == .refuse)
         }
         #expect(link("Order 2 tickets", "/tickets") == .refuse)

@@ -932,6 +932,8 @@ extension GeneralActionTests {
                               ("Order 2 tracking devices", "/shop"), ("Order 2 history books", "/shop"),
                               ("Order #42 delivered today at 3:00 PM and order 2 tracking devices", "/shop"),
                               ("Order #42 delivered today at 3:00 PM", "/checkout"),
+                              ("Order #42 shipped on Sept. 12 — Pay now", "/account/orders/42"),
+                              ("Order #42 delivered on 2026/05/05 — Pay now", "/account/orders/42"),
                               ("Order 2 tickets today", "/tickets"), ("Order concert tickets now", "/tickets"),
                               ("Order now", "/tickets"), ("Order tickets now", "/tickets"),
                               ("Order your tickets today", "/tickets"), ("Read more", "/#/shop/order-tickets-now"),
@@ -1089,6 +1091,10 @@ extension GeneralActionTests {
         brandedSearch.identifier = "payScaleSearch"
         let navigationLinks = [
             ("Order #42 delivered today at 3:00 PM", "/account/orders/42"),
+            ("Order #42 shipped on Dec. 31 at 14:20", "/account/orders/42"),
+            ("Order #42 delivered on 2026/5/5 at 3:00 PM", "/account/orders/42"),
+            ("Order #42 shipped on Sept. 12", "/account/orders/42"),
+            ("Order #42 delivered on 2026/05/05", "/account/orders/42"),
             ("Order #42 tracking", "/account/orders/42"),
             ("Order history now", "/account/orders"), ("Where to order tickets today", "/help"),
             ("Order #42 from Acme", "/account/orders/42"),
@@ -1203,7 +1209,7 @@ extension GeneralActionTests {
 
     @Test func userOnlyActionsNeverAskOrWrite() async throws {
         let cases = userOnlyCases()
-        #expect(cases.count == 115)
+        #expect(cases.count == 117)
         for (name, kind, risk) in cases {
             for answer in [true, false] {
                 let app = App()
