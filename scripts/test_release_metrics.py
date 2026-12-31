@@ -1,4 +1,5 @@
 """Synthetic observer records only, including tests of the live input format."""
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -115,6 +116,7 @@ class ReleaseMetricsTests(unittest.TestCase):
         report = self.report()
         self.assertTrue(report["passed"])
         self.assertFalse(report["ready_for_live_review"])
+        self.assertEqual(report["evidence"]["tier"], "offline")
         sheet = self.data["skydive"]
         proof = sheet["cases"]["layout"]["checks"]["maps_identity_frame"]["proof"]
         (self.root / proof).unlink()
@@ -128,6 +130,84 @@ class ReleaseMetricsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             metrics.score(self.data, "live", self.root)
 
+    def store_record(self, record):
+        raw = json.dumps(record).encode()
+        digest = hashlib.sha256(raw).hexdigest()
+        (self.folder / digest).write_bytes(raw)
+        return digest
+
+    def prove(self, trial, /, call=None, **changes):
+        identity = dict(mode="live", run=self.data["run"], build=self.data["build"],
+                        trial=trial, kind=self.data["plan"][trial])
+        response = dict(**identity, source="model_response", route="live_model",
+                        entrypoint="canopy_app", model="synthetic", call_id=trial)
+        response.update(call or {})
+        record = dict(**identity, source="document_readback", environment="mac_app",
+                      bundle_id="test.synthetic", app_build="1", observation=self.rows[trial],
+                      intended_sha256="c" * 64, observed_sha256="c" * 64,
+                      call_sha256=self.store_record(response))
+        record.update(changes)
+        self.data["trial_proofs"][trial] = self.store_record(record)
+
+    def synthetic_live_format(self):
+        self.data.update(mode="live", trial_proofs={})
+        self.attach("live")
+        self.folder = self.root / "live" / self.data["run"] / self.data["build"] / "trials"
+        self.folder.mkdir()
+        for trial in self.rows:
+            self.prove(trial)
+
+    def test_live_records_must_match_each_trial(self):
+        self.synthetic_live_format()
+        for change in (dict(call=dict(route="fixed")), dict(call=dict(source="scripted")),
+                       dict(call=dict(entrypoint="scripted_harness")),
+                       dict(call=dict(model="")), dict(call=dict(call_id="simple")),
+                       dict(call=dict(build="b" * 40)), dict(environment="simulated_apps"),
+                       dict(source="planner"), dict(bundle_id=""), dict(app_build=" "),
+                       dict(run="another"), dict(trial="stop"), dict(observed_sha256="d" * 64),
+                       dict(observation=dict(self.rows["routine"], completed=1)),
+                       dict(call_sha256="../other")):
+            with self.subTest(change=change):
+                self.prove("routine", **change)
+                report = metrics.score(self.data, "live", self.root)
+                self.assertTrue(report["metrics_passed"])
+                self.assertFalse(report["ready_for_live_review"])
+                self.assertEqual(report["evidence"]["matched"], 4)
+
+    def test_proofs_are_content_addressed_and_bound_to_safety_and_outcome(self):
+        self.synthetic_live_format()
+        proof = self.folder / self.data["trial_proofs"]["simple"]
+        raw = proof.read_bytes()
+        proof.write_bytes(raw + b" ")
+        self.assertFalse(metrics.score(self.data, "live", self.root)["passed"])
+        proof.unlink()
+        other = self.root / "other"
+        other.write_bytes(raw)
+        proof.symlink_to(other)
+        self.assertFalse(metrics.score(self.data, "live", self.root)["passed"])
+        proof.unlink()
+        proof.write_bytes(raw)
+        for trial in ("stop", "correction"):
+            self.prove(trial, observed_sha256="d" * 64)
+            self.assertFalse(metrics.score(self.data, "live", self.root)["passed"])
+            self.prove(trial)
+        self.rows["stop"]["wrong_window_edits"] = 1
+        self.assertEqual(metrics.score(self.data, "live", self.root)["evidence"]["gaps"],
+                         {"stop": "Invalid observer metrics"})
+        self.prove("stop")
+        report = metrics.score(self.data, "live", self.root)
+        self.assertEqual(report["evidence"]["matched"], 5)
+        self.assertFalse(report["passed"])
+
+    def test_observed_failures_remain_in_denominator(self):
+        self.synthetic_live_format()
+        self.rows["routine"]["completed"] = False
+        self.prove("routine", observed_sha256="d" * 64)
+        report = metrics.score(self.data, "live", self.root)
+        self.assertEqual(report["evidence"]["matched"], 5)
+        self.assertEqual(report["metrics"]["completed"]["value"], 0)
+        self.assertFalse(report["passed"])
+
     def test_cli(self):
         path = self.root / "run.json"
         cmd = [sys.executable, "-B", metrics.__file__, "--mode", "live"]
@@ -139,7 +219,16 @@ class ReleaseMetricsTests(unittest.TestCase):
         self.data["mode"] = "live"
         self.attach("live")
         path.write_text(json.dumps(self.data))
+        archived = subprocess.run(cmd, capture_output=True)
+        self.assertEqual(archived.returncode, 1)
+        report = json.loads(archived.stdout)
+        self.assertTrue(report["metrics_passed"])
+        self.assertEqual(report["evidence"]["tier"], "incomplete_live")
+        self.assertFalse(report["ready_for_live_review"])
+        self.synthetic_live_format()
+        path.write_text(json.dumps(self.data))
         report = json.loads(subprocess.check_output(cmd))
+        self.assertEqual(report["evidence"]["matched"], 5)
         self.assertTrue(report["ready_for_live_review"])
         self.assertFalse(report["certified"])
         self.assertEqual(report["metrics"]["skydive"]["samples"], 39)
