@@ -171,6 +171,51 @@
     zoom.showModal();
   });
 
+  const people = $('#people');
+  const stories = [...people.querySelectorAll('article')];
+  const pages = [...people.querySelectorAll('.pager [aria-pressed]')];
+  let current = 0;
+  const wrap = index => (index + stories.length) % stories.length;
+  function showStory(index) {
+    if (index !== current) people.style.setProperty('--slide', index > current ? '28px' : '-28px');
+    current = wrap(index);
+    stories.forEach((story, i) => {
+      story.hidden = i !== current;
+      pages[i].setAttribute('aria-pressed', String(i === current));
+    });
+    for (const delta of [-1, 1]) {
+      const preview = delta < 0 ? $('#back-story') : $('#forward-story');
+      const target = wrap(current + delta);
+      preview.dataset.photo = target;
+      preview.setAttribute('aria-label', 'Read ' + pages[target].getAttribute('aria-label'));
+    }
+  }
+  pages.forEach((page, index) => page.onclick = () => showStory(index));
+  $('#back-story').onclick = $('.pager button:first-child').onclick = () => showStory(current - 1);
+  $('#forward-story').onclick = $('.pager button:last-child').onclick = () => showStory(current + 1);
+  people.addEventListener('keydown', event => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    event.preventDefault();
+    showStory(current + (event.key === 'ArrowLeft' ? -1 : 1));
+    if (pages.includes(event.target)) pages[current].focus({preventScroll:true});
+  });
+  const album = $('.portraits');
+  let swipeStart;
+  album.onpointerdown = event => {
+    if (!event.isPrimary || event.button !== 0) return;
+    album.setPointerCapture(event.pointerId);
+    swipeStart = { x: event.clientX, y: event.clientY };
+  };
+  album.onpointercancel = () => { swipeStart = null; };
+  album.onpointerup = event => {
+    if (!swipeStart || !event.isPrimary) return;
+    const dx = event.clientX - swipeStart.x;
+    if (Math.abs(dx) > Math.max(36, Math.abs(event.clientY - swipeStart.y))) {
+      showStory(current + (dx > 0 ? -1 : 1));
+    }
+    swipeStart = null;
+  };
+  showStory(0);
 
   const scenes = [
     ['“Open TextEdit left and Safari right.”', 'Put your packing list beside the trail guide.', 'Arrange windows', 'TextEdit and Safari now sit side by side.'],
@@ -270,62 +315,4 @@
     });
   });
   reveal();
-})();
-
-(() => {
-  const byId = id => document.getElementById(id);
-  const choices = [...document.querySelectorAll('.picker button')];
-  for (const choice of choices) {
-    choice.onclick = () => {
-      for (const button of choices) {
-        button.setAttribute('aria-pressed', String(button === choice));
-        byId(button.getAttribute('aria-controls')).hidden = button !== choice;
-      }
-    };
-  }
-
-  const finish = byId('finish');
-  const halt = byId('halt');
-  function watch(state) {
-    const done = state === 'done';
-    const active = state === 'active';
-    byId('watch').dataset.state = state;
-    document.querySelector('.export progress').value = done ? 100 : 68;
-    byId('percent').textContent = done ? 'Exported · 100%' : 'Exporting · 68%';
-    byId('notice').textContent = done ? 'Export finished. Lake day.mov is ready.'
-      : active ? 'Watching the Lake day export window.' : 'Stopped watching. The export continues.';
-    halt.hidden = !active;
-    finish.textContent = active ? 'Finish sample export' : 'Reset sample';
-    finish.focus({preventScroll:true});
-  }
-  finish.onclick = () => watch(halt.hidden ? 'active' : 'done');
-  halt.onclick = () => watch('stopped');
-
-  const words = byId('words');
-  const send = byId('send');
-  function draft(stage, message) {
-    words.disabled = stage !== 'edit';
-    byId('reject').hidden = byId('stop').hidden = stage !== 'review';
-    send.textContent = {edit:'Send draft', review:'Approve typing', result:'Try again'}[stage];
-    byId('reply').textContent = message;
-    byId('draft').dataset.stage = stage;
-    (stage === 'edit' ? words : send).focus({preventScroll:true});
-  }
-  byId('draft').onsubmit = event => {
-    event.preventDefault();
-    switch (event.currentTarget.dataset.stage) {
-      case 'review':
-        draft('result', 'Sample History · Verified in TextEdit — “' + words.value + '”');
-        document.querySelector('[data-view="2"]').click();
-        break;
-      case 'result':
-        draft('edit', 'Edit the text, then send it for review.');
-        break;
-      default:
-        draft('review', 'Type these exact words in the sample TextEdit note?');
-        document.querySelector('[data-view="0"]').click();
-    }
-  };
-  byId('reject').onclick = () => draft('edit', 'Declined. The sample note is unchanged.');
-  byId('stop').onclick = () => draft('edit', 'Stopped before typing. No change to the note.');
 })();
