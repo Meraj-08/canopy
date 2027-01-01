@@ -7,7 +7,7 @@
   --bar:60px;
   --ink:#fafbfd;--text:#ced3da;--quiet:#98a0ab;
   --paper:#101113;--side:#0b0c0e;--raised:#17181b;--line:#ffffff17;--soft:#ffffff12;
-  --link:#ffab92;
+  --link:#ff9d7e;--accent:#ff8f6e;--wash:#ff8f6e1f;--edge:#ff8f6e4d;
   color-scheme:dark;
   font:16px/1.65 var(--sans);letter-spacing:-.008em;
   color:var(--text);background:var(--paper);
@@ -16,7 +16,7 @@
 :root[data-theme=light]{
   --ink:#121316;--text:#3c4149;--quiet:#686e78;
   --paper:#fff;--side:#fafafa;--raised:#f7f7f8;--line:#0000001a;--soft:#0000000d;
-  --link:#b23f26;
+  --link:#b23f26;--accent:#ff8f6e;--wash:#ff8f6e29;--edge:#e2603f66;
   color-scheme:light;
 }
 *,*::before,*::after{box-sizing:border-box}
@@ -58,12 +58,12 @@ html:not(.js) :is(.find,.theme,.menu,.toc){visibility:hidden}
 #topics p:first-child{margin-top:0}
 #topics>a,.elsewhere a{display:flex;align-items:center;min-height:34px;padding:0 10px;border-radius:8px;color:var(--quiet)}
 #topics a:hover,.toc a:hover{color:var(--ink)}
-#topics>a[aria-current]{background:var(--soft);color:var(--ink);font-weight:520}
+#topics>a[aria-current]{background:var(--wash);color:var(--link);font-weight:520}
 .elsewhere{margin-top:24px;padding-top:16px;border-top:1px solid var(--line)}
 #topics .sections{display:none}
 .sections a{display:block;padding:5px 12px;color:var(--quiet);border-left:1px solid var(--line)}
 .toc .sections{margin:10px 0 0 10px}
-.sections a[aria-current]{color:var(--link);border-color:currentColor}
+.sections a[aria-current]{color:var(--link);border-left:2px solid;margin-left:-1px}
 
 main{width:min(100%,784px);margin-inline:auto;padding:44px 32px 88px}
 .js article{display:none;scroll-margin-top:60px}
@@ -73,7 +73,7 @@ article :is(h1,h2,h3){color:var(--ink);text-wrap:balance}
 article :is(h1,h2,h3):focus{outline:none}
 h1{font-size:40px;font-weight:600;line-height:1.1;letter-spacing:-.04em}
 h1+p{margin-top:12px;font-size:18px;line-height:1.55;letter-spacing:-.012em;color:var(--quiet);text-wrap:pretty}
-h2{margin:52px 0 12px;font-size:24px;font-weight:560;line-height:1.3;letter-spacing:-.03em}
+h2{margin:44px 0 12px;padding-top:30px;border-top:1px solid var(--line);scroll-margin-top:-20px;font-size:24px;font-weight:560;line-height:1.3;letter-spacing:-.03em}
 h3{margin:28px 0 8px;font-size:17px;font-weight:600;line-height:1.4;letter-spacing:-.015em}
 article :is(p,ul,ol,pre,aside,table,.block,.scroll)+:is(p,ul,ol,aside,table,.block,.scroll){margin-top:16px}
 article p,article li{text-wrap:pretty}
@@ -85,7 +85,7 @@ h2:hover .anchor,.anchor:focus-visible{opacity:1}
 @media(hover:none){.anchor{display:none}}
 article :is(ul,ol){padding-left:1.4em}
 article li{padding-left:.3em}
-article li::marker{color:var(--quiet)}
+article li::marker{color:var(--link)}
 article li+li{margin-top:8px}
 article li>:is(p,ul,ol,.block,aside){margin-top:12px}
 article li>p:first-child{margin-top:0}
@@ -100,11 +100,12 @@ pre code{display:block;background:none;color:inherit;padding:0;font-size:13.5px;
 .copy{position:absolute;top:9px;right:9px;min-height:34px;padding:0 11px;border-radius:8px;color:var(--quiet);font-size:13px}
 .copy:hover{background:var(--soft);color:var(--ink)}
 /* Tabbed commands. Both panels share one cell, so switching never moves the page. */
-.terminal{display:grid;grid-template-columns:minmax(0,1fr);margin-top:28px;border:1px solid var(--line);border-radius:14px;background:var(--side)}
+.terminal{display:grid;grid-template-columns:minmax(0,1fr);margin:35px 7px 0;border:1px solid var(--edge);border-radius:16px;background:var(--side);box-shadow:0 0 0 7px var(--wash)}
 .tabs{display:flex;gap:4px;padding:9px 10px;border-bottom:1px solid var(--line)}
+.tabs::before{content:"";align-self:center;width:11px;height:11px;margin:0 44px 0 9px;border-radius:50%;background:var(--accent);box-shadow:17px 0 color-mix(in srgb,var(--accent) 50%,transparent),34px 0 color-mix(in srgb,var(--accent) 22%,transparent)}
 .tabs button{min-height:36px;padding:0 13px;border-radius:8px;color:var(--quiet);font-size:14px}
 .tabs button:hover{color:var(--ink)}
-.tabs [aria-selected=true]{background:var(--soft);color:var(--ink);font-weight:520}
+.tabs button[aria-selected=true]{background:var(--wash);color:var(--link);font-weight:520}
 .terminal section{display:grid;grid-template-rows:auto 1fr auto}
 .js .terminal section{grid-area:2/1;visibility:hidden}
 .js .terminal section.on{visibility:visible}
@@ -115,8 +116,8 @@ article .terminal .block{position:static;margin:0;border:0;background:none}
 .terminal{position:relative}
 .terminal pre{padding:2px 18px 20px}
 .terminal .copy{top:10px;right:10px;bottom:auto;min-height:36px}
-article aside{padding:14px 16px;border:1px solid var(--line);border-radius:12px;background:var(--raised)}
-article aside.warning{border-color:color-mix(in srgb,var(--link) 45%,transparent)}
+article aside{padding:14px 16px;border:1px solid var(--edge);border-radius:12px;background:var(--wash)}
+article aside.warning{border-color:var(--link)}
 .scroll{overflow-x:auto}
 table{width:100%;border-collapse:collapse;font-size:15px;line-height:1.5}
 :is(th,td){text-align:left;vertical-align:top;padding:11px 16px 11px 0;min-width:130px}
@@ -124,7 +125,7 @@ th{color:var(--ink);font-weight:560}
 tr+tr>*,tbody tr>*{border-top:1px solid var(--line)}
 
 article .download{margin-top:24px}
-article .download a{display:inline-flex;align-items:center;gap:8px;height:42px;padding:0 17px;border-radius:10px;background:var(--ink);color:var(--paper);font-size:15px;font-weight:560;text-decoration:none}
+article .download a{display:inline-flex;align-items:center;gap:8px;height:42px;padding:0 17px;border-radius:10px;background:var(--accent);color:#1d0d07;font-size:15px;font-weight:600;text-decoration:none}
 article .download a:hover{opacity:.88}
 article .download svg{width:18px;height:18px}
 article .release{margin-top:14px;font-size:14px;color:var(--quiet)}
@@ -181,13 +182,16 @@ mark{background:none;color:var(--link)}
   main{padding:32px 20px 72px}
   h1{font-size:34px}
   h1+p{font-size:17px}
-  h2{margin-top:44px;font-size:22px}
+  h2{margin-top:38px;padding-top:26px;font-size:22px}
   pre{padding:14px 14px 56px}
   table{font-size:14px}
   :is(th,td){min-width:92px;padding:10px 10px 10px 0}
   .copy{top:auto;bottom:10px;right:10px;min-height:44px}
   dialog{margin-top:12px;max-height:calc(100dvh - 24px)}
   #results span{white-space:normal}
+}
+@media(max-width:480px){
+  .tabs::before{display:none}
 }
 @media(prefers-reduced-motion:reduce){
   :root{scroll-behavior:auto}
