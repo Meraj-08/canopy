@@ -10,13 +10,13 @@ import asyncio
 import json
 import signal
 import sys
-from collections.abc import Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
 from .acp_task import MAX_PROMPT_CHARS, AcpTaskBridge, TaskRunResult
 from .agy_profile import MCP_SERVER_NAME, ROUTE_ID, AntigravityProfile, checked_binary, sandbox_command
-from .plan_profile import stop_group, within
+from .plan_profile import app_says_go, stop_group, within
 from .subscription import SubscriptionError
 from .subscription_antigravity import AUTH_METHOD, classify_acp_error, resolve_agy_binary
 from .tool_provider_mcp import ALLOWED_TOOLS, ToolProviderMCPServer
@@ -67,6 +67,7 @@ async def run_isolated_login(
     profile_base: Path | None = None,
     no_browser: bool = False,
     timeout: float = 300.0,
+    go_ahead: Callable[[], Awaitable[bool]] | None = None,
 ) -> int:
     """Phase A: agy's own sign-in with the real HOME. `agy login` accepts no isolation flags."""
     resolved = resolve_agy_binary(binary)
@@ -75,6 +76,8 @@ async def run_isolated_login(
     with await AntigravityProfile.acquire(profile_base) as profile:
         profile.prepare()
         env = profile.environment()
+        if go_ahead is not None and not await go_ahead():
+            raise asyncio.CancelledError
         argv = [resolved, "login", *(["--no-browser"] if no_browser else [])]
         proc = await asyncio.create_subprocess_exec(
             *argv,
@@ -129,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
     action = args[0] if args else "status"
     try:
         if action == "login":
-            rc = asyncio.run(_cancel_on_sigterm(run_isolated_login()))
+            rc = asyncio.run(_cancel_on_sigterm(run_isolated_login(go_ahead=app_says_go)))
             print(json.dumps({"ok": rc == 0, "code": "signed_in" if rc == 0 else "auth_required"}))
             return 0 if rc == 0 else 1
         print(json.dumps({"ok": False, "code": "unsupported"}))

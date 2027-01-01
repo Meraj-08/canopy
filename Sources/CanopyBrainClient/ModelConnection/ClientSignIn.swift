@@ -36,8 +36,9 @@ public enum ClientSignIn {
         }
     }
 
-    public static func run(_ action: Action, _ app: ClientApp, root: URL) async throws -> Report {
-        let result = try await SignInHelper.run(["canopy_brain.client_sign_in", action.rawValue, app.rawValue], root: root)
+    /// A login asks the app first. Only if it is signed out, and `goAhead` then agrees, does the app's own login start.
+    public static func run(_ action: Action, _ app: ClientApp, root: URL, goAhead: @escaping SignInGoAhead) async throws -> Report {
+        let result = try await SignInHelper.run(["canopy_brain.client_sign_in", action.rawValue, app.rawValue], root: root, goAhead: goAhead)
         return (try? JSONDecoder().decode(Report.self, from: result.output)) ?? Report(.unknown)
     }
 }

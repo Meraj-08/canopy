@@ -108,7 +108,7 @@ final class PlannerModelCatalog: ObservableObject {
         errors[id] = nil
         do {
             if id == "antigravity-acp" {
-                try await AntigravitySignIn.run(root: repoRoot)
+                try await AntigravitySignIn.run(root: repoRoot) { true }
             } else {
                 try await CodexSignIn().run(root: repoRoot)
             }

@@ -41,7 +41,7 @@ extension ClientApp {
 /// nothing here can select a model, count as ready or send a task.
 @MainActor
 final class ClientConnections: ObservableObject {
-    typealias Ask = @Sendable (ClientSignIn.Action, ClientApp) async throws -> ClientSignIn.Report
+    typealias Ask = @Sendable (ClientSignIn.Action, ClientApp, @escaping SignInGoAhead) async throws -> ClientSignIn.Report
 
     @Published private(set) var states: [ClientApp: ClientState] = [:]
     private let ask: Ask
@@ -89,29 +89,30 @@ final class ClientConnections: ObservableObject {
         states[app] = .checking
         let task = Task { [weak self, ask] in
             await old?.value
-            var opened = false
             var report: ClientSignIn.Report?
             do {
                 try Task.checkCancellation()
-                report = try await ask(.status, app)
-                if signsIn, report?.code == .signedOut, !Task.isCancelled, let self, self.running[app]?.id == token {
-                    // A task or live session may have started while the app answered. Never open a browser over it.
-                    if let reason = self.blocked(app) {
-                        self.running[app] = nil
-                        self.states[app] = .failed(reason)
-                        return
-                    }
-                    self.states[app] = .waiting
-                    opened = true
-                    report = try await ask(.login, app)
-                }
+                report = try await ask(signsIn ? .login : .status, app) { [weak self] in self?.mayOpen(app, token) ?? false }
             } catch { report = nil }
             guard let self, self.running[app]?.id == token else { return }
             self.running[app] = nil
-            self.finish(app, report, opened: opened)
+            self.finish(app, report, opened: self.state(app) == .waiting)
         }
         running[app] = (token, task, before)
         return task
+    }
+
+    /// The app said that it is signed out, and its login is next. A task or live session may have
+    /// started while it answered, so check again at the last moment. Never open a browser over it.
+    private func mayOpen(_ app: ClientApp, _ token: UUID) -> Bool {
+        guard running[app]?.id == token else { return false }
+        if let reason = blocked(app) {
+            stop(app)
+            states[app] = .failed(reason)
+            return false
+        }
+        states[app] = .waiting
+        return true
     }
 
     private func finish(_ app: ClientApp, _ report: ClientSignIn.Report?, opened: Bool) {
@@ -129,10 +130,15 @@ final class ClientConnections: ObservableObject {
 
     /// Stops the app's sign-in. A late answer is dropped.
     func cancel(_ app: ClientApp) {
+        guard let before = running[app]?.before else { return }
+        stop(app)
+        // Once the browser page was open, the app had already said that it is signed out.
+        states[app] = state(app) == .waiting ? .signedOut : before
+    }
+
+    private func stop(_ app: ClientApp) {
         guard let work = running.removeValue(forKey: app) else { return }
         work.task.cancel()
-        // Once the browser page was open, the app had already said that it is signed out.
-        states[app] = state(app) == .waiting ? .signedOut : work.before
         stopping[app] = work.task
         Task { [weak self] in
             await work.task.value

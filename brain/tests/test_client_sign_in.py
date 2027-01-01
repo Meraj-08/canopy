@@ -67,10 +67,16 @@ class ClientSignInTests(unittest.TestCase):
         env = {"HOME": str(self.home), "PATH": f"{self.home / 'bin'}:/usr/bin:/bin", "PYTHONPATH": str(SOURCE),
                "PYTHONDONTWRITEBYTECODE": "1", "XAI_API_KEY": "SECRET", "ANTHROPIC_API_KEY": "SECRET"}
         return subprocess.Popen([sys.executable, "-m", "canopy_brain.client_sign_in", action, client], env=env,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
-    def run_helper(self, action: str, client: str) -> dict:
-        out, err = self.start(action, client).communicate(timeout=30)
+    def run_helper(self, action: str, client: str, answer: str = "go\n") -> dict:
+        helper = self.start(action, client)
+        out = helper.stdout.readline()
+        if json.loads(out)["code"] == "ready":
+            self.assertEqual(self.logins(), [])  # The login waits for Canopy.
+            out, err = helper.communicate(answer, timeout=30)
+        else:
+            _, err = helper.communicate(timeout=30)
         self.assertNotIn("SECRET", out + err)
         return json.loads(out)
 
@@ -107,6 +113,7 @@ class ClientSignInTests(unittest.TestCase):
     def test_a_finished_command_without_an_account_is_not_signed_in(self):
         (self.home / "mode").write_text("declined")
         for client in LOGINS:
+            (self.home / "calls").unlink(missing_ok=True)
             self.assertEqual(self.run_helper("login", client)["code"], "login_failed")
 
     def test_cancel_stops_the_client_and_everything_it_started(self):
@@ -116,6 +123,9 @@ class ClientSignInTests(unittest.TestCase):
                 pids = self.home / "pids"
                 pids.unlink(missing_ok=True)
                 helper = self.start("login", client)
+                self.assertEqual(json.loads(helper.stdout.readline())["code"], "ready")
+                helper.stdin.write("go\n")
+                helper.stdin.flush()
                 deadline = time.monotonic() + 20
                 while not (pids.exists() and pids.read_text()) and time.monotonic() < deadline:
                     time.sleep(0.02)
@@ -125,6 +135,17 @@ class ClientSignInTests(unittest.TestCase):
                 self.assertNotIn("SECRET", out + err)
                 time.sleep(0.1)
                 self.assertFalse([pid for pid in map(int, pids.read_text().split()) if alive(pid)])
+
+    def test_no_login_starts_without_a_go_ahead(self):
+        for client in LOGINS:
+            for answer in ("", "no\n", "go", "x" * 200):
+                self.assertEqual(self.run_helper("login", client, answer)["code"], "cancelled")
+            helper = self.start("login", client)
+            helper.stdout.readline()
+            helper.send_signal(signal.SIGTERM)  # Cancel while it waits for the answer.
+            out, _ = helper.communicate(timeout=10)
+            self.assertEqual(json.loads(out)["code"], "cancelled")
+        self.assertEqual(self.logins(), [])
 
     def test_unknown_requests_start_nothing(self):
         for action, client in (("logout", "claude-code"), ("login", "codex")):

@@ -64,15 +64,26 @@ private final class PlanScript: ModelChecking, @unchecked Sendable {
         return ModelFindings(connections: [Self.local] + rows, confirmedLocal: ["ollama-local": ["qwen3-vl:8b"]])
     }
     func signIn(_ plan: ModelAccountCheck, withCode: Bool, progress: @escaping PlanSignIn.Progress) async throws {
-        if plan == .codex { await progress(withCode ? .code : .browser(Self.page)) }
+        // The tool needs a moment before it can open anything.
+        let wait = "page " + plan.toolName
+        if lock.withLock({ held.contains(wait) }) { await enter(wait) }
+        guard await progress(withCode ? .code : .browser(plan == .codex ? Self.page : nil)) else { throw CancellationError() }
         await enter((withCode ? "code " : "sign in ") + plan.toolName)
         if let problem = lock.withLock({ problem }) { throw problem }
         answer(plan, "billing_unverified")
     }
-    func client(_ action: ClientSignIn.Action, _ app: ClientApp) async throws -> ClientSignIn.Report {
-        await enter("\(action.rawValue) \(app.rawValue)")
+    /// Like the helper: a login first asks for the status, then for the go-ahead.
+    func client(_ action: ClientSignIn.Action, _ app: ClientApp, goAhead: @escaping SignInGoAhead) async throws -> ClientSignIn.Report {
+        await enter("status \(app.rawValue)")
+        if action == .login, lock.withLock({ apps[app] ?? .signedOut }) == .signedOut {
+            guard await goAhead() else { return .init(.cancelled) }
+            await enter("login \(app.rawValue)")
+        }
         return lock.withLock {
-            if action == .login { if let loginResult { return .init(loginResult) }; apps[app] = .signedIn }
+            if action == .login, (apps[app] ?? .signedOut) == .signedOut {
+                if let loginResult { return .init(loginResult) }
+                apps[app] = .signedIn
+            }
             let code = apps[app] ?? .signedOut
             return .init(code, plan: code == .signedIn && app == .claudeCode ? "max" : nil)
         }
@@ -639,6 +650,42 @@ private final class PlanScript: ModelChecking, @unchecked Sendable {
             #expect(s.models.signInStages.isEmpty)
             #expect(s.models.signInProblems[codex] == "Finish or stop the current task, then sign in to Codex.")
         }
+    }
+
+    @Test(arguments: [(ModelAccountCheck.codex, false), (.codex, true), (.antigravity, false), (.antigravity, true)])
+    func aPlanPageThatArrivesDuringATaskOrLiveSessionNeverOpens(_ plan: ModelAccountCheck, _ live: Bool) async throws {
+        try await screens { s in
+            s.script.hold("page " + plan.toolName)
+            let press = s.models.connect(plan.rawValue)
+            try #require(await until { s.script.isWaiting("page " + plan.toolName) })
+            #expect(s.models.signInStages[plan.rawValue] == .opening)
+            if live { s.run.session.screenCaptureEnabled = true } else { s.run.session.isRunning = true }
+            s.script.release("page " + plan.toolName)
+            await press?.value
+            #expect(!s.script.asked.contains("sign in " + plan.toolName) && s.models.signInStages.isEmpty)
+            let reason = live ? "Turn off live voice and screen, then sign in to \(plan.toolName)."
+                : "Finish or stop the current task, then sign in to \(plan.toolName)."
+            #expect(s.models.signInProblems[plan.rawValue] == reason && s.setupRow(plan.rawValue)?.detail == reason)
+
+            if live { s.run.session.screenCaptureEnabled = false } else { s.run.session.isRunning = false }
+            await s.models.connect(plan.rawValue)?.value
+            #expect(s.models.entry(plan.rawValue)?.row.state == .signedIn && s.models.signInProblems.isEmpty)
+        }
+    }
+
+    /// The real app code with a stand-in helper: a page that comes late is asked about before it is opened.
+    @Test(arguments: [true, false]) func codexOpensItsPageOnlyAfterTheGoAhead(_ allowed: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let launcher = root.appendingPathComponent(".venv/bin/python3")
+        try FileManager.default.createDirectory(at: launcher.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let page = "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback"
+        try Data("#!/bin/sh\nread action\n/bin/sleep 0.2\necho '{\"page\":\"\(page)\"}'\necho '{\"status\":\"signed_in\"}'\n".utf8).write(to: launcher)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
+        var order: [String] = []
+        try await PlanSignIn.codex(root: root, withCode: false, open: { _ in order.append("open"); return true },
+                                   progress: { _ in order.append("ask"); return allowed })
+        #expect(order == (allowed ? ["ask", "open"] : ["ask"]))
     }
 
     @Test func clientReportsFailClosed() throws {

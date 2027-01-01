@@ -19,7 +19,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from .external_claude import resolve_claude_binary
-from .plan_profile import stop_group
+from .plan_profile import app_says_go, stop_group
 from .subscription_grok import resolve_grok_binary
 
 LOGIN_TIMEOUT = 300.0
@@ -32,7 +32,7 @@ _PLANS = frozenset({"pro", "max", "team", "enterprise"})
 
 @dataclass(frozen=True, slots=True)
 class Status:
-    code: str  # signed_in, signed_out, not_installed, unknown, timeout or login_failed
+    code: str  # signed_in, signed_out, not_installed, unknown, timeout, cancelled or login_failed
     plan: str | None = None
 
 
@@ -116,6 +116,8 @@ async def login(name: str) -> Status:
         before = await _status(client, binary, cwd)
         if before.code != "signed_out":
             return before
+        if not await app_says_go():
+            return Status("cancelled")
         proc = await _start(binary, client.login, cwd, asyncio.subprocess.DEVNULL)
         try:
             async with asyncio.timeout(LOGIN_TIMEOUT):

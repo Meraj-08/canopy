@@ -26,8 +26,8 @@ protocol ModelChecking: Sendable {
     func signOut(_ plan: ModelAccountCheck) async throws -> String?
     /// Whether Canopy still keeps its own sign-in for a plan, even if the tool can't be used now.
     func keepsSignIn(_ plan: ModelAccountCheck) async -> Bool
-    /// Asks a company's own app about its sign-in, or starts it. Never connects a model.
-    func client(_ action: ClientSignIn.Action, _ app: ClientApp) async throws -> ClientSignIn.Report
+    /// Asks a company's own app about its sign-in, or starts it after `goAhead`. Never connects a model.
+    func client(_ action: ClientSignIn.Action, _ app: ClientApp, goAhead: @escaping SignInGoAhead) async throws -> ClientSignIn.Report
 }
 
 extension ModelChecking {
@@ -35,7 +35,7 @@ extension ModelChecking {
         throw ModelConnectionError.helperUnavailable
     }
     func keepsSignIn(_ plan: ModelAccountCheck) async -> Bool { false }
-    func client(_ action: ClientSignIn.Action, _ app: ClientApp) async throws -> ClientSignIn.Report {
+    func client(_ action: ClientSignIn.Action, _ app: ClientApp, goAhead: @escaping SignInGoAhead) async throws -> ClientSignIn.Report {
         throw ModelConnectionError.helperUnavailable
     }
 }
@@ -149,7 +149,7 @@ final class ModelConnections: ObservableObject {
     init(session: LiveSessionController, checks: any ModelChecking, hasKey: (@MainActor (String) -> Bool)? = nil) {
         self.session = session
         self.checks = checks
-        clients = ClientConnections(ask: { try await checks.client($0, $1) }, blocked: { [weak session] app in
+        clients = ClientConnections(ask: { try await checks.client($0, $1, goAhead: $2) }, blocked: { [weak session] app in
             session.flatMap { Self.signInBlocked($0, app.name) }
         })
         let store = session.keychain
@@ -715,10 +715,8 @@ final class ModelConnections: ObservableObject {
             do {
                 try Task.checkCancellation()
                 // A task may have started during that wait.
-                if let session = self?.session, let reason = Self.signInBlocked(session, plan.toolName) { throw PlanProblem(message: reason) }
-                // Antigravity opens the browser itself and says nothing until it ends.
-                if plan == .antigravity { self?.advance(plan, token, to: .browser(nil)) }
-                try await checks.signIn(plan, withCode: withCode) { [weak self] in self?.advance(plan, token, to: $0) }
+                guard self?.advance(plan, token, to: withCode ? .code : .opening) == true else { return }
+                try await checks.signIn(plan, withCode: withCode) { [weak self] in self?.advance(plan, token, to: $0) ?? false }
                 guard let self, self.signIns[plan]?.id == token else { return }
                 self.signIns[plan] = nil
                 await self.checkAccount(plan).value
@@ -751,9 +749,20 @@ final class ModelConnections: ObservableObject {
         return task
     }
 
-    private func advance(_ plan: ModelAccountCheck, _ token: UUID, to stage: SignInStage) {
-        guard signIns[plan]?.id == token else { return }
-        signInStages[plan.rawValue] = stage
+    /// False when this sign-in was replaced, or a task or live session started since. Then it is stopped and nothing opens.
+    private func advance(_ plan: ModelAccountCheck, _ token: UUID, to stage: SignInStage) -> Bool {
+        guard signIns[plan]?.id == token else { return false }
+        let id = plan.rawValue
+        if let reason = Self.signInBlocked(session, plan.toolName) {
+            stopAccountWork(plan)
+            restore(plan)
+            signInProblems[id] = reason
+            if plan == .codex { codexMessage = reason }
+            show()
+            return false
+        }
+        signInStages[id] = stage
+        return true
     }
 
     /// Stops this plan's sign-in or account check. Other plans go on.
@@ -1135,15 +1144,15 @@ actor LiveModelChecks: ModelChecking {
         case .codex:
             try await PlanSignIn.codex(root: root, withCode: withCode, progress: progress)
         case .antigravity:
-            do { try await AntigravitySignIn.run(root: root) }
+            do { try await AntigravitySignIn.run(root: root) { progress(.browser(nil)) } }
             catch let error as AntigravitySignIn.Failure { throw PlanProblem(message: error.message) }
         case .grok:
             throw ModelConnectionError.helperUnavailable
         }
     }
 
-    func client(_ action: ClientSignIn.Action, _ app: ClientApp) async throws -> ClientSignIn.Report {
-        try await ClientSignIn.run(action, app, root: root)
+    func client(_ action: ClientSignIn.Action, _ app: ClientApp, goAhead: @escaping SignInGoAhead) async throws -> ClientSignIn.Report {
+        try await ClientSignIn.run(action, app, root: root, goAhead: goAhead)
     }
 
     /// Looks only for the file, and never opens it.

@@ -23,19 +23,21 @@ enum SignInStage: Equatable, Sendable {
 }
 
 enum PlanSignIn {
-    typealias Progress = @MainActor @Sendable (SignInStage) -> Void
+    /// Reports a stage. False means that nothing may open now, and the sign-in is being stopped.
+    typealias Progress = @MainActor @Sendable (SignInStage) -> Bool
 
     static func codex(root: URL, withCode: Bool, open: @escaping @MainActor @Sendable (URL) -> Bool = { NSWorkspace.shared.open($0) },
                       progress: @escaping Progress) async throws {
         guard !withCode else {
-            await progress(.code)
+            guard await progress(.code) else { throw CancellationError() }
             return try await CodexSignIn().run(root: root)
         }
         try await CodexDevice.run(root: root) { challenge in
             guard case .page(let url) = challenge else { return }
+            // The page can arrive late. Ask before opening it over a task or live session.
+            guard progress(.browser(url)) else { return }
             // If no browser opened, the row still offers the page and a code.
             _ = open(url)
-            progress(.browser(url))
         }
     }
 
