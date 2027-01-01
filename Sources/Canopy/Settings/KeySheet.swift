@@ -3,8 +3,10 @@ import SwiftUI
 
 struct KeySheet: View {
     typealias Test = @MainActor (APIKeyCandidate, String) async -> String?
-    static let companies = ["OpenAI", "Anthropic", "Google", "DeepSeek", APIKeyCandidate.custom]
+    static let companies = ["OpenAI", "Anthropic", "Google", APIKeyCandidate.xai, "DeepSeek", APIKeyCandidate.custom]
     let save: Test
+    /// Opened for one provider, so there is nothing to choose.
+    private let fixed: Bool
     @Environment(\.dismiss) private var dismiss
     @KitState private var chosen: String
     @KitState private var model: String
@@ -16,7 +18,9 @@ struct KeySheet: View {
     @KitState private var pending: Task<Void, Never>?
 
     init(company: String?, save: @escaping Test) {
-        let name = company.flatMap { Self.companies.contains($0) ? $0 : nil } ?? Self.companies[0]
+        let known = company.flatMap { Self.companies.contains($0) ? $0 : nil }
+        let name = known ?? Self.companies[0]
+        fixed = known != nil && known != APIKeyCandidate.custom
         _chosen = .init(initialValue: name)
         _model = .init(initialValue: APIKeyCandidate.models[name]?.first ?? "")
         self.save = save
@@ -30,14 +34,23 @@ struct KeySheet: View {
     var body: some View {
         let candidate = APIKeyCandidate(company: chosen, model: model, server: server)
         VStack(alignment: .leading, spacing: 14) {
-            Text("Use an API key").font(.canopyTitle)
+            Text(fixed ? "Connect your \(chosen) API key" : "Use an API key").font(.canopyTitle)
             VStack(alignment: .leading, spacing: 10) {
-                Picker("Provider", selection: $chosen) {
-                    ForEach(Self.companies, id: \.self) { Text($0).tag($0) }
-                }.onChange(of: chosen) {
-                    secret = ""
-                    model = APIKeyCandidate.models[chosen]?.first ?? ""
-                    problem = nil
+                if !fixed {
+                    Picker("Provider", selection: $chosen) {
+                        ForEach(Self.companies, id: \.self) { Text($0).tag($0) }
+                    }.onChange(of: chosen) {
+                        secret = ""
+                        model = APIKeyCandidate.models[chosen]?.first ?? ""
+                        problem = nil
+                    }
+                }
+                if let page = APIKeyCandidate.keyPages[chosen] {
+                    HStack {
+                        Text("You pay \(chosen) per use. This doesn’t use a plan.").foregroundStyle(.canopyTextSecondary)
+                        Spacer()
+                        Link("Get a key", destination: page).accessibilityLabel("Get a key from \(chosen)")
+                    }
                 }
                 if let options = APIKeyCandidate.models[chosen] {
                     Picker("Model", selection: $model) {

@@ -53,6 +53,30 @@ class HostedModels(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("fixture", str(result))
         self.assertEqual(json.loads(call.content)["thinking"], {"type": "disabled"})
 
+    async def test_xai_turns_reasoning_off_and_counts_any_that_is_billed(self):
+        server = CompatibleServer("https://api.grok.com/v1", "grok-4.3", 2.5, 5)
+        for reasoning, total, cost in [(0, 55, (50 * 2.5 + 5 * 5) / 1e6), (90, 145, (50 * 2.5 + 95 * 5) / 1e6),
+                                       (90, 55, None)]:
+            self.data = answer("grok-4.3", dict(prompt_tokens=50, completion_tokens=5, total_tokens=total,
+                                                completion_tokens_details=dict(reasoning_tokens=reasoning)))
+            result = await reply.check(request(server), transport=self.transport)
+            self.assertEqual(result["code"], "answered")
+            self.assertEqual(result["recipient"], "https://api.grok.com/v1/chat/completions")
+            if cost is None:
+                self.assertNotIn("usage_usd", result)
+            else:
+                self.assertAlmostEqual(result["usage_usd"], cost)
+            body = json.loads(self.calls[-1].content)
+            self.assertEqual((body["reasoning_effort"], body["max_completion_tokens"]), ("none", 64))
+            self.assertNotIn("max_tokens", body)
+            self.assertNotIn("tools", body)
+        # A server the user typed keeps the plain request.
+        self.data = answer("chat")
+        await reply.check(request(self.server), transport=self.transport)
+        body = json.loads(self.calls[-1].content)
+        self.assertEqual(body["max_tokens"], 64)
+        self.assertNotIn("reasoning_effort", body)
+
     async def test_missing_or_invalid_usage_is_not_zero_or_a_refund(self):
         for usage in [None, {}, {"prompt_tokens": True, "completion_tokens": 2},
                       {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 50}]:

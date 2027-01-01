@@ -8,6 +8,8 @@ from urllib.parse import urlsplit
 
 from .egress.policy import LOOPBACK_HOSTS
 
+XAI_BASE_URL = "https://api.grok.com/v1"
+
 
 @dataclass(frozen=True, slots=True)
 class CompatibleServer:

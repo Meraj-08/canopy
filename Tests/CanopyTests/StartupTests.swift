@@ -59,7 +59,7 @@ final class ScriptedChecks: ModelChecking, @unchecked Sendable {
         }
         return try answer.get()
     }
-    func signIn(_ plan: ModelAccountCheck) async throws { lock.withLock { _asked.append("sign in " + plan.rawValue) }; try planAnswer.get() }
+    func signIn(_ plan: ModelAccountCheck, withCode: Bool, progress: @escaping PlanSignIn.Progress) async throws { lock.withLock { _asked.append("sign in " + plan.rawValue) }; try planAnswer.get() }
     func disconnect(_ plan: ModelAccountCheck) async throws { lock.withLock { _asked.append("disconnect " + plan.rawValue) }; try planAnswer.get() }
     func signOut(_ plan: ModelAccountCheck) async throws -> String? { lock.withLock { _asked.append("sign out " + plan.rawValue) }; try planAnswer.get(); return nil }
 
@@ -2076,8 +2076,11 @@ struct StartupPictureTests {
             #expect(host.screen.step == step)
             if step == .model { try await setup.checkSetupModel() }
             try RenderSupport.pictures("host-intro-\(step.rawValue)", of: OnboardingHostView(host: host), size: Theme.Size.onboarding)
+            // Drawing the model page starts a look, and Continue is off until it ends. This one replaces it and is awaited.
+            await setup.connections.look().value
+            host.refresh()
+            if step == .permissions || step == .firstTask { #expect(host.screen.savedModelState == .ready) }
             host.send(.next)
-            try await Task.sleep(for: .milliseconds(50))
         }
     }
 

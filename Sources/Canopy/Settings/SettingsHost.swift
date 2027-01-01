@@ -264,6 +264,10 @@ final class SettingsHost: ObservableObject {
         next.plans = Set(connections.entries.filter { $0.kind == .plan }.map(\.id)).union(ModelIdentity.plans.keys)
         next.codexMessage = connections.codexMessage
         next.keptSignIns = connections.keptSignIns
+        next.signIns = connections.signInStages
+        next.clients = connections.clients.states
+        next.signInProblems = connections.signInProblems
+        next.signedInPlans = Set(connections.entries.filter(\.signedIn).map(\.id))
         next.toolsUnverified = Set(connections.entries.filter(\.toolsUnverified).map(\.id))
         next.modelNotes = Dictionary(uniqueKeysWithValues: connections.entries.compactMap { entry in entry.note.map { (entry.id, $0) } })
         next.creditNotices = Dictionary(uniqueKeysWithValues: connections.entries.compactMap { entry in entry.charge.map { (entry.id, $0) } })
@@ -283,8 +287,7 @@ final class SettingsHost: ObservableObject {
             let id = Self.row(model)
             let who = ModelIdentity(model)
             if let hosted = saved.approvedHostedModel, hosted.selection == model {
-                return connections.entry(id)?.row ?? ModelRow(id: id, name: model.modelID,
-                    company: hosted.recipient, state: .keySaved)
+                return connections.entry(id)?.row ?? hosted.row(.keySaved)
             }
             return connections.entry(id)?.row ?? ModelRow(id: id, name: who.name, company: who.isKnown ? who.company : "its server", state: .keySaved)
         }
@@ -468,12 +471,20 @@ final class SettingsHost: ObservableObject {
         case .chooseAnotherModel: connections.chooseAnotherModel()
         case .refresh: connections.look()
         case .check(let row):
-            if ModelAccountCheck(rawValue: row.id) != nil { connections.look(askAbout: row.id) }
+            if ModelAccountCheck(rawValue: row.id) != nil { connections.connect(row.id) }
             else if connections.canRetry(row.id) { connections.retry(row.id) }
             else { connections.look() }
-        case .signIn(let row): connections.signIn(row.id)
-        case .help(let row): actions.openURL(ModelHelp.page(for: row.id))
-        case .getOllama: actions.openURL(ModelHelp.ollama)
+        case .signIn(let row): connections.connect(row.id)
+        case .client(let app, let action): connections.sendToClient(app, action) { actions.openURL($0) }
+        case .cancelSignIn(let row): connections.cancelSignIn(row.id)
+        case .openSignInPage(let row): if let page = connections.signInPage(row.id) { actions.openURL(page) }
+        case .useSignInCode(let row): connections.useCode(row.id)
+        case .help(let row):
+            connections.willGetTool()
+            actions.openURL(ModelHelp.page(for: row.id))
+        case .getOllama:
+            connections.willGetTool()
+            actions.openURL(ModelHelp.ollama)
         case .use(let row, _, _):
             if connections.requiresClaudeSDKDisconnect(row.id) { notice = LiveSessionController.claudeSDKDisconnectMessage }
             else { connections.use(row.id, agreed: true) }
@@ -656,6 +667,7 @@ struct SettingsHostView: View {
                 .onAppear { host.open() }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     host.refreshSystemAccess()
+                    host.connections.userReturned()
                 }
         }
     }

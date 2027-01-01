@@ -40,6 +40,12 @@ struct OnboardingChoice: Identifiable, Equatable {
     var charge: String?
     /// Replaces the usual second line, for example why it can't be used.
     var note: String?
+    /// Set while this plan's own sign-in or account check runs.
+    var stage: SignInStage?
+    /// Why the last sign-in did not finish.
+    var signInProblem: String?
+    /// The company confirmed the account. This alone never means the plan can be used.
+    var signedIn = false
 
     var id: String { row.id }
     var modelName: String { model ?? row.name }
@@ -50,13 +56,17 @@ struct OnboardingChoice: Identifiable, Equatable {
     var company: String { row.company ?? "this Mac" }
 
     var detail: String {
+        // Beside a waiting sign-in, this says why its page can't be opened again yet.
+        if let signInProblem { return signInProblem }
+        if let stage { return stage.words(company) }
         if let note { return note }
         switch (kind, row.company) {
-        case (.plan, _): return "Uses the plan you already pay for"
+        case (.plan, _):
+            return row.state == .signedIn ? "Uses your plan. Press Use to check that it answers." : "Uses the plan you already pay for"
         case (.local, _): return "Stays on this Mac. Free."
         case (.key, let company?):
             switch row.state {
-            case .keySaved, .checking, .working: return "Uses your API key from \(company)"
+            case .keySaved, .checking, .working: return "Pay per use with your \(company) API key"
             default: return "Needs an API key from \(company)"
             }
         case (.key, nil): return "OpenAI, Anthropic or Google. You pay them per use."
@@ -76,11 +86,15 @@ struct OnboardingModels: Equatable {
     var asking: String?
     /// The model whose check just failed. Its row holds the reason.
     var failed: String?
+    /// The user's own Claude Code and Grok Build. Never counts toward Continue.
+    var clients: [ClientApp: ClientState] = [:]
 
     /// The visible list and VoiceOver must describe the same options.
     var visibleSearch: Search {
         guard case .found(let rows) = search else { return search }
         let visible = rows.compactMap { choice -> OnboardingChoice? in
+            // Grok is offered with an API key instead. See KeyConnection.
+            if choice.id == ModelAccountCheck.grok.rawValue { return nil }
             guard choice.row.company == "Anthropic" || choice.id == "claude-code" || choice.id == "anthropic-api"
             else { return choice }
             // Claude subscriptions are unavailable. Never advertise the key as a ready plan.
@@ -102,7 +116,9 @@ struct OnboardingModels: Equatable {
     }
 
     var askingChoice: OnboardingChoice? { choices.first { $0.id == asking } }
-    var checking: OnboardingChoice? { choices.first { $0.row.state == .checking } }
+    /// The one model being asked for a reply. Signing in to a plan never blocks the other rows.
+    var checking: OnboardingChoice? { choices.first { $0.row.state == .checking && $0.stage == nil } }
+    func hasKey(_ company: String) -> Bool { choices.contains { $0.kind == .key && $0.row.company == company && $0.row.state != .found } }
     var working: OnboardingChoice? { choices.first { $0.row.state == .working } }
 
     var canContinue: Bool { working != nil && checking == nil && asking == nil && failed == nil }
@@ -112,7 +128,7 @@ struct OnboardingModels: Equatable {
         return OnboardingProblem(blocker, with: choice)
     }
 
-    /// The companies that **Check sign-in** would ask.
+    /// The companies that **Sign in** would ask.
     var companiesToAsk: [String] {
         choices.filter { $0.kind == .plan && $0.row.state == .found }.compactMap(\.row.company)
     }
@@ -204,7 +220,8 @@ enum OnboardingAction: Equatable {
     case activate, selectShortcut(AssistantShortcut), listenOnOpen(Bool)
     // Model
     case lookAgain, getOllama
-    case checkSignIn(String), signIn(String), howToGet(String), howToStart(String)
+    case client(ClientApp, ClientAction)
+    case signIn(String), cancelSignIn(String), openSignInPage(String), useSignInCode(String), howToGet(String), howToStart(String)
     /// Nil adds a key without picking a company first.
     case addKey(String?)
     /// Opens the agreement for an online model. A local model starts its check.

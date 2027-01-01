@@ -1,7 +1,7 @@
 """OpenAI Codex subscription adapter over the official ``codex app-server`` protocol.
 
 Live launches require the tested binary, OS, sandbox and verified local settings.
-OpenAI-side tools cannot be inspected. Account setup uses device codes only.
+OpenAI-side tools cannot be inspected. Account setup uses OpenAI's browser page or a device code.
 - Subscription identity verification via ``account/read`` (requires
   ``account.type == "chatgpt"``; rejects ``apiKey`` and strips ambient API-key
   environment variables so metered API fallback cannot occur silently).
@@ -1550,6 +1550,7 @@ class CodexSubscriptionAdapter:
         mode: str = "chatgpt",
         timeout_s: float = 300.0,
         on_device_code: DeviceCodeCallback | None = None,
+        on_auth_url: BrowserOpener | None = None,
     ) -> CodexLoginResult:
         """Initiate documented ChatGPT browser (or device-code) sign-in via ``codex app-server``.
 
@@ -1557,7 +1558,9 @@ class CodexSubscriptionAdapter:
         ``HOME``, canonicalized ``CODEX_HOME``, and ``cli_auth_credentials_store="file"``.
         The Phase A process is always closed before returning and never reused for Phase B.
         """
-        if self._transport_factory is None and (mode != "chatgptDeviceCode" or on_device_code is None):
+        # Only Canopy's own window may start a live sign-in, and it opens the page itself.
+        show = {"chatgpt": on_auth_url, "chatgptDeviceCode": on_device_code}.get(mode)
+        if self._transport_factory is None and show is None:
             raise SubscriptionError("unsupported", "Sign in from Canopy Settings > Models.")
         if mode not in {"chatgpt", "chatgptDeviceCode"}:
             raise SubscriptionError(
@@ -1625,7 +1628,7 @@ class CodexSubscriptionAdapter:
                     if not isinstance(raw_url, str) or not raw_url.strip():
                         raise SubscriptionError("auth_failed", "Codex did not provide a browser sign-in URL.")
                     auth_url = validate_auth_url(raw_url)
-                    await self._open_browser(auth_url)
+                    await (on_auth_url or self._open_browser)(auth_url)
                 else:
                     raw_url = resp.get("verificationUrl")
                     raw_code = resp.get("userCode")

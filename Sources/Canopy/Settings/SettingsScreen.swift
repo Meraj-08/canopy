@@ -171,6 +171,13 @@ struct SettingsContent {
     var codexMessage: String?
     /// Companies whose sign-in Canopy still keeps, even if their tool can't be used now.
     var keptSignIns: Set<String> = []
+    /// Where each plan's sign-in is, and why the last one did not finish, by ModelRow ID.
+    var signIns: [String: SignInStage] = [:]
+    /// The user's own Claude Code and Grok Build. Never a model.
+    var clients: [ClientApp: ClientState] = [:]
+    var signInProblems: [String: String] = [:]
+    /// Plans whose company confirmed the account, even if they can't be used.
+    var signedInPlans: Set<String> = []
     /// ModelRow IDs whose company tool Canopy cannot yet confirm has its own tools off.
     var toolsUnverified: Set<String> = []
     /// Why a row can't be used, in words, by ModelRow ID.
@@ -212,6 +219,11 @@ struct SettingsContent {
     func sharingDisclosure(_ company: String) -> String {
         OnlineSharing.disclosure(company: company, text: shareText.contains(company),
                                  pictures: sharePictures.contains(company))
+    }
+
+    /// Connections to a server address never carry the extras, even when the company is a known one.
+    func sendsBasicsOnly(to company: String) -> Bool {
+        active?.company == company && active?.id.hasPrefix("compatible:") == true
     }
 
     var plannerRecipients: [String] {
@@ -261,6 +273,20 @@ struct SettingsContent {
         return agreements + others.sorted()
     }
 
+    /// What Canopy knows about a company's sign-in, without claiming that the plan works.
+    func accountStatus(_ company: String) -> String? {
+        guard let plan = ModelAccountCheck(company: company) else { return nil }
+        if let row = rows.first(where: { $0.id == plan.rawValue }), !toolsUnverified.contains(row.id) {
+            switch row.state {
+            case .working: return "Signed in. \(row.name) answered."
+            case .signedIn: return "Signed in"
+            case .blocked where signedInPlans.contains(row.id): return "Signed in, but can’t be used now"
+            default: break
+            }
+        }
+        return keptSignIns.contains(company) ? "Canopy keeps a sign-in on this Mac" : nil
+    }
+
     func canDisconnect(_ company: String) -> Bool {
         agreements.contains(company) || unfinishedDisconnects.contains(company)
     }
@@ -282,7 +308,7 @@ enum SettingsRequest {
     case forgetAppHints
     case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String), signOut(ModelAccountCheck)
     case claudeSDK(Bool)
-    case refresh, check(ModelRow), signIn(ModelRow), help(ModelRow), getOllama, stopPlan, chooseAnotherModel
+    case refresh, check(ModelRow), signIn(ModelRow), cancelSignIn(ModelRow), openSignInPage(ModelRow), useSignInCode(ModelRow), help(ModelRow), client(ClientApp, ClientAction), getOllama, stopPlan, chooseAnotherModel
     case use(ModelRow, shareText: Bool, creditNotice: String?), alternative(ModelRow?)
     case localOnly(Bool), goOnline(LiveSessionController.OnlineConfirmation), prepareWhisper(WhisperModel, download: Bool), importWhisperBase, cancelWhisper, configureTools, previewReport, activity, restart
     case setObservation(UUID, Bool), revokeObservation(UUID)

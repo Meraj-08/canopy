@@ -18,13 +18,16 @@ protocol ModelChecking: Sendable {
     /// Sends one fixed test sentence and returns the amount to count against the spending limit.
     func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double
     func testKey(_ key: String, candidate: APIKeyCandidate, limit: Double) async throws -> Double
-    func signIn(_ plan: ModelAccountCheck) async throws
+    /// Runs the plan's own sign-in. `withCode` asks for a code to type instead of the browser page.
+    func signIn(_ plan: ModelAccountCheck, withCode: Bool, progress: @escaping PlanSignIn.Progress) async throws
     /// Removes what Canopy keeps for a plan, never the sign-in.
     func disconnect(_ plan: ModelAccountCheck) async throws
     /// Ends the sign-in on this Mac and removes the plan's folder. Returns anything the user should also know.
     func signOut(_ plan: ModelAccountCheck) async throws -> String?
     /// Whether Canopy still keeps its own sign-in for a plan, even if the tool can't be used now.
     func keepsSignIn(_ plan: ModelAccountCheck) async -> Bool
+    /// Asks a company's own app about its sign-in, or starts it after `goAhead`. Never connects a model.
+    func client(_ action: ClientSignIn.Action, _ app: ClientApp, goAhead: @escaping SignInGoAhead) async throws -> ClientSignIn.Report
 }
 
 extension ModelChecking {
@@ -32,6 +35,9 @@ extension ModelChecking {
         throw ModelConnectionError.helperUnavailable
     }
     func keepsSignIn(_ plan: ModelAccountCheck) async -> Bool { false }
+    func client(_ action: ClientSignIn.Action, _ app: ClientApp, goAhead: @escaping SignInGoAhead) async throws -> ClientSignIn.Report {
+        throw ModelConnectionError.helperUnavailable
+    }
 }
 
 /// Finds and checks models for both the introduction and Settings. A model is saved
@@ -49,6 +55,8 @@ final class ModelConnections: ObservableObject {
         var charge: String?
         var note: String?
         var toolsUnverified = false
+        /// The company confirmed the account, even if the plan can't be used.
+        var signedIn = false
         var hosted: HostedModel?
         var keyRevision: UUID?
         var keyVersion: String?
@@ -60,7 +68,7 @@ final class ModelConnections: ObservableObject {
         // A custom URL identifies the recipient on screen. Key removal groups by provider.
         var keyCompany: String? {
             guard kind == .key else { return nil }
-            return selection.flatMap { ModelIdentity($0).company } ?? row.company
+            return hosted?.keyCompany ?? selection.flatMap { ModelIdentity($0).company } ?? row.company
         }
         var id: String { row.id }
         var company: String? { row.company }
@@ -104,6 +112,9 @@ final class ModelConnections: ObservableObject {
     private let session: LiveSessionController
     /// Library protections must read the same session that receives checked model selections.
     var modelManagementSession: LiveSessionController { session }
+    /// The user's own Claude Code and Grok Build. Nothing about models reads this.
+    let clients: ClientConnections
+    private var clientChanges: AnyCancellable?
     private let checks: any ModelChecking
     private let hasKey: @MainActor (String) -> Bool
     private var states: [String: ModelState] = [:]
@@ -114,28 +125,58 @@ final class ModelConnections: ObservableObject {
     private static let replyLimitUSD = 0.01
     private var retryPurpose: [String: Purpose] = [:]
     @Published private var lookup: (id: UUID, task: Task<Void, Never>)?
+    private typealias Work = (id: UUID, task: Task<Void, Never>)
+    /// Each plan has its own account check and sign-in, so one never cancels or resets another.
+    @Published private var accountChecks: [ModelAccountCheck: Work] = [:]
+    private var signIns: [ModelAccountCheck: Work] = [:]
+    /// A status check that goes on to sign in when the account turns out to be signed out.
+    private var connects: [ModelAccountCheck: UUID] = [:]
+    /// Stopped work whose helper may still hold the plan's lock.
+    private var stopping: [ModelAccountCheck: [Task<Void, Never>]] = [:]
+    /// What each company last said about its account since Canopy opened. A look at this Mac can't know it.
+    private var accounts: [ModelAccountCheck: Entry] = [:]
+    /// Where each sign-in is, by plan ID.
+    @Published private(set) var signInStages: [String: SignInStage] = [:]
+    /// Why the last sign-in did not finish, by plan ID.
+    @Published private(set) var signInProblems: [String: String] = [:]
+    /// Plans to ask about once more when the user comes back from the browser.
+    private var recheckOnReturn: Set<ModelAccountCheck> = []
+    /// The user went to get or start a local tool, so look again when they come back.
+    private var lookOnReturnUntil: Date?
     private var check: (id: UUID, row: String, task: Task<Void, Never>)?
     private var idle: AnyCancellable?
 
     init(session: LiveSessionController, checks: any ModelChecking, hasKey: (@MainActor (String) -> Bool)? = nil) {
         self.session = session
         self.checks = checks
+        clients = ClientConnections(ask: { try await checks.client($0, $1, goAhead: $2) }, blocked: { [weak session] app in
+            session.flatMap { Self.signInBlocked($0, app.name) }
+        })
         let store = session.keychain
         self.hasKey = hasKey ?? { account in
             if let keychain = store as? KeychainStore { return keychain.containsAccount(account) == true }
             return !store.configuredAccounts([account]).isEmpty
         }
         readKeys()
-        idle = session.objectWillChange.sink { [weak session] _ in
-            Task { @MainActor in session?.applyModelChangeWhenIdle() }
+        clientChanges = clients.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        idle = session.objectWillChange.sink { [weak self, weak session] _ in
+            Task { @MainActor in
+                session?.applyModelChangeWhenIdle()
+                self?.forgetReopenProblems()
+            }
         }
     }
 
-    var discovering: Bool { lookup != nil }
+    var discovering: Bool { lookup != nil || !accountChecks.isEmpty }
+
+    /// Whether an answer about this model is still coming. Another plan's account check says nothing about it.
+    func isLooking(at model: PlannerModelSelection?) -> Bool {
+        lookup != nil || model.flatMap { ModelAccountCheck(rawValue: $0.routeID) }.map { accountChecks[$0] != nil } == true
+    }
 
     /// Resume only the exact choice confirmed in setup. No sign-in, key read or paid probe.
     func hasSetupModel(_ selected: PlannerModelSelection) -> Bool {
-        guard !discovering, search == .found, !isChecking, failed == nil,
+        guard !isLooking(at: selected), search == .found, !isChecking, failed == nil,
               session.preferredPlannerModel == selected, !session.needsOnlineConfirmation,
               let row = entries.first(where: { $0.selection == selected }), !row.toolsUnverified else { return false }
         switch (row.kind, row.row.state) {
@@ -167,73 +208,153 @@ final class ModelConnections: ObservableObject {
     /// Without a plan this asks only this Mac. With one, it asks that company about the account.
     @discardableResult
     func look(askAbout id: String? = nil) -> Task<Void, Never> {
+        if let plan = id.flatMap(ModelAccountCheck.init(rawValue:)) { return checkAccount(plan) }
         lookup?.task.cancel()
         let token = UUID()
-        let plan = id.flatMap(ModelAccountCheck.init(rawValue:))
-        if let id, plan != nil { states[id] = .checking; show() } else if entries.isEmpty || search == .failed { search = .looking }
+        if entries.isEmpty || search == .failed { search = .looking }
         let saved = session.preferredPlannerModel
         let task = Task { [weak self, checks] in
             let result: Result<ModelFindings, Error>
-            do { result = .success(try await checks.look(askAbout: plan, saved: saved)) } catch { result = .failure(error) }
+            do { result = .success(try await checks.look(askAbout: nil, saved: saved)) } catch { result = .failure(error) }
             let kept = await checks.keepsSignIn(.codex)
             guard let self, self.lookup?.id == token else { return }
             defer { self.lookup = nil }
             guard !Task.isCancelled else {
-                if let id, plan != nil { self.states[id] = nil }
                 self.search = .failed
                 return
             }
             self.keptSignIns = kept ? [ModelAccountCheck.codex.recipient] : []
-            if let id, plan != nil { self.states[id] = nil }
             switch result {
             case .success(let findings):
-                self.readKeys()
-                let previous = self.entries
-                var rows = Self.entries(from: findings)
-                if let hosted = session.preferences.effective.approvedHostedModel,
-                   hasKey(hosted.keychainAccount), let candidate = APIKeyCandidate(hosted: hosted) {
-                    let model = hosted.selection
-                    if session.plannerLocalOnly { states[model.providerSpec] = nil }
-                    rows.append(Entry(row: ModelRow(id: model.providerSpec, name: model.modelID,
-                        company: hosted.recipient, state: .keySaved), kind: .key, selection: model,
-                        charge: hosted.disclosure + " A fixed test sentence may be billed. " + candidate.taskDisclosure,
-                        hosted: hosted))
+                for (app, id) in [(ClientApp.claudeCode, "claude-code"), (.grokBuild, ModelAccountCheck.grok.rawValue)] {
+                    if let installed = findings.connections.first(where: { $0.routeID == id })?.installed { self.clients.found(app, installed: installed) }
                 }
-                var versions: [String: String] = [:]
-                for index in rows.indices {
-                    if let account = rows[index].keyAccount {
-                        rows[index].keyRevision = session.keychain.keyRevision(for: account)
-                        if versions[account] == nil { versions[account] = session.keychain.setupKeyVersion(for: account) }
-                        rows[index].keyVersion = versions[account]
-                        if states[rows[index].id] == .working, rows[index].selection == session.preferredPlannerModel,
-                           versions[account] != session.preferences.effective.setupKeyVersion {
-                            states[rows[index].id] = nil
-                        }
-                    }
-                }
-                for old in previous {
-                    let next = rows.first { $0.id == old.id }
-                    if old.hosted != next?.hosted || old.keyRevision != next?.keyRevision || old.keyVersion != next?.keyVersion ||
-                        (old.selection != nil && old.selection != next?.selection) || next == nil ||
-                        (old.kind == .plan && next?.row.state != .signedIn) {
-                        agreed.remove(old.id)
-                        if states[old.id] == .working || old.kind == .plan { states[old.id] = nil }
-                    }
-                }
-                self.entries = rows
-                if self.entry(ModelAccountCheck.codex.rawValue)?.note == CodexDevice.unsupportedAddress {
-                    self.codexMessage = CodexDevice.unsupportedAddress
-                } else if self.codexMessage == CodexDevice.unsupportedAddress {
-                    self.codexMessage = nil
-                }
-                self.search = .found
-            case .failure:
-                if let id, plan != nil { self.states[id] = .blocked(.offline); self.failed = id } else { self.search = .failed }
+                self.apply(findings)
+            case .failure: self.search = .failed
             }
             self.show()
         }
         lookup = (token, task)
         return task
+    }
+
+    /// Changes only this plan's row. An answer that was replaced, stopped or signed out meanwhile is dropped.
+    private func checkAccount(_ plan: ModelAccountCheck) -> Task<Void, Never> {
+        let id = plan.rawValue
+        if let running = accountChecks.removeValue(forKey: plan) { stop(running.task, for: plan) }
+        recheckOnReturn.remove(plan)
+        let waiting = stopping[plan] ?? []
+        let token = UUID()
+        states[id] = .checking
+        signInStages[id] = .checking
+        signInProblems[id] = nil
+        show()
+        let saved = session.preferredPlannerModel
+        let task = Task { [weak self, checks] in
+            for old in waiting { await old.value }
+            guard !Task.isCancelled else { return }
+            let result: Result<ModelFindings, Error>
+            do { result = .success(try await checks.look(askAbout: plan, saved: saved)) } catch { result = .failure(error) }
+            let kept = await checks.keepsSignIn(.codex)
+            guard let self, self.accountChecks[plan]?.id == token else { return }
+            self.accountChecks[plan] = nil
+            self.signInStages[id] = nil
+            self.states[id] = nil
+            self.keptSignIns = kept ? [ModelAccountCheck.codex.recipient] : []
+            switch result {
+            case .success(let findings):
+                let row = Self.entries(from: findings).first { $0.id == id }
+                self.accounts[plan] = nil
+                if self.search == .found, let row { self.apply(row) } else { self.apply(findings) }
+                // Facts about this Mac are read again by every look, so only the account is remembered.
+                if let row, !row.toolsUnverified, row.row.state != .found, row.row.state != .notInstalled {
+                    self.accounts[plan] = row
+                }
+            case .failure:
+                self.states[id] = .blocked(.offline)
+                if var row = self.entry(id) {
+                    row.row.state = .blocked(.offline)
+                    row.signedIn = false
+                    self.accounts[plan] = row
+                }
+                // Only this row. `failed` is for the model being asked to reply, and would block one that works.
+                self.signInProblems[id] = "Canopy couldn’t check your \(plan.toolName) account. Nothing changed. Try again."
+            }
+            self.show()
+        }
+        accountChecks[plan] = (token, task)
+        return task
+    }
+
+    private func apply(_ findings: ModelFindings) {
+        readKeys()
+        let previous = entries
+        var rows = Self.entries(from: findings)
+        // This look only found that the tool is installed. Keep what the company said about the account.
+        for index in rows.indices {
+            guard let plan = ModelAccountCheck(rawValue: rows[index].id), var known = accounts[plan] else { continue }
+            guard rows[index].row.state == .found else {
+                accounts[plan] = nil
+                continue
+            }
+            if rows.contains(where: { $0.row.recommended != nil }) { known.row.recommended = nil }
+            rows[index] = known
+        }
+        // A saved xAI key can be chosen again after another model was used, like the other companies' keys.
+        for hosted in [session.preferences.effective.approvedHostedModel, .compatible(.xai)].compactMap({ $0 }) {
+            let model = hosted.selection
+            guard !rows.contains(where: { $0.id == model.providerSpec }), hasKey(hosted.keychainAccount),
+                  let candidate = APIKeyCandidate(hosted: hosted) else { continue }
+            if session.plannerLocalOnly { states[model.providerSpec] = nil }
+            rows.append(Entry(row: hosted.row(.keySaved), kind: .key, selection: model,
+                charge: hosted.disclosure + " A fixed test sentence may be billed. " + candidate.taskDisclosure,
+                hosted: hosted))
+        }
+        var versions: [String: String] = [:]
+        for index in rows.indices {
+            if let account = rows[index].keyAccount {
+                rows[index].keyRevision = session.keychain.keyRevision(for: account)
+                if versions[account] == nil { versions[account] = session.keychain.setupKeyVersion(for: account) }
+                rows[index].keyVersion = versions[account]
+                if states[rows[index].id] == .working, rows[index].selection == session.preferredPlannerModel,
+                   versions[account] != session.preferences.effective.setupKeyVersion {
+                    states[rows[index].id] = nil
+                }
+            }
+        }
+        for old in previous { forgetOutdated(old, next: rows.first { $0.id == old.id }) }
+        entries = rows
+        readCodexAddress()
+        search = .found
+    }
+
+    private func apply(_ row: Entry) {
+        if let index = entries.firstIndex(where: { $0.id == row.id }) {
+            forgetOutdated(entries[index], next: row)
+            entries[index] = row
+        } else { entries.append(row) }
+        if row.row.recommended != nil {
+            for index in entries.indices where entries[index].id != row.id { entries[index].row.recommended = nil }
+        }
+        readCodexAddress()
+    }
+
+    /// An agreement or a reply counts only for the exact model, key and account it was given for.
+    private func forgetOutdated(_ old: Entry, next: Entry?) {
+        guard old.hosted != next?.hosted || old.keyRevision != next?.keyRevision || old.keyVersion != next?.keyVersion ||
+            (old.selection != nil && old.selection != next?.selection) || next == nil ||
+            (old.kind == .plan && next?.row.state != .signedIn) else { return }
+        agreed.remove(old.id)
+        // A plan's check or sign-in that is still running finishes by itself.
+        if states[old.id] == .working || (old.kind == .plan && signInStages[old.id] == nil) { states[old.id] = nil }
+    }
+
+    private func readCodexAddress() {
+        if entry(ModelAccountCheck.codex.rawValue)?.note == CodexDevice.unsupportedAddress {
+            codexMessage = CodexDevice.unsupportedAddress
+        } else if codexMessage == CodexDevice.unsupportedAddress {
+            codexMessage = nil
+        }
     }
 
     private func clearPreviousSuccess(except id: String) {
@@ -301,12 +422,14 @@ final class ModelConnections: ObservableObject {
     private static func entry(_ connection: ModelConnection, _ plan: ModelAccountCheck, _ reason: String?) -> Entry {
         let name = ModelIdentity.plans[connection.id] ?? connection.name
         var entry = Entry(row: ModelRow(id: connection.id, name: name, company: plan.recipient, state: .found), kind: .plan)
+        entry.signedIn = connection.signedIn == true
         // A stale sign-in or billing result cannot override the current catalog.
         if plan == .grok || connection.code != .notInstalled,
            let reason = PlannerModelCatalog.subscriptionProviders.first(where: { $0.id == connection.id })?.unavailableReason {
             entry.toolsUnverified = true
+            entry.signedIn = false
             entry.row.state = .blocked(.chargesUnclear(canAccept: false))
-            entry.note = reason
+            entry.note = PlanSignIn.unavailable(plan) ?? reason
             return entry
         }
         switch connection.code {
@@ -330,6 +453,9 @@ final class ModelConnections: ObservableObject {
             entry.toolsUnverified = true
             entry.row.state = .blocked(.chargesUnclear(canAccept: false))
             entry.note = plan == .codex ? CodexDevice.unavailable : "Canopy can’t yet confirm that \(SettingsContent.toolName(name))’s own tools are off."
+        case .quotaUnknown:
+            entry.row.state = .blocked(.chargesUnclear(canAccept: false))
+            entry.note = "You’re signed in, but Canopy can’t see whether your plan has usage left, so it stays off."
         case .billingUnverified, .ready:
             guard connection.needsCreditAgreement || connection.usable, let model = connection.models.first else { fallthrough }
             entry.row.state = .signedIn
@@ -366,7 +492,7 @@ final class ModelConnections: ObservableObject {
               session.allowsClaudeSDKSelection(model, asBackup: purpose == .backup) else { return nil }
         if let plan = ModelAccountCheck(rawValue: id), endings[plan] != nil { return nil }
         if let hosted = entry.hosted {
-            guard purpose == .main, hosted == session.preferences.effective.approvedHostedModel,
+            guard purpose == .main, hosted == session.preferences.effective.approvedHostedModel || hosted == .compatible(.xai),
                   hosted.selection == model else { return nil }
         }
         let keyRevision = entry.keyAccount.flatMap { session.keychain.keyRevision(for: $0) }
@@ -377,6 +503,7 @@ final class ModelConnections: ObservableObject {
             agreed.insert(id)
         }
         clearMessage(for: id)
+        signInProblems[id] = nil
         retryPurpose[id] = purpose
         let token = UUID(), before = entry.row.state
         let generation = session.generation, context = session.contextRevision
@@ -519,6 +646,9 @@ final class ModelConnections: ObservableObject {
         }
     }
 
+    /// Shown by its address, which is already on the row.
+    nonisolated static func isCustom(_ row: ModelRow) -> Bool { row.id.hasPrefix("compatible:") && row.company != APIKeyCandidate.xai }
+
     private static func restingState(_ entry: Entry) -> ModelState {
         switch entry.kind {
         case .local: .found
@@ -527,15 +657,40 @@ final class ModelConnections: ObservableObject {
         }
     }
 
+    /// The one Sign in action. Asks the company about the account first, and opens its sign-in only if needed.
     @discardableResult
-    func signIn(_ id: String) -> Task<Void, Never>? {
+    func connect(_ id: String) -> Task<Void, Never>? {
+        guard let plan = signInPlan(id) else { return nil }
+        // Canopy's own sign-in can't change elsewhere. A shared one can, so ask again before opening a page.
+        if !plan.sharesSignIn, [.signedOut, .blocked(.signedOut)].contains(entry(id)?.row.state) { return signIn(id) }
+        clearMessage(for: id)
+        signInProblems[id] = nil
+        if plan == .codex { codexMessage = nil }
+        if failed == id { failed = nil }
+        let token = UUID()
+        connects[plan] = token
+        let account = checkAccount(plan)
+        return Task { [weak self] in
+            await account.value
+            guard let self, self.connects[plan] == token else { return }
+            self.connects[plan] = nil
+            guard self.entry(id)?.row.state == .signedOut else { return }
+            await self.signIn(id)?.value
+        }
+    }
+
+    /// Why a browser page may not open now.
+    static func signInBlocked(_ session: LiveSessionController, _ name: String) -> String? {
+        if session.isRunning { return "Finish or stop the current task, then sign in to \(name)." }
+        return session.liveEnabled ? "Turn off live voice and screen, then sign in to \(name)." : nil
+    }
+
+    /// The plan, if its sign-in may start now. Says why not when the user can change that.
+    private func signInPlan(_ id: String) -> ModelAccountCheck? {
         guard let plan = ModelAccountCheck(rawValue: id), entry(id)?.toolsUnverified == false,
               endings[plan] == nil else { return nil }
-        guard (plan == .codex || plan == .antigravity), states[id] != .checking else { return nil }
-        guard !session.isRunning, !session.liveEnabled else {
-            let message = session.isRunning
-                ? "Finish or stop the current task, then sign in to \(plan.toolName)."
-                : "Turn off live voice and screen, then sign in to \(plan.toolName)."
+        guard plan == .codex || plan == .antigravity, states[id] != .checking, signInStages[id] == nil else { return nil }
+        if let message = Self.signInBlocked(session, plan.toolName) {
             if plan == .codex {
                 codexMessage = message
             } else {
@@ -543,47 +698,194 @@ final class ModelConnections: ObservableObject {
                 messagePlan = plan
                 hidesMessageWhenInUse = false
             }
+            signInProblems[id] = message
             return nil
         }
+        return plan
+    }
+
+    @discardableResult
+    func signIn(_ id: String, withCode: Bool = false) -> Task<Void, Never>? {
+        guard let plan = signInPlan(id) else { return nil }
         clearMessage(for: id)
         if plan == .codex { codexMessage = nil }
+        signInProblems[id] = nil
+        recheckOnReturn.remove(plan)
+        if failed == id { failed = nil }
         states[id] = .checking
+        signInStages[id] = withCode ? .code : .opening
         show()
-        return Task { [weak self, checks] in
+        let waiting = stopping[plan] ?? []
+        let token = UUID()
+        let task = Task { [weak self, checks] in
+            // A stopped sign-in may still be closing its helper.
+            for old in waiting { await old.value }
             do {
-                try await checks.signIn(plan)
-                await self?.look(askAbout: id).value
+                try Task.checkCancellation()
+                // A task may have started during that wait.
+                guard self?.advance(plan, token, to: withCode ? .code : .opening) == true else { return }
+                try await checks.signIn(plan, withCode: withCode) { [weak self] in self?.advance(plan, token, to: $0) ?? false }
+                guard let self, self.signIns[plan]?.id == token else { return }
+                self.signIns[plan] = nil
+                await self.checkAccount(plan).value
             } catch {
-                guard let self else { return }
-                self.states[id] = .signedOut
-                if plan == .codex {
-                    self.codexMessage = (error as? CodexDevice.Failure)?.message
-                        ?? "Sign-in stopped. Check device code login in ChatGPT security settings and try again."
-                    if self.codexMessage == CodexDevice.unsupportedAddress {
-                        self.states[id] = .blocked(.chargesUnclear(canAccept: false))
+                guard let self, self.signIns[plan]?.id == token else { return }
+                self.signIns[plan] = nil
+                let reachedPage = switch self.signInStages[id] { case .browser, .code: true; default: false }
+                self.signInStages[id] = nil
+                self.restore(plan)
+                let message = (error as? CodexDevice.Failure)?.message ?? (error as? PlanProblem)?.message
+                    ?? "Sign-in didn’t finish. Try again."
+                self.signInProblems[id] = message
+                if plan == .codex { self.codexMessage = message }
+                if message == CodexDevice.unsupportedAddress {
+                    self.signInProblems[id] = nil
+                    if var row = self.entry(id) {
+                        row.row.state = .blocked(.chargesUnclear(canAccept: false))
+                        row.note = message
+                        self.accounts[plan] = row
+                        self.apply(row)
                     }
-                } else if let index = self.entries.firstIndex(where: { $0.id == id }) {
-                    self.entries[index].note = (error as? PlanProblem)?.message
+                } else if reachedPage {
+                    // The user may still have finished in the browser. Ask once more when they come back.
+                    self.recheckOnReturn.insert(plan)
                 }
                 self.show()
             }
         }
+        signIns[plan] = (token, task)
+        return task
+    }
+
+    /// False when this sign-in was replaced, or a task or live session started since. Then it is stopped and nothing opens.
+    private func advance(_ plan: ModelAccountCheck, _ token: UUID, to stage: SignInStage) -> Bool {
+        guard signIns[plan]?.id == token else { return false }
+        let id = plan.rawValue
+        if stage == .codePage { return mayReopen(id) }
+        if let reason = Self.signInBlocked(session, plan.toolName) {
+            stopAccountWork(plan)
+            restore(plan)
+            signInProblems[id] = reason
+            if plan == .codex { codexMessage = reason }
+            show()
+            return false
+        }
+        signInStages[id] = stage
+        return true
+    }
+
+    /// Stops this plan's sign-in or account check. Other plans go on.
+    func cancelSignIn(_ id: String) {
+        guard let plan = ModelAccountCheck(rawValue: id), signInStages[id] != nil else { return }
+        stopAccountWork(plan)
+        signInProblems[id] = nil
+        restore(plan)
+        show()
+    }
+
+    /// The browser can't come back to this Mac, so type a code instead.
+    func useCode(_ id: String) {
+        // Keep the sign-in that waits. Stopping it for a code that can't start now would only lose it.
+        guard mayReopen(id) else { return }
+        cancelSignIn(id)
+        signIn(id, withCode: true)
+    }
+
+    func signInPage(_ id: String) -> URL? {
+        guard case .browser(let page?) = signInStages[id], mayReopen(id) else { return nil }
+        return page
+    }
+
+    /// Reopening must not cover a task or live session that started while the sign-in waited.
+    /// The sign-in goes on, and its row says why until the session ends.
+    private func mayReopen(_ id: String) -> Bool {
+        guard signInStages[id] != nil, let plan = ModelAccountCheck(rawValue: id) else { return true }
+        signInProblems[id] = Self.signInBlocked(session, plan.toolName)
+        return signInProblems[id] == nil
+    }
+
+    /// A reason shown beside a waiting sign-in is over once the session is.
+    private func forgetReopenProblems() {
+        guard !session.isRunning, !session.liveEnabled else { return }
+        for id in signInStages.keys where signInProblems[id] != nil { signInProblems[id] = nil }
+    }
+
+    private func stopAccountWork(_ plan: ModelAccountCheck) {
+        connects[plan] = nil
+        recheckOnReturn.remove(plan)
+        if let running = signIns.removeValue(forKey: plan) { stop(running.task, for: plan) }
+        if let running = accountChecks.removeValue(forKey: plan) { stop(running.task, for: plan) }
+        signInStages[plan.rawValue] = nil
+    }
+
+    private func stop(_ task: Task<Void, Never>, for plan: ModelAccountCheck) {
+        task.cancel()
+        stopping[plan, default: []].append(task)
+        Task { [weak self] in
+            await task.value
+            self?.stopping[plan]?.removeAll { $0 == task }
+        }
+    }
+
+    /// Back to what the company last said, or to not checked.
+    private func restore(_ plan: ModelAccountCheck) {
+        let id = plan.rawValue
+        states[id] = nil
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        if let known = accounts[plan] {
+            entries[index] = known
+        } else if !entries[index].toolsUnverified, entries[index].row.state != .notInstalled {
+            let old = entries[index].row
+            entries[index] = Entry(row: ModelRow(id: id, name: old.name, company: old.company, state: .found), kind: .plan)
+        }
+    }
+
+    /// One place for both screens. Opening the app's page is left to the screen.
+    func sendToClient(_ app: ClientApp, _ action: ClientAction, open: (URL) -> Void) {
+        switch action {
+        case .signIn: clients.signIn(app)
+        case .check: clients.check(app)
+        case .cancel: clients.cancel(app)
+        case .howToGet:
+            willGetTool()
+            open(app.page)
+        }
+    }
+
+    func willGetTool() { lookOnReturnUntil = Date(timeIntervalSinceNow: 30 * 60) }
+
+    /// Canopy came to the front again. Starts nothing unless the user left to sign in or to get a tool.
+    func userReturned() {
+        guard !session.isRunning, !session.liveEnabled else { return }
+        clients.userReturned()
+        for plan in recheckOnReturn where signInStages[plan.rawValue] == nil && endings[plan] == nil {
+            signInProblems[plan.rawValue] = nil
+            if plan == .codex { codexMessage = nil }
+            _ = checkAccount(plan)
+        }
+        recheckOnReturn = []
+        if let until = lookOnReturnUntil, until > Date(), lookup == nil, !isChecking { look() }
     }
 
     func chooseAnotherModel() {
         let id = ModelAccountCheck.codex.rawValue
         states[id] = nil
+        accounts[.codex] = nil
+        signInProblems[id] = nil
         codexMessage = nil
         look()
     }
 
     // MARK: Keys and plans
 
+    private var customAccounts: [String] {
+        APIKeyCandidate.customAccounts(session.defaults).filter { $0 != CompatibleServer.xai.keychainAccount }
+    }
+
     private func readKeys() {
         savedKeys = Set(ModelIdentity.keyAccounts.filter { hasKey($0.value) }.keys)
-        if APIKeyCandidate.customAccounts(session.defaults).contains(where: hasKey) {
-            savedKeys.insert(APIKeyCandidate.custom)
-        }
+        if customAccounts.contains(where: hasKey) { savedKeys.insert(APIKeyCandidate.custom) }
+        if hasKey(CompatibleServer.xai.keychainAccount) { savedKeys.insert(APIKeyCandidate.xai) }
     }
 
     /// Only called by the sheet's explicit Test and use action. A failed probe never
@@ -646,13 +948,17 @@ final class ModelConnections: ObservableObject {
     }
 
     func removeKey(for company: String) -> Bool {
-        let accounts = company == APIKeyCandidate.custom ? APIKeyCandidate.customAccounts(session.defaults)
-            : [ModelIdentity.keyAccounts[company]].compactMap { $0 }
+        let accounts = switch company {
+        case APIKeyCandidate.custom: customAccounts
+        case APIKeyCandidate.xai: [CompatibleServer.xai.keychainAccount]
+        default: [ModelIdentity.keyAccounts[company]].compactMap { $0 }
+        }
         guard !accounts.isEmpty else { return false }
         do {
             for account in accounts { try session.keychain.deleteSecret(for: account) }
         } catch { return false }
-        if company == APIKeyCandidate.custom { session.defaults.removeObject(forKey: APIKeyCandidate.accountsKey) }
+        let left = APIKeyCandidate.customAccounts(session.defaults).filter { !accounts.contains($0) }
+        session.defaults.set(left.isEmpty ? nil : left, forKey: APIKeyCandidate.accountsKey)
         forget(company)
         return true
     }
@@ -661,12 +967,18 @@ final class ModelConnections: ObservableObject {
     func keysWereDeleted() {
         ModelIdentity.keyAccounts.keys.forEach(forget)
         forget(APIKeyCandidate.custom)
+        forget(APIKeyCandidate.xai)
+    }
+
+    private func keyCompany(_ model: PlannerModelSelection) -> String? {
+        if let hosted = session.preferences.value.hostedModel, hosted.selection == model { return hosted.keyCompany }
+        return ModelIdentity(model).company
     }
 
     private func forget(_ company: String) {
         if pendingKey?.company == company { pendingKey?.task.cancel() }
         // A model that needs this key can't answer any more. Say so now, not in the next task.
-        session.forgetModels { !ModelIdentity.isPlan($0) && ModelIdentity($0).company == company }
+        session.forgetModels { !ModelIdentity.isPlan($0) && keyCompany($0) == company }
         keysChanged([company])
     }
 
@@ -676,7 +988,7 @@ final class ModelConnections: ObservableObject {
         // next discovery fails. A deleted credential can no longer prove readiness.
         for id in Set(states.keys).union(agreed) {
             guard let model = PlannerModelSelection(providerSpec: id), !ModelIdentity.isPlan(model),
-                  let company = ModelIdentity(model).company, companies.contains(company) else { continue }
+                  let company = entry(id)?.keyCompany ?? keyCompany(model), companies.contains(company) else { continue }
             states[id] = nil
             agreed.remove(id)
             retryPurpose[id] = nil
@@ -716,7 +1028,11 @@ final class ModelConnections: ObservableObject {
         if let running = endings[plan] { return running }
         let id = plan.rawValue, company = plan.recipient
         if check?.row == id { stopCheck() }
-        // A sign-in check still running would hold the plan's lock.
+        // A sign-in or check still running would hold the plan's lock, and its answer is out of date now.
+        stopAccountWork(plan)
+        accounts[plan] = nil
+        signInProblems[id] = nil
+        restore(plan)
         lookup?.task.cancel()
         lookup = nil
         removePlan(plan.recipient)
@@ -729,7 +1045,9 @@ final class ModelConnections: ObservableObject {
         hidesMessageWhenInUse = true
         // Listed until it works, so the button is still there for another try.
         unfinished[company, default: []].insert(ending)
+        let waiting = stopping[plan] ?? []
         let task = Task { [weak self, checks] in
+            for old in waiting { await old.value }
             let message: String
             var finished = false
             do {
@@ -779,6 +1097,8 @@ actor LiveModelChecks: ModelChecking {
     private let secrets: any SecretStoring
     private let service: ModelConnectionService
     private let local = LocalModelCheck()
+    /// One per plan, because a service drops its last check when a new one starts.
+    private var accounts: [ModelAccountCheck: ModelConnectionService] = [:]
     private var proof: ModelReplyProof?
 
     init(root: URL, secrets: any SecretStoring) {
@@ -791,9 +1111,17 @@ actor LiveModelChecks: ModelChecking {
         let confirmed = await local.confirmed()
         try Task.checkCancellation()
         let api = saved.flatMap { ["openai", "anthropic", "gemini"].contains($0.routeID) ? $0 : nil }
-        let report = try await service.discover(checkOnline: plan, verifiedLocal: confirmed, savedAPIModel: api, answered: proof)
+        let report = try await service(for: plan).discover(checkOnline: plan, verifiedLocal: confirmed, savedAPIModel: api, answered: proof)
         return ModelFindings(connections: report.connections, confirmedLocal: confirmed,
                              recommended: report.recommended, reason: report.recommendationReason)
+    }
+
+    private func service(for plan: ModelAccountCheck?) -> ModelConnectionService {
+        guard let plan else { return service }
+        if let known = accounts[plan] { return known }
+        let made = ModelConnectionService(repoRoot: root, sessionID: service.sessionID)
+        accounts[plan] = made
+        return made
     }
 
     func testKey(_ key: String, candidate: APIKeyCandidate, limit: Double) async throws -> Double {
@@ -838,16 +1166,20 @@ actor LiveModelChecks: ModelChecking {
         return answer.reservedUSD
     }
 
-    func signIn(_ plan: ModelAccountCheck) async throws {
+    func signIn(_ plan: ModelAccountCheck, withCode: Bool, progress: @escaping PlanSignIn.Progress) async throws {
         switch plan {
         case .codex:
-            try await CodexSignIn().run(root: root)
+            try await PlanSignIn.codex(root: root, withCode: withCode, progress: progress)
         case .antigravity:
-            do { try await AntigravitySignIn.run(root: root) }
+            do { try await AntigravitySignIn.run(root: root) { progress(.browser(nil)) } }
             catch let error as AntigravitySignIn.Failure { throw PlanProblem(message: error.message) }
         case .grok:
             throw ModelConnectionError.helperUnavailable
         }
+    }
+
+    func client(_ action: ClientSignIn.Action, _ app: ClientApp, goAhead: @escaping SignInGoAhead) async throws -> ClientSignIn.Report {
+        try await ClientSignIn.run(action, app, root: root, goAhead: goAhead)
     }
 
     /// Looks only for the file, and never opens it.
@@ -885,7 +1217,7 @@ struct MissingModelChecks: ModelChecking {
     func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double {
         throw ModelConnectionError.helperUnavailable
     }
-    func signIn(_ plan: ModelAccountCheck) async throws { throw ModelConnectionError.helperUnavailable }
+    func signIn(_ plan: ModelAccountCheck, withCode: Bool, progress: @escaping PlanSignIn.Progress) async throws { throw ModelConnectionError.helperUnavailable }
     func disconnect(_ plan: ModelAccountCheck) async throws { throw ModelConnectionError.helperUnavailable }
     func signOut(_ plan: ModelAccountCheck) async throws -> String? { throw ModelConnectionError.helperUnavailable }
 }

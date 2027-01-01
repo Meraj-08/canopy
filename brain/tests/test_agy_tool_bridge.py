@@ -11,7 +11,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-from canopy_brain.agy_bridge import AntigravityToolBridge, MAX_PROMPT_CHARS
+from canopy_brain.agy_bridge import AntigravityToolBridge, MAX_PROMPT_CHARS, run_isolated_login
 from canopy_brain.agy_profile import AntigravityProfile, checked_binary
 from canopy_brain.subscription import SubscriptionError
 from canopy_brain.subscription_antigravity import resolve_agy_binary
@@ -153,6 +153,24 @@ class AntigravityToolBridgeTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(SubscriptionError) as exc_info:
                     AntigravityProfile(tmp_path)
                 self.assertEqual(exc_info.exception.code, "busy")
+
+    async def test_login_starts_only_after_the_go_ahead(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            ran, tool = base / "ran", base / "agy"
+            tool.write_text(f'#!/bin/sh\necho "$1" > "{ran}"\n')
+            tool.chmod(0o755)
+
+            async def answer(allowed: bool) -> bool:
+                self.assertFalse(ran.exists())
+                return allowed
+
+            with self.assertRaises(asyncio.CancelledError):
+                await run_isolated_login(binary=str(tool), profile_base=base / "profile", go_ahead=lambda: answer(False))
+            self.assertFalse(ran.exists())
+            # The refused login released the plan's lock.
+            code = await run_isolated_login(binary=str(tool), profile_base=base / "profile", go_ahead=lambda: answer(True))
+            self.assertEqual((code, ran.read_text()), (0, "login\n"))
 
     async def test_bridge_rejects_oversized_prompt(self):
         with tempfile.TemporaryDirectory() as tmp:

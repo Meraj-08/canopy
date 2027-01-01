@@ -509,6 +509,9 @@ def _entry_quota_available(entry: Mapping[str, Any]) -> bool | None:
     return None
 
 
+_USAGE_ARGS = ("usage", "--json")
+
+
 def parse_usage_payload(raw_text: str) -> UsageSnapshot:
     """Parse ``agy usage --json`` output into a structured quota & overage snapshot."""
     text = raw_text.strip()
@@ -1134,9 +1137,12 @@ class AntigravitySubscriptionAdapter:
         from . import agy_profile
         assert self._profile is not None
         # agy 1.6.2 accepts no isolation flags on these commands. ``login --status``
-        # works without ~/.gemini. ``usage`` needs the user's own ~/.gemini folder,
-        # which stays denied, so quota is unknown and the plan stays off.
-        cmd = (*agy_profile.sandbox_command(argv[0], self._profile), *argv[1:])
+        # works without ~/.gemini. ``usage --json`` only reports the plan's limits but needs the
+        # user's own ~/.gemini folder, so that exact command runs like agy's own sign-in.
+        # Nothing that carries a request or a model answer ever leaves the sandbox.
+        cmd = tuple(argv)
+        if cmd[1:] != _USAGE_ARGS:
+            cmd = (*agy_profile.sandbox_command(argv[0], self._profile), *argv[1:])
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(self._profile.work_dir),
@@ -1164,7 +1170,7 @@ class AntigravitySubscriptionAdapter:
             raise _unverified()
         try:
             rc, stdout, stderr = await runner(
-                (binary, "usage", "--json"),
+                (binary, *_USAGE_ARGS),
                 env,
                 30.0,
             )

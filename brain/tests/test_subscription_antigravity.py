@@ -17,7 +17,7 @@ from canopy_brain.provider_routes import (
     RouteRequest,
     select_route,
 )
-from canopy_brain import subscription_antigravity as agy_mod
+from canopy_brain import agy_profile, subscription_antigravity as agy_mod
 from canopy_brain.subscription_antigravity import (
     AntigravitySubscriptionAdapter,
     OFFICIAL_DOCS,
@@ -456,6 +456,34 @@ class AntigravitySubscriptionTests(unittest.IsolatedAsyncioTestCase):
 
         unknown = parse_usage_payload("not-json")
         self.assertIsNone(unknown.quota_available)
+
+    async def test_only_the_usage_report_runs_outside_the_sandbox(self):
+        class Started(Exception):
+            pass
+
+        seen = []
+
+        async def start(*argv, **options):
+            seen.append((argv, options["env"]))
+            raise Started
+
+        with tempfile.TemporaryDirectory() as td:
+            binary = _make_fake_binary(Path(td))
+            with agy_profile.AntigravityProfile(Path(td) / "base") as profile:
+                adapter = AntigravitySubscriptionAdapter(binary=binary)
+                adapter._profile = profile
+                with patch.object(asyncio, "create_subprocess_exec", start), \
+                     patch.object(agy_profile, "sandbox_command", lambda tool, _: ("SANDBOX", tool)):
+                    for args in [("usage", "--json"), ("usage",), ("usage", "--json", "-p"), ("login", "--status"), ("-p", "hi")]:
+                        with self.assertRaises(Started):
+                            await adapter._run_profile_command((binary, *args), profile.environment(), 1)
+                    with self.assertRaises(Started):
+                        await adapter._start_acp(binary, profile.environment())
+                adapter._profile = None
+        self.assertEqual(seen[0][0], (binary, "usage", "--json"))
+        self.assertTrue(all(argv[:2] == ("SANDBOX", binary) for argv, _ in seen[1:]))
+        # No key, token or setting of this process reaches it.
+        self.assertEqual(set(seen[0][1]), {"HOME", "PATH", "TMPDIR", "LANG"})
 
     async def test_discover_select_route_complete_and_turn_isolation(self):
         with tempfile.TemporaryDirectory() as td:

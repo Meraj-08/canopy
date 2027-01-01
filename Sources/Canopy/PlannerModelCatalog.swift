@@ -24,7 +24,7 @@ final class PlannerModelCatalog: ObservableObject {
     static let subscriptionProviders: [PlannerCatalogProvider] = [
         .init(id: "codex-app-server", title: "Codex", isLocal: false, canSignIn: true),
         .init(id: "antigravity-acp", title: "Antigravity", isLocal: false, canSignIn: true),
-        .init(id: "grok-acp", title: "Grok", isLocal: false, canSignIn: false, unavailableReason: "Canopy can’t confirm that Grok’s tools are off."),
+        .init(id: "grok-acp", title: "Grok", isLocal: false, canSignIn: false, unavailableReason: "Canopy can’t see how much of a Grok plan is left. Use an xAI API key in Settings instead. You pay per use."),
         .init(
             id: "claude-code", title: "Claude Code", isLocal: false, canSignIn: false,
             unavailableReason: "Canopy can’t verify Claude Code plan sign-in with only Canopy tools enabled. Use an Anthropic API key for the planner. External MCP handoff has separate permissions."
@@ -100,23 +100,29 @@ final class PlannerModelCatalog: ObservableObject {
         }
     }
 
-    func login(_ id: String, repoRoot: URL) async {
+    /// `blocked` says why a browser page may not open now. Asked at the start and again right before it opens.
+    func login(_ id: String, repoRoot: URL, blocked: @escaping @MainActor @Sendable () -> String?) async {
         let id = ModelAccountCheck.canonicalRoute(id)
         guard !isRefreshing, Self.provider(for: id)?.canSignIn == true,
               loggingIn.insert(id).inserted else { return }
         defer { loggingIn.remove(id) }
-        errors[id] = nil
+        errors[id] = blocked()
+        guard errors[id] == nil else { return }
+        var refused: String?
         do {
             if id == "antigravity-acp" {
-                try await AntigravitySignIn.run(root: repoRoot)
+                try await AntigravitySignIn.run(root: repoRoot) {
+                    refused = blocked()
+                    return refused == nil
+                }
             } else {
-                try await CodexSignIn().run(root: repoRoot)
+                try await CodexSignIn().run(root: repoRoot) { blocked() == nil }
             }
             await check(id, repoRoot: repoRoot)
         } catch let error as CodexDevice.Failure {
             errors[id] = error.message
         } catch let error as AntigravitySignIn.Failure {
-            errors[id] = error.message
+            errors[id] = refused ?? error.message
         } catch {
             errors[id] = "Could not start provider sign-in. Check that Canopy Brain and the provider are installed."
         }

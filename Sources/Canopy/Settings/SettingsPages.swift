@@ -318,7 +318,7 @@ extension SettingsScreen {
                 if content.plannerRecipients.contains(company) {
                     OnlineSharing(company: company, text: sharing(company, \.shareText),
                                   pictures: sharing(company, \.sharePictures), nextTask: content.taskRunning,
-                                  switches: content.sharingSwitches && SharingCompany(name: company) != nil)
+                                  switches: content.sharingSwitches && SharingCompany(name: company) != nil && !content.sendsBasicsOnly(to: company))
                     if company == SharingCompany.openai.name, content.liveViewOffered {
                         CardSection {
                             ToggleRow("Live view", detail: LiveViewWords.detail, isOn: $content.liveView)

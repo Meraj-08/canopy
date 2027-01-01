@@ -1498,7 +1498,10 @@ fi
 cd "$REPO_ROOT"
 check_build_disk_space "$BUNDLE_DIR" || { emit_report; exit 1; }
 classify_signing_identity "$SIGN_IDENTITY" "configured"
-swift build -c release
+# Releases leave Claude Code's sign-in and handoff out. Set this only for a personal build.
+build_flags=()
+if [[ "${CANOPY_ENABLE_CLAUDE_CODE:-}" == 1 ]]; then build_flags=(-Xswiftc -DCANOPY_ENABLE_CLAUDE_CODE); fi
+swift build -c release ${build_flags[@]+"${build_flags[@]}"}
 bin="$(swift build -c release --show-bin-path)"
 for name in Canopy FieldNotes; do
     bundle="$BUNDLE_DIR/$name.app"

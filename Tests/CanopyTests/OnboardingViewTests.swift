@@ -190,6 +190,8 @@ struct OnboardingPictureTests {
         #expect(ModelRowEdges.viewport(155, edges: edges) == 155)
         #expect(ModelRowEdges.viewport(240, edges: edges) == 240)
         #expect(ModelRowEdges.viewport(80, edges: edges) == 80)
+        // A large gap shows part of the next row instead, so it is clear that the list goes on.
+        #expect(ModelRowEdges.viewport(210, edges: edges) == 210)
     }
 
     @Test func planShowsTheModelBeingChecked() throws {

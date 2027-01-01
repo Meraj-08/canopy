@@ -391,11 +391,17 @@ class SignInAndRemoval(Folder):
         self.binary.write_text(f'#!/bin/sh\necho "$HOME $@" >> "{self.calls}"\n{body}\n')
         self.binary.chmod(0o700)
 
-    def main(self, action):
+    def main(self, action, answer="go\n"):
+        """Runs the helper as Canopy does: a login says ready, then waits for the answer."""
+        read, write = os.pipe()
+        os.write(write, answer.encode())
+        os.close(write)
         out = io.StringIO()
-        with redirect_stdout(out):
+        with os.fdopen(read) as stdin, patch.object(sys, "stdin", stdin), redirect_stdout(out):
             code = agy_bridge.main([action])
-        return code, json.loads(out.getvalue())
+        *before, reply = map(json.loads, out.getvalue().splitlines())
+        self.assertEqual(before, [{"code": "ready"}] if action == "login" else [])
+        return code, reply
 
     async def sign_out(self):
         report, status = await run_action("logout", "antigravity-acp", allow_cloud=True)
@@ -474,14 +480,23 @@ class SignInAndRemoval(Folder):
         self.script("exit 1")
         self.assertEqual(self.main("login"), (1, {"ok": False, "code": "auth_required"}))
 
+    def test_sign_in_never_starts_agy_without_a_go_ahead(self):
+        for answer in ("", "no\n"):
+            self.assertEqual(self.main("login", answer), (1, {"ok": False, "code": "unavailable"}))
+        self.assertFalse(self.calls.exists())
+
     def test_cancelling_sign_in_from_settings_stops_agy(self):
         self.script(f"echo $$ > '{self.temp}/pid'\ntrap '' TERM\nwhile :; do /bin/sleep 0.1; done")
         helper = subprocess.Popen(
             [sys.executable, "-c", "import sys; from canopy_brain import agy_bridge as a; "
              f"a.resolve_agy_binary = lambda *_: {str(self.binary)!r}; sys.exit(a.main(['login']))"],
-            stdout=subprocess.PIPE, env={**os.environ, "PYTHONPATH": str(Path(agy_bridge.__file__).parents[1])})
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={**os.environ, "PYTHONPATH": str(Path(agy_bridge.__file__).parents[1])})
         with helper:
             pid = self.temp / "pid"
+            self.assertEqual(json.loads(helper.stdout.readline()), {"code": "ready"})
+            self.assertFalse(self.calls.exists())
+            helper.stdin.write(b"go\n")
+            helper.stdin.flush()
             deadline = time.monotonic() + 15
             while not (pid.exists() and pid.read_text().strip()) and time.monotonic() < deadline:
                 time.sleep(0.02)

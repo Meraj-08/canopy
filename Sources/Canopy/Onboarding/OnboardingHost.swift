@@ -119,6 +119,7 @@ final class OnboardingHost: ObservableObject {
 
     private var models: OnboardingModels {
         var models = OnboardingModels(asking: asking, failed: connections.failed)
+        models.clients = connections.clients.states
         switch connections.search {
         case .looking: models.search = .looking
         case .failed: models.search = .couldNotLook
@@ -132,7 +133,9 @@ final class OnboardingHost: ObservableObject {
                         row.state = .found
                     }
                 }
-                return OnboardingChoice(row: row, kind: $0.kind, model: $0.model, charge: $0.charge, note: $0.note)
+                return OnboardingChoice(row: row, kind: $0.kind, model: $0.model, charge: $0.charge, note: $0.note,
+                                        stage: connections.signInStages[row.id],
+                                        signInProblem: connections.signInProblems[row.id], signedIn: $0.signedIn)
             }
             models.search = rows.isEmpty ? .nothingFound : .found(rows)
         }
@@ -182,11 +185,18 @@ final class OnboardingHost: ObservableObject {
             phase = .choosing
             pending = nil
         case .lookAgain: connections.look()
-        case .getOllama: openURL(ModelHelp.ollama)
-        case .checkSignIn(let id): connections.look(askAbout: id)
-        case .signIn(let id): connections.signIn(id)
-        case .howToGet(let id), .howToStart(let id): openURL(ModelHelp.page(for: id))
-        case .addKey(let id): keyRequest = KeyRequest(company: id.flatMap { connections.entry($0)?.keyCompany })
+        case .getOllama:
+            connections.willGetTool()
+            openURL(ModelHelp.ollama)
+        case .signIn(let id): connections.connect(id)
+        case .client(let app, let action): connections.sendToClient(app, action) { openURL($0) }
+        case .cancelSignIn(let id): connections.cancelSignIn(id)
+        case .openSignInPage(let id): if let page = connections.signInPage(id) { openURL(page) }
+        case .useSignInCode(let id): connections.useCode(id)
+        case .howToGet(let id), .howToStart(let id):
+            connections.willGetTool()
+            openURL(ModelHelp.page(for: id))
+        case .addKey(let id): keyRequest = KeyRequest(company: id.flatMap { KeySheet.companies.contains($0) ? $0 : connections.entry($0)?.keyCompany })
         case .choose(let id):
             connections.failed = nil
             guard let entry = connections.entry(id), entry.canUse else { return }
@@ -204,7 +214,7 @@ final class OnboardingHost: ObservableObject {
         case .tryAgain(let id):
             connections.failed = nil
             if connections.canRetry(id) { connections.retry(id) }
-            else if ModelAccountCheck(rawValue: id) != nil, connections.entry(id)?.toolsUnverified == false { connections.look(askAbout: id) }
+            else if ModelAccountCheck(rawValue: id) != nil, connections.entry(id)?.toolsUnverified == false { connections.connect(id) }
             else { connections.look() }
         case .keepWaiting: break
         case .stopCheck: connections.stopCheck()
@@ -255,7 +265,7 @@ final class OnboardingHost: ObservableObject {
 
     private var savedModelState: OnboardingScreen.SavedModelState {
         if again { return .ready }
-        if connections.discovering { return .checking }
+        if connections.isLooking(at: session.preferredPlannerModel) { return .checking }
         guard let selected = session.preferredPlannerModel, !session.needsOnlineConfirmation,
               session.preferences.value.setupCheckedModel == selected.providerSpec,
               connections.hasSetupModel(selected) else { return .unavailable }
@@ -374,7 +384,7 @@ enum ModelHelp {
     static func page(for id: String) -> URL {
         let pages = ["ollama-local": "https://docs.ollama.com/quickstart", "lmstudio-local": "https://lmstudio.ai/docs/developer/core/server",
                      "vllm-local": "https://docs.vllm.ai", "codex-app-server": "https://developers.openai.com/codex/cli",
-                     "antigravity-acp": "https://antigravity.google", "grok-acp": "https://docs.x.ai"]
+                     "antigravity-acp": "https://antigravity.google"]
         return URL(string: pages[id] ?? "https://ollama.com/download")!
     }
 }
@@ -431,5 +441,8 @@ struct OnboardingHostView: View {
             } message: { Text(host.problem ?? "") }
             .task { await host.permissions.watch() }
             .onAppear { if host.screen.step == .model { host.send(.lookAgain) } }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                if host.screen.step == .model { host.connections.userReturned() }
+            }
     }
 }

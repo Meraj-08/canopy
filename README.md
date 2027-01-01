@@ -139,7 +139,7 @@ Grant permissions to **Canopy.app** itself in **System Settings > Privacy & Secu
 | --- | --- |
 | **Direct commands (no model)** | Built into this Mac. Opens installed apps, arranges windows, scrolls, and types exact words with zero network calls. |
 | **Local model** | Ollama, LM Studio, and vLLM adapters connect over loopback (`127.0.0.1` / `localhost`). Live inference quality on local models is **unverified**. |
-| **API key** | Direct adapters exist for OpenAI, Anthropic (Claude), Google Gemini, and OpenRouter. Keys are stored in login Keychain. Session spend limits apply to API keys. |
+| **API key** | Direct adapters exist for OpenAI, Anthropic (Claude), Google Gemini, xAI (Grok), and OpenRouter. Keys are stored in login Keychain. Session spend limits apply to API keys. |
 | **Plans (Codex, Grok, Claude, Antigravity)** | **Plans are paused until Canopy can confirm their tools are off.** Do not rely on plan sign-ins until verified. |
 
 ### Voice input

@@ -128,7 +128,9 @@ extension LiveSessionController {
             return
         }
         plannerCatalogStatus = nil
-        await plannerCatalog.login(provider.id, repoRoot: root)
+        await plannerCatalog.login(provider.id, repoRoot: root) { [weak self] in
+            self.flatMap { ModelConnections.signInBlocked($0, ModelAccountCheck(rawValue: provider.id)?.toolName ?? provider.title) }
+        }
     }
 
     func needsManagedLaunch(running: Bool, active: BrainLaunchPlan?, requested: BrainLaunchPlan) -> Bool {

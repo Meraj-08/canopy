@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import signal
 import subprocess
@@ -89,6 +90,26 @@ async def stop_group(
         signal_group(proc, signal.SIGKILL)  # Also when a Stop interrupts the wait.
     with suppress(TimeoutError):
         await within(2.0, proc.wait())
+
+
+async def app_says_go(timeout: float = 30.0) -> bool:
+    """Ask Canopy right before a login that opens a browser. Only ``go`` counts.
+
+    The checks before it take time, and a task or live session may have started meanwhile.
+    """
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader(limit=64)
+    # Not a thread: a blocked read would keep this helper alive after Cancel.
+    transport, _ = await loop.connect_read_pipe(
+        lambda: asyncio.StreamReaderProtocol(reader), os.fdopen(os.dup(sys.stdin.fileno()), "rb", buffering=0))
+    try:
+        print(json.dumps({"code": "ready"}), flush=True)
+        async with asyncio.timeout(timeout):
+            return await reader.readline() == b"go\n"
+    except (TimeoutError, ValueError):
+        return False
+    finally:
+        transport.close()
 
 
 class LockedProfile:
