@@ -1,0 +1,59 @@
+<article id="troubleshooting">
+  <h1>Troubleshooting</h1>
+  <p>Find what you’re seeing, then try the steps in order.</p>
+
+  <h2 id="troubleshooting-open">Canopy won’t open</h2>
+  <ul>
+    <li><strong>The developer can’t be verified.</strong> This is expected with the preview. Follow <a href="#install-open">Install and open</a>.</li>
+    <li><strong>The app is damaged or contains malware.</strong> Stop. Delete the app and the DMG. Don’t override the warning. If a fresh download passes the <a href="#install-verify">checksum</a> and the warning returns, <a href="#troubleshooting-report">report it</a>.</li>
+    <li><strong>“Move Canopy to Applications.”</strong> Drag the app from the DMG to Applications, then open that copy.</li>
+    <li><strong>Your Mac has an Intel processor.</strong> The download is for Apple silicon. <a href="#install-source">Build from source</a> instead.</li>
+  </ul>
+
+  <h2 id="troubleshooting-checksum">The checksum fails</h2>
+  <p>If Terminal says <code>No such file or directory</code>, make sure the DMG is in Downloads and its name hasn’t changed. If it says <code>FAILED</code>, delete the file and download it again from the <a href="#install-verify">link in the install guide</a>. Don’t open it until the result says <code>OK</code>.</p>
+
+  <h2 id="troubleshooting-permissions">Permission problems</h2>
+  <p>macOS can treat a new preview build as a different app, even when Canopy still appears in the list.</p>
+  <ol>
+    <li>In <strong>System Settings &gt; Privacy &amp; Security</strong>, open the affected permission and remove the old Canopy entry.</li>
+    <li>In Canopy, go to <strong>Settings &gt; Permissions</strong> and choose <strong>Allow</strong>.</li>
+    <li>Turn on Canopy, then choose <strong>Recheck</strong>. Reopen Canopy if asked.</li>
+  </ol>
+  <p>See <a href="#permissions-allow">Allow access</a> for names on newer versions of macOS.</p>
+
+  <h2 id="troubleshooting-panel">The command panel doesn’t open</h2>
+  <p>Another app or macOS may be using <kbd>Control</kbd>–<kbd>Space</kbd>. Click the Canopy leaf in the menu bar to open Settings, then choose another <strong>Shortcut to open Canopy</strong> under <strong>General</strong>.</p>
+
+  <h2 id="troubleshooting-model">A model doesn’t work</h2>
+  <ul>
+    <li><strong>Setup won’t continue.</strong> The model must reply first. Choose another, or close setup and use <a href="#first-task-direct">direct commands</a>.</li>
+    <li><strong>No local model appears.</strong> Open Ollama and check that it has a chat model. Then choose <strong>Check now</strong> in <strong>Settings &gt; Intelligence</strong>.</li>
+    <li><strong>The key isn’t accepted.</strong> Check it in your provider’s account, including billing and limits. Then replace it in Canopy.</li>
+    <li><strong>You’re offline.</strong> Reconnect, or use a local model or direct commands.</li>
+    <li><strong>You reached your limit.</strong> Review the cost, then change <strong>Spending limit per session</strong> if you want to continue.</li>
+  </ul>
+
+  <h2 id="troubleshooting-task">Pip stops or can’t find a control</h2>
+  <ol>
+    <li>Bring the right window to the front and close anything covering it.</li>
+    <li>Check the app for changes before you retry, especially if Pip says a step may have happened.</li>
+    <li>Ask for one specific step in one app.</li>
+    <li>Check <a href="#permissions">Accessibility</a>. For clicking and typing, check Input Monitoring too.</li>
+  </ol>
+  <p>Some apps don’t describe their controls to macOS, so Pip can’t read them. Pip may also pause when you take over or a password field appears.</p>
+
+  <h2 id="troubleshooting-watch">Watch doesn’t start or stops early</h2>
+  <p>Start the job first and bring its window to the front. Keep that window open, don’t minimize it and keep your Mac awake. Watch isn’t available in a private task or while another task is running. It also needs <strong>Save tasks in History</strong> turned on.</p>
+
+  <h2 id="troubleshooting-voice">Voice typing doesn’t work</h2>
+  <p>In <strong>Settings &gt; Voice</strong>, choose <strong>Apple (on this Mac)</strong> and check the microphone. Allow <a href="#permissions-list">Microphone and Speech Recognition</a>. If Apple Speech isn’t available for your language on this Mac, type instead. Whisper and Hinglish voice typing <a href="#first-task-voice">aren’t available in the v0.1.0 download</a>.</p>
+
+  <h2 id="troubleshooting-report">Report a problem</h2>
+  <ol>
+    <li>In <strong>Settings &gt; Advanced</strong>, find <strong>Copy a problem report</strong> and choose <strong>Preview report</strong>.</li>
+    <li>Review it before you copy it. It leaves out tasks, screen content, keys and file paths.</li>
+    <li><a href="https://github.com/Meraj-08/canopy/issues">Open an issue on GitHub</a>. Add your macOS version, what you tried and what happened.</li>
+  </ol>
+  <p>GitHub issues are public. Remove private details from your text and screenshots.</p>
+</article>

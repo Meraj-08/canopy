@@ -1,0 +1,39 @@
+<article id="models">
+  <h1>Choose a model</h1>
+  <p>Direct commands like “open Safari” need no model. To plan other tasks, Canopy needs a model on your Mac or an API key. Canopy has no subscription of its own.</p>
+
+  <h2 id="models-local">Use a model on your Mac</h2>
+  <p>Your requests stay on your Mac. Ollama is the simplest place to start.</p>
+  <ol>
+    <li>Install <a href="https://ollama.com/download">Ollama</a>, open it and download a chat model that runs on your Mac.</li>
+    <li>In Canopy, go to <strong>Settings &gt; Intelligence</strong> and choose <strong>Check now</strong>.</li>
+    <li>Find the model and choose <strong>Use</strong>.</li>
+  </ol>
+  <p>Canopy can also connect to LM Studio and vLLM running on your Mac. Results depend on the model and your hardware. We haven’t verified the quality of local models on live tasks.</p>
+
+  <h2 id="models-key">Use an API key</h2>
+  <p>Canopy accepts keys from OpenAI, Anthropic, Google and DeepSeek. You can also choose <strong>Custom provider</strong> for a compatible server.</p>
+  <ol>
+    <li>Create a key in your provider’s account.</li>
+    <li>In <strong>Settings &gt; Intelligence</strong>, choose <strong>Connect an API key…</strong>.</li>
+    <li>Pick the provider and model, then paste the key.</li>
+    <li>Check the destination and choose <strong>Test and use</strong>.</li>
+  </ol>
+  <p>The test sends your key and a fixed sentence to the provider, which may charge for it. After a verified reply, Canopy saves the key in your login Keychain and selects the model. This turns off <strong>Keep everything on this Mac</strong>.</p>
+  <p>For a custom server, you also need its address, the exact model ID and estimated input and output prices. Use HTTPS unless the server runs on your Mac.</p>
+
+  <h2 id="models-cost">Control the cost</h2>
+  <p>Your provider bills you for API use. Set <strong>Spending limit per session</strong> in <strong>Settings &gt; Intelligence</strong>. It starts at $2. Canopy works from estimated prices, so your bill may differ. Set a limit with your provider too.</p>
+
+  <h2 id="models-plans">ChatGPT, Claude and other plans</h2>
+  <p>Don’t rely on a chat plan for this preview. Settings may list plans found on your Mac, but Canopy marks a plan <strong>Unavailable</strong> when it can’t verify the connection. Claude plan sign-in isn’t available. To use Claude, add an Anthropic API key.</p>
+  <p>If Canopy does offer a plan, read the charge notice first. Canopy can’t check or cap extra plan charges.</p>
+
+  <h2 id="models-change">Change, back up or remove</h2>
+  <ul>
+    <li><strong>Switch:</strong> choose <strong>Use</strong> beside another model.</li>
+    <li><strong>Add a backup:</strong> pick one under <strong>If this model is unavailable</strong>. The default is <strong>Stop and tell me</strong>.</li>
+    <li><strong>Remove a key:</strong> choose <strong>Remove</strong> beside it under <strong>API keys</strong>. To revoke the key itself, use your provider’s account.</li>
+  </ul>
+  <p>Before you use an online model, see <a href="#privacy-online">what it receives</a>.</p>
+</article>
