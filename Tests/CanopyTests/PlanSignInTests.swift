@@ -336,6 +336,37 @@ private final class PlanScript: ModelChecking, @unchecked Sendable {
         }
     }
 
+    @Test func anotherProvidersAccountCheckNeverHoldsUpSetup() async throws {
+        try await screens([.codex: "billing_unverified"]) { s in
+            await s.models.connect(codex)?.value
+            await s.models.use(codex, agreed: true)?.value
+            let selected = try #require(s.run.session.preferredPlannerModel)
+            s.script.hold("account Antigravity")
+            let other = s.models.connect(google)
+            try #require(await until { s.script.isWaiting("account Antigravity") })
+            #expect(s.models.hasSetupModel(selected))
+            s.setup.send(.next)
+            #expect(s.setup.screen.step == .permissions && s.setup.screen.savedModelState == .ready)
+
+            // The chosen plan's own check still holds it up.
+            s.script.hold("account Codex")
+            let own = s.models.look(askAbout: codex)
+            try #require(await until { s.script.isWaiting("account Codex") })
+            s.setup.send(.next)
+            #expect(s.setup.screen.step == .permissions && s.setup.screen.savedModelState == .checking)
+            #expect(!s.models.hasSetupModel(selected))
+            s.script.release("account Codex")
+            await own.value
+
+            #expect(s.models.signInStages[google] == .checking)
+            s.setup.send(.next)
+            #expect(s.setup.screen.step == .firstTask && s.setup.problem == nil)
+            s.models.cancelSignIn(google)
+            s.script.release("account Antigravity")
+            await other?.value
+        }
+    }
+
     @Test func aSharedSignInMadeElsewhereAfterCancelOpensNoSecondPage() async throws {
         try await screens { s in
             s.script.hold("sign in Antigravity")

@@ -2076,8 +2076,11 @@ struct StartupPictureTests {
             #expect(host.screen.step == step)
             if step == .model { try await setup.checkSetupModel() }
             try RenderSupport.pictures("host-intro-\(step.rawValue)", of: OnboardingHostView(host: host), size: Theme.Size.onboarding)
+            // Drawing the model page starts a look, and Continue is off until it ends. This one replaces it and is awaited.
+            await setup.connections.look().value
+            host.refresh()
+            if step == .permissions || step == .firstTask { #expect(host.screen.savedModelState == .ready) }
             host.send(.next)
-            try await Task.sleep(for: .milliseconds(50))
         }
     }
 

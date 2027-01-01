@@ -166,9 +166,14 @@ final class ModelConnections: ObservableObject {
 
     var discovering: Bool { lookup != nil || !accountChecks.isEmpty }
 
+    /// Whether an answer about this model is still coming. Another plan's account check says nothing about it.
+    func isLooking(at model: PlannerModelSelection?) -> Bool {
+        lookup != nil || model.flatMap { ModelAccountCheck(rawValue: $0.routeID) }.map { accountChecks[$0] != nil } == true
+    }
+
     /// Resume only the exact choice confirmed in setup. No sign-in, key read or paid probe.
     func hasSetupModel(_ selected: PlannerModelSelection) -> Bool {
-        guard !discovering, search == .found, !isChecking, failed == nil,
+        guard !isLooking(at: selected), search == .found, !isChecking, failed == nil,
               session.preferredPlannerModel == selected, !session.needsOnlineConfirmation,
               let row = entries.first(where: { $0.selection == selected }), !row.toolsUnverified else { return false }
         switch (row.kind, row.row.state) {

@@ -265,7 +265,7 @@ final class OnboardingHost: ObservableObject {
 
     private var savedModelState: OnboardingScreen.SavedModelState {
         if again { return .ready }
-        if connections.discovering { return .checking }
+        if connections.isLooking(at: session.preferredPlannerModel) { return .checking }
         guard let selected = session.preferredPlannerModel, !session.needsOnlineConfirmation,
               session.preferences.value.setupCheckedModel == selected.providerSpec,
               connections.hasSetupModel(selected) else { return .unavailable }
