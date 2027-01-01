@@ -602,6 +602,45 @@ private final class PlanScript: ModelChecking, @unchecked Sendable {
         }
     }
 
+    @Test(arguments: ClientApp.allCases, [false, true])
+    func aTaskOrLiveSessionStartedDuringTheStatusCheckStopsTheLogin(_ app: ClientApp, _ live: Bool) async throws {
+        try await screens { s in
+            s.script.hold("status \(app.rawValue)")
+            s.settings.send(.client(app, .signIn))
+            try #require(await until { s.script.isWaiting("status \(app.rawValue)") })
+            if live { s.run.session.screenCaptureEnabled = true } else { s.run.session.isRunning = true }
+            s.script.release("status \(app.rawValue)")
+            try #require(await until { !s.models.clients.state(app).isBusy })
+            let reason = live ? "Turn off live voice and screen, then sign in to \(app.name)."
+                : "Finish or stop the current task, then sign in to \(app.name)."
+            #expect(s.models.clients.state(app) == .failed(reason))
+            #expect(!s.script.asked.contains { $0.hasPrefix("login") })
+
+            // Nothing is left running, so the next press works.
+            if live { s.run.session.screenCaptureEnabled = false } else { s.run.session.isRunning = false }
+            await s.models.clients.signIn(app)?.value
+            guard case .signedIn = s.models.clients.state(app) else { Issue.record("Retry did not sign in"); return }
+        }
+    }
+
+    @Test func aTaskStartedWhileAPlanRetryWaitsStopsThatSignIn() async throws {
+        try await screens { s in
+            s.script.hold("sign in Codex")
+            let first = s.models.connect(codex)
+            try #require(await until { s.script.isWaiting("sign in Codex") })
+            s.models.cancelSignIn(codex)
+            let second = s.models.connect(codex)
+            s.run.session.isRunning = true
+            defer { s.run.session.isRunning = false }
+            s.script.release("sign in Codex")
+            await first?.value
+            await second?.value
+            #expect(s.script.asked.filter { $0 == "sign in Codex" }.count == 1)
+            #expect(s.models.signInStages.isEmpty)
+            #expect(s.models.signInProblems[codex] == "Finish or stop the current task, then sign in to Codex.")
+        }
+    }
+
     @Test func clientReportsFailClosed() throws {
         func read(_ text: String) throws -> ClientSignIn.Report { try JSONDecoder().decode(ClientSignIn.Report.self, from: Data(text.utf8)) }
         #expect(try read(#"{"code":"signed_in","plan":"pro"}"#) == .init(.signedIn, plan: "pro"))

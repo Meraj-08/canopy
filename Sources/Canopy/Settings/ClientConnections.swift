@@ -94,8 +94,14 @@ final class ClientConnections: ObservableObject {
             do {
                 try Task.checkCancellation()
                 report = try await ask(.status, app)
-                if signsIn, report?.code == .signedOut, !Task.isCancelled, self?.running[app]?.id == token {
-                    self?.states[app] = .waiting
+                if signsIn, report?.code == .signedOut, !Task.isCancelled, let self, self.running[app]?.id == token {
+                    // A task or live session may have started while the app answered. Never open a browser over it.
+                    if let reason = self.blocked(app) {
+                        self.running[app] = nil
+                        self.states[app] = .failed(reason)
+                        return
+                    }
+                    self.states[app] = .waiting
                     opened = true
                     report = try await ask(.login, app)
                 }

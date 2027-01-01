@@ -150,9 +150,7 @@ final class ModelConnections: ObservableObject {
         self.session = session
         self.checks = checks
         clients = ClientConnections(ask: { try await checks.client($0, $1) }, blocked: { [weak session] app in
-            guard let session else { return nil }
-            if session.isRunning { return "Finish or stop the current task, then sign in to \(app.name)." }
-            return session.liveEnabled ? "Turn off live voice and screen, then sign in to \(app.name)." : nil
+            session.flatMap { Self.signInBlocked($0, app.name) }
         })
         let store = session.keychain
         self.hasKey = hasKey ?? { account in
@@ -673,15 +671,18 @@ final class ModelConnections: ObservableObject {
         }
     }
 
+    /// Why a browser page may not open now.
+    private static func signInBlocked(_ session: LiveSessionController, _ name: String) -> String? {
+        if session.isRunning { return "Finish or stop the current task, then sign in to \(name)." }
+        return session.liveEnabled ? "Turn off live voice and screen, then sign in to \(name)." : nil
+    }
+
     /// The plan, if its sign-in may start now. Says why not when the user can change that.
     private func signInPlan(_ id: String) -> ModelAccountCheck? {
         guard let plan = ModelAccountCheck(rawValue: id), entry(id)?.toolsUnverified == false,
               endings[plan] == nil else { return nil }
         guard plan == .codex || plan == .antigravity, states[id] != .checking, signInStages[id] == nil else { return nil }
-        guard !session.isRunning, !session.liveEnabled else {
-            let message = session.isRunning
-                ? "Finish or stop the current task, then sign in to \(plan.toolName)."
-                : "Turn off live voice and screen, then sign in to \(plan.toolName)."
+        if let message = Self.signInBlocked(session, plan.toolName) {
             if plan == .codex {
                 codexMessage = message
             } else {
@@ -713,6 +714,8 @@ final class ModelConnections: ObservableObject {
             for old in waiting { await old.value }
             do {
                 try Task.checkCancellation()
+                // A task may have started during that wait.
+                if let session = self?.session, let reason = Self.signInBlocked(session, plan.toolName) { throw PlanProblem(message: reason) }
                 // Antigravity opens the browser itself and says nothing until it ends.
                 if plan == .antigravity { self?.advance(plan, token, to: .browser(nil)) }
                 try await checks.signIn(plan, withCode: withCode) { [weak self] in self?.advance(plan, token, to: $0) }
