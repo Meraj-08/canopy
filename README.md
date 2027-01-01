@@ -4,9 +4,9 @@
 
 <p align="center">
   <a href="https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-sky2-adhoc.dmg"><img src="docs/images/download-macos.svg" alt="Download for macOS (Canopy v0.1.0 DMG)" width="260"></a><br>
-  <strong>Canopy v0.1.0 Public Preview</strong> · Apple silicon · macOS 14+<br>
+  <strong>Canopy v0.1.0 Public Preview</strong> · Apple silicon · macOS 14+ · 41.9 MB<br>
   <strong>Ad-hoc signed only. No Apple Developer ID signature or notarization.</strong><br>
-  Manual installation and updates · <a href="#install">Verify and install</a> · <a href="docs/setup.md#install-canopy-v010-public-preview">Setup guide</a>
+  Manual installation and updates · <a href="#install">Verify and install</a> · <a href="docs/setup.md#install-canopy-v010-public-preview">Setup guide</a> · <a href="https://github.com/Meraj-08/canopy/releases/tag/v0.1.0">Changelog</a>
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@
 1. Save the DMG above to Downloads. Before opening it, run this in Terminal. **Stop unless the result says OK.**
 
    ```sh
-   cd ~/Downloads && echo 'SHA256_PENDING  Canopy-0.1.0-arm64-sky2-adhoc.dmg' | shasum -a 256 -c -
+   cd ~/Downloads && echo '3caf468d26cf2b7beb8e2b14e81520251ee53213c98cabb4d1dfdfe9cc3b7005  Canopy-0.1.0-arm64-sky2-adhoc.dmg' | shasum -a 256 -c -
    ```
 
 2. Quit any older copy of Canopy. Double-click the DMG, drag Canopy to Applications, eject the disk, then open Canopy from Applications.
