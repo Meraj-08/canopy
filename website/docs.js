@@ -48,6 +48,39 @@
     pre.replaceWith(block);
     block.append(pre, button);
   });
+  // Without JavaScript the command sets are listed one after another.
+  document.querySelectorAll('.terminal').forEach((terminal, n) => {
+    const panels = [...terminal.querySelectorAll('section')];
+    const bar = element('div', {className:'tabs', role:'tablist', ariaLabel:'Ways to install'});
+    const tabs = panels.map((panel, i) => {
+      const tab = element('button', {type:'button', role:'tab', id:`tab-${n}-${i}`, textContent:panel.ariaLabel});
+      panel.id = `panel-${n}-${i}`;
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', tab.id);
+      tab.setAttribute('aria-controls', panel.id);
+      tab.onclick = () => pick(i);
+      return tab;
+    });
+    function pick(at) {
+      tabs.forEach((tab, i) => {
+        tab.setAttribute('aria-selected', String(i === at));
+        tab.tabIndex = i === at ? 0 : -1;
+        panels[i].classList.toggle('on', i === at);
+      });
+    }
+    bar.onkeydown = event => {
+      const at = tabs.indexOf(document.activeElement);
+      const to = {ArrowRight:at + 1, ArrowLeft:at - 1, Home:0, End:tabs.length - 1}[event.key];
+      if (to === undefined) return;
+      event.preventDefault();
+      const next = (to + tabs.length) % tabs.length;
+      pick(next);
+      tabs[next].focus();
+    };
+    bar.append(...tabs);
+    terminal.prepend(bar);
+    pick(0);
+  });
   document.querySelectorAll('article table').forEach(table => {
     const scroll = element('div', {className:'scroll', tabIndex:0, role:'region', ariaLabel:'Table'});
     table.replaceWith(scroll);

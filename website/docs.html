@@ -53,26 +53,43 @@
       <h1>Install Canopy</h1>
       <p>Download the Mac app, check the file, then drag it to Applications.</p>
       <p class="download"><a href="https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-sky2-adhoc.dmg"><svg aria-hidden="true"><use href="#apple"/></svg>Download for macOS</a></p>
-      <p class="release">Canopy v0.1.0 Public Preview · Apple silicon · macOS 14 or later · 42.0 MB</p>
+      <p class="release">Canopy v0.1.0 Public Preview · Apple silicon · macOS 14 or later · 42.0 MB · Not notarized</p>
+
+      <div class="terminal">
+        <section aria-label="Mac app">
+          <p># Once it’s in Downloads, check the file and open it</p>
+          <pre><code>cd ~/Downloads
+file=Canopy-0.1.0-arm64-sky2-adhoc.dmg
+sum=a18b1cd5e0aa1d996de270fd844ea3546cd28c14dfac989767e4df0d51f10cce
+echo "$sum  $file" | shasum -a 256 -c - &amp;&amp; open "$file"</code></pre>
+          <p>Then drag Canopy to Applications</p>
+        </section>
+        <section aria-label="From source">
+          <p># Needs Git, Swift 6 and Python 3.11 or later</p>
+          <pre><code>git clone https://github.com/Meraj-08/canopy.git
+cd canopy
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install httpx websockets
+./scripts/bundle.sh
+open dist/Canopy.app</code></pre>
+          <p>Then <a href="#install-setup">finish setup</a></p>
+        </section>
+      </div>
 
       <h2 id="install-signing">Before you install</h2>
       <p>This preview is ad-hoc signed, with no Apple Developer ID signature, and Apple hasn’t notarized it. macOS will probably block the first launch. We haven’t yet verified installation on a clean Mac. If you’d rather wait for a notarized release, that’s a sensible choice.</p>
       <p>You don’t need a Canopy account. The download doesn’t run on Intel Macs. On those, <a href="#install-source">build from source</a>.</p>
 
-      <h2 id="install-verify">Download and check the file</h2>
-      <ol>
-        <li>Save the <a href="https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-sky2-adhoc.dmg">Canopy DMG</a> in your Downloads folder. Don’t open it yet.</li>
-        <li>Open Terminal and run:
-          <pre><code>cd ~/Downloads &amp;&amp; echo 'a18b1cd5e0aa1d996de270fd844ea3546cd28c14dfac989767e4df0d51f10cce  Canopy-0.1.0-arm64-sky2-adhoc.dmg' | shasum -a 256 -c -</code></pre>
-        </li>
-        <li>Look for <code>Canopy-0.1.0-arm64-sky2-adhoc.dmg: OK</code>. If you see anything else, delete the file and download it again. Don’t open a file that fails the check.</li>
-      </ol>
-      <p>The check confirms that your file matches the published one. It doesn’t replace Apple’s notarization. The <a href="https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-sky2-adhoc.dmg.sha256">checksum file</a> is also on the <a href="https://github.com/Meraj-08/canopy/releases/tag/v0.1.0">release page</a>.</p>
+      <h2 id="install-verify">Check the download</h2>
+      <p>Save the <a href="https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-sky2-adhoc.dmg">Canopy DMG</a> in your Downloads folder, then run the <strong>Mac app</strong> commands above in Terminal. The disk opens only if the file matches the published checksum.</p>
+      <p>Look for <code>Canopy-0.1.0-arm64-sky2-adhoc.dmg: OK</code>. If you see anything else, delete the file and download it again. Don’t open a file that fails the check.</p>
+      <p>The check doesn’t replace Apple’s notarization. The <a href="https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-sky2-adhoc.dmg.sha256">checksum file</a> is also on the <a href="https://github.com/Meraj-08/canopy/releases/tag/v0.1.0">release page</a>.</p>
 
       <h2 id="install-open">Install and open</h2>
       <ol>
         <li>Quit any older copy of Canopy. If you have one in your home Applications folder, move it out first.</li>
-        <li>Double-click the DMG and drag <strong>Canopy</strong> to <strong>Applications</strong>.</li>
+        <li>In the disk window, drag <strong>Canopy</strong> to <strong>Applications</strong>.</li>
         <li>Eject the disk, then open Canopy from Applications.</li>
         <li>If macOS says it can’t verify the developer, close the message. Continue only if the checksum passed and you trust the source.</li>
         <li>Go to <strong>System Settings &gt; Privacy &amp; Security</strong> and choose <strong>Open Anyway</strong> for Canopy. See <a href="https://support.apple.com/en-us/102445">Apple’s guidance</a>.</li>
@@ -102,7 +119,7 @@
       <p>Moving the app to the Trash leaves history, settings and saved keys on your Mac. The <a href="https://github.com/Meraj-08/canopy/blob/v0.1.0/docs/uninstall.md">full removal guide</a> lists every location.</p>
 
       <h2 id="install-source">Build from source</h2>
-      <p>You need macOS 14 or later, the Swift 6 toolchain and Python 3.11 or later. Follow the <a href="https://github.com/Meraj-08/canopy/blob/main/docs/setup.md#build-from-source">source build guide</a> on GitHub.</p>
+      <p>You need macOS 14 or later. Run the <strong>From source</strong> commands at the top of this page in Terminal, in a folder without an existing <code>canopy</code> checkout. The <a href="https://github.com/Meraj-08/canopy/blob/main/docs/setup.md#build-from-source">source build guide</a> has more detail.</p>
     </article>
     <article id="first-task">
       <h1>Your first task</h1>
