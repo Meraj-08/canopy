@@ -12,6 +12,7 @@ private final class PlanScript: ModelChecking, @unchecked Sendable {
     private var held: Set<String> = []
     private var waiting: [String: [CheckedContinuation<Void, Never>]] = [:]
     private var problem: (any Error)?
+    private var brokenLooks: Set<ModelAccountCheck> = []
     private var missing: Set<ModelAccountCheck> = []
     private var apps: [ClientApp: ClientSignIn.Report.Code] = [:]
     private var loginResult: ClientSignIn.Report.Code?
@@ -25,6 +26,7 @@ private final class PlanScript: ModelChecking, @unchecked Sendable {
     func endLogin(_ code: ClientSignIn.Report.Code?) { lock.withLock { loginResult = code } }
     func fail(_ error: (any Error)?) { lock.withLock { problem = error } }
     func uninstall(_ plan: ModelAccountCheck, _ gone: Bool) { lock.withLock { _ = gone ? missing.insert(plan).inserted : missing.remove(plan) != nil } }
+    func breakLook(_ plan: ModelAccountCheck, _ broken: Bool) { lock.withLock { _ = broken ? brokenLooks.insert(plan).inserted : brokenLooks.remove(plan) != nil } }
     func hold(_ call: String) { lock.withLock { _ = held.insert(call) } }
     func isWaiting(_ call: String) -> Bool { lock.withLock { waiting[call]?.isEmpty == false } }
     func release(_ call: String) {
@@ -58,6 +60,7 @@ private final class PlanScript: ModelChecking, @unchecked Sendable {
             ModelAccountCheck.all.map { Self.row($0, missing.contains($0) ? "not_installed" : $0 == plan ? codes[$0] ?? "signed_out" : "consent_required") }
         }
         await enter(plan.map { "account " + $0.toolName } ?? "look")
+        if let plan, lock.withLock({ brokenLooks.contains(plan) }) { throw PlanProblem(message: "Fixture") }
         return ModelFindings(connections: [Self.local] + rows, confirmedLocal: ["ollama-local": ["qwen3-vl:8b"]])
     }
     func signIn(_ plan: ModelAccountCheck, withCode: Bool, progress: @escaping PlanSignIn.Progress) async throws {
@@ -285,6 +288,63 @@ private final class PlanScript: ModelChecking, @unchecked Sendable {
             s.models.userReturned()
             try await Task.sleep(for: .milliseconds(30))
             #expect(s.script.asked.filter { $0 == "account Antigravity" }.count == 1)
+        }
+    }
+
+    @Test(arguments: [false, true]) func aFailedAccountCheckNeverBlocksAnotherModelThatWorks(_ duringReply: Bool) async throws {
+        try await screens([.codex: "billing_unverified"]) { s in
+            await s.models.connect(codex)?.value
+            s.script.breakLook(.antigravity, true)
+            s.script.hold("account Antigravity")
+            let account = s.models.connect(google)
+            try #require(await until { s.script.isWaiting("account Antigravity") })
+            if duringReply { s.script.hold("reply codex-app-server") }
+            let reply = s.models.use(codex, agreed: true)
+            if duringReply { try #require(await until { s.script.isWaiting("reply codex-app-server") }) } else { await reply?.value }
+            s.script.release("account Antigravity")
+            await account?.value
+            s.script.release("reply codex-app-server")
+            await reply?.value
+
+            let selected = try #require(s.run.session.preferredPlannerModel)
+            #expect(s.models.failed == nil && s.models.hasSetupModel(selected))
+            let problem = "Canopy couldn’t check your Antigravity account. Nothing changed. Try again."
+            let row = try #require(s.setupRow(google))
+            #expect(s.setup.screen.models.canContinue && s.setup.screen.models.problem == nil)
+            #expect(row.detail == problem && row.row.state == .blocked(.offline))
+            let shown = try #require(s.settingsContent.rows.first { $0.id == google })
+            #expect(s.settingsContent.status(shown) == problem)
+
+            // Trying again clears it, and the working model stays ready.
+            s.script.breakLook(.antigravity, false)
+            s.script.answer(.antigravity, "billing_unverified")
+            await s.models.connect(google)?.value
+            #expect(s.models.signInProblems.isEmpty && s.models.entry(google)?.row.state == .signedIn)
+            s.setup.refresh()
+            #expect(s.setup.screen.models.canContinue)
+        }
+    }
+
+    @Test func aSharedSignInMadeElsewhereAfterCancelOpensNoSecondPage() async throws {
+        try await screens { s in
+            s.script.hold("sign in Antigravity")
+            let first = s.models.connect(google)
+            try #require(await until { s.script.isWaiting("sign in Antigravity") })
+            s.models.cancelSignIn(google)
+            // The stopped helper ends. Then the user signs in with the Antigravity app itself.
+            s.script.release("sign in Antigravity")
+            await first?.value
+            s.script.answer(.antigravity, "billing_unverified")
+            await s.models.look().value
+            #expect(s.models.entry(google)?.row.state == .signedOut)
+            await s.models.connect(google)?.value
+            #expect(s.models.entry(google)?.row.state == .signedIn)
+            #expect(s.script.asked.filter { $0 == "sign in Antigravity" }.count == 1)
+
+            // Still signed out: the fresh answer leads to one sign-in.
+            s.script.answer(.antigravity, "signed_out")
+            await s.models.connect(google)?.value
+            #expect(s.script.asked.suffix(3) == ["account Antigravity", "sign in Antigravity", "account Antigravity"])
         }
     }
 

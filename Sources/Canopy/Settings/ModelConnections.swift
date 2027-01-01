@@ -241,6 +241,7 @@ final class ModelConnections: ObservableObject {
         let token = UUID()
         states[id] = .checking
         signInStages[id] = .checking
+        signInProblems[id] = nil
         show()
         let saved = session.preferredPlannerModel
         let task = Task { [weak self, checks] in
@@ -270,7 +271,8 @@ final class ModelConnections: ObservableObject {
                     row.signedIn = false
                     self.accounts[plan] = row
                 }
-                self.failed = id
+                // Only this row. `failed` is for the model being asked to reply, and would block one that works.
+                self.signInProblems[id] = "Canopy couldn’t check your \(plan.toolName) account. Nothing changed. Try again."
             }
             self.show()
         }
@@ -653,7 +655,8 @@ final class ModelConnections: ObservableObject {
     @discardableResult
     func connect(_ id: String) -> Task<Void, Never>? {
         guard let plan = signInPlan(id) else { return nil }
-        if entry(id)?.row.state == .signedOut || entry(id)?.row.state == .blocked(.signedOut) { return signIn(id) }
+        // Canopy's own sign-in can't change elsewhere. A shared one can, so ask again before opening a page.
+        if !plan.sharesSignIn, [.signedOut, .blocked(.signedOut)].contains(entry(id)?.row.state) { return signIn(id) }
         clearMessage(for: id)
         signInProblems[id] = nil
         if plan == .codex { codexMessage = nil }

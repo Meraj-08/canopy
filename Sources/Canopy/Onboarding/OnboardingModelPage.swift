@@ -218,6 +218,8 @@ struct OnboardingModelRow: View {
         case .notRunning: ("How to start it", .howToStart(id))
         // The row already says why, and only the company can change it.
         case .blocked(.chargesUnclear(canAccept: false)) where choice.signedIn: ("Check again", .signIn(id))
+        // The row already says that the account check failed. That is not a failed model.
+        case .blocked where choice.kind == .plan && choice.signInProblem != nil: ("Try again", .signIn(id))
         case .blocked: reasonShown ? nil : ("See why", .showProblem(id))
         case .checking: ("Stop", .stopCheck(id))
         case .working, .unsupported: nil
