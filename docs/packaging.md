@@ -195,8 +195,17 @@ checks each included app against the requested signing mode using
 `scripts/bundle.sh --verify-only --optional-fieldnotes --verify-manifest --require-python --check-notary --json`.
 Build and dry-run inputs must be trusted because they probe the bundled Python version.
 Mounted images use `--metadata-only` to avoid executing payload binaries.
-The packager never installs, opens Finder, modifies Keychain/trust settings, signs, or
-hits the network.
+The packager never installs, modifies Keychain or trust settings, signs, or
+accesses the network.
+
+For the Sky layout, use `--sky --mode ad-hoc` with a staging directory containing
+only `Canopy.app` and the default system Applications shortcut. Sky builds use
+Swift and automate Finder to save the layout on a private writable image.
+macOS may ask for permission to control Finder. Dry runs and verification
+do not automate Finder. Sky builds and `--sky --verify-only` require Python 3
+with `ds_store==1.3.4` and `mac_alias==2.2.4`. Pass `--sky` during verification
+to check the saved view, icon positions and background alias against the mounted
+volume and file. The Sky layout hides the bundled `INSTALL-ADHOC.txt` notes.
 
 ```bash
 # Run offline DMG regression tests (private mktemp -d + real hdiutil round-trip)
@@ -230,7 +239,7 @@ make dmg-verify DMG_OUT=dist/Canopy-<version>-release.dmg DMG_MODE=release
   valid `runtime-manifest.json` + `SHA256SUMS`, complete whisper artifacts
   (`whisper-helper-manifest.json`, `whisper-license.txt`,
   `whisper-self-test.wav`) when `whisper-cli` is present, an `/Applications`
-  symlink pointing strictly to `/Applications`, and a matching `.sha256`
+  symlink pointing strictly to `/Applications` (unless using `--user-applications`), and a matching `.sha256`
   sidecar.
 
 Pass `--require-whisper` when building or verifying a voice test image to

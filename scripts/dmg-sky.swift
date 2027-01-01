@@ -1,0 +1,29 @@
+// Render a 2x Finder background in points, matching dmg-layout.py.
+import AppKit
+
+let args = CommandLine.arguments
+let sky = NSImage(contentsOfFile: args[1])!
+let canvas = NSRect(x: 0, y: 0, width: 720, height: 440)
+let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1440, pixelsHigh: 880,
+    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+bitmap.size = canvas.size
+NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+NSGraphicsContext.current?.imageInterpolation = .high
+sky.draw(in: NSRect(x: -80, y: 0, width: 880, height: 440))
+NSColor.white.withAlphaComponent(0.18).setFill()
+canvas.fill()
+let ink = NSColor(srgbRed: 0.065, green: 0.13, blue: 0.24, alpha: 1)
+func caption(_ text: String, _ y: CGFloat, _ size: CGFloat, _ weight: NSFont.Weight) {
+    let line = NSAttributedString(string: text, attributes: [
+        .font: NSFont.systemFont(ofSize: size, weight: weight), .foregroundColor: ink])
+    line.draw(at: NSPoint(x: (720 - line.size().width) / 2, y: y))
+}
+caption("Install Canopy", 363, 34, .bold)
+caption("Drag Canopy into Applications", 331, 18, .medium)
+for x in [180, 540] {
+    NSColor.white.withAlphaComponent(0.42).setFill()
+    NSBezierPath(roundedRect: NSRect(x: x - 91, y: 123, width: 182, height: 184),
+                 xRadius: 36, yRadius: 36).fill()
+}
+try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: args[2]))

@@ -2,9 +2,9 @@
 set -euo pipefail
 
 # Offline regression suite for scripts/dmg.sh.
-# Runs strictly inside a private mktemp -d directory; never installs, launches
-# Finder, touches Keychain/trust settings, hits the network, or signs with real
-# identities.
+# Runs strictly inside a private mktemp -d directory; never installs, touches
+# Keychain/trust settings, hits the network, or signs with real identities.
+# Only CANOPY_TEST_SKY=1 opts into the real Finder automation test.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 DMG_SCRIPT="$SCRIPT_DIR/dmg.sh"
@@ -233,6 +233,111 @@ assert_fail "user Applications mode rejects a system Applications image" \
 assert_fail "release mode rejects the ad-hoc user Applications layout" \
     "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/Canopy-release.dmg" --mode release --user-applications --dry-run
 
+assert_ok "help discloses Sky Finder automation and read-only verification" \
+    python3 -c '
+import sys
+help_text = sys.argv[1]
+assert "Sky builds use Swift and automate Finder" in help_text
+assert "read-only mount" in help_text
+assert "Never installs, launches Finder" not in help_text
+' "$("$DMG_SCRIPT" --help)"
+assert_fail "Sky rejects release mode" \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/Canopy-release.dmg" --mode release --sky --dry-run
+assert_fail "sky layout requires the system shortcut" \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_USER" --mode ad-hoc --sky --user-applications --dry-run
+# Exercise Sky failure reporting without invoking Finder or mounting a disk.
+sky_tools="$TMP_ROOT/sky-tools"
+mkdir "$sky_tools"
+cat > "$sky_tools/stub" <<'STUB'
+#!/bin/bash
+case "${0##*/}" in
+    swift) [[ "$SKY_FAIL" != render ]] ;;
+    osascript) exit 0 ;;
+    hdiutil) [[ "$1" != "$SKY_FAIL" ]] ;;
+esac
+STUB
+chmod +x "$sky_tools/stub"
+for tool in swift osascript hdiutil; do
+    ln -s stub "$sky_tools/$tool"
+done
+sky_failure_report() {
+    local step="$1"
+    shift
+    if env PATH="$sky_tools:$PATH" SKY_FAIL="$step" CANOPY_DMG_HDIUTIL="$sky_tools/hdiutil" \
+        CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc \
+        "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/failed-adhoc.dmg" \
+        --mode ad-hoc --sky --json "$@" > "$TMP_ROOT/sky.json"; then
+        return 1
+    fi
+    python3 - "$step" "$TMP_ROOT/sky.json" <<'PY'
+import json, sys
+report = json.load(open(sys.argv[2]))
+assert report["status"] == "fail"
+assert any(c["id"] == "sky_" + sys.argv[1] and c["status"] == "fail"
+           for c in report["checks"])
+PY
+}
+mkdir "$B_OK/FieldNotes.app"
+assert_ok "Sky rejects FieldNotes during dry-run" sky_failure_report source --dry-run
+rmdir "$B_OK/FieldNotes.app"
+for step in render create attach detach; do
+    assert_ok "Sky reports $step failure in JSON" sky_failure_report "$step"
+done
+
+if python3 -c 'import ds_store, mac_alias' 2>/dev/null; then
+    layout="$TMP_ROOT/layout"
+    mkdir -p "$layout/.background" "$layout/Canopy.app" "$layout/Applications"
+    touch "$layout/.background/sky.png"
+    for fixture in default icnv Nlsv wrong-name wrong-date wrong-parent wrong-path; do
+        python3 - "$layout" "$fixture" <<'PY'
+import os
+import sys
+from ds_store import DSStore
+from mac_alias import Alias
+
+path, fixture = sys.argv[1:]
+with DSStore.open(path + "/.DS_Store", "w+") as store:
+    root = store["."]
+    root["bwsp"] = dict(WindowBounds="{{140, 100}, {720, 468}}",
+                        ShowToolbar=False, ShowSidebar=False)
+    alias = Alias.for_file(os.path.realpath(path + "/.background/sky.png"))
+    # APFS ancestors can exceed the legacy alias format's 32-bit limit.
+    alias.target.cnid_path = None
+    # Keep the target catalog ID intact when simulating a stale volume.
+    if fixture == "wrong-name":
+        alias.volume.name += b"-other"
+    elif fixture == "wrong-date":
+        from datetime import timedelta
+        alias.volume.creation_date += timedelta(days=1)
+    elif fixture == "wrong-parent":
+        alias.target.folder_cnid += 1
+    elif fixture == "wrong-path":
+        alias.target.posix_path = b"/other/sky.png"
+    root["icvp"] = dict(iconSize=112, backgroundType=2, arrangeBy="none",
+                        backgroundImageAlias=alias.to_bytes())
+    store["Canopy.app"]["Iloc"] = (180, 219)
+    store["Applications"]["Iloc"] = (540, 219)
+    if fixture in ("icnv", "Nlsv"):
+        root["vstl"] = ("type", fixture)
+PY
+        if [[ "$fixture" == wrong-* ]]; then
+            assert_fail "Sky rejects $fixture alias with matching file ID" \
+                python3 "$SCRIPT_DIR/dmg-layout.py" "$layout"
+        elif [[ "$fixture" == Nlsv ]]; then
+            assert_fail "Sky rejects saved list view despite valid icon metadata" \
+                python3 "$SCRIPT_DIR/dmg-layout.py" "$layout"
+        else
+            assert_ok "Sky accepts $fixture icon view" python3 "$SCRIPT_DIR/dmg-layout.py" "$layout"
+        fi
+    done
+fi
+
+if [[ "${CANOPY_TEST_SKY:-0}" == 1 ]] && python3 -c 'import ds_store, mac_alias' 2>/dev/null; then
+    assert_ok "sky background and icon positions survive compression" \
+        env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc \
+        "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/sky-adhoc.dmg" --mode ad-hoc --sky
+fi
+
 # Simulate two busy detach attempts, then let the exit trap retry.
 cat > "$TMP_ROOT/hdiutil" <<'STUB'
 #!/bin/bash
@@ -324,6 +429,23 @@ assert_fail "DMG missing /Applications symlink fails verify-only" \
     "$DMG_SCRIPT" --verify-only --output "$DMG_NOLINK" --mode ad-hoc --json
 
 # 13. Low disk space fails cleanly before DMG creation.
+# Simulate a 1 GiB app without allocating it or opening Finder.
+mkdir "$TMP_ROOT/size-tools"
+printf '%s\n' '#!/bin/bash' 'echo 1024' > "$TMP_ROOT/size-tools/du"
+chmod +x "$TMP_ROOT/size-tools/du"
+work_space_dry_run() {
+    local available="$1"
+    shift
+    env PATH="$TMP_ROOT/size-tools:$PATH" CANOPY_MIN_FREE_MB= \
+        CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc \
+        CANOPY_WORK_AVAILABLE_DISK_MB="$available" CANOPY_OUTPUT_AVAILABLE_DISK_MB=1088 \
+        "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/space-adhoc.dmg" \
+        --mode ad-hoc --dry-run --json "$@"
+}
+assert_ok "standard image still fits with 2200 MiB free" work_space_dry_run 2200
+assert_fail "Sky reserves space for the writable image" work_space_dry_run 2200 --sky
+assert_ok "Sky fits at three app copies plus 128 MiB" work_space_dry_run 3200 --sky
+
 LOW_DMG_JSON="$(env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc CANOPY_AVAILABLE_DISK_MB=64 \
     "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/Canopy-lowdisk-adhoc.dmg" --mode ad-hoc --dry-run --json || true)"
 assert_ok "low disk space fails DMG preflight with clear message" \

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Repeatable local macOS DMG packager & verifier for Canopy.
 #
-# Never installs to /Applications, never opens Finder, never touches Keychain or
+# Never installs to /Applications, never touches Keychain or
 # trust settings, never calls the network, never signs or mutates the input app
 # bundle, and never mounts under /Volumes (always uses a private mktemp -d).
 
@@ -19,6 +19,7 @@ PRE_NOTARY=0
 ALLOW_DEV_PATHS=0
 REQUIRE_WHISPER=0
 USER_APPLICATIONS=0
+SKY=0
 JSON_OUTPUT=0
 VOLUME_NAME="Canopy"
 BUNDLE_ID_PREFIX="${CANOPY_BUNDLE_ID_PREFIX:-dev.canopy}"
@@ -31,7 +32,7 @@ usage() {
 Usage: scripts/dmg.sh [options]
 
 Packages and verifies a self-contained macOS installer disk image (.dmg) with
-an /Applications shortcut, reusing scripts/bundle.sh for bundle, manifest,
+an /Applications shortcut by default, reusing scripts/bundle.sh for bundle, manifest,
 Python runtime, whisper helper/fixture/manifest, and signing verification.
 
 Options:
@@ -44,6 +45,9 @@ Options:
   --allow-dev-paths     Pass --allow-dev-paths to bundle.sh (local ad-hoc diagnostics only;
                         rejected in release mode).
   --require-whisper    Require a bundled whisper-cli and its supporting artifacts.
+  --sky                 Use the Sky layout with --mode ad-hoc and /Applications.
+                        Stage Canopy.app alone, without FieldNotes.app.
+                        Incompatible with --user-applications.
   --user-applications  Ad-hoc only. Guide installation to ~/Applications and omit the system shortcut.
   --verify-only         Non-destructively verify an existing .dmg and its .sha256 sidecar.
   --dry-run             Validate inputs, signing mode, and planned output without creating a DMG.
@@ -51,17 +55,25 @@ Options:
   --json                Emit structured JSON report.
   -h, --help            Show this help message.
 
+Sky requirements:
+  - Sky builds use Swift and automate Finder to open and close a window on a
+    private writable image. macOS may ask for permission to control Finder.
+  - Sky builds and --sky --verify-only require Python 3 with ds_store==1.3.4
+    and mac_alias==2.2.4. Verification reads the saved layout on a read-only mount.
+  - Dry runs skip layout creation and verification. Neither --dry-run nor
+    --verify-only automates Finder.
+
 Safety guarantees:
   - Refuses ad-hoc or unsigned bundles in release mode.
   - Refuses deceptive filenames (e.g. "release", "signed", "notarized") in ad-hoc mode.
   - Requires self-contained Contents/Resources/python/bin/python3, runtime-manifest.json,
     SHA256SUMS, and (when whisper-cli is present) whisper-helper-manifest.json,
     whisper-license.txt, and whisper-self-test.wav.
-  - Never installs, launches Finder, modifies trust/Keychain, signs, or hits the network.
+  - Never installs, modifies trust/Keychain, signs, or hits the network.
 
-Environment overrides (offline test hooks only; must be direct executable paths):
-  CANOPY_DMG_BUNDLE_SCRIPT        Replacement for scripts/bundle.sh.
-  CANOPY_DMG_HDIUTIL              Replacement for /usr/bin/hdiutil.
+Environment overrides (offline test hooks only):
+  CANOPY_DMG_BUNDLE_SCRIPT        Absolute executable path replacing scripts/bundle.sh.
+  CANOPY_DMG_HDIUTIL              Absolute executable path replacing /usr/bin/hdiutil.
   CANOPY_DMG_HDIUTIL_RETRY_SLEEP  Non-negative integer seconds between transient verify retries.
   CANOPY_BUNDLE_ID_PREFIX         Bundle identifier prefix passed to bundle.sh (default: dev.canopy).
 USAGE
@@ -87,6 +99,7 @@ while [[ $# -gt 0 ]]; do
             ALLOW_DEV_PATHS=1; shift ;;
         --require-whisper)
             REQUIRE_WHISPER=1; shift ;;
+        --sky) SKY=1; shift ;;
         --user-applications)
             USER_APPLICATIONS=1; shift ;;
         --verify-only)
@@ -117,6 +130,10 @@ if [[ "$SIGN_MODE" == "release" && "$ALLOW_DEV_PATHS" -eq 1 ]]; then
     exit 2
 fi
 
+if [[ "$SKY" == 1 && ( "$SIGN_MODE" != ad-hoc || "$USER_APPLICATIONS" == 1 ) ]]; then
+    echo "--sky requires --mode ad-hoc and the system Applications shortcut." >&2
+    exit 2
+fi
 if [[ "$SIGN_MODE" == "release" && "$USER_APPLICATIONS" -eq 1 ]]; then
     echo "Refusing --user-applications in release mode." >&2
     exit 2
@@ -645,7 +662,7 @@ verify_dmg_contents() {
     mkdir -p "$mnt"
     local attach_rc=0
     local attach_out=""
-    attach_out="$("$HDIUTIL_BIN" attach "$dmg_path" -mountpoint "$mnt" -nobrowse -readonly -noverify 2>&1)" || attach_rc=$?
+    attach_out="$("$HDIUTIL_BIN" attach "$dmg_path" -mountpoint "$mnt" -nobrowse -noautoopen -readonly -noverify 2>&1)" || attach_rc=$?
     if [[ "$attach_rc" -ne 0 ]]; then
         local attach_detail
         attach_detail="$(summarize_hdiutil_output "$attach_out")"
@@ -699,6 +716,13 @@ verify_dmg_contents() {
         record_check "dmg_release_no_adhoc_notice" "pass" "Release DMG has no ad-hoc notice."
     fi
 
+    if [[ "$SKY" == 1 ]]; then
+        if python3 "$SCRIPT_DIR/dmg-layout.py" "$mnt"; then
+            record_check "sky_layout" "pass" "Verified Finder bounds, icons and background alias."
+        else
+            record_check "sky_layout" "fail" "Invalid Finder layout."
+        fi
+    fi
     # Re-verify mounted Canopy.app end-to-end inside the DMG.
     verify_bundle_dir "$mnt" "mounted"
 
@@ -735,6 +759,9 @@ fi
 
 check_output_label "$OUTPUT_DMG" || true
 verify_bundle_dir "$BUNDLE_DIR" "source" || true
+if [[ "$SKY" == 1 && -e "$BUNDLE_DIR/FieldNotes.app" ]]; then
+    record_check "sky_source" "fail" "Sky cannot include FieldNotes.app. Stage Canopy.app alone in a separate --bundle-dir."
+fi
 
 probe_volume_info() {
     local target_dir="$1"
@@ -752,7 +779,12 @@ check_dmg_disk_space() {
         bundle_mb="$(du -sm "$bundle_dir/Canopy.app" 2>/dev/null | awk '{print $1}')"
         [[ "$bundle_mb" =~ ^[0-9]+$ ]] || bundle_mb=64
     fi
-    local work_need_mb="${CANOPY_MIN_FREE_MB:-$((bundle_mb * 2 + 128))}"
+    # Sky conversion keeps a writable image alongside staging and the compressed DMG.
+    local work_copies=2
+    if [[ "$SKY" == 1 ]]; then
+        work_copies=3
+    fi
+    local work_need_mb="${CANOPY_MIN_FREE_MB:-$((bundle_mb * work_copies + 128))}"
     [[ "$work_need_mb" -ge 256 ]] || work_need_mb=256
     local out_need_mb="${CANOPY_MIN_FREE_MB:-$((bundle_mb + 64))}"
     [[ "$out_need_mb" -ge 128 ]] || out_need_mb=128
@@ -861,7 +893,34 @@ fi
 mkdir -p "$(dirname "$OUTPUT_DMG")"
 TMP_DMG="$TMP_WORK/build.dmg"
 create_rc=0
-create_out="$("$HDIUTIL_BIN" create -volname "$VOLUME_NAME" -srcfolder "$STAGE_ROOT" -ov -format UDZO "$TMP_DMG" 2>&1)" || create_rc=$?
+sky_failure() {
+    record_check "sky_$1" "fail" "Sky image step failed: $1."
+    emit_report
+    exit 1
+}
+
+if [[ "$SKY" == 1 ]]; then
+    mkdir "$STAGE_ROOT/.background" || sky_failure prepare
+    swift "$SCRIPT_DIR/dmg-sky.swift" "$REPO_ROOT/website/assets/sky-hero.webp" \
+        "$STAGE_ROOT/.background/sky.png" || sky_failure render
+    chflags hidden "$STAGE_ROOT/INSTALL-ADHOC.txt" || sky_failure prepare
+    # Write the alias on the final filesystem so it survives compression.
+    rw="$TMP_WORK/sky.dmg"
+    mkdir "$TMP_WORK/Canopy" || sky_failure prepare
+    "$HDIUTIL_BIN" create -quiet -fs HFS+ -volname "$VOLUME_NAME" -srcfolder "$STAGE_ROOT" -format UDRW "$rw" || sky_failure create
+    "$HDIUTIL_BIN" attach "$rw" -quiet -nobrowse -noautoopen -mountpoint "$TMP_WORK/Canopy" || sky_failure attach
+    ATTACHED_MNT="$TMP_WORK/Canopy"
+    # Finder flushes its background bookmarks and positions on detach.
+    if ! osascript "$SCRIPT_DIR/dmg-layout.applescript" "$(cd "$ATTACHED_MNT" && pwd -P)"; then
+        record_check "sky_layout" "fail" "Finder could not save the Sky layout. Check Finder automation access."
+        emit_report
+        exit 1
+    fi
+    detach_image || sky_failure detach
+    create_out="$("$HDIUTIL_BIN" convert "$rw" -format UDZO -o "$TMP_DMG" 2>&1)" || create_rc=$?
+else
+    create_out="$("$HDIUTIL_BIN" create -volname "$VOLUME_NAME" -srcfolder "$STAGE_ROOT" -ov -format UDZO "$TMP_DMG" 2>&1)" || create_rc=$?
+fi
 if [[ "$create_rc" -ne 0 ]]; then
     create_detail="$(summarize_hdiutil_output "$create_out")"
     if [[ -n "$create_detail" ]]; then
