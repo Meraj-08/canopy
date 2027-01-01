@@ -371,6 +371,23 @@ assert_fail "DMG missing /Applications symlink fails verify-only" \
     "$DMG_SCRIPT" --verify-only --output "$DMG_NOLINK" --mode ad-hoc --json
 
 # 13. Low disk space fails cleanly before DMG creation.
+# Simulate a 1 GiB app without allocating it or opening Finder.
+mkdir "$TMP_ROOT/size-tools"
+printf '%s\n' '#!/bin/bash' 'echo 1024' > "$TMP_ROOT/size-tools/du"
+chmod +x "$TMP_ROOT/size-tools/du"
+work_space_dry_run() {
+    local available="$1"
+    shift
+    env PATH="$TMP_ROOT/size-tools:$PATH" CANOPY_MIN_FREE_MB= \
+        CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc \
+        CANOPY_WORK_AVAILABLE_DISK_MB="$available" CANOPY_OUTPUT_AVAILABLE_DISK_MB=1088 \
+        "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/space-adhoc.dmg" \
+        --mode ad-hoc --dry-run --json "$@"
+}
+assert_ok "standard image still fits with 2200 MiB free" work_space_dry_run 2200
+assert_fail "Sky reserves space for the writable image" work_space_dry_run 2200 --sky
+assert_ok "Sky fits at three app copies plus 128 MiB" work_space_dry_run 3200 --sky
+
 LOW_DMG_JSON="$(env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc CANOPY_AVAILABLE_DISK_MB=64 \
     "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/Canopy-lowdisk-adhoc.dmg" --mode ad-hoc --dry-run --json || true)"
 assert_ok "low disk space fails DMG preflight with clear message" \

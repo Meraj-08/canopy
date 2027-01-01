@@ -769,7 +769,12 @@ check_dmg_disk_space() {
         bundle_mb="$(du -sm "$bundle_dir/Canopy.app" 2>/dev/null | awk '{print $1}')"
         [[ "$bundle_mb" =~ ^[0-9]+$ ]] || bundle_mb=64
     fi
-    local work_need_mb="${CANOPY_MIN_FREE_MB:-$((bundle_mb * 2 + 128))}"
+    # Sky conversion keeps a writable image alongside staging and the compressed DMG.
+    local work_copies=2
+    if [[ "$SKY" == 1 ]]; then
+        work_copies=3
+    fi
+    local work_need_mb="${CANOPY_MIN_FREE_MB:-$((bundle_mb * work_copies + 128))}"
     [[ "$work_need_mb" -ge 256 ]] || work_need_mb=256
     local out_need_mb="${CANOPY_MIN_FREE_MB:-$((bundle_mb + 64))}"
     [[ "$out_need_mb" -ge 128 ]] || out_need_mb=128
