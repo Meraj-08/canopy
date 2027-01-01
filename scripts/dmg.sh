@@ -32,7 +32,7 @@ usage() {
 Usage: scripts/dmg.sh [options]
 
 Packages and verifies a self-contained macOS installer disk image (.dmg) with
-an /Applications shortcut, reusing scripts/bundle.sh for bundle, manifest,
+an /Applications shortcut by default, reusing scripts/bundle.sh for bundle, manifest,
 Python runtime, whisper helper/fixture/manifest, and signing verification.
 
 Options:
@@ -45,7 +45,9 @@ Options:
   --allow-dev-paths     Pass --allow-dev-paths to bundle.sh (local ad-hoc diagnostics only;
                         rejected in release mode).
   --require-whisper    Require a bundled whisper-cli and its supporting artifacts.
-  --sky                Ad-hoc system install layout for Canopy.app alone. Requires Finder automation, Swift and python3 -m pip install ds_store==1.3.4 mac_alias==2.2.4
+  --sky                 Use the Sky layout with --mode ad-hoc and /Applications.
+                        Stage Canopy.app alone, without FieldNotes.app.
+                        Incompatible with --user-applications.
   --user-applications  Ad-hoc only. Guide installation to ~/Applications and omit the system shortcut.
   --verify-only         Non-destructively verify an existing .dmg and its .sha256 sidecar.
   --dry-run             Validate inputs, signing mode, and planned output without creating a DMG.
@@ -53,17 +55,25 @@ Options:
   --json                Emit structured JSON report.
   -h, --help            Show this help message.
 
+Sky requirements:
+  - Sky builds use Swift and automate Finder to open and close a window on a
+    private writable image. macOS may ask for permission to control Finder.
+  - Sky builds and --sky --verify-only require Python 3 with ds_store==1.3.4
+    and mac_alias==2.2.4. Verification reads the saved layout on a read-only mount.
+  - Dry runs skip layout creation and verification. Neither --dry-run nor
+    --verify-only automates Finder.
+
 Safety guarantees:
   - Refuses ad-hoc or unsigned bundles in release mode.
   - Refuses deceptive filenames (e.g. "release", "signed", "notarized") in ad-hoc mode.
   - Requires self-contained Contents/Resources/python/bin/python3, runtime-manifest.json,
     SHA256SUMS, and (when whisper-cli is present) whisper-helper-manifest.json,
     whisper-license.txt, and whisper-self-test.wav.
-  - Never installs, launches Finder, modifies trust/Keychain, signs, or hits the network.
+  - Never installs, modifies trust/Keychain, signs, or hits the network.
 
-Environment overrides (offline test hooks only; must be direct executable paths):
-  CANOPY_DMG_BUNDLE_SCRIPT        Replacement for scripts/bundle.sh.
-  CANOPY_DMG_HDIUTIL              Replacement for /usr/bin/hdiutil.
+Environment overrides (offline test hooks only):
+  CANOPY_DMG_BUNDLE_SCRIPT        Absolute executable path replacing scripts/bundle.sh.
+  CANOPY_DMG_HDIUTIL              Absolute executable path replacing /usr/bin/hdiutil.
   CANOPY_DMG_HDIUTIL_RETRY_SLEEP  Non-negative integer seconds between transient verify retries.
   CANOPY_BUNDLE_ID_PREFIX         Bundle identifier prefix passed to bundle.sh (default: dev.canopy).
 USAGE

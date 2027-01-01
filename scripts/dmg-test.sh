@@ -2,9 +2,9 @@
 set -euo pipefail
 
 # Offline regression suite for scripts/dmg.sh.
-# Runs strictly inside a private mktemp -d directory; never installs, launches
-# Finder, touches Keychain/trust settings, hits the network, or signs with real
-# identities.
+# Runs strictly inside a private mktemp -d directory; never installs, touches
+# Keychain/trust settings, hits the network, or signs with real identities.
+# Only CANOPY_TEST_SKY=1 opts into the real Finder automation test.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 DMG_SCRIPT="$SCRIPT_DIR/dmg.sh"
@@ -233,6 +233,16 @@ assert_fail "user Applications mode rejects a system Applications image" \
 assert_fail "release mode rejects the ad-hoc user Applications layout" \
     "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/Canopy-release.dmg" --mode release --user-applications --dry-run
 
+assert_ok "help discloses Sky Finder automation and read-only verification" \
+    python3 -c '
+import sys
+help_text = sys.argv[1]
+assert "Sky builds use Swift and automate Finder" in help_text
+assert "read-only mount" in help_text
+assert "Never installs, launches Finder" not in help_text
+' "$("$DMG_SCRIPT" --help)"
+assert_fail "Sky rejects release mode" \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/Canopy-release.dmg" --mode release --sky --dry-run
 assert_fail "sky layout requires the system shortcut" \
     "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_USER" --mode ad-hoc --sky --user-applications --dry-run
 # Exercise Sky failure reporting without invoking Finder or mounting a disk.
