@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Repeatable local macOS DMG packager & verifier for Canopy.
 #
-# Never installs to /Applications, never opens Finder, never touches Keychain or
+# Never installs to /Applications, never touches Keychain or
 # trust settings, never calls the network, never signs or mutates the input app
 # bundle, and never mounts under /Volumes (always uses a private mktemp -d).
 
@@ -19,6 +19,7 @@ PRE_NOTARY=0
 ALLOW_DEV_PATHS=0
 REQUIRE_WHISPER=0
 USER_APPLICATIONS=0
+SKY=0
 JSON_OUTPUT=0
 VOLUME_NAME="Canopy"
 BUNDLE_ID_PREFIX="${CANOPY_BUNDLE_ID_PREFIX:-dev.canopy}"
@@ -44,6 +45,7 @@ Options:
   --allow-dev-paths     Pass --allow-dev-paths to bundle.sh (local ad-hoc diagnostics only;
                         rejected in release mode).
   --require-whisper    Require a bundled whisper-cli and its supporting artifacts.
+  --sky                Ad-hoc system install layout. Requires Finder automation, Swift and python3 -m pip install ds_store==1.3.4 mac_alias==2.2.4
   --user-applications  Ad-hoc only. Guide installation to ~/Applications and omit the system shortcut.
   --verify-only         Non-destructively verify an existing .dmg and its .sha256 sidecar.
   --dry-run             Validate inputs, signing mode, and planned output without creating a DMG.
@@ -87,6 +89,7 @@ while [[ $# -gt 0 ]]; do
             ALLOW_DEV_PATHS=1; shift ;;
         --require-whisper)
             REQUIRE_WHISPER=1; shift ;;
+        --sky) SKY=1; shift ;;
         --user-applications)
             USER_APPLICATIONS=1; shift ;;
         --verify-only)
@@ -117,6 +120,10 @@ if [[ "$SIGN_MODE" == "release" && "$ALLOW_DEV_PATHS" -eq 1 ]]; then
     exit 2
 fi
 
+if [[ "$SKY" == 1 && ( "$SIGN_MODE" != ad-hoc || "$USER_APPLICATIONS" == 1 ) ]]; then
+    echo "--sky requires --mode ad-hoc and the system Applications shortcut." >&2
+    exit 2
+fi
 if [[ "$SIGN_MODE" == "release" && "$USER_APPLICATIONS" -eq 1 ]]; then
     echo "Refusing --user-applications in release mode." >&2
     exit 2
@@ -645,7 +652,7 @@ verify_dmg_contents() {
     mkdir -p "$mnt"
     local attach_rc=0
     local attach_out=""
-    attach_out="$("$HDIUTIL_BIN" attach "$dmg_path" -mountpoint "$mnt" -nobrowse -readonly -noverify 2>&1)" || attach_rc=$?
+    attach_out="$("$HDIUTIL_BIN" attach "$dmg_path" -mountpoint "$mnt" -nobrowse -noautoopen -readonly -noverify 2>&1)" || attach_rc=$?
     if [[ "$attach_rc" -ne 0 ]]; then
         local attach_detail
         attach_detail="$(summarize_hdiutil_output "$attach_out")"
@@ -699,6 +706,13 @@ verify_dmg_contents() {
         record_check "dmg_release_no_adhoc_notice" "pass" "Release DMG has no ad-hoc notice."
     fi
 
+    if [[ "$SKY" == 1 ]]; then
+        if python3 "$SCRIPT_DIR/dmg-layout.py" "$mnt"; then
+            record_check "sky_layout" "pass" "Verified Finder bounds, icons and background alias."
+        else
+            record_check "sky_layout" "fail" "Invalid Finder layout."
+        fi
+    fi
     # Re-verify mounted Canopy.app end-to-end inside the DMG.
     verify_bundle_dir "$mnt" "mounted"
 
@@ -861,7 +875,28 @@ fi
 mkdir -p "$(dirname "$OUTPUT_DMG")"
 TMP_DMG="$TMP_WORK/build.dmg"
 create_rc=0
-create_out="$("$HDIUTIL_BIN" create -volname "$VOLUME_NAME" -srcfolder "$STAGE_ROOT" -ov -format UDZO "$TMP_DMG" 2>&1)" || create_rc=$?
+if [[ "$SKY" == 1 ]]; then
+    mkdir "$STAGE_ROOT/.background"
+    swift "$SCRIPT_DIR/dmg-sky.swift" "$REPO_ROOT/website/assets/sky-hero.webp" \
+        "$REPO_ROOT/website/assets/pip.png" "$STAGE_ROOT/.background/sky.png"
+    chflags hidden "$STAGE_ROOT/INSTALL-ADHOC.txt"
+    # Write the alias on the final filesystem so it survives compression.
+    rw="$TMP_WORK/sky.dmg"
+    mkdir "$TMP_WORK/Canopy"
+    "$HDIUTIL_BIN" create -quiet -fs HFS+ -volname "$VOLUME_NAME" -srcfolder "$STAGE_ROOT" -format UDRW "$rw"
+    "$HDIUTIL_BIN" attach "$rw" -quiet -nobrowse -noautoopen -mountpoint "$TMP_WORK/Canopy"
+    ATTACHED_MNT="$TMP_WORK/Canopy"
+    # Finder flushes its background bookmarks and positions on detach.
+    if ! osascript "$SCRIPT_DIR/dmg-layout.applescript" "$(cd "$ATTACHED_MNT" && pwd -P)"; then
+        record_check "sky_layout" "fail" "Finder could not save the Sky layout. Check Finder automation access."
+        emit_report
+        exit 1
+    fi
+    detach_image
+    create_out="$("$HDIUTIL_BIN" convert "$rw" -format UDZO -o "$TMP_DMG" 2>&1)" || create_rc=$?
+else
+    create_out="$("$HDIUTIL_BIN" create -volname "$VOLUME_NAME" -srcfolder "$STAGE_ROOT" -ov -format UDZO "$TMP_DMG" 2>&1)" || create_rc=$?
+fi
 if [[ "$create_rc" -ne 0 ]]; then
     create_detail="$(summarize_hdiutil_output "$create_out")"
     if [[ -n "$create_detail" ]]; then

@@ -233,6 +233,14 @@ assert_fail "user Applications mode rejects a system Applications image" \
 assert_fail "release mode rejects the ad-hoc user Applications layout" \
     "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/Canopy-release.dmg" --mode release --user-applications --dry-run
 
+assert_fail "sky layout requires the system shortcut" \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_USER" --mode ad-hoc --sky --user-applications --dry-run
+if [[ "${CANOPY_TEST_SKY:-0}" == 1 ]] && python3 -c 'import ds_store, mac_alias' 2>/dev/null; then
+    assert_ok "sky background and icon positions survive compression" \
+        env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc \
+        "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/sky-adhoc.dmg" --mode ad-hoc --sky
+fi
+
 # Simulate two busy detach attempts, then let the exit trap retry.
 cat > "$TMP_ROOT/hdiutil" <<'STUB'
 #!/bin/bash
