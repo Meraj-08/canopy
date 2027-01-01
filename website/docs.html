@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Canopy docs</title>
+  <meta name="description" content="Install Canopy on your Mac, try a first task with Pip, and choose its models, permissions and privacy settings.">
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" href="assets/pip.png">
+  <script>
+    // Runs before the first paint. Without JavaScript every topic is simply shown in order.
+    (root => {
+      let saved;
+      try { saved = localStorage.getItem('canopy-theme'); } catch { /* Storage can be blocked. */ }
+      root.dataset.theme = saved || (matchMedia('(prefers-color-scheme:dark)').matches ? 'dark' : 'light');
+      root.classList.add('js');
+    })(document.documentElement);
+  </script>
+  <link rel="stylesheet" href="docs.css">
+  <script defer src="docs.js"></script>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" class="symbols">
+  <symbol id="apple" viewBox="0 0 24 24"><path fill="currentColor" d="M17.05 12.54c-.03-2.84 2.32-4.22 2.43-4.28a5.24 5.24 0 0 0-4.11-2.22c-1.73-.18-3.4 1.04-4.28 1.04-.9 0-2.25-1.02-3.71-.99a5.48 5.48 0 0 0-4.64 2.83c-2.01 3.48-.52 8.6 1.41 11.4.96 1.36 2.08 2.87 3.54 2.81 1.42-.06 1.96-.9 3.68-.9 1.71 0 2.2.9 3.69.87 1.54-.03 2.5-1.37 3.42-2.75a11.3 11.3 0 0 0 1.57-3.21 4.95 4.95 0 0 1-3-4.6ZM14.34 4.2A5.1 5.1 0 0 0 15.52.48a5.2 5.2 0 0 0-3.42 1.76 4.84 4.84 0 0 0-1.22 3.6c1.3.1 2.61-.65 3.46-1.64Z" transform="translate(.5)"/></symbol>
+  <symbol id="git" viewBox="0 0 24 24"><path fill="currentColor" d="M12 .7A11.6 11.6 0 0 0 8.33 23.3c.58.11.79-.25.79-.56v-2.17c-3.24.7-3.92-1.38-3.92-1.38-.53-1.34-1.29-1.7-1.29-1.7-1.06-.72.08-.71.08-.71 1.17.08 1.79 1.2 1.79 1.2 1.04 1.78 2.72 1.27 3.38.97.1-.75.41-1.27.74-1.56-2.58-.29-5.3-1.29-5.3-5.74 0-1.27.46-2.3 1.2-3.12-.12-.3-.51-1.48.12-3.08 0 0 .98-.32 3.2 1.18a11.1 11.1 0 0 1 5.82 0c2.22-1.5 3.19-1.18 3.19-1.18.64 1.6.24 2.78.12 3.08a4.5 4.5 0 0 1 1.2 3.12c0 4.46-2.72 5.44-5.31 5.73.42.36.8 1.07.8 2.16v3.2c0 .31.21.68.8.56A11.6 11.6 0 0 0 12 .7Z"/></symbol>
+  <symbol id="find" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></symbol>
+  <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2m0 15v2m9.5-9.5h-2m-15 0h-2m16.2-6.7-1.4 1.4M6.7 17.3l-1.4 1.4m0-13.4 1.4 1.4m10.6 10.6 1.4 1.4"/></symbol>
+  <symbol id="moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/></symbol>
+</svg>
+<a class="skip" href="#install">Skip to the guide</a>
+<header class="bar">
+  <button class="menu" aria-label="Docs menu" aria-controls="topics" aria-expanded="false"><span></span><span></span></button>
+  <div class="brand"><a href="index.html" aria-label="Canopy home"><img src="assets/pip.png" alt="">Canopy</a><a href="#install">Docs</a></div>
+  <button class="find" aria-haspopup="dialog" aria-keyshortcuts="Meta+K Control+K /"><svg aria-hidden="true"><use href="#find"/></svg><span>Search</span><kbd>⌘ K</kbd></button>
+  <div class="tools">
+    <a class="icon repo" href="https://github.com/Meraj-08/canopy" aria-label="Canopy on GitHub" title="Canopy on GitHub"><svg aria-hidden="true"><use href="#git"/></svg></a>
+    <button class="icon theme" aria-label="Dark appearance" aria-pressed="false"><svg class="sun" aria-hidden="true"><use href="#sun"/></svg><svg class="moon" aria-hidden="true"><use href="#moon"/></svg></button>
+  </div>
+</header>
+<div class="layout">
+  <nav id="topics" aria-label="Docs">
+    <p>Start</p>
+    <a href="#install">Install</a>
+    <a href="#first-task">Your first task</a>
+    <p>Set up</p>
+    <a href="#models">Models</a>
+    <a href="#permissions">Permissions</a>
+    <a href="#privacy">Privacy</a>
+    <p>Help</p>
+    <a href="#troubleshooting">Troubleshooting</a>
+    <div class="elsewhere"><a href="index.html">Canopy home</a><a href="https://github.com/Meraj-08/canopy">GitHub</a></div>
+  </nav>
+  <main>
+    <article id="install">
+      <header class="welcome">
+        <img src="assets/pip.png" alt="">
+        <h1>Install Canopy</h1>
+        <p>Download the Mac app, check the file, then drag it to Applications. You don’t need a Canopy account.</p>
+        <p class="download"><a href="https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-sky2-adhoc.dmg"><svg aria-hidden="true"><use href="#apple"/></svg>Download for macOS</a></p>
+        <p class="release"><strong>Canopy v0.1.0 Public Preview · Apple silicon · macOS 14+ · 42.0 MB</strong><br>Ad-hoc signed only. Not notarized. <a href="#install-verify">Check the file</a> before you open it.</p>
+      </header>
+
+      <h2 id="install-requirements">What you need</h2>
+      <ul>
+        <li>A Mac with Apple silicon</li>
+        <li>macOS 14 or later</li>
+        <li>A model, for anything beyond direct commands. You can <a href="#models">choose one during setup</a>.</li>
+      </ul>
+      <p>The download doesn’t run on Intel Macs. On those, <a href="#install-source">build Canopy from source</a>.</p>
+
+      <h2 id="install-signing">Before you install</h2>
+      <p>Canopy v0.1.0 is a public preview. It is ad-hoc signed, with no Apple Developer ID signature, and Apple hasn’t notarized it. macOS can’t confirm who made it and will probably block the first launch. We haven’t yet verified installation on a clean Mac.</p>
+      <p>If you’d rather wait for a notarized release, that’s a sensible choice.</p>
+
+      <h2 id="install-verify">Download and check the file</h2>
+      <ol>
+        <li>Save the <a href="https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-sky2-adhoc.dmg">Canopy DMG</a> in your Downloads folder. Don’t open it yet.</li>
+        <li>Open Terminal and run:
+          <pre><code>cd ~/Downloads &amp;&amp; echo 'a18b1cd5e0aa1d996de270fd844ea3546cd28c14dfac989767e4df0d51f10cce  Canopy-0.1.0-arm64-sky2-adhoc.dmg' | shasum -a 256 -c -</code></pre>
+        </li>
+        <li>Look for <code>Canopy-0.1.0-arm64-sky2-adhoc.dmg: OK</code>. If you see anything else, delete the file and download it again. Don’t open a file that fails the check.</li>
+      </ol>
+      <p>The check confirms that your file matches the published one. It doesn’t replace Apple’s notarization. The <a href="https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-sky2-adhoc.dmg.sha256">checksum file</a> is also on the <a href="https://github.com/Meraj-08/canopy/releases/tag/v0.1.0">release page</a>.</p>
+
+      <h2 id="install-open">Install and open</h2>
+      <ol>
+        <li>Quit any older copy of Canopy. If you have one in your home Applications folder, move it out first.</li>
+        <li>Double-click the DMG and drag <strong>Canopy</strong> to <strong>Applications</strong>.</li>
+        <li>Eject the disk, then open Canopy from Applications.</li>
+        <li>If macOS says it can’t verify the developer, close the message. Continue only if the checksum passed and you trust the source.</li>
+        <li>Go to <strong>System Settings &gt; Privacy &amp; Security</strong> and choose <strong>Open Anyway</strong> for Canopy. See <a href="https://support.apple.com/en-us/102445">Apple’s guidance</a>.</li>
+      </ol>
+      <aside class="warning"><p><strong>Stop if macOS says the app is damaged or contains malware.</strong> Don’t override that warning or turn off Mac security features.</p></aside>
+
+      <h2 id="install-setup">Finish setup</h2>
+      <p>Canopy opens a four-step introduction.</p>
+      <ol>
+        <li><strong>Welcome.</strong> Meet Canopy, then choose <strong>Continue</strong>.</li>
+        <li><strong>Model.</strong> Choose a local model or add an API key. <strong>Continue</strong> unlocks once the model replies.</li>
+        <li><strong>Access.</strong> Allow Accessibility so Canopy can use your apps. Screen Recording and Microphone can wait. See <a href="#permissions">Permissions</a>.</li>
+        <li><strong>Shortcut.</strong> Keep <kbd>Control</kbd>–<kbd>Space</kbd> or pick another, then choose <strong>Start Canopy</strong>.</li>
+      </ol>
+      <p>No model yet? Close the introduction and use <a href="#first-task-direct">direct commands</a>. It will return the next time you open Canopy.</p>
+      <p>Next, <a href="#first-task">try your first task</a>.</p>
+
+      <h2 id="install-update">Update</h2>
+      <p>This preview doesn’t update itself. Download each new version from <a href="https://github.com/Meraj-08/canopy/releases">GitHub Releases</a> and use the checksum published with it. Quit Canopy before replacing the app. macOS may ask you to grant permissions again.</p>
+
+      <h2 id="install-remove">Remove</h2>
+      <ol>
+        <li>To delete your data too, first <a href="#privacy-delete">clear it in Settings</a>.</li>
+        <li>Quit Canopy and move it from Applications to the Trash.</li>
+        <li>Remove Canopy’s access in <strong>System Settings &gt; Privacy &amp; Security</strong>.</li>
+      </ol>
+      <p>Moving the app to the Trash leaves history, settings and saved keys on your Mac. The <a href="https://github.com/Meraj-08/canopy/blob/v0.1.0/docs/uninstall.md">full removal guide</a> lists every location.</p>
+
+      <h2 id="install-source">Build from source</h2>
+      <p>You need macOS 14 or later, the Swift 6 toolchain and Python 3.11 or later. Follow the <a href="https://github.com/Meraj-08/canopy/blob/main/docs/setup.md#build-from-source">source build guide</a> on GitHub.</p>
+    </article>
+    <article id="first-task">
+      <h1>Your first task</h1>
+      <p>Start with something small that’s easy to check. This one works without a model or an internet connection.</p>
+
+      <h2 id="first-task-direct">Move a window</h2>
+      <ol>
+        <li>Open TextEdit and bring a document window to the front.</li>
+        <li>Press <kbd>Control</kbd>–<kbd>Space</kbd> or click Pip, the little cloud, to open the command panel.</li>
+        <li>Choose <strong>Act</strong>.</li>
+        <li>Type <code>Move TextEdit left</code> and send it.</li>
+        <li>If Canopy asks to use your pointer and keyboard, read the message and choose <strong>Turn on for Act</strong>. Grant <a href="#permissions">Accessibility and Input Monitoring</a> if asked, then send the request again.</li>
+      </ol>
+      <p>TextEdit should move to the left half of your screen. Pip reports what it could confirm.</p>
+      <p>Other direct commands to try:</p>
+      <ul>
+        <li><code>open Safari</code></li>
+        <li><code>maximize Safari</code></li>
+        <li><code>scroll down</code></li>
+        <li><code>type Hello</code>, with the cursor in a blank document</li>
+      </ul>
+
+      <h2 id="first-task-modes">Choose how Pip helps</h2>
+      <dl>
+        <dt>Act</dt>
+        <dd>Pip does the steps in your app. It asks before sending, deleting or paying. You type passwords yourself.</dd>
+        <dt>Guide</dt>
+        <dd>Pip points to a control or writes the next step. You do the clicking and typing.</dd>
+        <dt>Watch</dt>
+        <dd>Pip reads the status text in one window and tells you when a job finishes or fails.</dd>
+      </dl>
+      <p>For requests beyond direct commands, <a href="#models">connect a model</a>. Keep each request specific and in one app.</p>
+
+      <h2 id="first-task-watch">Watch a download or export</h2>
+      <ol>
+        <li>Start the job and bring its progress window to the front.</li>
+        <li>In the command panel, choose <strong>Watch</strong>.</li>
+        <li>Check the window and the kind of job. Pick a time limit: 10 minutes, 1 hour, 4 hours or 8 hours.</li>
+        <li>Choose <strong>Start watching</strong>.</li>
+      </ol>
+      <p>Keep the window open and don’t minimize it. Locking your Mac or letting it sleep stops Watch. Watch can miss a finish or misread the status, so check the app before you close it.</p>
+
+      <h2 id="first-task-review">Review a step</h2>
+      <p>When Pip asks, check the app, window and exact content. Choose <strong>Allow once</strong> to approve that step or <strong>Don’t allow</strong> to refuse it. Some questions use more specific buttons.</p>
+
+      <h2 id="first-task-stop">Stop or take over</h2>
+      <ul>
+        <li>Choose <strong>Stop</strong> in the panel.</li>
+        <li>Press <kbd>Esc</kbd> twice. This needs Input Monitoring to work from any app.</li>
+        <li>Click, scroll or type in the app Pip is using.</li>
+      </ul>
+      <p>Stopping can’t undo a step that already happened.</p>
+
+      <h2 id="first-task-check">Check the result</h2>
+      <p><strong>Done</strong> means Pip confirmed the result. <strong>Sent, please check</strong> means it took the step but couldn’t confirm it. Look at the app before you try again.</p>
+      <p>To review past tasks, go to <strong>Settings &gt; Memory &amp; History</strong> and choose <strong>Open History</strong>.</p>
+
+      <h2 id="first-task-voice">Speak instead</h2>
+      <p>Voice typing is early. In <strong>Settings &gt; Voice</strong>, set <strong>Voice typing</strong> to <strong>Apple (on this Mac)</strong>. Use the microphone in the command panel, check the text, then send it yourself. Pip replies in writing.</p>
+      <p>The v0.1.0 download doesn’t include the helper needed for Whisper, so Whisper, Hinglish voice typing and live listening aren’t available in it.</p>
+    </article>
+    <article id="models">
+      <h1>Choose a model</h1>
+      <p>Direct commands like “open Safari” need no model. To plan other tasks, Canopy needs a model on your Mac or an API key. Canopy has no subscription of its own.</p>
+
+      <h2 id="models-local">Use a model on your Mac</h2>
+      <p>Your requests stay on your Mac. Ollama is the simplest place to start.</p>
+      <ol>
+        <li>Install <a href="https://ollama.com/download">Ollama</a>, open it and download a chat model that runs on your Mac.</li>
+        <li>In Canopy, go to <strong>Settings &gt; Intelligence</strong> and choose <strong>Check now</strong>.</li>
+        <li>Find the model and choose <strong>Use</strong>.</li>
+      </ol>
+      <p>Canopy can also connect to LM Studio and vLLM running on your Mac. Results depend on the model and your hardware. We haven’t verified the quality of local models on live tasks.</p>
+
+      <h2 id="models-key">Use an API key</h2>
+      <p>Canopy accepts keys from OpenAI, Anthropic, Google and DeepSeek. You can also choose <strong>Custom provider</strong> for a compatible server.</p>
+      <ol>
+        <li>Create a key in your provider’s account.</li>
+        <li>In <strong>Settings &gt; Intelligence</strong>, choose <strong>Connect an API key…</strong>.</li>
+        <li>Pick the provider and model, then paste the key.</li>
+        <li>Check the destination and choose <strong>Test and use</strong>.</li>
+      </ol>
+      <p>The test sends your key and a fixed sentence to the provider, which may charge for it. After a verified reply, Canopy saves the key in your login Keychain and selects the model. This turns off <strong>Keep everything on this Mac</strong>.</p>
+      <p>For a custom server, you also need its address, the exact model ID and estimated input and output prices. Use HTTPS unless the server runs on your Mac.</p>
+
+      <h2 id="models-cost">Control the cost</h2>
+      <p>Your provider bills you for API use. Set <strong>Spending limit per session</strong> in <strong>Settings &gt; Intelligence</strong>. It starts at $2. Canopy works from estimated prices, so your bill may differ. Set a limit with your provider too.</p>
+
+      <h2 id="models-plans">ChatGPT, Claude and other plans</h2>
+      <p>Don’t rely on a chat plan for this preview. Settings may list plans found on your Mac, but Canopy marks a plan <strong>Unavailable</strong> when it can’t verify the connection. Claude plan sign-in isn’t available. To use Claude, add an Anthropic API key.</p>
+      <p>If Canopy does offer a plan, read the charge notice first. Canopy can’t check or cap extra plan charges.</p>
+
+      <h2 id="models-change">Change, back up or remove</h2>
+      <ul>
+        <li><strong>Switch:</strong> choose <strong>Use</strong> beside another model.</li>
+        <li><strong>Add a backup:</strong> pick one under <strong>If this model is unavailable</strong>. The default is <strong>Stop and tell me</strong>.</li>
+        <li><strong>Remove a key:</strong> choose <strong>Remove</strong> beside it under <strong>API keys</strong>. To revoke the key itself, use your provider’s account.</li>
+      </ul>
+      <p>Before you use an online model, see <a href="#privacy-online">what it receives</a>.</p>
+    </article>
+    <article id="permissions">
+      <h1>Permissions</h1>
+      <p>Grant only what your task needs. macOS controls Canopy’s access to your apps. Sharing with an online model is a <a href="#privacy-sharing">separate choice</a>.</p>
+
+      <h2 id="permissions-list">What each one does</h2>
+      <table>
+        <thead>
+          <tr><th scope="col">Permission</th><th scope="col">Why Canopy uses it</th><th scope="col">When you need it</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">Accessibility</th><td>Find controls, click and type</td><td>Act, Guide and Watch</td></tr>
+          <tr><th scope="row">Input Monitoring</th><td>Notice when you take over or press <kbd>Esc</kbd> twice</td><td>Act with pointer and keyboard control</td></tr>
+          <tr><th scope="row">Screen Recording</th><td>See the window you choose</td><td>Only for tasks that need a picture of the window</td></tr>
+          <tr><th scope="row">Microphone</th><td>Hear you</td><td>Only for voice</td></tr>
+          <tr><th scope="row">Speech Recognition</th><td>Turn speech into text with Apple Speech</td><td>Only for Apple voice typing</td></tr>
+        </tbody>
+      </table>
+
+      <h2 id="permissions-allow">Allow access</h2>
+      <ol>
+        <li>In Canopy, go to <strong>Settings &gt; Permissions</strong>.</li>
+        <li>Choose <strong>Allow</strong> beside the permission you need.</li>
+        <li>Turn on <strong>Canopy</strong> in System Settings. Access given to Terminal doesn’t carry over.</li>
+        <li>Return to Canopy and choose <strong>Recheck</strong>. If you see <strong>Reopen Canopy</strong>, choose it.</li>
+      </ol>
+      <p>Names vary by macOS version. Screen Recording is called <strong>Screen &amp; System Audio Recording</strong> on macOS 15 and later. On macOS 27.3 and later, look for Accessibility access under <strong>System &amp; App Protection Override</strong>. If Canopy isn’t listed there, press <strong>+</strong> and pick it under Recently Requested.</p>
+
+      <h2 id="permissions-pointer">Pointer and keyboard control</h2>
+      <p>This is a Canopy setting, separate from macOS permissions. Find <strong>Let Canopy use my pointer and keyboard</strong> in <strong>Settings &gt; Advanced</strong>. It lets Act switch apps, click and type. When it’s off, Canopy works only inside the app you chose, and some tasks won’t be possible.</p>
+
+      <h2 id="permissions-revoke">Remove access</h2>
+      <p>Open <strong>System Settings &gt; Privacy &amp; Security</strong>, choose the permission and turn off or remove Canopy. You can also start from <strong>Settings &gt; Permissions</strong> in Canopy.</p>
+      <p>If access stops working after an update, see <a href="#troubleshooting-permissions">Permission problems</a>.</p>
+    </article>
+    <article id="privacy">
+      <h1>Privacy</h1>
+      <p>Canopy has no accounts, analytics or telemetry server. What leaves your Mac depends on the model and features you choose.</p>
+
+      <h2 id="privacy-local">What stays on your Mac</h2>
+      <ul>
+        <li>Direct commands, such as “open Safari”</li>
+        <li>Requests to a model running on your Mac</li>
+        <li>Status text read by Watch</li>
+        <li>Audio for voice typing with Apple Speech</li>
+        <li>Task history and activity details</li>
+      </ul>
+      <p><strong>Keep everything on this Mac</strong> blocks online models. It’s on until you choose one. You can turn it back on in <strong>Settings &gt; Permissions</strong>. Canopy can’t control what a local model server or another tool sends by itself.</p>
+
+      <h2 id="privacy-online">What an online model receives</h2>
+      <p>By default, the provider receives your request, the app’s identifier and the names of basic controls, such as buttons and fields. Canopy leaves out file and note names, page text and pictures.</p>
+      <p>Your request goes as you wrote it, so leave out passwords and other secrets. The provider’s own privacy terms apply to what it receives.</p>
+
+      <h2 id="privacy-sharing">Choose what to share</h2>
+      <p>With OpenAI, Anthropic or Google, you can share more in <strong>Settings &gt; Permissions</strong>. Both choices are off by default:</p>
+      <ul>
+        <li><strong>Send names and text on screen</strong> includes file and note names.</li>
+        <li><strong>Send pictures of the window</strong> covers only the window Canopy is using. Pip can send new pictures as it works or the window changes.</li>
+      </ul>
+      <p>Canopy holds back a window when it detects a password field. It can’t promise to spot every secret, especially one visible only in a picture. Close private content before you share a window.</p>
+      <p>In Guide, asking Google for a hint sends the question you type to Google. Nothing goes until you send it.</p>
+
+      <h2 id="privacy-private">Run a private task</h2>
+      <p>Choose <strong>New private task</strong> from the command panel’s menu. Canopy won’t save it in History. If you use an online model, the provider still receives your request. To keep the task on your Mac as well, turn on <strong>Keep everything on this Mac</strong>.</p>
+
+      <h2 id="privacy-delete">Delete your data</h2>
+      <ul>
+        <li><strong>Task history:</strong> in <strong>Settings &gt; Memory &amp; History</strong>, choose <strong>Clear history…</strong>. Records of uncertain changes stay.</li>
+        <li><strong>App notes and hints:</strong> on the same page, choose <strong>Delete memory…</strong>.</li>
+        <li><strong>API keys:</strong> in <strong>Settings &gt; Permissions</strong>, choose <strong>Delete API keys…</strong>.</li>
+      </ul>
+      <p>To stop saving new tasks, turn off <strong>Save tasks in History</strong>. Watch and app notes need it on.</p>
+      <p>Deleting data in Canopy doesn’t remove anything a provider already received. For every feature and destination, read the <a href="https://github.com/Meraj-08/canopy/blob/v0.1.0/docs/privacy.md">full privacy guide</a>.</p>
+    </article>
+    <article id="troubleshooting">
+      <h1>Troubleshooting</h1>
+      <p>Find what you’re seeing, then try the steps in order.</p>
+
+      <h2 id="troubleshooting-open">Canopy won’t open</h2>
+      <ul>
+        <li><strong>The developer can’t be verified.</strong> This is expected with the preview. Follow <a href="#install-open">Install and open</a>.</li>
+        <li><strong>The app is damaged or contains malware.</strong> Stop. Delete the app and the DMG. Don’t override the warning. If a fresh download passes the <a href="#install-verify">checksum</a> and the warning returns, <a href="#troubleshooting-report">report it</a>.</li>
+        <li><strong>“Move Canopy to Applications.”</strong> Drag the app from the DMG to Applications, then open that copy.</li>
+        <li><strong>Your Mac has an Intel processor.</strong> The download is for Apple silicon. <a href="#install-source">Build from source</a> instead.</li>
+      </ul>
+
+      <h2 id="troubleshooting-checksum">The checksum fails</h2>
+      <p>If Terminal says <code>No such file or directory</code>, make sure the DMG is in Downloads and its name hasn’t changed. If it says <code>FAILED</code>, delete the file and download it again from the <a href="#install-verify">link in the install guide</a>. Don’t open it until the result says <code>OK</code>.</p>
+
+      <h2 id="troubleshooting-permissions">Permission problems</h2>
+      <p>macOS can treat a new preview build as a different app, even when Canopy still appears in the list.</p>
+      <ol>
+        <li>In <strong>System Settings &gt; Privacy &amp; Security</strong>, open the affected permission and remove the old Canopy entry.</li>
+        <li>In Canopy, go to <strong>Settings &gt; Permissions</strong> and choose <strong>Allow</strong>.</li>
+        <li>Turn on Canopy, then choose <strong>Recheck</strong>. Reopen Canopy if asked.</li>
+      </ol>
+      <p>See <a href="#permissions-allow">Allow access</a> for names on newer versions of macOS.</p>
+
+      <h2 id="troubleshooting-panel">The command panel doesn’t open</h2>
+      <p>Another app or macOS may be using <kbd>Control</kbd>–<kbd>Space</kbd>. Click the Canopy leaf in the menu bar to open Settings, then choose another <strong>Shortcut to open Canopy</strong> under <strong>General</strong>.</p>
+
+      <h2 id="troubleshooting-model">A model doesn’t work</h2>
+      <ul>
+        <li><strong>Setup won’t continue.</strong> The model must reply first. Choose another, or close setup and use <a href="#first-task-direct">direct commands</a>.</li>
+        <li><strong>No local model appears.</strong> Open Ollama and check that it has a chat model. Then choose <strong>Check now</strong> in <strong>Settings &gt; Intelligence</strong>.</li>
+        <li><strong>The key isn’t accepted.</strong> Check it in your provider’s account, including billing and limits. Then replace it in Canopy.</li>
+        <li><strong>You’re offline.</strong> Reconnect, or use a local model or direct commands.</li>
+        <li><strong>You reached your limit.</strong> Review the cost, then change <strong>Spending limit per session</strong> if you want to continue.</li>
+      </ul>
+
+      <h2 id="troubleshooting-task">Pip stops or can’t find a control</h2>
+      <ol>
+        <li>Bring the right window to the front and close anything covering it.</li>
+        <li>Check the app for changes before you retry, especially if Pip says a step may have happened.</li>
+        <li>Ask for one specific step in one app.</li>
+        <li>Check <a href="#permissions">Accessibility</a>. For clicking and typing, check Input Monitoring too.</li>
+      </ol>
+      <p>Some apps don’t describe their controls to macOS, so Pip can’t read them. Pip may also pause when you take over or a password field appears.</p>
+
+      <h2 id="troubleshooting-watch">Watch doesn’t start or stops early</h2>
+      <p>Start the job first and bring its window to the front. Keep that window open, don’t minimize it and keep your Mac awake. Watch isn’t available in a private task or while another task is running. It also needs <strong>Save tasks in History</strong> turned on.</p>
+
+      <h2 id="troubleshooting-voice">Voice typing doesn’t work</h2>
+      <p>In <strong>Settings &gt; Voice</strong>, choose <strong>Apple (on this Mac)</strong> and check the microphone. Allow <a href="#permissions-list">Microphone and Speech Recognition</a>. If Apple Speech isn’t available for your language on this Mac, type instead. Whisper and Hinglish voice typing <a href="#first-task-voice">aren’t available in the v0.1.0 download</a>.</p>
+
+      <h2 id="troubleshooting-report">Report a problem</h2>
+      <ol>
+        <li>In <strong>Settings &gt; Advanced</strong>, find <strong>Copy a problem report</strong> and choose <strong>Preview report</strong>.</li>
+        <li>Review it before you copy it. It leaves out tasks, screen content, keys and file paths.</li>
+        <li><a href="https://github.com/Meraj-08/canopy/issues">Open an issue on GitHub</a>. Add your macOS version, what you tried and what happened.</li>
+      </ol>
+      <p>GitHub issues are public. Remove private details from your text and screenshots.</p>
+    </article>
+    <nav class="pager" aria-label="Previous and next topic"></nav>
+  </main>
+  <nav class="toc" aria-labelledby="toc-title"><p id="toc-title">On this page</p><div class="sections"></div></nav>
+</div>
+<dialog id="search" aria-label="Search the docs">
+  <div class="field">
+    <svg aria-hidden="true"><use href="#find"/></svg>
+    <input type="text" role="combobox" aria-label="Search the docs" aria-controls="results" aria-expanded="true" aria-autocomplete="list" placeholder="Search the docs" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="go">
+    <button aria-label="Close search">Esc</button>
+  </div>
+  <div id="results" role="listbox" aria-label="Results"></div>
+  <p class="empty" role="status"></p>
+</dialog>
+<p id="status" role="status"></p>
+</body>
+</html>
