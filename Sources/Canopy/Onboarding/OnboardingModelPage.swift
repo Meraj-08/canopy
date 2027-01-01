@@ -83,15 +83,14 @@ struct OnboardingModelPage: View {
                             .id(choice.id)
                             .disabled(models.checking != nil && models.checking?.id != choice.id)
                     }
-                    RowDivider(inset: 60)
-                    SettingRow("Claude plan", detail: PlanSignIn.claude, symbol: "cloud") {
-                        if models.needsClaudeKey {
-                            Button("Add a key") { send(.addKey("anthropic-api")) }.buttonStyle(.canopySecondary)
-                                .accessibilityLabel("Add a key for Claude")
+                    ForEach(KeyConnection.missing(models.hasKey)) { provider in
+                        RowDivider(inset: 60)
+                        SettingRow(provider.rawValue, detail: provider.detail, symbol: "key") {
+                            Button("Connect API key") { send(.addKey(provider.company)) }.buttonStyle(.canopySecondary)
+                                .accessibilityLabel("Connect \(provider.rawValue) with an API key")
                                 .disabled(models.checking != nil)
-                        } else {
-                            Tag("Unavailable", tone: .caution)
                         }
+                        .id(provider.id)
                     }
                     RowDivider(inset: 60)
                     SettingRow("Use an API key", detail: "You pay the provider per use.", symbol: "key") {
@@ -188,7 +187,6 @@ struct OnboardingModelRow: View {
     }
 
     private var tag: Tag? {
-        if choice.id == ModelAccountCheck.grok.rawValue { return Tag("Unavailable", tone: .caution) }
         if needsKey || choice.stage != nil { return nil }
         return switch choice.row.state {
         case .found: choice.kind == .plan ? nil : Tag("Found")
@@ -206,8 +204,7 @@ struct OnboardingModelRow: View {
 
     private var button: (title: String, action: OnboardingAction)? {
         let id = choice.id
-        if id == ModelAccountCheck.grok.rawValue { return nil }
-        if needsKey { return ("Add a key", .addKey(choice.row.company == nil ? nil : id)) }
+        if needsKey { return ("Connect API key", .addKey(choice.row.company == nil ? nil : id)) }
         if choice.stage != nil { return ("Cancel", .cancelSignIn(id)) }
         return switch choice.row.state {
         case .found: choice.kind == .plan ? ("Sign in", .signIn(id)) : ("Use", .choose(id))

@@ -63,16 +63,17 @@ extension SettingsScreen {
             } else {
                 if content.taskRunning { NextTaskNote() }
                 CardSection("Available connections") {
-                    ForEach(content.rows) { row in
-                        if row.id != content.rows.first?.id { RowDivider() }
+                    // A plan that can't be used has no row of its own. Its provider's key does.
+                    let rows = content.rows.filter { $0.id != ModelAccountCheck.grok.rawValue }
+                    ForEach(rows) { row in
+                        if row.id != rows.first?.id { RowDivider() }
                         modelRow(row)
                     }
-                    RowDivider()
-                    SettingRow("Claude plan", detail: PlanSignIn.claude) {
-                        if !content.savedKeys.contains("Anthropic"), content.keyCompanies.contains("Anthropic") {
-                            Button("Add a key") { keyCompany = "Anthropic" }.accessibilityLabel("Add a key for Claude")
-                        } else {
-                            Tag("Unavailable", tone: .caution)
+                    ForEach(KeyConnection.missing(content.savedKeys.contains)) { offer in
+                        RowDivider()
+                        SettingRow(offer.rawValue, detail: offer.detail) {
+                            Button("Connect API key") { keyCompany = offer.company }
+                                .accessibilityLabel("Connect \(offer.rawValue) with an API key")
                         }
                     }
                 }
@@ -167,7 +168,7 @@ extension SettingsScreen {
 
     private func modelRow(_ row: ModelRow) -> some View {
         let company = row.company ?? row.name
-        let custom = row.id.hasPrefix("compatible:")
+        let custom = ModelConnections.isCustom(row)
         let plan = content.plans.contains(row.id)
         let recommendation = row.company == "Anthropic" ? nil : row.recommended
         let unverified = content.toolsUnverified.contains(row.id)
@@ -191,7 +192,7 @@ extension SettingsScreen {
                 case .notRunning, .blocked(.localServerOff): Button("How to start it") { send(.help(row)) }.accessibilityLabel("How to start \(row.name)")
                 case .blocked(.badKey): Button("Replace key") { keyCompany = custom ? APIKeyCandidate.custom : company }.accessibilityLabel("Replace \(company) key")
                 case .found where row.company != nil && content.keyCompanies.contains(company):
-                    Button("Add a key") { keyCompany = company }.accessibilityLabel("Add \(company) key")
+                    Button("Connect API key") { keyCompany = company }.accessibilityLabel("Connect \(company) API key")
                 case .blocked(.chargesUnclear(canAccept: false)) where content.signedInPlans.contains(row.id):
                     Button("Check again") { send(.check(row)) }.accessibilityLabel("Check \(row.name) again")
                 case .blocked(.chargesUnclear(canAccept: false)), .blocked(.modelRetired), .blocked(.priceUnknown), .blocked(.noModel):
@@ -272,7 +273,7 @@ extension SettingsContent {
         if let note = modelNotes[row.id] { return note }
         switch row.state {
         case .found where plans.contains(row.id):
-            return "Signing in asks \(company) about your account only. No task or screen content is sent."
+            return "Uses your plan. Signing in asks \(company) about your account only. No task or screen content is sent."
         case .found where row.company != nil: return "Needs an API key from \(company)"
         case .found: return eligible.contains(row.id) ? "Stays on this Mac. Free." : "Found on this Mac. Not checked yet."
         case .signedIn: return "Signed in to \(company). Press Use to check that it answers."
@@ -280,9 +281,11 @@ extension SettingsContent {
         case .blocked(.signedOut): return "You’re signed out of \(company). Sign in again to keep using \(row.name)."
         case .notInstalled: return "Not installed"
         case .notRunning, .blocked(.localServerOff): return "\(row.name) isn’t running. Open it, then try again."
-        case .keySaved: return "Key saved"
+        case .keySaved: return "Pay per use with your \(ModelConnections.isCustom(row) ? "" : company + " ")API key. Key saved."
         case .checking: return "Checking \(row.name)…"
-        case .working: return "Working. \(row.name) answered."
+        case .working:
+            let billing = plans.contains(row.id) ? "Uses your plan. " : row.company != nil ? "Pay per use. " : "Working. "
+            return billing + "\(row.name) answered."
         case .blocked(.planUsedUp(let date)):
             return "You’ve used up your \(company) plan for now." + (date.map { " Resets \($0.formatted())." } ?? "")
         case .blocked(.chargesUnclear(canAccept: false)):

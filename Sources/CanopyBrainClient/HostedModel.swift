@@ -53,6 +53,13 @@ public struct CompatibleServer: Codable, Equatable, Sendable {
         self.outputPerMillion = outputPerMillion
     }
 
+    /// xAI's own address. The prices are its highest for this model, so an estimate is never too low.
+    /// Must match XAI_BASE_URL in brain/src/canopy_brain/compatible.py, which turns reasoning off:
+    /// xAI bills that outside the output limit, and only this model allows it.
+    public static let xai = CompatibleServer(baseURL: "https://api.grok.com/v1", model: "grok-4.3",
+                                             inputPerMillion: 2.5, outputPerMillion: 5)!
+    public var isXAI: Bool { baseURL == Self.xai.baseURL }
+
     public var recipient: String { baseURL + "/chat/completions" }
     public var selection: PlannerModelSelection { .init(routeID: "compatible", modelID: model) }
     public var keychainAccount: String {
@@ -88,6 +95,7 @@ public enum HostedModel: Codable, Equatable, Sendable {
         switch self {
         case .deepSeekFlash: price = "Up to $0.30 in and $1.20 out per million tokens."
         case .deepSeekPro: price = "Up to $1.32 in and $3.96 out per million tokens."
+        case .compatible(.xai): price = "Up to $2.50 in and $5 out per million tokens."
         case .compatible(let server): price = server.priceDescription
         }
         return "Your requests go to \(recipient). \(price)"

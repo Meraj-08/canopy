@@ -219,6 +219,11 @@ struct SettingsContent {
                                  pictures: sharePictures.contains(company))
     }
 
+    /// Connections to a server address never carry the extras, even when the company is a known one.
+    func sendsBasicsOnly(to company: String) -> Bool {
+        active?.company == company && active?.id.hasPrefix("compatible:") == true
+    }
+
     var plannerRecipients: [String] {
         guard !localOnly else { return [] }
         var companies: [String] = []

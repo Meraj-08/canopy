@@ -40,10 +40,25 @@ enum PlanSignIn {
     }
 
     static func unavailable(_ plan: ModelAccountCheck) -> String? {
-        plan == .grok ? "Canopy can’t use a Grok plan yet. Grok’s app has its own tools, and Canopy can’t confirm they stay off. Your Grok sign-in isn’t affected." : nil
+        plan == .grok ? KeyConnection.grok.detail : nil
+    }
+}
+
+/// A provider whose plan Canopy can't use, so its one action connects an API key.
+enum KeyConnection: String, CaseIterable, Identifiable {
+    case grok = "Grok", claude = "Claude"
+
+    var id: String { rawValue }
+    var company: String { self == .grok ? APIKeyCandidate.xai : "Anthropic" }
+    var detail: String {
+        switch self {
+        case .grok: "Pay per use with an xAI API key. Canopy can’t use a Grok plan, because it can’t see how much is left."
+        case .claude: "Pay per use with an Anthropic API key. Anthropic doesn’t let other apps sign in with a Claude plan."
+        }
     }
 
-    static let claude = "Anthropic doesn’t let other apps sign in with a Claude plan. Use an Anthropic API key instead. You pay per use."
+    /// Once a key is saved, its models have their own rows.
+    static func missing(_ saved: (String) -> Bool) -> [Self] { allCases.filter { !saved($0.company) } }
 }
 
 /// Shown under a row while its sign-in waits, or after it did not finish.

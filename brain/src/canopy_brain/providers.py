@@ -28,7 +28,7 @@ import httpx
 from .usage_capture import PlanUsage
 from .reply_stream import planner_preview
 from .capture.vision import captioned_images, earlier_frames
-from .compatible import CompatibleServer
+from .compatible import XAI_BASE_URL, CompatibleServer
 from .egress.catalog import DECISIONS_RATE, LIVE_RATE, MODEL_CATALOG, UNAVAILABLE
 from .egress.policy import EgressPolicy, EgressViolation, LOCAL_VENDORS
 from .provider_routes import Billing, Capability, RouteRequest, select_route
@@ -1028,6 +1028,12 @@ class OpenAICompatibleAdapter(_SSEAdapter):
             payload["thinking"] = {"type": "disabled"}
         if self.spec.vendor in {"deepseek", "compatible"}:
             payload["stream_options"] = {"include_usage": True}
+        if self.spec.vendor == "compatible" and self.spec.base_url == XAI_BASE_URL:
+            payload["max_completion_tokens"] = payload.pop("max_tokens")
+            if self.spec.model == "grok-4.3":
+                # xAI bills reasoning outside the output cap. Only this model can turn it off.
+                # https://docs.grok.com/developers/model-capabilities/text/reasoning
+                payload["reasoning_effort"] = "none"
         if self.spec.vendor == "openai" and self.endpoint_url() == f"{DEFAULT_BASE_URLS['openai']}/chat/completions":
             payload["stream_options"] = {"include_usage": True}
             if self.spec.full_name in _RATES:
@@ -1051,6 +1057,11 @@ class OpenAICompatibleAdapter(_SSEAdapter):
         reported = chunk.get("usage")
         if isinstance(reported, dict):
             inputs, outputs = reported.get("prompt_tokens"), reported.get("completion_tokens")
+            if self.spec.vendor == "compatible" and self.spec.base_url == XAI_BASE_URL:
+                # xAI reports billed reasoning beside completion_tokens, not inside them.
+                extra = reported.get("completion_tokens_details")
+                extra = extra.get("reasoning_tokens", 0) if isinstance(extra, dict) else 0
+                outputs = outputs + extra if type(outputs) is int and type(extra) is int and extra >= 0 else None
             if "total_tokens" in reported and (
                 type(inputs) is not int or type(outputs) is not int
                 or type(reported["total_tokens"]) is not int or reported["total_tokens"] != inputs + outputs

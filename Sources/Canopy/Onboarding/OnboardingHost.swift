@@ -194,7 +194,7 @@ final class OnboardingHost: ObservableObject {
         case .howToGet(let id), .howToStart(let id):
             connections.willGetTool()
             openURL(ModelHelp.page(for: id))
-        case .addKey(let id): keyRequest = KeyRequest(company: id.flatMap { connections.entry($0)?.keyCompany })
+        case .addKey(let id): keyRequest = KeyRequest(company: id.flatMap { KeySheet.companies.contains($0) ? $0 : connections.entry($0)?.keyCompany })
         case .choose(let id):
             connections.failed = nil
             guard let entry = connections.entry(id), entry.canUse else { return }
@@ -382,7 +382,7 @@ enum ModelHelp {
     static func page(for id: String) -> URL {
         let pages = ["ollama-local": "https://docs.ollama.com/quickstart", "lmstudio-local": "https://lmstudio.ai/docs/developer/core/server",
                      "vllm-local": "https://docs.vllm.ai", "codex-app-server": "https://developers.openai.com/codex/cli",
-                     "antigravity-acp": "https://antigravity.google", "grok-acp": "https://docs.x.ai"]
+                     "antigravity-acp": "https://antigravity.google"]
         return URL(string: pages[id] ?? "https://ollama.com/download")!
     }
 }

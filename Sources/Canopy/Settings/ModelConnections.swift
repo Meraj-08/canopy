@@ -63,7 +63,7 @@ final class ModelConnections: ObservableObject {
         // A custom URL identifies the recipient on screen. Key removal groups by provider.
         var keyCompany: String? {
             guard kind == .key else { return nil }
-            return selection.flatMap { ModelIdentity($0).company } ?? row.company
+            return hosted?.keyCompany ?? selection.flatMap { ModelIdentity($0).company } ?? row.company
         }
         var id: String { row.id }
         var company: String? { row.company }
@@ -274,12 +274,13 @@ final class ModelConnections: ObservableObject {
             if rows.contains(where: { $0.row.recommended != nil }) { known.row.recommended = nil }
             rows[index] = known
         }
-        if let hosted = session.preferences.effective.approvedHostedModel,
-           hasKey(hosted.keychainAccount), let candidate = APIKeyCandidate(hosted: hosted) {
+        // A saved xAI key can be chosen again after another model was used, like the other companies' keys.
+        for hosted in [session.preferences.effective.approvedHostedModel, .compatible(.xai)].compactMap({ $0 }) {
             let model = hosted.selection
+            guard !rows.contains(where: { $0.id == model.providerSpec }), hasKey(hosted.keychainAccount),
+                  let candidate = APIKeyCandidate(hosted: hosted) else { continue }
             if session.plannerLocalOnly { states[model.providerSpec] = nil }
-            rows.append(Entry(row: ModelRow(id: model.providerSpec, name: model.modelID,
-                company: hosted.recipient, state: .keySaved), kind: .key, selection: model,
+            rows.append(Entry(row: hosted.row(.keySaved), kind: .key, selection: model,
                 charge: hosted.disclosure + " A fixed test sentence may be billed. " + candidate.taskDisclosure,
                 hosted: hosted))
         }
@@ -465,7 +466,7 @@ final class ModelConnections: ObservableObject {
               session.allowsClaudeSDKSelection(model, asBackup: purpose == .backup) else { return nil }
         if let plan = ModelAccountCheck(rawValue: id), endings[plan] != nil { return nil }
         if let hosted = entry.hosted {
-            guard purpose == .main, hosted == session.preferences.effective.approvedHostedModel,
+            guard purpose == .main, hosted == session.preferences.effective.approvedHostedModel || hosted == .compatible(.xai),
                   hosted.selection == model else { return nil }
         }
         let keyRevision = entry.keyAccount.flatMap { session.keychain.keyRevision(for: $0) }
@@ -618,6 +619,9 @@ final class ModelConnections: ObservableObject {
             entries[index].row.state = Self.restingState(entries[index])
         }
     }
+
+    /// Shown by its address, which is already on the row.
+    nonisolated static func isCustom(_ row: ModelRow) -> Bool { row.id.hasPrefix("compatible:") && row.company != APIKeyCandidate.xai }
 
     private static func restingState(_ entry: Entry) -> ModelState {
         switch entry.kind {
@@ -801,11 +805,14 @@ final class ModelConnections: ObservableObject {
 
     // MARK: Keys and plans
 
+    private var customAccounts: [String] {
+        APIKeyCandidate.customAccounts(session.defaults).filter { $0 != CompatibleServer.xai.keychainAccount }
+    }
+
     private func readKeys() {
         savedKeys = Set(ModelIdentity.keyAccounts.filter { hasKey($0.value) }.keys)
-        if APIKeyCandidate.customAccounts(session.defaults).contains(where: hasKey) {
-            savedKeys.insert(APIKeyCandidate.custom)
-        }
+        if customAccounts.contains(where: hasKey) { savedKeys.insert(APIKeyCandidate.custom) }
+        if hasKey(CompatibleServer.xai.keychainAccount) { savedKeys.insert(APIKeyCandidate.xai) }
     }
 
     /// Only called by the sheet's explicit Test and use action. A failed probe never
@@ -868,13 +875,17 @@ final class ModelConnections: ObservableObject {
     }
 
     func removeKey(for company: String) -> Bool {
-        let accounts = company == APIKeyCandidate.custom ? APIKeyCandidate.customAccounts(session.defaults)
-            : [ModelIdentity.keyAccounts[company]].compactMap { $0 }
+        let accounts = switch company {
+        case APIKeyCandidate.custom: customAccounts
+        case APIKeyCandidate.xai: [CompatibleServer.xai.keychainAccount]
+        default: [ModelIdentity.keyAccounts[company]].compactMap { $0 }
+        }
         guard !accounts.isEmpty else { return false }
         do {
             for account in accounts { try session.keychain.deleteSecret(for: account) }
         } catch { return false }
-        if company == APIKeyCandidate.custom { session.defaults.removeObject(forKey: APIKeyCandidate.accountsKey) }
+        let left = APIKeyCandidate.customAccounts(session.defaults).filter { !accounts.contains($0) }
+        session.defaults.set(left.isEmpty ? nil : left, forKey: APIKeyCandidate.accountsKey)
         forget(company)
         return true
     }
@@ -883,12 +894,18 @@ final class ModelConnections: ObservableObject {
     func keysWereDeleted() {
         ModelIdentity.keyAccounts.keys.forEach(forget)
         forget(APIKeyCandidate.custom)
+        forget(APIKeyCandidate.xai)
+    }
+
+    private func keyCompany(_ model: PlannerModelSelection) -> String? {
+        if let hosted = session.preferences.value.hostedModel, hosted.selection == model { return hosted.keyCompany }
+        return ModelIdentity(model).company
     }
 
     private func forget(_ company: String) {
         if pendingKey?.company == company { pendingKey?.task.cancel() }
         // A model that needs this key can't answer any more. Say so now, not in the next task.
-        session.forgetModels { !ModelIdentity.isPlan($0) && ModelIdentity($0).company == company }
+        session.forgetModels { !ModelIdentity.isPlan($0) && keyCompany($0) == company }
         keysChanged([company])
     }
 
@@ -898,7 +915,7 @@ final class ModelConnections: ObservableObject {
         // next discovery fails. A deleted credential can no longer prove readiness.
         for id in Set(states.keys).union(agreed) {
             guard let model = PlannerModelSelection(providerSpec: id), !ModelIdentity.isPlan(model),
-                  let company = ModelIdentity(model).company, companies.contains(company) else { continue }
+                  let company = entry(id)?.keyCompany ?? keyCompany(model), companies.contains(company) else { continue }
             states[id] = nil
             agreed.remove(id)
             retryPurpose[id] = nil

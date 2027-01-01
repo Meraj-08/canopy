@@ -61,11 +61,11 @@ struct OnboardingChoice: Identifiable, Equatable {
         if let note { return note }
         switch (kind, row.company) {
         case (.plan, _):
-            return row.state == .signedIn ? "Signed in. Press Use to check that it answers." : "Uses the plan you already pay for"
+            return row.state == .signedIn ? "Uses your plan. Press Use to check that it answers." : "Uses the plan you already pay for"
         case (.local, _): return "Stays on this Mac. Free."
         case (.key, let company?):
             switch row.state {
-            case .keySaved, .checking, .working: return "Uses your API key from \(company)"
+            case .keySaved, .checking, .working: return "Pay per use with your \(company) API key"
             default: return "Needs an API key from \(company)"
             }
         case (.key, nil): return "OpenAI, Anthropic or Google. You pay them per use."
@@ -90,6 +90,8 @@ struct OnboardingModels: Equatable {
     var visibleSearch: Search {
         guard case .found(let rows) = search else { return search }
         let visible = rows.compactMap { choice -> OnboardingChoice? in
+            // Grok is offered with an API key instead. See KeyConnection.
+            if choice.id == ModelAccountCheck.grok.rawValue { return nil }
             guard choice.row.company == "Anthropic" || choice.id == "claude-code" || choice.id == "anthropic-api"
             else { return choice }
             // Claude subscriptions are unavailable. Never advertise the key as a ready plan.
@@ -113,7 +115,7 @@ struct OnboardingModels: Equatable {
     var askingChoice: OnboardingChoice? { choices.first { $0.id == asking } }
     /// The one model being asked for a reply. Signing in to a plan never blocks the other rows.
     var checking: OnboardingChoice? { choices.first { $0.row.state == .checking && $0.stage == nil } }
-    var needsClaudeKey: Bool { !choices.contains { $0.row.company == "Anthropic" && $0.row.state != .found } }
+    func hasKey(_ company: String) -> Bool { choices.contains { $0.kind == .key && $0.row.company == company && $0.row.state != .found } }
     var working: OnboardingChoice? { choices.first { $0.row.state == .working } }
 
     var canContinue: Bool { working != nil && checking == nil && asking == nil && failed == nil }
@@ -125,7 +127,7 @@ struct OnboardingModels: Equatable {
 
     /// The companies that **Sign in** would ask.
     var companiesToAsk: [String] {
-        choices.filter { $0.kind == .plan && $0.row.state == .found && $0.id != ModelAccountCheck.grok.rawValue }.compactMap(\.row.company)
+        choices.filter { $0.kind == .plan && $0.row.state == .found }.compactMap(\.row.company)
     }
 }
 

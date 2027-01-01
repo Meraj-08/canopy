@@ -66,6 +66,11 @@ private final class PlanScript: ModelChecking, @unchecked Sendable {
         await enter("reply " + model.routeID)
         return 0
     }
+    func testKey(_ key: String, candidate: APIKeyCandidate, limit: Double) async throws -> Double {
+        await enter("key " + candidate.recipient)
+        if let problem = lock.withLock({ problem }) { throw problem }
+        return 0.001
+    }
     func disconnect(_ plan: ModelAccountCheck) async throws { await enter("disconnect " + plan.toolName) }
     func signOut(_ plan: ModelAccountCheck) async throws -> String? {
         await enter("sign out " + plan.toolName)
@@ -92,7 +97,7 @@ private final class PlanScript: ModelChecking, @unchecked Sendable {
         defer { mac.erase() }
         let run = mac.launch()
         let script = PlanScript(codes)
-        let models = ModelConnections(session: run.session, checks: script, hasKey: { _ in false })
+        let models = ModelConnections(session: run.session, checks: script)
         let setup = OnboardingHost(session: run.session, connections: models, permissions: run.permissions,
                                    store: OnboardingStore(defaults: mac.defaults), runner: FakeRunner(), startingAt: .model)
         setup.openURL = { _ in }
@@ -312,14 +317,98 @@ private final class PlanScript: ModelChecking, @unchecked Sendable {
         }
     }
 
-    @Test func grokExplainsItselfAndNeverStartsASignIn() async throws {
+    @Test func grokAndClaudeOfferTheirOwnKeyAndNeverAPlanSignIn() async throws {
         try await screens { s in
             let id = ModelAccountCheck.grok.rawValue
             #expect(s.models.connect(id) == nil && s.models.signIn(id) == nil)
-            #expect(s.setupRow(id)?.detail == PlanSignIn.unavailable(.grok))
-            let row = try #require(s.settingsContent.rows.first { $0.id == id })
-            #expect(s.settingsContent.status(row) == PlanSignIn.unavailable(.grok))
+            #expect(s.setupRow(id) == nil)
+            #expect(KeyConnection.missing(s.setup.screen.models.hasKey) == [.grok, .claude])
+            #expect(KeyConnection.missing(s.settingsContent.savedKeys.contains) == [.grok, .claude])
+            for provider in KeyConnection.allCases {
+                #expect(provider.detail.hasPrefix("Pay per use with an \(provider.company) API key."))
+                s.setup.send(.addKey(provider.company))
+                #expect(s.setup.keyRequest?.company == provider.company)
+                #expect(s.settingsContent.keyCompanies.contains(provider.company))
+                let model = try #require(APIKeyCandidate.models[provider.company]?.first)
+                #expect(APIKeyCandidate(company: provider.company, model: model) != nil)
+            }
+            #expect(APIKeyCandidate.keyPages.values.allSatisfy { $0.scheme == "https" })
+            #expect(Set(APIKeyCandidate.keyPages.keys) == Set(KeySheet.companies).subtracting([APIKeyCandidate.custom]))
             #expect(s.script.asked == ["look"])
+        }
+    }
+
+    @Test func aGrokKeyConnectsSurvivesAnotherModelAndIsRemovedAlone() async throws {
+        try await screens([.codex: "billing_unverified"]) { s in
+            let grok = try #require(APIKeyCandidate(company: APIKeyCandidate.xai, model: "grok-4.3"))
+            #expect(grok.server == .xai && grok.recipient == "https://api.grok.com/v1/chat/completions")
+            #expect(APIKeyCandidate(company: APIKeyCandidate.xai, model: "grok-4.7") == nil)
+            let id = grok.model.providerSpec
+
+            // A refused key saves and selects nothing.
+            s.script.fail(ModelReplyCheckError.rejected("auth_required"))
+            #expect(await s.models.testAndUse(grok, key: "bad-fixture") == "Check the API key and try again.")
+            #expect(s.models.savedKeys.isEmpty && s.run.session.preferredPlannerModel == nil)
+            s.script.fail(nil)
+            #expect(await s.models.testAndUse(grok, key: "grok-fixture") == nil)
+            await s.models.look().value
+            var row = try #require(s.setupRow(id))
+            #expect(row.row.name == "Grok 4.3" && row.company == "xAI" && row.row.state == .working)
+            #expect(row.detail == "Pay per use with your xAI API key" && s.setup.screen.models.canContinue)
+            #expect(row.charge?.contains("$2.50 in and $5 out") == true)
+            #expect(s.models.savedKeys == ["xAI"])
+            #expect(KeyConnection.missing(s.setup.screen.models.hasKey) == [.claude])
+            #expect(KeyConnection.missing(s.settingsContent.savedKeys.contains) == [.claude])
+            // Extra screen details never go to a server address, so no switch may offer them.
+            #expect(s.settingsContent.recipients.contains("xAI") && s.settingsContent.sendsBasicsOnly(to: "xAI"))
+
+            #expect(s.settingsContent.status(row.row) == "Pay per use. Grok 4.3 answered.")
+
+            // Another model takes over. The saved key stays ready to choose, but only after agreeing again.
+            await s.models.connect(codex)?.value
+            await s.models.use(codex, agreed: true)?.value
+            await s.models.look().value
+            row = try #require(s.setupRow(id))
+            #expect(row.row.state == .keySaved && s.models.entry(codex)?.row.state == .working)
+            await s.models.use(id, agreed: true)?.value
+            #expect(s.models.entry(id)?.row.state == .working)
+            #expect(s.run.session.preferences.effective.approvedHostedModel == .compatible(.xai))
+
+            let other = try #require(CompatibleServer(baseURL: "https://example.test/v1", model: "chat", inputPerMillion: 1, outputPerMillion: 2))
+            #expect(await s.models.testAndUse(try #require(APIKeyCandidate(hosted: .compatible(other))), key: "other-fixture") == nil)
+            #expect(s.models.savedKeys == ["xAI", APIKeyCandidate.custom])
+            #expect(s.models.removeKey(for: "xAI"))
+            #expect(s.models.savedKeys == [APIKeyCandidate.custom])
+            #expect(try s.run.session.keychain.getSecret(for: other.keychainAccount) == "other-fixture")
+            #expect(s.run.session.preferences.effective.approvedHostedModel == .compatible(other))
+            await s.models.look().value
+            #expect(s.models.entry(id) == nil)
+            #expect(APIKeyCandidate.customAccounts(s.run.session.defaults) == [other.keychainAccount])
+        }
+    }
+
+    @Test func removingTheGrokKeyInUseStopsUsingIt() async throws {
+        try await screens { s in
+            let grok = try #require(APIKeyCandidate(company: APIKeyCandidate.xai, model: "grok-4.3"))
+            #expect(await s.models.testAndUse(grok, key: "grok-fixture") == nil)
+            await s.models.look().value
+            #expect(s.models.removeKey(for: "xAI"))
+            #expect(s.run.session.preferredPlannerModel == nil && s.models.entry(grok.model.providerSpec) == nil)
+            await s.models.look().value
+            #expect(KeyConnection.missing(s.setup.screen.models.hasKey) == [.grok, .claude])
+        }
+    }
+
+    @Test func geminiIsOfferedOnceItsUsageIsKnown() async throws {
+        try await screens([.antigravity: "quota_unknown"]) { s in
+            await s.models.connect(google)?.value
+            #expect(s.models.entry(google)?.canUse == false)
+            s.script.answer(.antigravity, "billing_unverified")
+            await s.models.connect(google)?.value
+            #expect(s.setupRow(google)?.row.state == .signedIn && s.models.entry(google)?.canUse == true)
+            #expect(s.setup.screen.models.working == nil)
+            await s.models.use(google, agreed: true)?.value
+            #expect(s.setupRow(google)?.row.state == .working)
         }
     }
 
@@ -341,7 +430,7 @@ private final class PlanScript: ModelChecking, @unchecked Sendable {
                 for look in RenderSupport.Look.both {
                     let flow = ScrollViewReader { proxy in
                         OnboardingFlow(screen: s.setup.screen) { _ in }.onAppear {
-                            if bottom { proxy.scrollTo(ModelAccountCheck.grok.rawValue, anchor: .top) }
+                            if bottom { proxy.scrollTo(google, anchor: .top) }
                         }
                     }
                     let setup = try RenderSupport.image(of: flow, size: Theme.Size.onboarding, look: look)
@@ -373,6 +462,16 @@ private final class PlanScript: ModelChecking, @unchecked Sendable {
             await s.models.use(codex, agreed: true)?.value
             try draw("6-ready")
             try draw("6-ready-bottom", bottom: true)
+            s.script.answer(.antigravity, "billing_unverified")
+            await s.models.connect(google)?.value
+            let grok = try #require(APIKeyCandidate(company: APIKeyCandidate.xai, model: "grok-4.3"))
+            #expect(await s.models.testAndUse(grok, key: "example") == nil)
+            await s.models.look().value
+            try draw("7-grok")
+            try draw("7-grok-bottom", bottom: true)
+            for company in [APIKeyCandidate.xai, "Anthropic"] {
+                try RenderSupport.pictures("sign-in-key-\(company)", of: KeySheet(company: company) { _, _ in nil })
+            }
         }
     }
 }

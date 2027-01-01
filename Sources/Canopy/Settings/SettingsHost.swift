@@ -286,8 +286,7 @@ final class SettingsHost: ObservableObject {
             let id = Self.row(model)
             let who = ModelIdentity(model)
             if let hosted = saved.approvedHostedModel, hosted.selection == model {
-                return connections.entry(id)?.row ?? ModelRow(id: id, name: model.modelID,
-                    company: hosted.recipient, state: .keySaved)
+                return connections.entry(id)?.row ?? hosted.row(.keySaved)
             }
             return connections.entry(id)?.row ?? ModelRow(id: id, name: who.name, company: who.isKnown ? who.company : "its server", state: .keySaved)
         }
