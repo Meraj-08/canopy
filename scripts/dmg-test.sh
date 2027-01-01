@@ -235,6 +235,45 @@ assert_fail "release mode rejects the ad-hoc user Applications layout" \
 
 assert_fail "sky layout requires the system shortcut" \
     "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_USER" --mode ad-hoc --sky --user-applications --dry-run
+# Exercise Sky failure reporting without invoking Finder or mounting a disk.
+sky_tools="$TMP_ROOT/sky-tools"
+mkdir "$sky_tools"
+cat > "$sky_tools/stub" <<'STUB'
+#!/bin/bash
+case "${0##*/}" in
+    swift) [[ "$SKY_FAIL" != render ]] ;;
+    osascript) exit 0 ;;
+    hdiutil) [[ "$1" != "$SKY_FAIL" ]] ;;
+esac
+STUB
+chmod +x "$sky_tools/stub"
+for tool in swift osascript hdiutil; do
+    ln -s stub "$sky_tools/$tool"
+done
+sky_failure_report() {
+    local step="$1"
+    shift
+    if env PATH="$sky_tools:$PATH" SKY_FAIL="$step" CANOPY_DMG_HDIUTIL="$sky_tools/hdiutil" \
+        CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc \
+        "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/failed-adhoc.dmg" \
+        --mode ad-hoc --sky --json "$@" > "$TMP_ROOT/sky.json"; then
+        return 1
+    fi
+    python3 - "$step" "$TMP_ROOT/sky.json" <<'PY'
+import json, sys
+report = json.load(open(sys.argv[2]))
+assert report["status"] == "fail"
+assert any(c["id"] == "sky_" + sys.argv[1] and c["status"] == "fail"
+           for c in report["checks"])
+PY
+}
+mkdir "$B_OK/FieldNotes.app"
+assert_ok "Sky rejects FieldNotes during dry-run" sky_failure_report source --dry-run
+rmdir "$B_OK/FieldNotes.app"
+for step in render create attach detach; do
+    assert_ok "Sky reports $step failure in JSON" sky_failure_report "$step"
+done
+
 if [[ "${CANOPY_TEST_SKY:-0}" == 1 ]] && python3 -c 'import ds_store, mac_alias' 2>/dev/null; then
     assert_ok "sky background and icon positions survive compression" \
         env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc \

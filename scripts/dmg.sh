@@ -45,7 +45,7 @@ Options:
   --allow-dev-paths     Pass --allow-dev-paths to bundle.sh (local ad-hoc diagnostics only;
                         rejected in release mode).
   --require-whisper    Require a bundled whisper-cli and its supporting artifacts.
-  --sky                Ad-hoc system install layout. Requires Finder automation, Swift and python3 -m pip install ds_store==1.3.4 mac_alias==2.2.4
+  --sky                Ad-hoc system install layout for Canopy.app alone. Requires Finder automation, Swift and python3 -m pip install ds_store==1.3.4 mac_alias==2.2.4
   --user-applications  Ad-hoc only. Guide installation to ~/Applications and omit the system shortcut.
   --verify-only         Non-destructively verify an existing .dmg and its .sha256 sidecar.
   --dry-run             Validate inputs, signing mode, and planned output without creating a DMG.
@@ -749,6 +749,9 @@ fi
 
 check_output_label "$OUTPUT_DMG" || true
 verify_bundle_dir "$BUNDLE_DIR" "source" || true
+if [[ "$SKY" == 1 && -e "$BUNDLE_DIR/FieldNotes.app" ]]; then
+    record_check "sky_source" "fail" "Sky cannot include FieldNotes.app. Stage Canopy.app alone in a separate --bundle-dir."
+fi
 
 probe_volume_info() {
     local target_dir="$1"
@@ -875,16 +878,22 @@ fi
 mkdir -p "$(dirname "$OUTPUT_DMG")"
 TMP_DMG="$TMP_WORK/build.dmg"
 create_rc=0
+sky_failure() {
+    record_check "sky_$1" "fail" "Sky image step failed: $1."
+    emit_report
+    exit 1
+}
+
 if [[ "$SKY" == 1 ]]; then
-    mkdir "$STAGE_ROOT/.background"
+    mkdir "$STAGE_ROOT/.background" || sky_failure prepare
     swift "$SCRIPT_DIR/dmg-sky.swift" "$REPO_ROOT/website/assets/sky-hero.webp" \
-        "$STAGE_ROOT/.background/sky.png"
-    chflags hidden "$STAGE_ROOT/INSTALL-ADHOC.txt"
+        "$STAGE_ROOT/.background/sky.png" || sky_failure render
+    chflags hidden "$STAGE_ROOT/INSTALL-ADHOC.txt" || sky_failure prepare
     # Write the alias on the final filesystem so it survives compression.
     rw="$TMP_WORK/sky.dmg"
-    mkdir "$TMP_WORK/Canopy"
-    "$HDIUTIL_BIN" create -quiet -fs HFS+ -volname "$VOLUME_NAME" -srcfolder "$STAGE_ROOT" -format UDRW "$rw"
-    "$HDIUTIL_BIN" attach "$rw" -quiet -nobrowse -noautoopen -mountpoint "$TMP_WORK/Canopy"
+    mkdir "$TMP_WORK/Canopy" || sky_failure prepare
+    "$HDIUTIL_BIN" create -quiet -fs HFS+ -volname "$VOLUME_NAME" -srcfolder "$STAGE_ROOT" -format UDRW "$rw" || sky_failure create
+    "$HDIUTIL_BIN" attach "$rw" -quiet -nobrowse -noautoopen -mountpoint "$TMP_WORK/Canopy" || sky_failure attach
     ATTACHED_MNT="$TMP_WORK/Canopy"
     # Finder flushes its background bookmarks and positions on detach.
     if ! osascript "$SCRIPT_DIR/dmg-layout.applescript" "$(cd "$ATTACHED_MNT" && pwd -P)"; then
@@ -892,7 +901,7 @@ if [[ "$SKY" == 1 ]]; then
         emit_report
         exit 1
     fi
-    detach_image
+    detach_image || sky_failure detach
     create_out="$("$HDIUTIL_BIN" convert "$rw" -format UDZO -o "$TMP_DMG" 2>&1)" || create_rc=$?
 else
     create_out="$("$HDIUTIL_BIN" create -volname "$VOLUME_NAME" -srcfolder "$STAGE_ROOT" -ov -format UDZO "$TMP_DMG" 2>&1)" || create_rc=$?
