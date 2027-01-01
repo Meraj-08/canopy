@@ -25,58 +25,109 @@
   <section class="sky" id="top" aria-label="Canopy for Mac">
     <header class="mast">
       <a class="brand" href="#top"><img src="assets/pip.png" alt="">Canopy</a>
-      <nav id="navigation" aria-label="Page"><a href="docs.html">Docs</a><a href="#features"><strong>Features</strong></a><a href="#models">Models</a><a href="#compare">Compare</a><a href="#faq">FAQ</a></nav>
+      <nav id="navigation" aria-label="Page"><a href="docs.html">Docs</a><a href="#overview">How it works</a><a href="#compare">Compare</a><a href="#faq">FAQ</a></nav>
       <div class="tools">
         <a class="repo" href="https://github.com/Meraj-08/canopy" aria-label="Canopy on GitHub" title="Canopy on GitHub"><svg aria-hidden="true"><use href="#git"/></svg></a>
-        <a class="pill small" aria-describedby="release signing" href="https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-sky2-adhoc.dmg"><svg aria-hidden="true"><use href="#apple"/></svg>Download for macOS</a>
+        <button class="pill small" data-install>Get started <svg aria-hidden="true"><use href="#up"/></svg></button>
         <button class="burger" aria-label="Navigation menu" aria-controls="navigation" aria-expanded="false"><span></span><span></span></button>
       </div>
     </header>
-    <div class="hero">
-      <div class="intro">
-        <h1>Your Mac,<br>in your words.</h1>
-        <p>Ask Pip by voice or text. Canopy can act in your Mac apps, guide you to a control or watch an export finish.</p>
+    <div class="intro">
+      <h1>Your Mac, <em>in your words.</em></h1>
+      <p>Ask Canopy to open apps, move windows or edit text. <br>Type or speak in English or Hindi. Preview before you run.</p>
+      <div class="hero-actions">
+        <button class="pill" data-install><svg aria-hidden="true"><use href="#apple"/></svg>Build for Mac</button>
+        <button class="pill play" id="play-demo"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 4.6c0-1.4 1-2.1 2.2-1.4l9.1 5.5c1.1.65 1.1 1.95 0 2.6l-9.1 5.5C6 17.5 5 16.8 5 15.4Z"/></svg>Play demo</button>
       </div>
-      <div id="demo" tabindex="-1" role="region" aria-label="Interactive Mac demo">
-        <div id="canopy-demo"></div>
+    </div>
+    <div id="demo" tabindex="-1" role="region" aria-label="Interactive Mac demo">
+      <div id="canopy-demo"></div>
+    </div>
+  </section>
+
+  <section id="overview" class="wrap tour">
+    <div class="chapter">
+      <p class="overline">Meet Pip</p>
+      <h2>One little cloud.<br><em>Right where you are.</em></h2>
+      <p>Canopy is a Mac assistant that lives in Pip, the little cloud above your work. Click Pip or press <span class="shortcut"><kbd>Control</kbd> + <kbd>Space</kbd></span> to ask for help in the app you’re using.</p>
+      <div class="choices" role="group" aria-label="Explore the preview">
+        <button data-view="0" aria-pressed="true">Command panel</button>
+        <button data-view="1" aria-pressed="false">Workspace</button>
+        <button data-view="2" aria-pressed="false">Task history</button>
       </div>
-      <div class="get">
-        <div class="hero-actions" id="download">
-          <a class="pill" aria-describedby="release signing" href="https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-sky2-adhoc.dmg"><svg aria-hidden="true"><use href="#apple"/></svg>Download for macOS</a>
-          <button class="pill play" id="play-demo"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 4.6c0-1.4 1-2.1 2.2-1.4l9.1 5.5c1.1.65 1.1 1.95 0 2.6l-9.1 5.5C6 17.5 5 16.8 5 15.4Z"/></svg>Play demo</button>
+    </div>
+    <figure id="tour-display">
+      <button class="shot" aria-label="Enlarge command panel preview">
+        <img alt="Pip asking for review before adding a rain plan to a note" src="assets/tour/panel-review-waiting-dark.png">
+        <img hidden alt="Canopy chat with a saved conversation about planning a twilight walk" src="assets/tour/workspace-sidebar-dark.png">
+        <img hidden alt="Task history showing completed dry runs for the garden walk invitation" src="assets/tour/history-light.png">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <figcaption aria-live="polite"><b>Design preview</b><span>Check a proposed edit before it goes through. Stop is always within reach during a run.</span></figcaption>
+    </figure>
+  </section>
+
+  <section id="people" aria-labelledby="people-title" aria-roledescription="carousel">
+    <div class="wide">
+      <p class="overline">Who it’s for</p>
+      <h2 id="people-title">When your hands <em>are full.</em></h2>
+      <div class="album">
+        <button class="peek" id="back-story" aria-label="Previous story"><span></span></button>
+        <div class="portraits" aria-live="polite" aria-atomic="true">
+          <article>
+            <div>
+              <small>In the studio</small>
+              <h3>Keep the clay off your keys.</h3>
+              <p>With continuous listening on, ask Pip to scroll to the next step of a tutorial while you shape a bowl.</p>
+              <em>“Canopy, scroll down.”</em>
+            </div>
+            <span class="portrait" role="img" aria-label="A potter speaks to her laptop with both hands shaping a clay bowl"></span>
+          </article>
+          <article hidden>
+            <div>
+              <small>Learning a new app</small>
+              <h3>Find it once. Know it next time.</h3>
+              <p>When the buttons all look alike, ask Pip to point out the one you need. In Guide mode, you make the click.</p>
+              <em>“Where do I zoom in?”</em>
+            </div>
+            <span class="portrait" role="img" aria-label="A man points to the zoom controls on a map on his laptop"></span>
+          </article>
+          <article hidden>
+            <div>
+              <small>Writing at home</small>
+              <h3>Give your hands a break.</h3>
+              <p>Speak in English or Hindi. Review the transcript, then check the proposed text before approving the edit.</p>
+              <em>“Add a line to my note.”</em>
+            </div>
+            <span class="portrait" role="img" aria-label="A woman dictates a note while holding a mug in both hands"></span>
+          </article>
+          <article hidden>
+            <div>
+              <small>In the library</small>
+              <h3>Keep your sources in sight.</h3>
+              <p>Type a request to put an article beside your notes. Read on one side and write on the other.</p>
+              <em>“TextEdit left, Safari right.”</em>
+            </div>
+            <span class="portrait" role="img" aria-label="A student works with two documents side by side under a reading lamp"></span>
+          </article>
         </div>
-        <div class="release-info">
-          <strong id="release">Canopy v0.1.0 Public Preview · Apple silicon · macOS 14+ · 42.0 MB</strong>
-          <span id="signing">Ad-hoc signed only. No Apple Developer ID signature. Not notarized.</span>
-          <span>Manual installation and updates.</span>
-          <span class="release-links"><a href="#setup">Verify and install</a> <button data-install>Build from source</button></span>
-        </div>
+        <button class="peek" id="forward-story" aria-label="Next story"><span></span></button>
+      </div>
+      <div class="pager" role="group" aria-label="Choose a story">
+        <button aria-label="Previous example">←</button>
+        <button aria-label="In the studio" aria-pressed="true"></button>
+        <button aria-label="Learning a new app" aria-pressed="false"></button>
+        <button aria-label="Writing at home" aria-pressed="false"></button>
+        <button aria-label="In the library" aria-pressed="false"></button>
+        <button aria-label="Next example">→</button>
       </div>
     </div>
   </section>
 
-
-  <section id="features" class="wide">
-    <p class="overline" id="people">Features · Interactive simulation</p>
-    <h2>What should Pip do?</h2>
-    <div class="picker" role="group" aria-label="Choose a sample task">
-      <button aria-pressed="false" aria-controls="everyday"><b>Act</b>“Put TextEdit left and Safari right.”<small>Your list and guide sit side by side.</small></button>
-      <button aria-pressed="false" aria-controls="guide"><b>Guide</b>“Where do I zoom in?”<small>Pip points to the button. You click.</small></button>
-      <button aria-pressed="true" aria-controls="watch"><b>Watch</b>“Tell me when my export finishes.”<small>One chosen window. A written notice.</small></button>
-    </div>
-    <div id="watch">
-      <div class="movie">
-        <div class="export">
-          <header>Lake day.mov</header>
-          <div class="film"><span>04:12</span></div>
-          <progress aria-label="Sample export" value="68" max="100"></progress>
-          <strong id="percent">Exporting · 68%</strong>
-        </div>
-        <div class="notice"><img src="assets/pip.png" alt=""><div><b>Canopy</b><p role="status" id="notice">Watching the Lake day export window.</p></div></div>
-      </div>
-      <div class="transport"><button class="pill" id="finish">Finish sample export</button><button id="halt">Stop watching</button></div>
-    </div>
-    <div id="everyday" hidden>
+  <section id="everyday" class="wide" aria-labelledby="everyday-title">
+    <p class="overline">Everyday commands</p>
+    <h2 id="everyday-title">A little help <em>at your desk.</em></h2>
+    <p class="lead">Plan a day at the lake. Try a command on this sample Mac and watch what changes.</p>
     <div class="scenes" role="group" aria-label="Choose a desktop example">
       <button aria-pressed="true"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M12 4v16"/></svg>Arrange<span> windows</span></button>
       <button aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="7"/><path d="M12 7v4"/></svg>Scroll<span> a guide</span></button>
@@ -144,9 +195,13 @@
         </div>
       </div>
     </div>
-  </div>
+  </section>
 
-    <div id="guide" hidden>
+  <section id="guide" aria-labelledby="guide-title">
+    <div class="wide">
+      <p class="overline">Guide mode</p>
+      <h2 id="guide-title">Pip points. <em>You click.</em></h2>
+      <p class="lead">“Where do I zoom in?” Ask for a little direction. Pip can highlight a supported control and leave the click to you.</p>
       <div class="gd-frame">
         <div class="gd-scene" aria-hidden="true">
           <div class="gd-window">
@@ -223,60 +278,8 @@
         <button type="button" data-reveal="0" aria-controls="gd-range">Before</button>
       </div>
     </div>
-
-
-
-    <p class="disclaimer">Simulated tasks only. No access to your apps or files. Live guidance and export detection are unverified. Watch can miss a finish or alert too soon.</p>
   </section>
 
-  <section id="overview" class="wrap tour">
-    <div class="chapter">
-      <p class="overline">Voice input · Early</p>
-      <h2>Say it. Then check it.</h2>
-      <p>Review the transcript before sending. Replies stay written. Try editing the words below without using a microphone.</p>
-      <form id="draft">
-        <label for="words">Sample draft · Type in TextEdit</label>
-        <input id="words" autocomplete="off" required maxlength="80" value="Meet at the east gate at ten.">
-        <p id="reply" role="status">Edit the text, then send it for review.</p>
-        <button class="pill" id="send">Send draft</button>
-        <button type="button" id="reject" hidden>Decline</button>
-        <button type="button" id="stop" hidden>Stop</button>
-      </form>
-      <p>Stop cancels pending work. In Drive, click, scroll or type to take over. Open History to check the result.</p>
-      <details class="history-example">
-        <summary>Verified or uncertain? Compare sample results</summary>
-        <p><b>Verified</b> · Pip checked that TextEdit moved to the left half of the screen.</p>
-        <p><b>Unconfirmed</b> · Pip tried to type the meeting time but couldn’t read the note back. Check TextEdit before retrying.</p>
-      </details>
-      <div class="choices" role="group" aria-label="Explore the preview">
-        <button data-view="0" aria-pressed="true">Command panel</button>
-        <button data-view="1" aria-pressed="false">Workspace</button>
-        <button data-view="2" aria-pressed="false">Task history</button>
-      </div>
-    </div>
-    <figure id="tour-display">
-      <button class="shot" aria-label="Enlarge command panel preview">
-        <img alt="Pip asking for review before adding a rain plan to a note" src="assets/tour/panel-review-waiting-dark.png">
-        <img hidden alt="Canopy chat with a saved conversation about planning a twilight walk" src="assets/tour/workspace-sidebar-dark.png">
-        <img hidden alt="Task history showing completed dry runs for the garden walk invitation" src="assets/tour/history-light.png">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      </button>
-      <figcaption aria-live="polite"><b>Design preview</b><span>Check a proposed edit before it goes through. Stop is always within reach during a run.</span></figcaption>
-    </figure>
-  </section>
-
-
-  <section id="models" class="wide">
-    <div><p class="overline">Models &amp; cost</p><h2>No Canopy subscription.</h2>
-    <p>Start with direct commands. For free-form planning, choose a local model or bring your own API key.</p></div>
-    <div>
-      <h3>Direct commands · Offline</h3><p>“Open Safari” or “Move TextEdit left” runs on your Mac without internet or a model.</p>
-      <h3>Local models</h3><p>Connect Ollama, LM Studio or vLLM on this Mac. Live model quality is unverified.</p>
-      <h3>Optional API key</h3><p>OpenAI, Anthropic, Gemini or OpenRouter. Your provider may charge for usage.</p>
-      <details><summary>App notes &amp; Private mode</summary><p>Opt in to suggestions for repeated moves like “Move TextEdit left.” Save or decline the proposed app note. Sharing is separate. Private mode keeps this chat in memory. Run receipts have separate controls.</p></details>
-      <details><summary>Pair a coding agent over MCP</summary><p>Pair Codex, Claude Code or Cursor over local stdio. The agent can request a supported task like “Open Safari.” You review it in Canopy. Observation is off by default.</p></details>
-    </div>
-  </section>
   <section id="control" aria-labelledby="control-title">
     <div class="wide">
       <p class="overline">Control &amp; privacy</p>
@@ -335,7 +338,7 @@
           <thead>
             <tr>
               <td></td>
-              <th scope="col">Canopy<span>Public Preview</span></th>
+              <th scope="col">Canopy<span>Build from source</span></th>
               <th scope="col">Freefall<span>Mac download</span></th>
               <th scope="col">Skydive<span>In ChatGPT</span></th>
             </tr>
@@ -343,7 +346,7 @@
           <tbody>
             <tr>
               <th scope="row"><span class="key"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8m-4-3v3"/></svg>Mac support</span></th>
-              <td>macOS 14+<br>Apple silicon (DMG)</td><td>macOS 14+<br>Apple silicon</td><td>macOS 26+</td>
+              <td>macOS 14+</td><td>macOS 14+<br>Apple silicon</td><td>macOS 26+</td>
             </tr>
             <tr>
               <th scope="row"><span class="key"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10a7 7 0 0 0 14 0m-7 7v5m-4 0h8"/></svg>How you ask</span></th>
@@ -382,7 +385,7 @@
     <div>
       <p class="overline">FAQ</p>
       <h2>Before you <em>begin.</em></h2>
-      <a class="read" href="docs.html#install">Read the setup guide</a>
+      <a class="read" href="https://github.com/Meraj-08/canopy/blob/main/docs/setup.md#quick-start">Read the setup guide <svg aria-hidden="true"><use href="#up"/></svg></a>
     </div>
     <div class="questions">
       <details open>
@@ -416,35 +419,19 @@
     </div>
   </section>
   <section class="closing">
-    <div class="install-layout">
-      <div>
-        <h2 id="setup" tabindex="-1">Install Canopy</h2>
-        <a class="pill" aria-describedby="version warning" href="https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-sky2-adhoc.dmg"><svg aria-hidden="true"><use href="#apple"/></svg>Download for macOS</a>
-        <div class="release-info">
-          <strong id="version">Canopy v0.1.0 Public Preview · Apple silicon · macOS 14+ · 42.0 MB</strong>
-          <span id="warning">Ad-hoc signed only. No Apple Developer ID signature. Not notarized.</span>
-          <span>Manual installation and updates.</span>
-        <span class="release-links"><button data-install>Build from source</button>
-        <a href="https://github.com/Meraj-08/canopy#try-it-offline">Try the offline demo <svg aria-hidden="true"><use href="#up"/></svg></a>
-        </span>
-        </div>
-      </div>
-      <div class="setup-guide">
-        <a href="docs.html#install">Mac setup guide</a>
-        <ol>
-          <li><b>Verify the download.</b> Save the DMG in Downloads. Before opening it, run this command in Terminal.<code>cd ~/Downloads &amp;&amp; echo 'a18b1cd5e0aa1d996de270fd844ea3546cd28c14dfac989767e4df0d51f10cce  Canopy-0.1.0-arm64-sky2-adhoc.dmg' | shasum -a 256 -c -</code> Stop unless it says <strong>OK</strong>.</li>
-          <li><b>Install the app.</b> Quit any older copy of Canopy. Open the DMG, drag Canopy to Applications, eject the disk and launch Canopy from Applications.</li>
-          <li><b>First launch.</b> Only if macOS warns about an unverified developer on first launch and you trust the verified download, follow <a href="https://support.apple.com/en-us/102445">Apple’s guidance</a>. In System Settings → Privacy &amp; Security, choose Open Anyway for Canopy.</li>
-        </ol>
-        <strong>Never bypass damage or malware warnings or disable security protections.</strong>
-      </div>
-      </div>
+    <img src="assets/pip.png" alt="">
+    <h2>Make your Mac <em>your own.</em></h2>
+    <p>Build Canopy from source for macOS 14 or later.</p>
+    <div class="end-actions">
+      <button class="pill" data-install><svg aria-hidden="true"><use href="#apple"/></svg>Build for Mac</button>
+      <a href="https://github.com/Meraj-08/canopy#try-it-offline">Try the offline demo <svg aria-hidden="true"><use href="#up"/></svg></a>
+    </div>
   </section>
 </div>
   <section id="handbook" hidden>
     <header class="mast">
       <a class="brand" href="#top"><img src="assets/pip.png" alt="">Canopy</a>
-      <button class="pill small" data-install>Build from source</button>
+      <button class="pill small" data-install>Build for Mac</button>
     </header>
     <div class="reading">
       <a href="#top">← Back to Canopy</a>
@@ -457,7 +444,7 @@
         <p>The microphone and <strong>Share Window</strong> work independently. A shared window image can reach your planner. Cloud transcription can send audio before Canopy hears its name. Keep both off around sensitive material.</p>
         <h2>Choose what stays on your Mac</h2>
         <p>Canopy saves conversations and task history locally. Choose <strong>Workspace options → Start private mode</strong> for a chat that disappears with its draft when you leave. Your provider settings still apply. Manage saved receipts separately.</p>
-        <p><a href="docs.html#privacy">Read the storage and sharing guide</a></p>
+        <p><a href="https://github.com/Meraj-08/canopy/blob/main/docs/connected-canopy.md#know-what-is-saved-and-shared">Read the storage and sharing guide</a></p>
       </article>
 
       <article id="support-guide" hidden>
@@ -469,7 +456,7 @@
         <p>Bring the intended app forward, then reopen Pip. Check <strong>Workspace options → Diagnostics</strong> for the target app and missing permissions. Background actions need Accessibility access. For open-ended requests, configure a planner in Settings.</p>
         <h2>Unsure what changed?</h2>
         <p>Choose <strong>Stop</strong> to cancel pending work. Check <strong>Task history</strong> and inspect the document before trying again. If you report a problem, review the text from <strong>Copy support report</strong> in Diagnostics before sharing it publicly.</p>
-        <p><a href="docs.html#troubleshooting">Read the troubleshooting guide</a></p>
+        <p><a href="https://github.com/Meraj-08/canopy/blob/main/docs/connected-canopy.md#recover-from-a-blocked-run">Read the troubleshooting guide</a></p>
       </article>
 
       <article id="shortcuts-guide" hidden>
@@ -500,14 +487,14 @@
     <nav aria-labelledby="foot-product">
       <h3 id="foot-product">Product</h3>
       <a href="#overview">How it works</a>
-      <a href="#demo">Try the demo</a>
-      <a href="#features">Features</a>
+      <a href="#people">Who it’s for</a>
+      <a href="#everyday">Examples</a>
       <a href="#compare">Compare</a>
     </nav>
     <nav aria-labelledby="foot-guides">
       <h3 id="foot-guides">Guides</h3>
       <a href="docs.html">Docs</a>
-      <button type="button" data-install>Build from source</button>
+      <button type="button" data-install>Build for Mac</button>
       <a href="#shortcuts-guide">Keyboard shortcuts</a>
       <a href="#control">Control modes</a>
       <a href="https://github.com/Meraj-08/canopy#connect-an-agent">Connect an agent <svg aria-hidden="true"><use href="#up"/></svg></a>
@@ -524,7 +511,7 @@
 <dialog id="install" aria-labelledby="install-title">
   <button class="dismiss" aria-label="Close guide" autofocus>×</button>
   <p class="overline">From source</p>
-  <h2 id="install-title">Build from source</h2>
+  <h2 id="install-title">Build for Mac</h2>
   <p>You’ll need macOS 14 or later, Git, Swift 6 and Python 3.11 or later. This developer build includes Pip, Workspace and task history.</p>
   <h3>1. Build in Terminal</h3>
   <p>Start in a folder without an existing canopy checkout. Use an internet connection to clone the source and install dependencies.</p>
