@@ -93,7 +93,11 @@
     const changed = article !== current;
     if (changed) open(article);
     const saved = history.state?.y;
-    if (saved !== undefined) scrollTo({top:saved, behavior:'instant'});
+    if (saved !== undefined) {
+      const restore = () => scrollTo({top:saved, behavior:'instant'});
+      restore();
+      if (first) document.fonts.ready.then(restore); // The font can change line breaks.
+    }
     else if (changed && target && target !== article) target.scrollIntoView({behavior:'instant'});
     else if (changed) scrollTo({top:0, behavior:'instant'});
     // In the same topic the browser has already followed the link.
@@ -164,7 +168,6 @@
   matchMedia('(min-width:821px)').addEventListener('change', () => expandMenu(false));
 
   const theme = $('.theme');
-  const systemDark = matchMedia('(prefers-color-scheme:dark)');
   function paint(name) {
     root.dataset.theme = name;
     theme.setAttribute('aria-pressed', String(name === 'dark'));
@@ -174,11 +177,6 @@
     paint(root.dataset.theme === 'dark' ? 'light' : 'dark');
     try { localStorage.setItem('canopy-theme', root.dataset.theme); } catch { /* Lasts for this visit. */ }
   };
-  systemDark.addEventListener('change', () => {
-    let saved;
-    try { saved = localStorage.getItem('canopy-theme'); } catch { /* Follow the system. */ }
-    if (!saved) paint(systemDark.matches ? 'dark' : 'light');
-  });
 
   const search = $('#search');
   const input = search.querySelector('input');
