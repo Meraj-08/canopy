@@ -878,7 +878,7 @@ create_rc=0
 if [[ "$SKY" == 1 ]]; then
     mkdir "$STAGE_ROOT/.background"
     swift "$SCRIPT_DIR/dmg-sky.swift" "$REPO_ROOT/website/assets/sky-hero.webp" \
-        "$REPO_ROOT/website/assets/pip.png" "$STAGE_ROOT/.background/sky.png"
+        "$STAGE_ROOT/.background/sky.png"
     chflags hidden "$STAGE_ROOT/INSTALL-ADHOC.txt"
     # Write the alias on the final filesystem so it survives compression.
     rw="$TMP_WORK/sky.dmg"
