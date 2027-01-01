@@ -34,7 +34,7 @@
 1. Save the DMG above to Downloads. Before opening it, run this in Terminal. **Stop unless the result says OK.**
 
    ```sh
-   cd ~/Downloads && echo '3caf468d26cf2b7beb8e2b14e81520251ee53213c98cabb4d1dfdfe9cc3b7005  Canopy-0.1.0-arm64-sky2-adhoc.dmg' | shasum -a 256 -c -
+   cd ~/Downloads && echo '1b067f195a71cbaf066a3d6676db24a1f6a802bbfdfc91a263e416c95a30afbf  Canopy-0.1.0-arm64-sky2-adhoc.dmg' | shasum -a 256 -c -
    ```
 
 2. Quit any older copy of Canopy. Double-click the DMG, drag Canopy to Applications, eject the disk, then open Canopy from Applications.
