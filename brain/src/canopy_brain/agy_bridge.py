@@ -137,7 +137,10 @@ def main(argv: list[str] | None = None) -> int:
     except SubscriptionError as exc:
         print(json.dumps({"ok": False, "code": exc.code, "detail": exc.detail}))
         return 1
-    except (OSError, asyncio.CancelledError):  # OSError includes TimeoutError.
+    except TimeoutError:
+        print(json.dumps({"ok": False, "code": "auth_timeout", "detail": "Sign-in took too long. Try again."}))
+        return 1
+    except (OSError, asyncio.CancelledError):
         print(json.dumps({"ok": False, "code": "unavailable"}))
         return 1
 

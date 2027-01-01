@@ -132,7 +132,9 @@ final class OnboardingHost: ObservableObject {
                         row.state = .found
                     }
                 }
-                return OnboardingChoice(row: row, kind: $0.kind, model: $0.model, charge: $0.charge, note: $0.note)
+                return OnboardingChoice(row: row, kind: $0.kind, model: $0.model, charge: $0.charge, note: $0.note,
+                                        stage: connections.signInStages[row.id],
+                                        signInProblem: connections.signInProblems[row.id], signedIn: $0.signedIn)
             }
             models.search = rows.isEmpty ? .nothingFound : .found(rows)
         }
@@ -182,10 +184,16 @@ final class OnboardingHost: ObservableObject {
             phase = .choosing
             pending = nil
         case .lookAgain: connections.look()
-        case .getOllama: openURL(ModelHelp.ollama)
-        case .checkSignIn(let id): connections.look(askAbout: id)
-        case .signIn(let id): connections.signIn(id)
-        case .howToGet(let id), .howToStart(let id): openURL(ModelHelp.page(for: id))
+        case .getOllama:
+            connections.willGetTool()
+            openURL(ModelHelp.ollama)
+        case .signIn(let id): connections.connect(id)
+        case .cancelSignIn(let id): connections.cancelSignIn(id)
+        case .openSignInPage(let id): if let page = connections.signInPage(id) { openURL(page) }
+        case .useSignInCode(let id): connections.useCode(id)
+        case .howToGet(let id), .howToStart(let id):
+            connections.willGetTool()
+            openURL(ModelHelp.page(for: id))
         case .addKey(let id): keyRequest = KeyRequest(company: id.flatMap { connections.entry($0)?.keyCompany })
         case .choose(let id):
             connections.failed = nil
@@ -204,7 +212,7 @@ final class OnboardingHost: ObservableObject {
         case .tryAgain(let id):
             connections.failed = nil
             if connections.canRetry(id) { connections.retry(id) }
-            else if ModelAccountCheck(rawValue: id) != nil, connections.entry(id)?.toolsUnverified == false { connections.look(askAbout: id) }
+            else if ModelAccountCheck(rawValue: id) != nil, connections.entry(id)?.toolsUnverified == false { connections.connect(id) }
             else { connections.look() }
         case .keepWaiting: break
         case .stopCheck: connections.stopCheck()
@@ -431,5 +439,8 @@ struct OnboardingHostView: View {
             } message: { Text(host.problem ?? "") }
             .task { await host.permissions.watch() }
             .onAppear { if host.screen.step == .model { host.send(.lookAgain) } }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                if host.screen.step == .model { host.connections.userReturned() }
+            }
     }
 }

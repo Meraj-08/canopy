@@ -40,6 +40,12 @@ struct OnboardingChoice: Identifiable, Equatable {
     var charge: String?
     /// Replaces the usual second line, for example why it can't be used.
     var note: String?
+    /// Set while this plan's own sign-in or account check runs.
+    var stage: SignInStage?
+    /// Why the last sign-in did not finish.
+    var signInProblem: String?
+    /// The company confirmed the account. This alone never means the plan can be used.
+    var signedIn = false
 
     var id: String { row.id }
     var modelName: String { model ?? row.name }
@@ -50,9 +56,12 @@ struct OnboardingChoice: Identifiable, Equatable {
     var company: String { row.company ?? "this Mac" }
 
     var detail: String {
+        if let stage { return stage.words(company) }
+        if let signInProblem { return signInProblem }
         if let note { return note }
         switch (kind, row.company) {
-        case (.plan, _): return "Uses the plan you already pay for"
+        case (.plan, _):
+            return row.state == .signedIn ? "Signed in. Press Use to check that it answers." : "Uses the plan you already pay for"
         case (.local, _): return "Stays on this Mac. Free."
         case (.key, let company?):
             switch row.state {
@@ -102,7 +111,9 @@ struct OnboardingModels: Equatable {
     }
 
     var askingChoice: OnboardingChoice? { choices.first { $0.id == asking } }
-    var checking: OnboardingChoice? { choices.first { $0.row.state == .checking } }
+    /// The one model being asked for a reply. Signing in to a plan never blocks the other rows.
+    var checking: OnboardingChoice? { choices.first { $0.row.state == .checking && $0.stage == nil } }
+    var needsClaudeKey: Bool { !choices.contains { $0.row.company == "Anthropic" && $0.row.state != .found } }
     var working: OnboardingChoice? { choices.first { $0.row.state == .working } }
 
     var canContinue: Bool { working != nil && checking == nil && asking == nil && failed == nil }
@@ -112,9 +123,9 @@ struct OnboardingModels: Equatable {
         return OnboardingProblem(blocker, with: choice)
     }
 
-    /// The companies that **Check sign-in** would ask.
+    /// The companies that **Sign in** would ask.
     var companiesToAsk: [String] {
-        choices.filter { $0.kind == .plan && $0.row.state == .found }.compactMap(\.row.company)
+        choices.filter { $0.kind == .plan && $0.row.state == .found && $0.id != ModelAccountCheck.grok.rawValue }.compactMap(\.row.company)
     }
 }
 
@@ -204,7 +215,7 @@ enum OnboardingAction: Equatable {
     case activate, selectShortcut(AssistantShortcut), listenOnOpen(Bool)
     // Model
     case lookAgain, getOllama
-    case checkSignIn(String), signIn(String), howToGet(String), howToStart(String)
+    case signIn(String), cancelSignIn(String), openSignInPage(String), useSignInCode(String), howToGet(String), howToStart(String)
     /// Nil adds a key without picking a company first.
     case addKey(String?)
     /// Opens the agreement for an online model. A local model starts its check.

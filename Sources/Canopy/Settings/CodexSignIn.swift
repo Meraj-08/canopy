@@ -2,6 +2,7 @@ import AppKit
 import CanopyBrainClient
 import SwiftUI
 
+/// The window for a device code, used only when the browser can't return to this Mac.
 @MainActor
 final class CodexSignIn: ObservableObject {
     @Published private(set) var code: String?
@@ -24,7 +25,9 @@ final class CodexSignIn: ObservableObject {
             task = nil
         }
         let job = Task {
-            try await CodexDevice.run(root: root) { [weak self] in self?.code = $0 }
+            try await CodexDevice.run(root: root, method: .code) { [weak self] in
+                if case .code(let code) = $0 { self?.code = code }
+            }
         }
         task = job
         try await withTaskCancellationHandler { try await job.value } onCancel: { job.cancel() }

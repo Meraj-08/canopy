@@ -67,6 +67,14 @@ extension SettingsScreen {
                         if row.id != content.rows.first?.id { RowDivider() }
                         modelRow(row)
                     }
+                    RowDivider()
+                    SettingRow("Claude plan", detail: PlanSignIn.claude) {
+                        if !content.savedKeys.contains("Anthropic"), content.keyCompanies.contains("Anthropic") {
+                            Button("Add a key") { keyCompany = "Anthropic" }.accessibilityLabel("Add a key for Claude")
+                        } else {
+                            Tag("Unavailable", tone: .caution)
+                        }
+                    }
                 }
             }
         }
@@ -75,15 +83,15 @@ extension SettingsScreen {
                 Button("Choose another model") { send(.chooseAnotherModel) }
                 Button("Sign out") { signingOut = .codex }
             }
-        } else if let message = content.codexMessage {
+        } else if let message = content.codexMessage, !content.signInProblems.values.contains(message) {
             MessageCard("ChatGPT plan", message: message)
         }
-        if let message = content.planMessage { MessageCard(message: message, symbol: "info.circle") }
+        if let message = content.planMessage, !content.signInProblems.values.contains(message) { MessageCard(message: message, symbol: "info.circle") }
         if !content.planCompanies.isEmpty {
-            CardSection("Your plans", footer: "Disconnect stops Canopy using a plan immediately. Sign out also ends the sign-in on this Mac.") {
+            CardSection("Your plans", footer: "Disconnect stops Canopy using a plan immediately. Sign out also ends the sign-in on this Mac. To use another account, sign out, then sign in again.") {
                 ForEach(content.planCompanies, id: \.self) { company in
                     if company != content.planCompanies.first { RowDivider() }
-                    SettingRow(company) {
+                    SettingRow(company, detail: content.accountStatus(company)) {
                         if content.endingPlans.contains(company) {
                             BusyRing()
                         } else {
@@ -101,7 +109,7 @@ extension SettingsScreen {
         }
         if !content.keyCompanies.isEmpty {
             CardSection("API keys", note: "You pay per use") {
-                SettingRow("Use an API key", detail: "Claude requires an Anthropic API key. Claude Code plan sign-in is unavailable.") {
+                SettingRow("Use an API key", detail: "You pay the company per use.") {
                     Button("Connect an API key…") { keyCompany = "" }
                 }
                 ForEach(content.keyCompanies.filter { content.savedKeys.contains($0) }, id: \.self) { company in
@@ -163,33 +171,44 @@ extension SettingsScreen {
         let plan = content.plans.contains(row.id)
         let recommendation = row.company == "Anthropic" ? nil : row.recommended
         let unverified = content.toolsUnverified.contains(row.id)
-        return SettingRow(row.name, detail: [custom ? company : nil, recommendation.map { "Recommended · \($0)" }, content.status(row)]
+        return VStack(alignment: .leading, spacing: 0) {
+        SettingRow(row.name, detail: [custom ? company : nil, recommendation.map { "Recommended · \($0)" }, content.status(row)]
             .compactMap { $0 }.joined(separator: "\n")) {
             Group {
                 if unverified {
                     Tag("Unavailable", tone: .caution)
+                } else if content.signIns[row.id] != nil {
+                    HStack(spacing: Theme.Space.s) {
+                        BusyRing()
+                        Button("Cancel") { send(.cancelSignIn(row)) }.accessibilityLabel("Cancel sign-in for \(row.name)")
+                    }
                 } else {
                 switch row.state {
                 case .checking: BusyRing()
-                case .found where plan: Button("Check sign-in") { send(.check(row)) }.accessibilityLabel("Check sign-in for \(row.name)")
+                case .found where plan: Button("Sign in") { send(.signIn(row)) }.accessibilityLabel("Sign in to \(row.name)")
                 case .signedOut, .blocked(.signedOut): Button("Sign in") { send(.signIn(row)) }.accessibilityLabel("Sign in to \(row.name)")
                 case .notInstalled: Button("How to get it") { send(.help(row)) }.accessibilityLabel("How to get \(row.name)")
                 case .notRunning, .blocked(.localServerOff): Button("How to start it") { send(.help(row)) }.accessibilityLabel("How to start \(row.name)")
                 case .blocked(.badKey): Button("Replace key") { keyCompany = custom ? APIKeyCandidate.custom : company }.accessibilityLabel("Replace \(company) key")
                 case .found where row.company != nil && content.keyCompanies.contains(company):
                     Button("Add a key") { keyCompany = company }.accessibilityLabel("Add \(company) key")
+                case .blocked(.chargesUnclear(canAccept: false)) where content.signedInPlans.contains(row.id):
+                    Button("Check again") { send(.check(row)) }.accessibilityLabel("Check \(row.name) again")
                 case .blocked(.chargesUnclear(canAccept: false)), .blocked(.modelRetired), .blocked(.priceUnknown), .blocked(.noModel):
                     Tag("Unavailable", tone: .caution)
                 case .blocked(.chargesUnclear(canAccept: true)), .signedIn, .keySaved, .found, .working:
                     if content.active?.id == row.id && !content.onlinePaused {
                         Tag("Selected", tone: .accent, symbol: "checkmark")
                     } else if content.canChoose(row) {
+                        HStack(spacing: Theme.Space.s) {
+                        if plan, row.state == .signedIn { Tag("Signed in", tone: .success) }
                         Button("Use") {
                             if content.onlinePaused, row.id == content.active?.id, let shown = content.online, shown.companies != nil {
                                 onlineDecision = shown
                             } else if row.company != nil { decision = row }
                             else { send(.use(row, shareText: false, creditNotice: nil)) }
                         }.accessibilityLabel("Use \(row.name)")
+                        }
                     } else {
                         Button("Check again") { send(.refresh) }.accessibilityLabel("Check \(row.name) again")
                     }
@@ -199,8 +218,16 @@ extension SettingsScreen {
                 }
             }
         }
+        if let account = ModelAccountCheck(rawValue: row.id), !unverified {
+            SignInHelp(plan: account, stage: content.signIns[row.id], failed: content.signInProblems[row.id] != nil,
+                       openAgain: { send(.openSignInPage(row)) }, useCode: { send(.useSignInCode(row)) })
+                .padding(.leading, 6)
+        }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(row.id == content.active?.id ? Color.canopyAccentTint : Color.clear)
         .accessibilityElement(children: .contain)
+        .announces(content.signIns[row.id]?.words(company) ?? content.signInProblems[row.id])
     }
 }
 
@@ -229,6 +256,8 @@ extension SettingsContent {
 
     func status(_ row: ModelRow) -> String {
         let company = row.company ?? row.name
+        if let stage = signIns[row.id] { return stage.words(company) }
+        if let problem = signInProblems[row.id] { return problem }
         if row.id == ModelAccountCheck.codex.rawValue, codexMessage == CodexDevice.unsupportedAddress {
             return "This account uses an unsupported address."
         }
@@ -238,15 +267,17 @@ extension SettingsContent {
         if toolsUnverified.contains(row.id), row.id == ModelAccountCheck.codex.rawValue {
             return CodexDevice.unavailable
         }
+        if let plan = ModelAccountCheck(rawValue: row.id), let reason = PlanSignIn.unavailable(plan) { return reason }
         if toolsUnverified.contains(row.id) { return "Canopy can’t yet confirm that \(Self.toolName(row.name))’s own tools are off." }
         if let note = modelNotes[row.id] { return note }
         switch row.state {
         case .found where plans.contains(row.id):
-            return "Found on this Mac. Asks \(company) about your account only. No task or screen content is sent."
+            return "Signing in asks \(company) about your account only. No task or screen content is sent."
         case .found where row.company != nil: return "Needs an API key from \(company)"
         case .found: return eligible.contains(row.id) ? "Stays on this Mac. Free." : "Found on this Mac. Not checked yet."
-        case .signedIn: return "Signed in to \(company)"
-        case .signedOut, .blocked(.signedOut): return "You’re signed out of \(company). Sign in again to keep using \(row.name)."
+        case .signedIn: return "Signed in to \(company). Press Use to check that it answers."
+        case .signedOut: return "Signed out of \(company). Sign in to use \(row.name)."
+        case .blocked(.signedOut): return "You’re signed out of \(company). Sign in again to keep using \(row.name)."
         case .notInstalled: return "Not installed"
         case .notRunning, .blocked(.localServerOff): return "\(row.name) isn’t running. Open it, then try again."
         case .keySaved: return "Key saved"

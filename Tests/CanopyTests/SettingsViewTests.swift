@@ -137,7 +137,7 @@ struct SettingsViewTests {
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/Canopy/Settings")
         let words = #"(?i)\b(brain|planner|provider|route|digest|chain|fallback|token|drive|background mode|dry run|preflight|AX|MCP|receipt|consent|permit|CLI)\b"#
-        for file in ["SettingsScreen.swift", "SettingsPages.swift", "SettingsModels.swift", "PlanSignOut.swift"] {
+        for file in ["SettingsScreen.swift", "SettingsPages.swift", "SettingsModels.swift", "PlanSignIn.swift", "PlanSignOut.swift"] {
             let source = try String(contentsOf: root.appendingPathComponent(file), encoding: .utf8)
             let ordinary = source.components(separatedBy: "var advanced: some View")[0]
             for line in ordinary.split(separator: "\n") {

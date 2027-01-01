@@ -84,8 +84,14 @@ struct OnboardingModelPage: View {
                             .disabled(models.checking != nil && models.checking?.id != choice.id)
                     }
                     RowDivider(inset: 60)
-                    SettingRow("Claude Code", detail: "Plan sign-in is unavailable. Claude requires an Anthropic API key.", symbol: "cloud") {
-                        Tag("Unavailable", tone: .caution)
+                    SettingRow("Claude plan", detail: PlanSignIn.claude, symbol: "cloud") {
+                        if models.needsClaudeKey {
+                            Button("Add a key") { send(.addKey("anthropic-api")) }.buttonStyle(.canopySecondary)
+                                .accessibilityLabel("Add a key for Claude")
+                                .disabled(models.checking != nil)
+                        } else {
+                            Tag("Unavailable", tone: .caution)
+                        }
                     }
                     RowDivider(inset: 60)
                     SettingRow("Use an API key", detail: "You pay the provider per use.", symbol: "key") {
@@ -102,7 +108,7 @@ struct OnboardingModelPage: View {
         if let working = models.working {
             MessageCard(message: "Ready. \(working.displayName) answered.", tone: .success)
         } else if !models.companiesToAsk.isEmpty {
-            Text("Check sign-in asks \(models.companiesToAsk.formatted(.list(type: .or))) about your account only. No task or screen content is sent.")
+            Text("Signing in asks \(models.companiesToAsk.formatted(.list(type: .or))) about your account only. No task or screen content is sent.")
                 .font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 2)
@@ -112,6 +118,8 @@ struct OnboardingModelPage: View {
     private var status: String? {
         if let problem = models.problem { return "\(problem.title). \(problem.text)" }
         if let checking = models.checking { return "Checking \(checking.modelName)" }
+        if let signing = models.choices.first(where: { $0.stage != nil }), let stage = signing.stage { return stage.words(signing.company) }
+        if let failed = models.choices.compactMap(\.signInProblem).first { return failed }
         if let working = models.working { return "Ready. \(working.displayName) answered." }
         switch models.visibleSearch {
         case .looking: return "Looking for models on this Mac"
@@ -139,7 +147,7 @@ struct OnboardingModelRow: View {
         VStack(alignment: .leading, spacing: 0) {
             SettingRow(choice.displayName, detail: choice.detail, symbol: symbol) {
                 HStack(spacing: Theme.Space.s) {
-                    if choice.row.state == .checking { BusyRing() }
+                    if choice.stage != nil || choice.row.state == .checking { BusyRing() }
                     if let tag { tag }
                     if let button {
                         Button(button.title) { send(button.action) }
@@ -148,6 +156,11 @@ struct OnboardingModelRow: View {
                     }
                 }
                 .fixedSize()
+            }
+            if let plan = ModelAccountCheck(rawValue: choice.id) {
+                SignInHelp(plan: plan, stage: choice.stage, failed: choice.signInProblem != nil,
+                           openAgain: { send(.openSignInPage(choice.id)) }, useCode: { send(.useSignInCode(choice.id)) })
+                    .padding(.leading, 52)
             }
             if let reason = choice.row.recommended {
                 Tag("Recommended: \(reason)", tone: .accent, symbol: "star.fill")
@@ -176,9 +189,9 @@ struct OnboardingModelRow: View {
 
     private var tag: Tag? {
         if choice.id == ModelAccountCheck.grok.rawValue { return Tag("Unavailable", tone: .caution) }
-        if needsKey { return nil }
+        if needsKey || choice.stage != nil { return nil }
         return switch choice.row.state {
-        case .found: Tag(choice.kind == .local ? "Found" : "Found on this Mac")
+        case .found: choice.kind == .plan ? nil : Tag("Found")
         case .signedIn: Tag("Signed in", tone: .success)
         case .signedOut: Tag("Signed out", tone: .caution)
         case .notInstalled: Tag("Not installed")
@@ -195,12 +208,15 @@ struct OnboardingModelRow: View {
         let id = choice.id
         if id == ModelAccountCheck.grok.rawValue { return nil }
         if needsKey { return ("Add a key", .addKey(choice.row.company == nil ? nil : id)) }
+        if choice.stage != nil { return ("Cancel", .cancelSignIn(id)) }
         return switch choice.row.state {
-        case .found: choice.kind == .plan ? ("Check sign-in", .checkSignIn(id)) : ("Use", .choose(id))
+        case .found: choice.kind == .plan ? ("Sign in", .signIn(id)) : ("Use", .choose(id))
         case .signedIn, .keySaved: ("Use", .choose(id))
         case .signedOut: ("Sign in", .signIn(id))
         case .notInstalled: ("How to get it", .howToGet(id))
         case .notRunning: ("How to start it", .howToStart(id))
+        // The row already says why, and only the company can change it.
+        case .blocked(.chargesUnclear(canAccept: false)) where choice.signedIn: ("Check again", .signIn(id))
         case .blocked: reasonShown ? nil : ("See why", .showProblem(id))
         case .checking: ("Stop", .stopCheck(id))
         case .working, .unsupported: nil

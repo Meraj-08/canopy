@@ -1,0 +1,378 @@
+import CanopyBrainClient
+import Foundation
+import SwiftUI
+import Testing
+@testable import Canopy
+
+/// Answers each plan from its own script, and waits where a test says so. Starts no process and opens no page.
+private final class PlanScript: ModelChecking, @unchecked Sendable {
+    private let lock = NSLock()
+    private var codes: [ModelAccountCheck: String]
+    private var calls: [String] = []
+    private var held: Set<String> = []
+    private var waiting: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private var problem: (any Error)?
+    private var missing: Set<ModelAccountCheck> = []
+    static let page = URL(string: "https://auth.openai.com/oauth/authorize?fixture")!
+
+    init(_ codes: [ModelAccountCheck: String]) { self.codes = codes }
+
+    var asked: [String] { lock.withLock { calls } }
+    func answer(_ plan: ModelAccountCheck, _ code: String) { lock.withLock { codes[plan] = code } }
+    func fail(_ error: (any Error)?) { lock.withLock { problem = error } }
+    func uninstall(_ plan: ModelAccountCheck, _ gone: Bool) { lock.withLock { _ = gone ? missing.insert(plan).inserted : missing.remove(plan) != nil } }
+    func hold(_ call: String) { lock.withLock { _ = held.insert(call) } }
+    func isWaiting(_ call: String) -> Bool { lock.withLock { waiting[call]?.isEmpty == false } }
+    func release(_ call: String) {
+        let resumed = lock.withLock { held.remove(call); return waiting.removeValue(forKey: call) ?? [] }
+        resumed.forEach { $0.resume() }
+    }
+    /// Ends only when released, even after a cancel, as a helper that is slow to stop would.
+    private func enter(_ call: String) async {
+        await withCheckedContinuation { next in
+            let wait = lock.withLock {
+                calls.append(call)
+                guard held.contains(call) else { return false }
+                waiting[call, default: []].append(next)
+                return true
+            }
+            if !wait { next.resume() }
+        }
+    }
+
+    private static let local = ScriptedChecks.connection(#"{"route_id":"ollama-local","name":"Ollama","recipient":"This Mac","local":true,"installed":true,"usable":true,"code":"ready","detail":"Listed","models":["qwen3-vl:8b"],"provider_spec":"ollama:qwen3-vl:8b"}"#)
+
+    static func row(_ plan: ModelAccountCheck, _ code: String) -> ModelConnection {
+        let signed = ["billing_unverified", "quota_unknown"].contains(code)
+        let models = code == "billing_unverified" ? #"["chat"]"# : "[]"
+        return ScriptedChecks.connection(#"{"route_id":"\#(plan.rawValue)","name":"\#(plan.toolName)","recipient":"\#(plan.recipient)","local":false,"installed":true,"signed_in":\#(signed),"usable":false,"code":"\#(code)","detail":"Fixture","models":\#(models)}"#)
+    }
+
+    func look(askAbout plan: ModelAccountCheck?, saved: PlannerModelSelection?) async throws -> ModelFindings {
+        // Read before waiting, so that a late answer is an old one.
+        let rows = lock.withLock {
+            ModelAccountCheck.all.map { Self.row($0, missing.contains($0) ? "not_installed" : $0 == plan ? codes[$0] ?? "signed_out" : "consent_required") }
+        }
+        await enter(plan.map { "account " + $0.toolName } ?? "look")
+        return ModelFindings(connections: [Self.local] + rows, confirmedLocal: ["ollama-local": ["qwen3-vl:8b"]])
+    }
+    func signIn(_ plan: ModelAccountCheck, withCode: Bool, progress: @escaping PlanSignIn.Progress) async throws {
+        if plan == .codex { await progress(withCode ? .code : .browser(Self.page)) }
+        await enter((withCode ? "code " : "sign in ") + plan.toolName)
+        if let problem = lock.withLock({ problem }) { throw problem }
+        answer(plan, "billing_unverified")
+    }
+    func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double {
+        await enter("reply " + model.routeID)
+        return 0
+    }
+    func disconnect(_ plan: ModelAccountCheck) async throws { await enter("disconnect " + plan.toolName) }
+    func signOut(_ plan: ModelAccountCheck) async throws -> String? {
+        await enter("sign out " + plan.toolName)
+        answer(plan, "signed_out")
+        return nil
+    }
+}
+
+@MainActor
+@Suite struct PlanSignInTests {
+    private let codex = ModelAccountCheck.codex.rawValue, google = ModelAccountCheck.antigravity.rawValue
+
+    @MainActor private struct Screens {
+        let mac: TestMac, run: TestMac.Run, script: PlanScript, models: ModelConnections, setup: OnboardingHost, settings: SettingsHost
+
+        func setupRow(_ id: String) -> OnboardingChoice? { setup.refresh(); return setup.screen.models.choices.first { $0.id == id } }
+        var settingsContent: SettingsContent { settings.refresh(); return settings.content }
+        func settingsState(_ id: String) -> ModelState? { settingsContent.rows.first { $0.id == id }?.state }
+    }
+
+    /// Both real screens over one shared connection, as in the app.
+    private func screens(_ codes: [ModelAccountCheck: String] = [:], _ body: @MainActor (Screens) async throws -> Void) async throws {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let run = mac.launch()
+        let script = PlanScript(codes)
+        let models = ModelConnections(session: run.session, checks: script, hasKey: { _ in false })
+        let setup = OnboardingHost(session: run.session, connections: models, permissions: run.permissions,
+                                   store: OnboardingStore(defaults: mac.defaults), runner: FakeRunner(), startingAt: .model)
+        setup.openURL = { _ in }
+        let settings = SettingsHost(session: run.session, shortcut: nil, connections: models, permissions: run.permissions,
+                                    choices: run.choices, login: OpenAtLoginService(controller: mac.login), updates: UpdateCheckService(currentVersionString: "0.1", openURL: { _ in false }),
+                                    removal: run.settings.removal, hasActivity: { false })
+        await models.look().value
+        try await body(Screens(mac: mac, run: run, script: script, models: models, setup: setup, settings: settings))
+    }
+
+    private func until(_ done: () -> Bool) async -> Bool {
+        for _ in 0..<400 {
+            if done() { return true }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return done()
+    }
+
+    // The recording: Codex showed Signed out, then went back to Check sign-in when Gemini was checked.
+    @Test func checkingOneProviderNeverResetsAnother() async throws {
+        try await screens([.codex: "signed_out", .antigravity: "quota_unknown"]) { s in
+            await s.models.look(askAbout: codex).value
+            #expect(s.models.entry(codex)?.row.state == .signedOut)
+            await s.models.look(askAbout: google).value
+            await s.models.look().value
+            #expect(s.models.entry(codex)?.row.state == .signedOut)
+            #expect(s.setupRow(codex)?.row.state == .signedOut && s.settingsState(codex) == .signedOut)
+            #expect(s.setupRow(google)?.signedIn == true && s.setupRow(google)?.row.state != .found)
+        }
+    }
+
+    @Test func oneSignInPressChecksOpensTheBrowserAndRefreshesBothScreens() async throws {
+        try await screens { s in
+            s.script.hold("sign in Codex")
+            s.setup.send(.signIn(codex))
+            try #require(await until { s.script.isWaiting("sign in Codex") })
+            #expect(s.script.asked == ["look", "account Codex", "sign in Codex"])
+            #expect(s.setupRow(codex)?.stage == .browser(PlanScript.page))
+            #expect(s.settingsContent.signIns[codex] == .browser(PlanScript.page))
+            // Waiting for one company blocks no other row, and is not a reply check.
+            #expect(s.setup.screen.models.checking == nil && !s.models.isChecking)
+
+            // A second press from the other screen joins nothing and opens nothing.
+            s.settings.send(.signIn(ModelRow(id: codex, name: "", state: .found)))
+            s.script.release("sign in Codex")
+            try #require(await until { s.models.entry(codex)?.row.state == .signedIn })
+            #expect(s.script.asked == ["look", "account Codex", "sign in Codex", "account Codex"])
+            #expect(s.setupRow(codex)?.stage == nil && s.settingsState(codex) == .signedIn)
+            // Signed in is not ready. Only an agreed reply is.
+            #expect(s.setup.screen.models.working == nil && !s.setup.screen.models.canContinue)
+            #expect(s.run.session.preferredPlannerModel == nil)
+            #expect(s.models.use(codex, agreed: false) == nil)
+            #expect(!s.script.asked.contains { $0.hasPrefix("reply") })
+        }
+    }
+
+    @Test func anAccountThatIsAlreadySignedInOpensNoBrowser() async throws {
+        try await screens([.codex: "billing_unverified"]) { s in
+            await s.models.connect(codex)?.value
+            #expect(s.models.entry(codex)?.row.state == .signedIn)
+            #expect(s.script.asked == ["look", "account Codex"])
+        }
+    }
+
+    @Test func twoProvidersSignInSideBySide() async throws {
+        try await screens { s in
+            s.script.hold("sign in Codex")
+            s.script.hold("sign in Antigravity")
+            let first = s.models.connect(codex), second = s.models.connect(google)
+            try #require(await until { s.script.isWaiting("sign in Codex") && s.script.isWaiting("sign in Antigravity") })
+            await s.models.look().value
+            #expect(Set(s.models.signInStages.keys) == [codex, google])
+            s.models.cancelSignIn(codex)
+            #expect(s.models.signInStages[google] == .browser(nil))
+            s.script.release("sign in Antigravity")
+            await second?.value
+            #expect(s.models.entry(google)?.row.state == .signedIn && s.models.entry(codex)?.row.state == .signedOut)
+            s.script.release("sign in Codex")
+            await first?.value
+            #expect(s.models.entry(codex)?.row.state == .signedOut)
+        }
+    }
+
+    @Test func aCancelledSignInIsDroppedEvenIfItFinishesLateAndRetryWaitsForIt() async throws {
+        try await screens { s in
+            s.script.hold("sign in Codex")
+            let first = s.models.connect(codex)
+            try #require(await until { s.script.isWaiting("sign in Codex") })
+            s.setup.send(.cancelSignIn(codex))
+            #expect(s.setupRow(codex)?.stage == nil && s.setupRow(codex)?.row.state == .signedOut)
+            #expect(s.models.signInProblems.isEmpty)
+
+            // The stopped helper still holds the plan's lock, so the next try must wait for it.
+            let second = s.models.connect(codex)
+            #expect(s.models.signInStages[codex] == .opening)
+            try await Task.sleep(for: .milliseconds(40))
+            #expect(s.script.asked.filter { $0 == "sign in Codex" }.count == 1)
+            s.script.release("sign in Codex")
+            await first?.value
+            await second?.value
+            #expect(s.script.asked.filter { $0 == "sign in Codex" }.count == 2)
+            #expect(s.models.entry(codex)?.row.state == .signedIn)
+        }
+    }
+
+    @Test func cancellingTheAccountCheckNeverGoesOnToSignIn() async throws {
+        try await screens { s in
+            s.script.hold("account Codex")
+            let press = s.models.connect(codex)
+            try #require(await until { s.script.isWaiting("account Codex") })
+            s.models.cancelSignIn(codex)
+            s.script.release("account Codex")
+            await press?.value
+            #expect(s.script.asked == ["look", "account Codex"])
+            #expect(s.models.entry(codex)?.row.state == .found && s.models.entry(codex)?.canUse == false)
+        }
+    }
+
+    @Test func aLateAccountAnswerCannotUndoASignOut() async throws {
+        try await screens([.codex: "billing_unverified"]) { s in
+            await s.models.look(askAbout: codex).value
+            s.script.hold("account Codex")
+            let late = s.models.look(askAbout: codex)
+            try #require(await until { s.script.isWaiting("account Codex") })
+            let out = s.models.signOut(.codex)
+            s.script.release("account Codex")
+            await late.value
+            await out.value
+            #expect(await until { !s.models.discovering })
+            #expect(s.models.entry(codex)?.row.state == .found && s.models.entry(codex)?.canUse == false)
+            #expect(!s.settingsContent.planCompanies.contains("OpenAI"))
+        }
+    }
+
+    @Test func aFailedSignInSaysWhyOnBothScreensAndOffersACode() async throws {
+        try await screens { s in
+            s.script.fail(PlanProblem(message: "Sign-in took too long. Try again."))
+            await s.models.connect(codex)?.value
+            #expect(s.setupRow(codex)?.detail == "Sign-in took too long. Try again.")
+            let row = try #require(s.settingsContent.rows.first { $0.id == codex })
+            #expect(s.settingsContent.status(row) == "Sign-in took too long. Try again.")
+            // Another provider's check keeps the message.
+            await s.models.look(askAbout: google).value
+            #expect(s.models.signInProblems[codex] != nil && s.models.entry(codex)?.row.state == .signedOut)
+
+            s.script.fail(nil)
+            s.setup.send(.useSignInCode(codex))
+            try #require(await until { s.models.entry(codex)?.row.state == .signedIn })
+            #expect(s.script.asked.contains("code Codex") && s.models.signInProblems.isEmpty)
+        }
+    }
+
+    @Test func comingBackAsksOnceMoreOnlyAfterABrowserSignInDidNotFinish() async throws {
+        try await screens { s in
+            s.models.userReturned()
+            #expect(s.script.asked == ["look"])
+            s.script.fail(PlanProblem(message: "Sign-in took too long. Try again."))
+            await s.models.connect(codex)?.value
+            s.script.answer(.codex, "billing_unverified")
+            s.models.userReturned()
+            try #require(await until { s.models.entry(codex)?.row.state == .signedIn })
+            let asked = s.script.asked.count
+            s.models.userReturned()
+            try await Task.sleep(for: .milliseconds(30))
+            #expect(s.script.asked.count == asked && s.models.signInProblems.isEmpty)
+
+            // A cancel was the user's own choice, so nothing is asked again.
+            s.script.hold("sign in Antigravity")
+            s.models.connect(google)
+            try #require(await until { s.script.isWaiting("sign in Antigravity") })
+            s.models.cancelSignIn(google)
+            s.script.release("sign in Antigravity")
+            s.models.userReturned()
+            try await Task.sleep(for: .milliseconds(30))
+            #expect(s.script.asked.filter { $0 == "account Antigravity" }.count == 1)
+        }
+    }
+
+    @Test func aToolInstalledMeanwhileAppearsOnReturn() async throws {
+        try await screens { s in
+            s.script.uninstall(.codex, true)
+            await s.models.look(askAbout: codex).value
+            #expect(s.models.entry(codex)?.row.state == .notInstalled)
+            s.setup.send(.howToGet(codex))
+            s.script.uninstall(.codex, false)
+            s.models.userReturned()
+            #expect(await until { s.models.entry(codex)?.row.state == .found })
+        }
+    }
+
+    @Test func aWorkingPlanSurvivesOtherChecksButNotItsOwnSignOut() async throws {
+        try await screens([.codex: "billing_unverified", .antigravity: "signed_out"]) { s in
+            await s.models.connect(codex)?.value
+            await s.models.use(codex, agreed: true)?.value
+            await s.models.look().value
+            await s.models.look(askAbout: google).value
+            #expect(s.setupRow(codex)?.row.state == .working && s.setup.screen.models.canContinue)
+            await s.models.signOut(.codex).value
+            #expect(await until { !s.models.discovering })
+            #expect(s.run.session.preferredPlannerModel == nil)
+            #expect(s.setupRow(codex)?.row.state == .found && !s.setup.screen.models.canContinue)
+        }
+    }
+
+    @Test func unknownQuotaShowsTheAccountButNeverOffersUse() async throws {
+        try await screens([.antigravity: "quota_unknown"]) { s in
+            await s.models.connect(google)?.value
+            let row = try #require(s.setupRow(google))
+            #expect(row.signedIn && row.detail.contains("signed in") && row.detail.contains("usage left"))
+            #expect(s.models.entry(google)?.canUse == false && s.models.use(google, agreed: true) == nil)
+            let content = s.settingsContent
+            #expect(content.accountStatus("Google") == "Signed in, but can’t be used now")
+            #expect(content.planCompanies.contains("Google"))
+            let shown = try #require(content.rows.first { $0.id == google })
+            #expect(!content.canChoose(shown))
+            #expect(!s.script.asked.contains("sign in Antigravity"))
+        }
+    }
+
+    @Test func grokExplainsItselfAndNeverStartsASignIn() async throws {
+        try await screens { s in
+            let id = ModelAccountCheck.grok.rawValue
+            #expect(s.models.connect(id) == nil && s.models.signIn(id) == nil)
+            #expect(s.setupRow(id)?.detail == PlanSignIn.unavailable(.grok))
+            let row = try #require(s.settingsContent.rows.first { $0.id == id })
+            #expect(s.settingsContent.status(row) == PlanSignIn.unavailable(.grok))
+            #expect(s.script.asked == ["look"])
+        }
+    }
+
+    @Test func aRunningTaskSaysWhatToDoInSetupToo() async throws {
+        try await screens { s in
+            s.run.session.isRunning = true
+            defer { s.run.session.isRunning = false }
+            #expect(s.models.connect(codex) == nil)
+            #expect(s.setupRow(codex)?.detail == "Finish or stop the current task, then sign in to Codex.")
+            #expect(s.script.asked == ["look"])
+        }
+    }
+
+    /// Draws both real screens at each point of the scripted flow. The answers are examples, not an account.
+    @Test func signInPictures() async throws {
+        try await screens { s in
+            @MainActor func draw(_ name: String, bottom: Bool = false) throws {
+                s.setup.refresh()
+                for look in RenderSupport.Look.both {
+                    let flow = ScrollViewReader { proxy in
+                        OnboardingFlow(screen: s.setup.screen) { _ in }.onAppear {
+                            if bottom { proxy.scrollTo(ModelAccountCheck.grok.rawValue, anchor: .top) }
+                        }
+                    }
+                    let setup = try RenderSupport.image(of: flow, size: Theme.Size.onboarding, look: look)
+                    #expect(RenderSupport.colourCount(setup) > 20)
+                    try RenderSupport.save(setup, "sign-in-\(name)-setup-\(look.name)")
+                    let page = SettingsScreen(content: .constant(s.settingsContent), page: .model, send: { _ in }, saveKey: { _, _ in nil })
+                        .defaultScrollAnchor(bottom ? .bottom : .top)
+                    let settings = try RenderSupport.image(of: page, size: CGSize(width: Theme.Size.settings.width, height: 860), look: look)
+                    #expect(RenderSupport.colourCount(settings) > 20)
+                    try RenderSupport.save(settings, "sign-in-\(name)-settings-\(look.name)")
+                }
+            }
+            try draw("1-start")
+            s.script.hold("sign in Codex")
+            s.models.connect(codex)
+            try #require(await until { s.script.isWaiting("sign in Codex") })
+            try draw("2-waiting")
+            s.script.answer(.antigravity, "quota_unknown")
+            await s.models.connect(google)?.value
+            try draw("3-other-provider-checked")
+            s.script.fail(PlanProblem(message: "Sign-in took too long. Try again."))
+            s.script.release("sign in Codex")
+            try #require(await until { s.models.signInProblems[codex] != nil })
+            try draw("4-not-finished")
+            s.script.fail(nil)
+            await s.models.connect(codex)?.value
+            try draw("5-signed-in")
+            try draw("5-signed-in-bottom", bottom: true)
+            await s.models.use(codex, agreed: true)?.value
+            try draw("6-ready")
+            try draw("6-ready-bottom", bottom: true)
+        }
+    }
+}

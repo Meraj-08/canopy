@@ -228,6 +228,63 @@ time.sleep(10)
                     self.assertEqual(sent, [])
                 self.assertEqual(adapter.erase_on_close, not ok)
 
+    async def test_browser_sign_in_passes_on_only_openais_page(self):
+        good = ("https://auth.openai.com/oauth/authorize?response_type=code&client_id=fixture"
+                "&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&code_challenge=x"
+                "&code_challenge_method=S256&state=fixture")
+        bad = [
+            good.replace("https://", "http://"),
+            good.replace("auth.openai.com", "auth.openai.com.example.invalid"),
+            good.replace("auth.openai.com", "user@auth.openai.com"),
+            good.replace("auth.openai.com", "chatgpt.com"),
+            good.replace("/oauth/authorize", "/log-in"),
+            good.replace("127.0.0.1%3A1455", "example.invalid%3A1455"),
+            good.replace("127.0.0.1%3A1455", "user%40127.0.0.1%3A1455"),
+            good.replace("127.0.0.1%3A1455", "127.0.0.1%3Anope"),
+            good + "&redirect_uri=http%3A%2F%2Fexample.invalid%2Fauth%2Fcallback",
+            good.replace("&code_challenge_method=S256", ""),
+            good.replace("response_type=code", "response_type=token"),
+            good + "&x=\u202e", good + "&pad=" + "a" * 4096, "",
+        ]
+        for page, ok in [(good, True), *((page, False) for page in bad)]:
+            with self.subTest(page=page[:80]):
+                adapter = AsyncMock()
+                adapter._read_account.return_value = {"account": None}
+
+                async def start(*, mode, on_auth_url, timeout_s):
+                    self.assertEqual(mode, "chatgpt")
+                    await on_auth_url(page)
+                adapter.start_login.side_effect = start
+                sent = []
+                with patch.object(codex, "make_adapter", return_value=adapter):
+                    if ok:
+                        self.assertEqual(await device.session("browser", sent.append), "signed_in")
+                        self.assertEqual(sent, [{"page": page}])
+                    else:
+                        with self.assertRaises(subscription.SubscriptionError) as error:
+                            await device.session("browser", sent.append)
+                        self.assertNotIn("fixture", error.exception.detail)
+                        self.assertEqual(sent, [])
+                # A sign-in that did not finish leaves nothing behind.
+                self.assertEqual(adapter.erase_on_close, not ok)
+
+    async def test_an_existing_sign_in_opens_no_page(self):
+        adapter = AsyncMock()
+        adapter._read_account.return_value = {"account": {"type": "chatgpt"}}
+        with patch.object(codex, "make_adapter", return_value=adapter):
+            self.assertEqual(await device.session("browser", self.fail), "already_signed_in")
+        adapter.start_login.assert_not_called()
+        self.assertFalse(adapter.erase_on_close)
+
+    async def test_live_sign_in_needs_the_matching_page_callback(self):
+        async def unused(*_):
+            self.fail("opened")
+        for options in ({"mode": "chatgpt"}, {"mode": "chatgpt", "on_device_code": unused},
+                        {"mode": "chatgptDeviceCode", "on_auth_url": unused}, {"mode": "apiKey"}):
+            with self.assertRaises(subscription.SubscriptionError) as error:
+                await codex.make_adapter("codex-app-server").start_login(**options)
+            self.assertEqual(error.exception.code, "unsupported")
+
     async def test_missing_inventory_blocks_login_before_launch(self):
         with patch.object(codex, "plan_isolation_verified", return_value=True), \
                 patch.object(codex.CodexSubscriptionAdapter, "_resolve_binary", return_value="/bin/true"), \
