@@ -55,9 +55,9 @@
       <header class="welcome">
         <img src="assets/pip.png" alt="">
         <h1>Install Canopy</h1>
-        <p>Download the Mac app, check the file, then drag it to Applications. You don’t need a Canopy account.</p>
+        <p>Download the Mac app, check the file, then drag it to Applications.</p>
         <p class="download"><a href="https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-sky2-adhoc.dmg"><svg aria-hidden="true"><use href="#apple"/></svg>Download for macOS</a></p>
-        <p class="release"><strong>Canopy v0.1.0 Public Preview · Apple silicon · macOS 14+ · 42.0 MB</strong><br>Ad-hoc signed only. Not notarized. <a href="#install-verify">Check the file</a> before you open it.</p>
+        <p class="release"><strong>Canopy v0.1.0 Public Preview · Apple silicon · macOS 14 or later · 42.0 MB</strong><br>Ad-hoc signed only. Not notarized. <a href="#install-verify">Check the file</a> before you open it.</p>
       </header>
 
       <h2 id="install-requirements">What you need</h2>
@@ -66,10 +66,10 @@
         <li>macOS 14 or later</li>
         <li>A model, for anything beyond direct commands. You can <a href="#models">choose one during setup</a>.</li>
       </ul>
-      <p>The download doesn’t run on Intel Macs. On those, <a href="#install-source">build Canopy from source</a>.</p>
+      <p>You don’t need a Canopy account. The download doesn’t run on Intel Macs. On those, <a href="#install-source">build Canopy from source</a>.</p>
 
       <h2 id="install-signing">Before you install</h2>
-      <p>Canopy v0.1.0 is a public preview. It is ad-hoc signed, with no Apple Developer ID signature, and Apple hasn’t notarized it. macOS can’t confirm who made it and will probably block the first launch. We haven’t yet verified installation on a clean Mac.</p>
+      <aside><p>Canopy v0.1.0 is a public preview. It is ad-hoc signed, with no Apple Developer ID signature, and Apple hasn’t notarized it. macOS can’t confirm who made it and will probably block the first launch. We haven’t yet verified installation on a clean Mac.</p></aside>
       <p>If you’d rather wait for a notarized release, that’s a sensible choice.</p>
 
       <h2 id="install-verify">Download and check the file</h2>
@@ -119,9 +119,10 @@
     </article>
     <article id="first-task">
       <h1>Your first task</h1>
-      <p>Start with something small that’s easy to check. This one works without a model or an internet connection.</p>
+      <p>Start with something small that’s easy to check.</p>
 
       <h2 id="first-task-direct">Move a window</h2>
+      <p>This works without a model or an internet connection.</p>
       <ol>
         <li>Open TextEdit and bring a document window to the front.</li>
         <li>Press <kbd>Control</kbd>–<kbd>Space</kbd> or click Pip, the little cloud, to open the command panel.</li>
@@ -167,7 +168,7 @@
         <li>Press <kbd>Esc</kbd> twice. This needs Input Monitoring to work from any app.</li>
         <li>Click, scroll or type in the app Pip is using.</li>
       </ul>
-      <p>Stopping can’t undo a step that already happened.</p>
+      <aside><p>Stopping can’t undo a step that already happened.</p></aside>
 
       <h2 id="first-task-check">Check the result</h2>
       <p><strong>Done</strong> means Pip confirmed the result. <strong>Sent, please check</strong> means it took the step but couldn’t confirm it. Look at the app before you try again.</p>
@@ -175,11 +176,12 @@
 
       <h2 id="first-task-voice">Speak instead</h2>
       <p>Voice typing is early. In <strong>Settings &gt; Voice</strong>, set <strong>Voice typing</strong> to <strong>Apple (on this Mac)</strong>. Use the microphone in the command panel, check the text, then send it yourself. Pip replies in writing.</p>
-      <p>The v0.1.0 download doesn’t include the helper needed for Whisper, so Whisper, Hinglish voice typing and live listening aren’t available in it.</p>
+      <aside><p>The v0.1.0 download doesn’t include the helper needed for Whisper, so Whisper, Hinglish voice typing and live listening aren’t available in it.</p></aside>
     </article>
     <article id="models">
       <h1>Choose a model</h1>
-      <p>Direct commands like “open Safari” need no model. To plan other tasks, Canopy needs a model on your Mac or an API key. Canopy has no subscription of its own.</p>
+      <p>To plan tasks beyond direct commands, Canopy needs a model on your Mac or an API key.</p>
+      <p>Direct commands like “open Safari” need no model. Canopy has no subscription of its own.</p>
 
       <h2 id="models-local">Use a model on your Mac</h2>
       <p>Your requests stay on your Mac. Ollama is the simplest place to start.</p>
@@ -206,7 +208,7 @@
 
       <h2 id="models-plans">ChatGPT, Claude and other plans</h2>
       <p>Don’t rely on a chat plan for this preview. Settings may list plans found on your Mac, but Canopy marks a plan <strong>Unavailable</strong> when it can’t verify the connection. Claude plan sign-in isn’t available. To use Claude, add an Anthropic API key.</p>
-      <p>If Canopy does offer a plan, read the charge notice first. Canopy can’t check or cap extra plan charges.</p>
+      <aside><p>If Canopy does offer a plan, read the charge notice first. Canopy can’t check or cap extra plan charges.</p></aside>
 
       <h2 id="models-change">Change, back up or remove</h2>
       <ul>
@@ -218,7 +220,8 @@
     </article>
     <article id="permissions">
       <h1>Permissions</h1>
-      <p>Grant only what your task needs. macOS controls Canopy’s access to your apps. Sharing with an online model is a <a href="#privacy-sharing">separate choice</a>.</p>
+      <p>Grant only what your task needs.</p>
+      <p>macOS controls Canopy’s access to your apps. Sharing with an online model is a <a href="#privacy-sharing">separate choice</a>.</p>
 
       <h2 id="permissions-list">What each one does</h2>
       <table>
@@ -252,7 +255,8 @@
     </article>
     <article id="privacy">
       <h1>Privacy</h1>
-      <p>Canopy has no accounts, analytics or telemetry server. What leaves your Mac depends on the model and features you choose.</p>
+      <p>What leaves your Mac depends on the model and features you choose.</p>
+      <p>Canopy has no accounts, analytics or telemetry server.</p>
 
       <h2 id="privacy-local">What stays on your Mac</h2>
       <ul>
@@ -274,7 +278,7 @@
         <li><strong>Send names and text on screen</strong> includes file and note names.</li>
         <li><strong>Send pictures of the window</strong> covers only the window Canopy is using. Pip can send new pictures as it works or the window changes.</li>
       </ul>
-      <p>Canopy holds back a window when it detects a password field. It can’t promise to spot every secret, especially one visible only in a picture. Close private content before you share a window.</p>
+      <aside class="warning"><p>Canopy holds back a window when it detects a password field. It can’t promise to spot every secret, especially one visible only in a picture. Close private content before you share a window.</p></aside>
       <p>In Guide, asking Google for a hint sends the question you type to Google. Nothing goes until you send it.</p>
 
       <h2 id="privacy-private">Run a private task</h2>
@@ -346,7 +350,7 @@
         <li>Review it before you copy it. It leaves out tasks, screen content, keys and file paths.</li>
         <li><a href="https://github.com/Meraj-08/canopy/issues">Open an issue on GitHub</a>. Add your macOS version, what you tried and what happened.</li>
       </ol>
-      <p>GitHub issues are public. Remove private details from your text and screenshots.</p>
+      <aside class="warning"><p>GitHub issues are public. Remove private details from your text and screenshots.</p></aside>
     </article>
     <nav class="pager" aria-label="Previous and next topic"></nav>
   </main>

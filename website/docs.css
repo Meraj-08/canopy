@@ -78,6 +78,7 @@ h1+p{margin-top:16px;font-size:20px;line-height:1.5;letter-spacing:-.02em;color:
 article>h1+p{padding-bottom:32px;border-bottom:1px solid var(--line)}
 h2{margin:56px 0 14px;font-size:29px;font-weight:580;line-height:1.2;letter-spacing:-.045em}
 article>h1+p+h2{margin-top:40px}
+article[id]>h1:first-child+p+p{margin-top:32px}
 h3{margin:32px 0 8px;font-size:19px;font-weight:640;line-height:1.35;letter-spacing:-.025em}
 article :is(p,ul,ol,pre,aside,table,.block,.scroll)+:is(p,ul,ol,aside,table,.block,.scroll){margin-top:18px}
 article p,article li{text-wrap:pretty}
