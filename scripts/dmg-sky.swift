@@ -26,9 +26,4 @@ for x in [180, 540] {
     NSBezierPath(roundedRect: NSRect(x: x - 91, y: 123, width: 182, height: 184),
                  xRadius: 36, yRadius: 36).fill()
 }
-NSColor.white.withAlphaComponent(0.83).setFill()
-NSBezierPath(roundedRect: NSRect(x: 62, y: 25, width: 596, height: 72),
-             xRadius: 20, yRadius: 20).fill()
-caption("Then eject this disk and open Canopy from Applications.", 63, 16, .semibold)
-caption("Ad-hoc signed · No Developer ID · Not notarized", 40, 13, .medium)
 try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: args[2]))
