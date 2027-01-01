@@ -85,6 +85,8 @@ struct OnboardingModels: Equatable {
     var asking: String?
     /// The model whose check just failed. Its row holds the reason.
     var failed: String?
+    /// The user's own Claude Code and Grok Build. Never counts toward Continue.
+    var clients: [ClientApp: ClientState] = [:]
 
     /// The visible list and VoiceOver must describe the same options.
     var visibleSearch: Search {
@@ -217,6 +219,7 @@ enum OnboardingAction: Equatable {
     case activate, selectShortcut(AssistantShortcut), listenOnOpen(Bool)
     // Model
     case lookAgain, getOllama
+    case client(ClientApp, ClientAction)
     case signIn(String), cancelSignIn(String), openSignInPage(String), useSignInCode(String), howToGet(String), howToStart(String)
     /// Nil adds a key without picking a company first.
     case addKey(String?)

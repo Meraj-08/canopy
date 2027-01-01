@@ -15,32 +15,34 @@ public enum AntigravitySignIn {
     }
 
     public static func run(root: URL) async throws {
+        let (status, data) = try await SignInHelper.run(["canopy_brain.agy_bridge", "login"], root: root)
+        guard status != 0 else { return }
+        if let reply = try? JSONDecoder().decode(Reply.self, from: data), let detail = reply.detail, !detail.isEmpty {
+            throw Failure(message: detail)
+        }
+        throw Failure(message: "Google Antigravity sign-in did not finish. Try again.")
+    }
+}
+
+/// Runs a helper that starts a company's own tool. Cancelling stops the helper, and the helper stops the tool.
+enum SignInHelper {
+    static func run(_ module: [String], root: URL) async throws -> (status: Int32, output: Data) {
         let plan = try ModelConnectionService.runtimePlan(root: root)
         let process = Process()
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: plan.executablePath)
         process.currentDirectoryURL = root
-        process.arguments = ["-m", "canopy_brain.agy_bridge", "login"]
+        process.arguments = ["-m"] + module
         process.environment = PlannerProviderUtility.helperEnvironment(for: plan)
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
 
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(status: Int32, output: Data), Error>) in
                 // Set before launch: a refused sign-in can finish before the next line runs.
                 process.terminationHandler = { proc in
-                    let data = output.fileHandleForReading.readDataToEndOfFile()
-                    if proc.terminationStatus == 0 {
-                        continuation.resume()
-                        return
-                    }
-                    if let reply = try? JSONDecoder().decode(Reply.self, from: data),
-                       let detail = reply.detail, !detail.isEmpty {
-                        continuation.resume(throwing: Failure(message: detail))
-                    } else {
-                        continuation.resume(throwing: Failure(message: "Google Antigravity sign-in did not finish. Try again."))
-                    }
+                    continuation.resume(returning: (proc.terminationStatus, output.fileHandleForReading.readDataToEndOfFile()))
                 }
                 do {
                     try process.run()

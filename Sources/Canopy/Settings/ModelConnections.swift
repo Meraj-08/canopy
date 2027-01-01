@@ -26,6 +26,8 @@ protocol ModelChecking: Sendable {
     func signOut(_ plan: ModelAccountCheck) async throws -> String?
     /// Whether Canopy still keeps its own sign-in for a plan, even if the tool can't be used now.
     func keepsSignIn(_ plan: ModelAccountCheck) async -> Bool
+    /// Asks a company's own app about its sign-in, or starts it. Never connects a model.
+    func client(_ action: ClientSignIn.Action, _ app: ClientApp) async throws -> ClientSignIn.Report
 }
 
 extension ModelChecking {
@@ -33,6 +35,9 @@ extension ModelChecking {
         throw ModelConnectionError.helperUnavailable
     }
     func keepsSignIn(_ plan: ModelAccountCheck) async -> Bool { false }
+    func client(_ action: ClientSignIn.Action, _ app: ClientApp) async throws -> ClientSignIn.Report {
+        throw ModelConnectionError.helperUnavailable
+    }
 }
 
 /// Finds and checks models for both the introduction and Settings. A model is saved
@@ -107,6 +112,9 @@ final class ModelConnections: ObservableObject {
     private let session: LiveSessionController
     /// Library protections must read the same session that receives checked model selections.
     var modelManagementSession: LiveSessionController { session }
+    /// The user's own Claude Code and Grok Build. Nothing about models reads this.
+    let clients: ClientConnections
+    private var clientChanges: AnyCancellable?
     private let checks: any ModelChecking
     private let hasKey: @MainActor (String) -> Bool
     private var states: [String: ModelState] = [:]
@@ -141,12 +149,18 @@ final class ModelConnections: ObservableObject {
     init(session: LiveSessionController, checks: any ModelChecking, hasKey: (@MainActor (String) -> Bool)? = nil) {
         self.session = session
         self.checks = checks
+        clients = ClientConnections(ask: { try await checks.client($0, $1) }, blocked: { [weak session] app in
+            guard let session else { return nil }
+            if session.isRunning { return "Finish or stop the current task, then sign in to \(app.name)." }
+            return session.liveEnabled ? "Turn off live voice and screen, then sign in to \(app.name)." : nil
+        })
         let store = session.keychain
         self.hasKey = hasKey ?? { account in
             if let keychain = store as? KeychainStore { return keychain.containsAccount(account) == true }
             return !store.configuredAccounts([account]).isEmpty
         }
         readKeys()
+        clientChanges = clients.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         idle = session.objectWillChange.sink { [weak session] _ in
             Task { @MainActor in session?.applyModelChangeWhenIdle() }
         }
@@ -205,7 +219,11 @@ final class ModelConnections: ObservableObject {
             }
             self.keptSignIns = kept ? [ModelAccountCheck.codex.recipient] : []
             switch result {
-            case .success(let findings): self.apply(findings)
+            case .success(let findings):
+                for (app, id) in [(ClientApp.claudeCode, "claude-code"), (.grokBuild, ModelAccountCheck.grok.rawValue)] {
+                    if let installed = findings.connections.first(where: { $0.routeID == id })?.installed { self.clients.found(app, installed: installed) }
+                }
+                self.apply(findings)
             case .failure: self.search = .failed
             }
             self.show()
@@ -780,11 +798,24 @@ final class ModelConnections: ObservableObject {
         }
     }
 
+    /// One place for both screens. Opening the app's page is left to the screen.
+    func sendToClient(_ app: ClientApp, _ action: ClientAction, open: (URL) -> Void) {
+        switch action {
+        case .signIn: clients.signIn(app)
+        case .check: clients.check(app)
+        case .cancel: clients.cancel(app)
+        case .howToGet:
+            willGetTool()
+            open(app.page)
+        }
+    }
+
     func willGetTool() { lookOnReturnUntil = Date(timeIntervalSinceNow: 30 * 60) }
 
     /// Canopy came to the front again. Starts nothing unless the user left to sign in or to get a tool.
     func userReturned() {
         guard !session.isRunning, !session.liveEnabled else { return }
+        clients.userReturned()
         for plan in recheckOnReturn where signInStages[plan.rawValue] == nil && endings[plan] == nil {
             signInProblems[plan.rawValue] = nil
             if plan == .codex { codexMessage = nil }
@@ -1103,6 +1134,10 @@ actor LiveModelChecks: ModelChecking {
         case .grok:
             throw ModelConnectionError.helperUnavailable
         }
+    }
+
+    func client(_ action: ClientSignIn.Action, _ app: ClientApp) async throws -> ClientSignIn.Report {
+        try await ClientSignIn.run(action, app, root: root)
     }
 
     /// Looks only for the file, and never opens it.

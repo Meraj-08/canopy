@@ -265,6 +265,7 @@ final class SettingsHost: ObservableObject {
         next.codexMessage = connections.codexMessage
         next.keptSignIns = connections.keptSignIns
         next.signIns = connections.signInStages
+        next.clients = connections.clients.states
         next.signInProblems = connections.signInProblems
         next.signedInPlans = Set(connections.entries.filter(\.signedIn).map(\.id))
         next.toolsUnverified = Set(connections.entries.filter(\.toolsUnverified).map(\.id))
@@ -474,6 +475,7 @@ final class SettingsHost: ObservableObject {
             else if connections.canRetry(row.id) { connections.retry(row.id) }
             else { connections.look() }
         case .signIn(let row): connections.connect(row.id)
+        case .client(let app, let action): connections.sendToClient(app, action) { actions.openURL($0) }
         case .cancelSignIn(let row): connections.cancelSignIn(row.id)
         case .openSignInPage(let row): if let page = connections.signInPage(row.id) { actions.openURL(page) }
         case .useSignInCode(let row): connections.useCode(row.id)

@@ -119,6 +119,7 @@ final class OnboardingHost: ObservableObject {
 
     private var models: OnboardingModels {
         var models = OnboardingModels(asking: asking, failed: connections.failed)
+        models.clients = connections.clients.states
         switch connections.search {
         case .looking: models.search = .looking
         case .failed: models.search = .couldNotLook
@@ -188,6 +189,7 @@ final class OnboardingHost: ObservableObject {
             connections.willGetTool()
             openURL(ModelHelp.ollama)
         case .signIn(let id): connections.connect(id)
+        case .client(let app, let action): connections.sendToClient(app, action) { openURL($0) }
         case .cancelSignIn(let id): connections.cancelSignIn(id)
         case .openSignInPage(let id): if let page = connections.signInPage(id) { openURL(page) }
         case .useSignInCode(let id): connections.useCode(id)

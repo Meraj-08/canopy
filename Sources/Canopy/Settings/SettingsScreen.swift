@@ -173,6 +173,8 @@ struct SettingsContent {
     var keptSignIns: Set<String> = []
     /// Where each plan's sign-in is, and why the last one did not finish, by ModelRow ID.
     var signIns: [String: SignInStage] = [:]
+    /// The user's own Claude Code and Grok Build. Never a model.
+    var clients: [ClientApp: ClientState] = [:]
     var signInProblems: [String: String] = [:]
     /// Plans whose company confirmed the account, even if they can't be used.
     var signedInPlans: Set<String> = []
@@ -306,7 +308,7 @@ enum SettingsRequest {
     case forgetAppHints
     case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String), signOut(ModelAccountCheck)
     case claudeSDK(Bool)
-    case refresh, check(ModelRow), signIn(ModelRow), cancelSignIn(ModelRow), openSignInPage(ModelRow), useSignInCode(ModelRow), help(ModelRow), getOllama, stopPlan, chooseAnotherModel
+    case refresh, check(ModelRow), signIn(ModelRow), cancelSignIn(ModelRow), openSignInPage(ModelRow), useSignInCode(ModelRow), help(ModelRow), client(ClientApp, ClientAction), getOllama, stopPlan, chooseAnotherModel
     case use(ModelRow, shareText: Bool, creditNotice: String?), alternative(ModelRow?)
     case localOnly(Bool), goOnline(LiveSessionController.OnlineConfirmation), prepareWhisper(WhisperModel, download: Bool), importWhisperBase, cancelWhisper, configureTools, previewReport, activity, restart
     case setObservation(UUID, Bool), revokeObservation(UUID)

@@ -11,9 +11,9 @@ final class ClaudeExternalAgentController: ObservableObject {
     static let optInDefaultsKey = "canopy.claudeExternalAgentEnabled"
 
     #if DEBUG || CANOPY_ENABLE_CLAUDE_CODE
-    static let available = true
+    nonisolated static let available = true
     #else
-    static let available = false
+    nonisolated static let available = false
     #endif
 
     @Published private(set) var optInEnabled: Bool

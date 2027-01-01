@@ -13,12 +13,16 @@ private final class PlanScript: ModelChecking, @unchecked Sendable {
     private var waiting: [String: [CheckedContinuation<Void, Never>]] = [:]
     private var problem: (any Error)?
     private var missing: Set<ModelAccountCheck> = []
+    private var apps: [ClientApp: ClientSignIn.Report.Code] = [:]
+    private var loginResult: ClientSignIn.Report.Code?
     static let page = URL(string: "https://auth.openai.com/oauth/authorize?fixture")!
 
     init(_ codes: [ModelAccountCheck: String]) { self.codes = codes }
 
     var asked: [String] { lock.withLock { calls } }
     func answer(_ plan: ModelAccountCheck, _ code: String) { lock.withLock { codes[plan] = code } }
+    func app(_ app: ClientApp, _ code: ClientSignIn.Report.Code) { lock.withLock { apps[app] = code } }
+    func endLogin(_ code: ClientSignIn.Report.Code?) { lock.withLock { loginResult = code } }
     func fail(_ error: (any Error)?) { lock.withLock { problem = error } }
     func uninstall(_ plan: ModelAccountCheck, _ gone: Bool) { lock.withLock { _ = gone ? missing.insert(plan).inserted : missing.remove(plan) != nil } }
     func hold(_ call: String) { lock.withLock { _ = held.insert(call) } }
@@ -61,6 +65,14 @@ private final class PlanScript: ModelChecking, @unchecked Sendable {
         await enter((withCode ? "code " : "sign in ") + plan.toolName)
         if let problem = lock.withLock({ problem }) { throw problem }
         answer(plan, "billing_unverified")
+    }
+    func client(_ action: ClientSignIn.Action, _ app: ClientApp) async throws -> ClientSignIn.Report {
+        await enter("\(action.rawValue) \(app.rawValue)")
+        return lock.withLock {
+            if action == .login { if let loginResult { return .init(loginResult) }; apps[app] = .signedIn }
+            let code = apps[app] ?? .signedOut
+            return .init(code, plan: code == .signedIn && app == .claudeCode ? "max" : nil)
+        }
     }
     func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double {
         await enter("reply " + model.routeID)
@@ -422,28 +434,165 @@ private final class PlanScript: ModelChecking, @unchecked Sendable {
         }
     }
 
+    // MARK: The user's own Claude Code and Grok Build
+
+    @Test(arguments: ClientApp.allCases) func aClientSignInWaitsThenShowsOnBothScreensWithoutAModel(_ app: ClientApp) async throws {
+        try await screens { s in
+            s.script.hold("login \(app.rawValue)")
+            s.setup.send(.client(app, .signIn))
+            try #require(await until { s.script.isWaiting("login \(app.rawValue)") })
+            s.setup.refresh()
+            #expect(s.setup.screen.models.clients[app] == .waiting && s.settingsContent.clients[app] == .waiting)
+            // A second press from the other screen starts nothing.
+            s.settings.send(.client(app, .signIn))
+            s.script.release("login \(app.rawValue)")
+            try #require(await until { !s.models.clients.state(app).isBusy })
+            let signedIn = ClientState.signedIn(plan: app == .claudeCode ? "max" : nil)
+            s.setup.refresh()
+            #expect(s.setup.screen.models.clients[app] == signedIn && s.settingsContent.clients[app] == signedIn)
+            #expect(s.script.asked == ["look", "status \(app.rawValue)", "login \(app.rawValue)"])
+
+            // Signed in there is not a model here.
+            #expect(s.setup.screen.models.working == nil && !s.setup.screen.models.canContinue)
+            #expect(s.run.session.preferredPlannerModel == nil && s.settingsContent.active == nil)
+            #expect(s.settingsContent.signedInPlans.isEmpty && s.settingsContent.planCompanies.isEmpty)
+            #expect(KeyConnection.missing(s.setup.screen.models.hasKey) == [.grok, .claude])
+        }
+    }
+
+    @Test func anExistingOrUnclearClientSignInIsNeverReplaced() async throws {
+        try await screens { s in
+            s.script.app(.grokBuild, .signedIn)
+            await s.models.clients.signIn(.grokBuild)?.value
+            #expect(s.models.clients.state(.grokBuild) == .signedIn(plan: nil))
+            s.script.app(.claudeCode, .unknown)
+            await s.models.clients.signIn(.claudeCode)?.value
+            guard case .failed = s.models.clients.state(.claudeCode) else { Issue.record("Unclear must not look signed in"); return }
+            #expect(!s.script.asked.contains { $0.hasPrefix("login") })
+            // Check again asks only for the status.
+            s.script.app(.grokBuild, .signedOut)
+            s.settings.send(.client(.grokBuild, .check))
+            #expect(await until { s.models.clients.state(.grokBuild) == .signedOut })
+            #expect(!s.script.asked.contains { $0.hasPrefix("login") })
+        }
+    }
+
+    @Test func cancellingOneClientDropsItsLateAnswerAndLeavesTheOther() async throws {
+        try await screens { s in
+            s.script.hold("login claude-code")
+            s.script.hold("login grok-build")
+            let first = s.models.clients.signIn(.claudeCode)
+            s.models.clients.signIn(.grokBuild)
+            try #require(await until { s.script.isWaiting("login claude-code") && s.script.isWaiting("login grok-build") })
+            s.settings.send(.client(.claudeCode, .cancel))
+            #expect(s.models.clients.state(.claudeCode) == .signedOut && s.models.clients.state(.grokBuild) == .waiting)
+            // Looking for models or checking a plan resets neither.
+            await s.models.look(askAbout: codex).value
+            await s.models.look().value
+            #expect(s.models.clients.state(.grokBuild) == .waiting)
+
+            // Retry waits until the stopped sign-in has closed.
+            let second = s.models.clients.signIn(.claudeCode)
+            try await Task.sleep(for: .milliseconds(40))
+            #expect(s.script.asked.filter { $0 == "login claude-code" }.count == 1)
+            #expect(s.models.clients.state(.claudeCode) == .checking)
+            s.script.release("login claude-code")
+            await first?.value
+            await second?.value
+            #expect(s.models.clients.state(.claudeCode) == .signedIn(plan: "max"))
+            s.script.release("login grok-build")
+            #expect(await until { s.models.clients.state(.grokBuild) == .signedIn(plan: nil) })
+        }
+    }
+
+    @Test func aClientSignInThatDidNotFinishCanBeRetriedAndIsCheckedOnReturn() async throws {
+        try await screens { s in
+            s.script.endLogin(.timeout)
+            await s.models.clients.signIn(.grokBuild)?.value
+            #expect(s.models.clients.state(.grokBuild) == .failed("The sign-in took too long. Try again."))
+            s.script.app(.grokBuild, .signedIn)
+            s.models.userReturned()
+            #expect(await until { s.models.clients.state(.grokBuild) == .signedIn(plan: nil) })
+            let asked = s.script.asked.count
+            s.models.userReturned()
+            try await Task.sleep(for: .milliseconds(30))
+            #expect(s.script.asked.count == asked)
+            #expect(s.script.asked.filter { $0.hasPrefix("login") }.count == 1)
+        }
+    }
+
+    @Test func aMissingClientLinksToItsCompanyAndNothingOpensDuringATask() async throws {
+        try await screens { s in
+            var opened: [URL] = []
+            s.setup.openURL = { opened.append($0) }
+            s.script.uninstall(.grok, true)
+            await s.models.look().value
+            s.models.clients.found(.grokBuild, installed: false)
+            #expect(s.models.clients.state(.grokBuild) == .notInstalled)
+            s.setup.send(.client(.grokBuild, .howToGet))
+            #expect(opened == [ClientApp.grokBuild.page])
+            s.models.clients.found(.grokBuild, installed: true)
+            #expect(s.models.clients.state(.grokBuild) == .notChecked)
+
+            s.run.session.isRunning = true
+            defer { s.run.session.isRunning = false }
+            #expect(s.models.clients.signIn(.grokBuild) == nil)
+            #expect(s.models.clients.state(.grokBuild) == .failed("Finish or stop the current task, then sign in to Grok Build."))
+            #expect(!s.script.asked.contains { $0.hasSuffix("grok-build") })
+        }
+    }
+
+    @Test func clientReportsFailClosed() throws {
+        func read(_ text: String) throws -> ClientSignIn.Report { try JSONDecoder().decode(ClientSignIn.Report.self, from: Data(text.utf8)) }
+        #expect(try read(#"{"code":"signed_in","plan":"pro"}"#) == .init(.signedIn, plan: "pro"))
+        #expect(try read(#"{"code":"something_new","plan":null}"#) == .init(.unknown))
+        #expect(ClientSignInSection.footer.contains("doesn’t connect a model to Canopy"))
+    }
+
     /// Draws both real screens at each point of the scripted flow. The answers are examples, not an account.
     @Test func signInPictures() async throws {
         try await screens { s in
-            @MainActor func draw(_ name: String, bottom: Bool = false) throws {
+            @MainActor func draw(_ name: String, bottom: Bool = false, apps: Bool = false) throws {
                 s.setup.refresh()
                 for look in RenderSupport.Look.both {
                     let flow = ScrollViewReader { proxy in
                         OnboardingFlow(screen: s.setup.screen) { _ in }.onAppear {
                             if bottom { proxy.scrollTo(google, anchor: .top) }
+                            if apps { proxy.scrollTo(ClientSignInSection.place, anchor: .bottom) }
                         }
                     }
                     let setup = try RenderSupport.image(of: flow, size: Theme.Size.onboarding, look: look)
                     #expect(RenderSupport.colourCount(setup) > 20)
                     try RenderSupport.save(setup, "sign-in-\(name)-setup-\(look.name)")
-                    let page = SettingsScreen(content: .constant(s.settingsContent), page: .model, send: { _ in }, saveKey: { _, _ in nil })
-                        .defaultScrollAnchor(bottom ? .bottom : .top)
+                    let page = ScrollViewReader { proxy in
+                        SettingsScreen(content: .constant(s.settingsContent), page: .model, send: { _ in }, saveKey: { _, _ in nil })
+                            .defaultScrollAnchor(bottom ? .bottom : .top)
+                            .onAppear { if apps { proxy.scrollTo(ClientSignInSection.place, anchor: .bottom) } }
+                    }
                     let settings = try RenderSupport.image(of: page, size: CGSize(width: Theme.Size.settings.width, height: 860), look: look)
                     #expect(RenderSupport.colourCount(settings) > 20)
                     try RenderSupport.save(settings, "sign-in-\(name)-settings-\(look.name)")
                 }
             }
             try draw("1-start")
+            let clients = s.models.clients
+            try draw("apps-1-start", apps: true)
+            s.script.hold("login claude-code")
+            clients.signIn(.claudeCode)
+            try #require(await until { s.script.isWaiting("login claude-code") })
+            s.script.endLogin(.timeout)
+            await clients.signIn(.grokBuild)?.value
+            try draw("apps-2-waiting", apps: true)
+            s.script.endLogin(nil)
+            s.script.release("login claude-code")
+            await clients.signIn(.grokBuild)?.value
+            try #require(await until { !clients.state(.claudeCode).isBusy })
+            try draw("apps-3-signed-in", apps: true)
+            clients.found(.claudeCode, installed: false)
+            clients.found(.grokBuild, installed: false)
+            try draw("apps-4-not-installed", apps: true)
+            clients.found(.claudeCode, installed: true)
+            clients.found(.grokBuild, installed: true)
             s.script.hold("sign in Codex")
             s.models.connect(codex)
             try #require(await until { s.script.isWaiting("sign in Codex") })

@@ -79,6 +79,9 @@ extension SettingsScreen {
                 }
             }
         }
+        if case .results = content.discovery {
+            ClientSignInSection(states: content.clients, handOver: { send(.configureTools) }) { send(.client($0, $1)) }
+        }
         if content.codexMessage == CodexDevice.unsupportedAddress {
             MessageCard("ChatGPT plan", message: CodexDevice.unsupportedAddress, tone: .caution) {
                 Button("Choose another model") { send(.chooseAnotherModel) }

@@ -52,8 +52,10 @@ enum KeyConnection: String, CaseIterable, Identifiable {
     var company: String { self == .grok ? APIKeyCandidate.xai : "Anthropic" }
     var detail: String {
         switch self {
-        case .grok: "Pay per use with an xAI API key. Canopy can’t use a Grok plan, because it can’t see how much is left."
-        case .claude: "Pay per use with an Anthropic API key. Anthropic doesn’t let other apps sign in with a Claude plan."
+        case .grok: "Pay per use with an xAI API key. Your Grok plan works only in Grok Build, below."
+        case .claude:
+            "Pay per use with an Anthropic API key. " + (ClientApp.offered.contains(.claudeCode)
+                ? "Your Claude plan works only in Claude Code, below." : "Anthropic doesn’t let other apps sign in with a Claude plan.")
         }
     }
 

@@ -21,6 +21,10 @@ struct OnboardingModelPage: View {
             }
             LocalModelManagerView()
             search
+            switch models.visibleSearch {
+            case .found, .nothingFound: ClientSignInSection(states: models.clients, pictured: true) { send(.client($0, $1)) }
+            case .looking, .couldNotLook: EmptyView()
+            }
         }
         .announces(status)
     }
