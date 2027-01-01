@@ -121,7 +121,7 @@ struct OnboardingModelPage: View {
     private var status: String? {
         if let problem = models.problem { return "\(problem.title). \(problem.text)" }
         if let checking = models.checking { return "Checking \(checking.modelName)" }
-        if let signing = models.choices.first(where: { $0.stage != nil }), let stage = signing.stage { return stage.words(signing.company) }
+        if let signing = models.choices.first(where: { $0.stage != nil }), let stage = signing.stage { return signing.signInProblem ?? stage.words(signing.company) }
         if let failed = models.choices.compactMap(\.signInProblem).first { return failed }
         if let working = models.working { return "Ready. \(working.displayName) answered." }
         switch models.visibleSearch {

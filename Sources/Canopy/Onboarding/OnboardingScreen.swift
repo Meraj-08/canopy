@@ -56,8 +56,9 @@ struct OnboardingChoice: Identifiable, Equatable {
     var company: String { row.company ?? "this Mac" }
 
     var detail: String {
-        if let stage { return stage.words(company) }
+        // Beside a waiting sign-in, this says why its page can't be opened again yet.
         if let signInProblem { return signInProblem }
+        if let stage { return stage.words(company) }
         if let note { return note }
         switch (kind, row.company) {
         case (.plan, _):

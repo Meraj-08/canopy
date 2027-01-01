@@ -11,13 +11,15 @@ enum SignInStage: Equatable, Sendable {
     case browser(URL?)
     /// The code is in its own window.
     case code
+    /// The user asks the code window to open the company's page. Never shown as a stage.
+    case codePage
 
     func words(_ company: String) -> String {
         switch self {
         case .checking: "Checking your \(company) account…"
         case .opening: "Opening \(company)’s sign-in page…"
         case .browser: "Finish signing in to \(company) in your browser. This updates by itself."
-        case .code: "Enter the code from Canopy’s sign-in window on \(company)’s page."
+        case .code, .codePage: "Enter the code from Canopy’s sign-in window on \(company)’s page."
         }
     }
 }
@@ -30,7 +32,7 @@ enum PlanSignIn {
                       progress: @escaping Progress) async throws {
         guard !withCode else {
             guard await progress(.code) else { throw CancellationError() }
-            return try await CodexSignIn().run(root: root)
+            return try await CodexSignIn().run(root: root) { progress(.codePage) }
         }
         try await CodexDevice.run(root: root) { challenge in
             guard case .page(let url) = challenge else { return }

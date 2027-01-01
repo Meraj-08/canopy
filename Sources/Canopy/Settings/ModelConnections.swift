@@ -159,8 +159,11 @@ final class ModelConnections: ObservableObject {
         }
         readKeys()
         clientChanges = clients.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
-        idle = session.objectWillChange.sink { [weak session] _ in
-            Task { @MainActor in session?.applyModelChangeWhenIdle() }
+        idle = session.objectWillChange.sink { [weak self, weak session] _ in
+            Task { @MainActor in
+                session?.applyModelChangeWhenIdle()
+                self?.forgetReopenProblems()
+            }
         }
     }
 
@@ -677,7 +680,7 @@ final class ModelConnections: ObservableObject {
     }
 
     /// Why a browser page may not open now.
-    private static func signInBlocked(_ session: LiveSessionController, _ name: String) -> String? {
+    static func signInBlocked(_ session: LiveSessionController, _ name: String) -> String? {
         if session.isRunning { return "Finish or stop the current task, then sign in to \(name)." }
         return session.liveEnabled ? "Turn off live voice and screen, then sign in to \(name)." : nil
     }
@@ -758,6 +761,7 @@ final class ModelConnections: ObservableObject {
     private func advance(_ plan: ModelAccountCheck, _ token: UUID, to stage: SignInStage) -> Bool {
         guard signIns[plan]?.id == token else { return false }
         let id = plan.rawValue
+        if stage == .codePage { return mayReopen(id) }
         if let reason = Self.signInBlocked(session, plan.toolName) {
             stopAccountWork(plan)
             restore(plan)
@@ -774,18 +778,36 @@ final class ModelConnections: ObservableObject {
     func cancelSignIn(_ id: String) {
         guard let plan = ModelAccountCheck(rawValue: id), signInStages[id] != nil else { return }
         stopAccountWork(plan)
+        signInProblems[id] = nil
         restore(plan)
         show()
     }
 
     /// The browser can't come back to this Mac, so type a code instead.
     func useCode(_ id: String) {
+        // Keep the sign-in that waits. Stopping it for a code that can't start now would only lose it.
+        guard mayReopen(id) else { return }
         cancelSignIn(id)
         signIn(id, withCode: true)
     }
 
     func signInPage(_ id: String) -> URL? {
-        if case .browser(let page) = signInStages[id] { page } else { nil }
+        guard case .browser(let page?) = signInStages[id], mayReopen(id) else { return nil }
+        return page
+    }
+
+    /// Reopening must not cover a task or live session that started while the sign-in waited.
+    /// The sign-in goes on, and its row says why until the session ends.
+    private func mayReopen(_ id: String) -> Bool {
+        guard signInStages[id] != nil, let plan = ModelAccountCheck(rawValue: id) else { return true }
+        signInProblems[id] = Self.signInBlocked(session, plan.toolName)
+        return signInProblems[id] == nil
+    }
+
+    /// A reason shown beside a waiting sign-in is over once the session is.
+    private func forgetReopenProblems() {
+        guard !session.isRunning, !session.liveEnabled else { return }
+        for id in signInStages.keys where signInProblems[id] != nil { signInProblems[id] = nil }
     }
 
     private func stopAccountWork(_ plan: ModelAccountCheck) {

@@ -12,6 +12,8 @@ private final class PlanScript: ModelChecking, @unchecked Sendable {
     private var held: Set<String> = []
     private var waiting: [String: [CheckedContinuation<Void, Never>]] = [:]
     private var problem: (any Error)?
+    private var progressGiven: PlanSignIn.Progress?
+    var lastProgress: PlanSignIn.Progress? { lock.withLock { progressGiven } }
     private var brokenLooks: Set<ModelAccountCheck> = []
     private var missing: Set<ModelAccountCheck> = []
     private var apps: [ClientApp: ClientSignIn.Report.Code] = [:]
@@ -65,6 +67,7 @@ private final class PlanScript: ModelChecking, @unchecked Sendable {
     }
     func signIn(_ plan: ModelAccountCheck, withCode: Bool, progress: @escaping PlanSignIn.Progress) async throws {
         // The tool needs a moment before it can open anything.
+        lock.withLock { progressGiven = progress }
         let wait = "page " + plan.toolName
         if lock.withLock({ held.contains(wait) }) { await enter(wait) }
         guard await progress(withCode ? .code : .browser(plan == .codex ? Self.page : nil)) else { throw CancellationError() }
@@ -702,6 +705,77 @@ private final class PlanScript: ModelChecking, @unchecked Sendable {
             await s.models.connect(plan.rawValue)?.value
             #expect(s.models.entry(plan.rawValue)?.row.state == .signedIn && s.models.signInProblems.isEmpty)
         }
+    }
+
+    /// A waiting sign-in goes on through a task or live session, but nothing it offers may open a page meanwhile.
+    @Test(arguments: [false, true]) func reopeningThePageWaitsUntilTheSessionEnds(_ live: Bool) async throws {
+        try await screens { s in
+            var opened: [URL] = []
+            s.setup.openURL = { opened.append($0) }
+            s.script.hold("sign in Codex")
+            let press = s.models.connect(codex)
+            try #require(await until { s.script.isWaiting("sign in Codex") })
+            s.setup.send(.openSignInPage(codex))
+            #expect(opened == [PlanScript.page] && s.models.signInProblems.isEmpty)
+
+            if live { s.run.session.screenCaptureEnabled = true } else { s.run.session.isRunning = true }
+            let reason = live ? "Turn off live voice and screen, then sign in to Codex."
+                : "Finish or stop the current task, then sign in to Codex."
+            s.setup.send(.openSignInPage(codex))
+            #expect(opened.count == 1 && s.setupRow(codex)?.detail == reason)
+            #expect(s.models.signInPage(codex) == nil)
+            let row = try #require(s.settingsContent.rows.first { $0.id == codex })
+            #expect(s.settingsContent.status(row) == reason)
+            // Settings goes the same way. The refused code keeps the sign-in that already waits.
+            s.settings.send(.openSignInPage(row))
+            s.settings.send(.useSignInCode(row))
+            #expect(s.models.signInStages[codex] == .browser(PlanScript.page))
+            #expect(!s.script.asked.contains("code Codex"))
+
+            if live { s.run.session.screenCaptureEnabled = false } else { s.run.session.isRunning = false }
+            #expect(await until { s.models.signInProblems.isEmpty })
+            #expect(s.setupRow(codex)?.detail == SignInStage.browser(PlanScript.page).words("OpenAI"))
+            s.setup.send(.openSignInPage(codex))
+            #expect(opened.count == 2)
+            s.script.release("sign in Codex")
+            await press?.value
+            #expect(s.models.entry(codex)?.row.state == .signedIn)
+        }
+    }
+
+    @Test func theCodeWindowKeepsItsCodeWhileItsPageMayNotOpen() async throws {
+        try await screens { s in
+            s.script.hold("code Codex")
+            let press = s.models.signIn(codex, withCode: true)
+            try #require(await until { s.script.isWaiting("code Codex") })
+            let progress = try #require(s.script.lastProgress)
+            #expect(progress(.codePage))
+            s.run.session.isRunning = true
+            #expect(!progress(.codePage) && s.models.signInStages[codex] == .code)
+            s.run.session.isRunning = false
+            #expect(progress(.codePage) && s.models.signInProblems.isEmpty && s.models.signInStages[codex] == .code)
+            s.script.release("code Codex")
+            await press?.value
+            #expect(!progress(.codePage))
+        }
+    }
+
+    /// The older model picker starts the same logins.
+    @Test func theModelPickerStartsNoLoginOverASession() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let launcher = root.appendingPathComponent(".venv/bin/python3")
+        try FileManager.default.createDirectory(at: launcher.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\necho start >> starts\necho '{\"code\":\"ready\"}'\nread answer\n[ \"$answer\" = go ] && echo login >> logins\necho '{\"ok\":false}'\nexit 1\n".utf8).write(to: launcher)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
+        func exists(_ name: String) -> Bool { FileManager.default.fileExists(atPath: root.appending(path: name).path) }
+        let catalog = PlannerModelCatalog()
+        await catalog.login(google, repoRoot: root) { "Busy" }
+        #expect(!exists("starts") && catalog.errors[google] == "Busy")
+        // The session starts while the helper gets ready.
+        var asked = 0
+        await catalog.login(google, repoRoot: root) { asked += 1; return asked == 1 ? nil : "Busy" }
+        #expect(asked == 2 && exists("starts") && !exists("logins") && catalog.errors[google] == "Busy")
     }
 
     /// The real app code with a stand-in helper: a page that comes late is asked about before it is opened.

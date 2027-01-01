@@ -231,7 +231,7 @@ extension SettingsScreen {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(row.id == content.active?.id ? Color.canopyAccentTint : Color.clear)
         .accessibilityElement(children: .contain)
-        .announces(content.signIns[row.id]?.words(company) ?? content.signInProblems[row.id])
+        .announces(content.signInProblems[row.id] ?? content.signIns[row.id]?.words(company))
     }
 }
 
@@ -260,8 +260,8 @@ extension SettingsContent {
 
     func status(_ row: ModelRow) -> String {
         let company = row.company ?? row.name
-        if let stage = signIns[row.id] { return stage.words(company) }
         if let problem = signInProblems[row.id] { return problem }
+        if let stage = signIns[row.id] { return stage.words(company) }
         if row.id == ModelAccountCheck.codex.rawValue, codexMessage == CodexDevice.unsupportedAddress {
             return "This account uses an unsupported address."
         }
