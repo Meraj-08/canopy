@@ -19,6 +19,15 @@ if visible != set(positions):
 codecs.pop(b"pBBk", None)
 with DSStore.open(str(volume / ".DS_Store"), "r") as store:
     root = store["."]
+    # Finder can omit vstl for the default icon view. Switching to list
+    # view retains the icon settings and positions, so check any override.
+    try:
+        view = root["vstl"]
+    except KeyError:
+        pass
+    else:
+        if view != (b"type", b"icnv"):
+            raise ValueError(f"Expected Finder icon view, got {view!r}")
     window = root["bwsp"]
     options = root["icvp"]
     alias = Alias.from_bytes(options["backgroundImageAlias"])
