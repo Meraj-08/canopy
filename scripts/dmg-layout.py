@@ -1,4 +1,5 @@
 """Validate Finder's saved layout on the compressed, read-only Sky image."""
+import os
 import stat
 import sys
 from pathlib import Path
@@ -31,10 +32,21 @@ with DSStore.open(str(volume / ".DS_Store"), "r") as store:
     window = root["bwsp"]
     options = root["icvp"]
     alias = Alias.from_bytes(options["backgroundImageAlias"])
+    # Catalog IDs are volume-local. Compare HFS+ creation times at second
+    # precision and ignore the temporary mount path used during packaging.
+    if background.parent.is_symlink() or background.is_symlink() or not background.is_file():
+        raise ValueError("Sky background must be a regular file on the image")
+    mounted = Alias.for_file(str(background.resolve()))
+    if (alias.volume.name != os.fsdecode(mounted.volume.name)
+            or int(alias.volume.creation_date.timestamp()) != int(mounted.volume.creation_date.timestamp())):
+        raise ValueError("Sky background alias references a different volume")
     if (not window["WindowBounds"].endswith("{720, 468}}")
             or window["ShowToolbar"] or window["ShowSidebar"]
             or options["iconSize"] != 112 or options["backgroundType"] != 2
             or options["arrangeBy"] != "none"
             or alias.target.cnid != background.stat().st_ino
+            or alias.target.folder_cnid != background.parent.stat().st_ino
+            or alias.target.filename != background.name
+            or alias.target.posix_path != os.fsdecode(mounted.target.posix_path)
             or any(tuple(store[name]["Iloc"]) != xy for name, xy in positions.items())):
         raise ValueError("Incorrect Finder window, icons or background reference")

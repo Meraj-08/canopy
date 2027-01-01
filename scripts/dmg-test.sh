@@ -288,32 +288,46 @@ if python3 -c 'import ds_store, mac_alias' 2>/dev/null; then
     layout="$TMP_ROOT/layout"
     mkdir -p "$layout/.background" "$layout/Canopy.app" "$layout/Applications"
     touch "$layout/.background/sky.png"
-    for view in default icnv Nlsv; do
-        python3 - "$layout" "$view" <<'PY'
+    for fixture in default icnv Nlsv wrong-name wrong-date wrong-parent wrong-path; do
+        python3 - "$layout" "$fixture" <<'PY'
+import os
 import sys
 from ds_store import DSStore
 from mac_alias import Alias
 
-path, view = sys.argv[1:]
+path, fixture = sys.argv[1:]
 with DSStore.open(path + "/.DS_Store", "w+") as store:
     root = store["."]
     root["bwsp"] = dict(WindowBounds="{{140, 100}, {720, 468}}",
                         ShowToolbar=False, ShowSidebar=False)
-    alias = Alias.for_file(path + "/.background/sky.png")
+    alias = Alias.for_file(os.path.realpath(path + "/.background/sky.png"))
     # APFS ancestors can exceed the legacy alias format's 32-bit limit.
     alias.target.cnid_path = None
+    # Keep the target catalog ID intact when simulating a stale volume.
+    if fixture == "wrong-name":
+        alias.volume.name += b"-other"
+    elif fixture == "wrong-date":
+        from datetime import timedelta
+        alias.volume.creation_date += timedelta(days=1)
+    elif fixture == "wrong-parent":
+        alias.target.folder_cnid += 1
+    elif fixture == "wrong-path":
+        alias.target.posix_path = b"/other/sky.png"
     root["icvp"] = dict(iconSize=112, backgroundType=2, arrangeBy="none",
                         backgroundImageAlias=alias.to_bytes())
     store["Canopy.app"]["Iloc"] = (180, 219)
     store["Applications"]["Iloc"] = (540, 219)
-    if view != "default":
-        root["vstl"] = ("type", view)
+    if fixture in ("icnv", "Nlsv"):
+        root["vstl"] = ("type", fixture)
 PY
-        if [[ "$view" == Nlsv ]]; then
+        if [[ "$fixture" == wrong-* ]]; then
+            assert_fail "Sky rejects $fixture alias with matching file ID" \
+                python3 "$SCRIPT_DIR/dmg-layout.py" "$layout"
+        elif [[ "$fixture" == Nlsv ]]; then
             assert_fail "Sky rejects saved list view despite valid icon metadata" \
                 python3 "$SCRIPT_DIR/dmg-layout.py" "$layout"
         else
-            assert_ok "Sky accepts $view icon view" python3 "$SCRIPT_DIR/dmg-layout.py" "$layout"
+            assert_ok "Sky accepts $fixture icon view" python3 "$SCRIPT_DIR/dmg-layout.py" "$layout"
         fi
     done
 fi
