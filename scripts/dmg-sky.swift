@@ -43,5 +43,5 @@ NSColor.white.withAlphaComponent(0.83).setFill()
 NSBezierPath(roundedRect: NSRect(x: 62, y: 25, width: 596, height: 72),
              xRadius: 20, yRadius: 20).fill()
 caption("Then eject this disk and open Canopy from Applications.", 63, 16, .semibold)
-caption("Ad-hoc signed · No Developer ID · Not notarized · ⇧⌘. to show install notes", 40, 13, .medium)
+caption("Ad-hoc signed · No Developer ID · Not notarized", 40, 13, .medium)
 try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: args[3]))
