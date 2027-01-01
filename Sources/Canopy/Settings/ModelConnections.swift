@@ -428,8 +428,7 @@ final class ModelConnections: ObservableObject {
             entry.note = plan == .codex ? CodexDevice.unavailable : "Canopy can’t yet confirm that \(SettingsContent.toolName(name))’s own tools are off."
         case .quotaUnknown:
             entry.row.state = .blocked(.chargesUnclear(canAccept: false))
-            entry.note = "You’re signed in, but \(plan.toolName) doesn’t tell Canopy whether your plan has usage left. "
-                + "Canopy won’t send anything until it does."
+            entry.note = "You’re signed in, but Canopy can’t see whether your plan has usage left, so it stays off."
         case .billingUnverified, .ready:
             guard connection.needsCreditAgreement || connection.usable, let model = connection.models.first else { fallthrough }
             entry.row.state = .signedIn

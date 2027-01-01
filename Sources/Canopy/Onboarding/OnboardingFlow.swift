@@ -69,6 +69,7 @@ struct OnboardingFlow: View {
 /// Row positions are relative to the content, so scrolling never resizes the viewport.
 struct ModelRowEdges: PreferenceKey {
     static let space = "onboarding.modelContent"
+    static let largestGap: CGFloat = 40
     static let defaultValue: [CGFloat] = []
     static func reduce(value: inout [CGFloat], nextValue: () -> [CGFloat]) {
         value.append(contentsOf: nextValue())
@@ -76,7 +77,9 @@ struct ModelRowEdges: PreferenceKey {
 
     static func viewport(_ available: CGFloat, edges: [CGFloat]) -> CGFloat {
         guard let last = edges.max(), last > available else { return available }
-        return edges.filter { $0 <= available }.max() ?? available
+        guard let edge = edges.filter({ $0 <= available }).max() else { return available }
+        // A tall next row, such as a sign-in in progress, would leave an empty band that looks like the end of the list.
+        return available - edge <= largestGap ? edge : available
     }
 }
 
