@@ -3,10 +3,10 @@
 <p align="center">Ask Pip by voice or text. Get a written answer, follow on-screen guidance, or let Canopy act in a window you choose.</p>
 
 <p align="center">
-  <a href="https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-sky2-adhoc.dmg"><img src="docs/images/download-macos.svg" alt="Download for macOS (Canopy v0.1.0 DMG)" width="260"></a><br>
-  <strong>Canopy v0.1.0 Public Preview</strong> · Apple silicon · macOS 14+ · 42.0 MB<br>
+  <a href="https://github.com/Meraj-08/canopy/releases/download/v0.1.1/Canopy-0.1.1-arm64-sky2-adhoc.dmg"><img src="docs/images/download-macos.svg" alt="Download for macOS (Canopy v0.1.1 DMG)" width="260"></a><br>
+  <strong>Canopy v0.1.1 Public Preview</strong> · Apple silicon · macOS 14+ · 42.1 MB<br>
   <strong>Ad-hoc signed only. No Apple Developer ID signature or notarization.</strong><br>
-  Manual installation and updates · <a href="#install">Verify and install</a> · <a href="docs/setup.md#install-canopy-v010-public-preview">Setup guide</a> · <a href="https://github.com/Meraj-08/canopy/releases/tag/v0.1.0">Changelog</a>
+  Manual installation and updates · <a href="#install">Verify and install</a> · <a href="docs/setup.md#install-canopy-v011-public-preview">Setup guide</a> · <a href="https://github.com/Meraj-08/canopy/releases/tag/v0.1.1">Changelog</a>
 </p>
 
 <p align="center">
@@ -34,13 +34,13 @@
 1. Save the DMG above to Downloads. Before opening it, run this in Terminal. **Stop unless the result says OK.**
 
    ```sh
-   cd ~/Downloads && echo 'a18b1cd5e0aa1d996de270fd844ea3546cd28c14dfac989767e4df0d51f10cce  Canopy-0.1.0-arm64-sky2-adhoc.dmg' | shasum -a 256 -c -
+   cd ~/Downloads && echo '1336e7c89d6db4ff4037d085ea05621f7770dc4de28ae23335c6b015f3fc14e2  Canopy-0.1.1-arm64-sky2-adhoc.dmg' | shasum -a 256 -c -
    ```
 
-2. Quit any older copy of Canopy. Double-click the DMG, drag Canopy to Applications, eject the disk, then open Canopy from Applications.
+2. Quit any older copy of Canopy. Double-click the DMG, drag Canopy to Applications and choose **Replace** if Finder finds an older copy. Eject the disk, then open Canopy from Applications.
 3. If macOS warns that the developer is unverified, proceed only if you trust the source and verified the checksum. Follow [Apple’s guidance](https://support.apple.com/en-us/102445) and choose **System Settings > Privacy & Security > Open Anyway** for Canopy after the first attempt. **Never bypass damage or malware warnings or disable security protections.**
 
-Update manually using the new release’s checksum and instructions. You may need to grant permissions again. The [Developer ID installer](docs/setup.md#future-developer-id-releases) and automatic updates are for future signed and notarized releases only. On Intel Macs, [build from source](#build-and-verify-from-source).
+**Updating from v0.1.0?** Follow the same steps. Settings and history stay on your Mac, so don’t delete them first. macOS may ask you to grant permissions again or allow access to a saved API key. This public preview can’t update itself. The [Developer ID installer](docs/setup.md#future-developer-id-releases) and automatic updates are for future signed and notarized releases only. On Intel Macs, [build from source](#build-and-verify-from-source).
 
 ## Build and verify from source
 
@@ -84,7 +84,7 @@ Bring the intended app and window forward before starting a task. Supported desk
 | **Guide** | Points out a control or gives written directions without clicking or typing. | Offline checks and earlier Calculator cursor check exist. Live rich-app guidance is **unverified**. |
 | **Watch** | Monitors one chosen window for up to 10 minutes by default (choose 1, 4 or 8 hours before starting) for export, download, upload, render, or build completion. | Offline fixture tests exist. Real-app missed completions, false alerts, and idle resource cost are **unverified**. |
 
-Direct commands (`open Safari`, window placement, scrolling, exact typing) run locally on this Mac without a model or internet connection. Free-form planning requires a local model or a configured API key.
+Direct commands (`open Safari`, window placement, scrolling, exact typing) run locally on this Mac without a model or internet connection. Free-form planning requires a local model, a connected ChatGPT or Gemini plan, or a configured API key.
 
 ### Controls
 
@@ -140,7 +140,8 @@ Grant permissions to **Canopy.app** itself in **System Settings > Privacy & Secu
 | **Direct commands (no model)** | Built into this Mac. Opens installed apps, arranges windows, scrolls, and types exact words with zero network calls. |
 | **Local model** | Ollama, LM Studio, and vLLM adapters connect over loopback (`127.0.0.1` / `localhost`). Live inference quality on local models is **unverified**. |
 | **API key** | Direct adapters exist for OpenAI, Anthropic (Claude), Google Gemini, xAI (Grok), and OpenRouter. Keys are stored in login Keychain. Session spend limits apply to API keys. |
-| **Plans (Codex, Grok, Claude, Antigravity)** | **Plans are paused until Canopy can confirm their tools are off.** Do not rely on plan sign-ins until verified. |
+| **ChatGPT or Gemini plan** | Sign in through your browser with Codex (ChatGPT) or Antigravity (Gemini) installed, then choose **Use** and approve the model. Canopy keeps a plan off when it cannot confirm access. Plan limits and extra charges may apply, and Canopy cannot check or cap them. Sign-in with real accounts is **unverified**. |
+| **Grok or Claude** | Needs an xAI or Anthropic API key, billed per use. Canopy cannot use a Grok or Claude plan as its model. Signing in to **Grok Build** from Canopy signs in only that separate app. |
 
 ### Voice input
 
@@ -164,7 +165,7 @@ Pair the host before using the tools. A paired host supplies `text` and a stable
 
 `canopy_observe` takes a `task_id` and a `view`. Use `task` for the current task’s steps and results, or `window` for a text description of the one window you shared. Observation is off by default and can be turned on for one paired agent at a time in **Settings → Advanced → Paired agent observation**, with a **Revoke** button; everything read is recorded in History. Only you can approve an action or answer Pip’s questions.
 
-**Claude Code…** also opens an optional Agent Client Protocol (ACP) session from the workspace. Canopy launches your installed CLI and adapter after you opt in. Choose a trusted workspace and review the handoff before sharing a goal, target and action evidence. **Cancel Turn** stops a response. **Stop Session** ends the bridge and its scoped pairing. [External-agent setup and permissions](docs/setup.md#run-claude-code-as-an-external-agent).
+In development builds, **Claude Code…** also opens an optional Agent Client Protocol (ACP) session from the workspace. Canopy launches your installed CLI and adapter after you opt in. Choose a trusted workspace and review the handoff before sharing a goal, target and action evidence. **Cancel Turn** stops a response. **Stop Session** ends the bridge and its scoped pairing. [External-agent setup and permissions](docs/setup.md#run-claude-code-as-an-external-agent).
 
 ## Evidence and limits
 

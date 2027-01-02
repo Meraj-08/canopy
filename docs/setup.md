@@ -4,9 +4,9 @@
 
 <a id="install-once-a-release-is-published"></a>
 
-## Install Canopy v0.1.0 Public Preview
+## Install Canopy v0.1.1 Public Preview
 
-On Apple silicon with macOS 14+, [download the 42.0 MB DMG](https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-sky2-adhoc.dmg) and follow the [checksum and first-open instructions](../README.md#install) before opening it. This preview is ad-hoc signed only, without an Apple Developer ID signature or notarization. Install and update manually. On Intel Macs, [build from source](#build-from-source).
+On Apple silicon with macOS 14+, [download the 42.1 MB DMG](https://github.com/Meraj-08/canopy/releases/download/v0.1.1/Canopy-0.1.1-arm64-sky2-adhoc.dmg) and follow the [checksum and first-open instructions](../README.md#install) before opening it. This preview is ad-hoc signed only, without an Apple Developer ID signature or notarization. To update from v0.1.0, quit Canopy, drag the new copy to Applications and choose **Replace**. Settings and history stay in place. This preview can’t update itself. On Intel Macs, [build from source](#build-from-source).
 
 ## Future Developer ID releases
 
