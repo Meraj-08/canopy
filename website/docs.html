@@ -52,15 +52,15 @@
     <article id="install">
       <h1>Install Canopy</h1>
       <p>Download the Mac app, check the file, then drag it to Applications.</p>
-      <p class="download"><a href="https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-sky2-adhoc.dmg"><svg aria-hidden="true"><use href="#apple"/></svg>Download for macOS</a></p>
-      <p class="release">Canopy v0.1.0 Public Preview · Apple silicon · macOS 14 or later · 42.0 MB · Not notarized</p>
+      <p class="download"><a href="https://github.com/Meraj-08/canopy/releases/download/v0.1.1/Canopy-0.1.1-arm64-sky2-adhoc.dmg"><svg aria-hidden="true"><use href="#apple"/></svg>Download for macOS</a></p>
+      <p class="release">Canopy v0.1.1 Public Preview · Apple silicon · macOS 14 or later · 42.1 MB · Not notarized</p>
 
       <div class="terminal">
         <section aria-label="Mac app">
           <p># Once it’s in Downloads, check the file and open it</p>
           <pre><code>cd ~/Downloads
-file=Canopy-0.1.0-arm64-sky2-adhoc.dmg
-sum=a18b1cd5e0aa1d996de270fd844ea3546cd28c14dfac989767e4df0d51f10cce
+file=Canopy-0.1.1-arm64-sky2-adhoc.dmg
+sum=1336e7c89d6db4ff4037d085ea05621f7770dc4de28ae23335c6b015f3fc14e2
 echo "$sum  $file" | shasum -a 256 -c - &amp;&amp; open "$file"</code></pre>
           <p>Then drag Canopy to Applications</p>
         </section>
@@ -82,14 +82,14 @@ open dist/Canopy.app</code></pre>
       <p>You don’t need a Canopy account. The download doesn’t run on Intel Macs. On those, <a href="#install-source">build from source</a>.</p>
 
       <h2 id="install-verify">Check the download</h2>
-      <p>Save the <a href="https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-sky2-adhoc.dmg">Canopy DMG</a> in your Downloads folder, then run the <strong>Mac app</strong> commands above in Terminal. The disk opens only if the file matches the published checksum.</p>
-      <p>Look for <code>Canopy-0.1.0-arm64-sky2-adhoc.dmg: OK</code>. If you see anything else, delete the file and download it again. Don’t open a file that fails the check.</p>
-      <p>The check doesn’t replace Apple’s notarization. The <a href="https://github.com/Meraj-08/canopy/releases/download/v0.1.0/Canopy-0.1.0-arm64-sky2-adhoc.dmg.sha256">checksum file</a> is also on the <a href="https://github.com/Meraj-08/canopy/releases/tag/v0.1.0">release page</a>.</p>
+      <p>Save the <a href="https://github.com/Meraj-08/canopy/releases/download/v0.1.1/Canopy-0.1.1-arm64-sky2-adhoc.dmg">Canopy DMG</a> in your Downloads folder, then run the <strong>Mac app</strong> commands above in Terminal. The disk opens only if the file matches the published checksum.</p>
+      <p>Look for <code>Canopy-0.1.1-arm64-sky2-adhoc.dmg: OK</code>. If you see anything else, delete the file and download it again. Don’t open a file that fails the check.</p>
+      <p>The check doesn’t replace Apple’s notarization. The <a href="https://github.com/Meraj-08/canopy/releases/download/v0.1.1/Canopy-0.1.1-arm64-sky2-adhoc.dmg.sha256">checksum file</a> is also on the <a href="https://github.com/Meraj-08/canopy/releases/tag/v0.1.1">release page</a>.</p>
 
       <h2 id="install-open">Install and open</h2>
       <ol>
         <li>Quit any older copy of Canopy. If you have one in your home Applications folder, move it out first.</li>
-        <li>In the disk window, drag <strong>Canopy</strong> to <strong>Applications</strong>.</li>
+        <li>In the disk window, drag <strong>Canopy</strong> to <strong>Applications</strong>. If Finder finds an older copy, choose <strong>Replace</strong>.</li>
         <li>Eject the disk, then open Canopy from Applications.</li>
         <li>If macOS says it can’t verify the developer, close the message. Continue only if the checksum passed and you trust the source.</li>
         <li>Go to <strong>System Settings &gt; Privacy &amp; Security</strong> and choose <strong>Open Anyway</strong> for Canopy. See <a href="https://support.apple.com/en-us/102445">Apple’s guidance</a>.</li>
@@ -100,7 +100,7 @@ open dist/Canopy.app</code></pre>
       <p>Canopy opens a four-step introduction.</p>
       <ol>
         <li><strong>Welcome.</strong> Meet Canopy, then choose <strong>Continue</strong>.</li>
-        <li><strong>Model.</strong> Choose a local model or add an API key. <strong>Continue</strong> unlocks once the model replies.</li>
+        <li><strong>Model.</strong> Choose a local model, sign in to a ChatGPT or Gemini plan, or add an API key. <strong>Continue</strong> unlocks once the model replies.</li>
         <li><strong>Access.</strong> Allow Accessibility so Canopy can use your apps. Screen Recording and Microphone can wait. See <a href="#permissions">Permissions</a>.</li>
         <li><strong>Shortcut.</strong> Keep <kbd>Control</kbd>–<kbd>Space</kbd> or pick another, then choose <strong>Start Canopy</strong>.</li>
       </ol>
@@ -108,7 +108,14 @@ open dist/Canopy.app</code></pre>
       <p>Next, <a href="#first-task">try your first task</a>.</p>
 
       <h2 id="install-update">Update</h2>
-      <p>This preview doesn’t update itself. Download each new version from <a href="https://github.com/Meraj-08/canopy/releases">GitHub Releases</a> and use the checksum published with it. Quit Canopy before replacing the app. macOS may ask you to grant permissions again.</p>
+      <p>This preview can’t update itself. Automatic updates are for future Developer ID signed releases. To move from v0.1.0 to v0.1.1:</p>
+      <ol>
+        <li><a href="#install-verify">Download and check</a> the new version.</li>
+        <li>Quit Canopy, drag the new copy to Applications and choose <strong>Replace</strong>.</li>
+        <li>Eject the disk and open Canopy from Applications. If macOS blocks it, follow <a href="#install-open">Install and open</a>.</li>
+      </ol>
+      <p>Your settings and history stay on your Mac, so don’t clear them first. macOS may ask you to <a href="#troubleshooting-permissions">grant permissions again</a> or allow access to a saved API key. If Canopy can’t use a saved key, don’t remove it unless you have a copy or can create a new one with your provider.</p>
+      <p>Later versions will be on <a href="https://github.com/Meraj-08/canopy/releases">GitHub Releases</a>, each with its own checksum.</p>
 
       <h2 id="install-remove">Remove</h2>
       <ol>
@@ -116,7 +123,7 @@ open dist/Canopy.app</code></pre>
         <li>Quit Canopy and move it from Applications to the Trash.</li>
         <li>Remove Canopy’s access in <strong>System Settings &gt; Privacy &amp; Security</strong>.</li>
       </ol>
-      <p>Moving the app to the Trash leaves history, settings and saved keys on your Mac. The <a href="https://github.com/Meraj-08/canopy/blob/v0.1.0/docs/uninstall.md">full removal guide</a> lists every location.</p>
+      <p>Moving the app to the Trash leaves history, settings and saved keys on your Mac. The <a href="https://github.com/Meraj-08/canopy/blob/v0.1.1/docs/uninstall.md">full removal guide</a> lists every location.</p>
 
       <h2 id="install-source">Build from source</h2>
       <p>You need macOS 14 or later. Run the <strong>From source</strong> commands at the top of this page in Terminal, in a folder without an existing <code>canopy</code> checkout. The <a href="https://github.com/Meraj-08/canopy/blob/main/docs/setup.md#build-from-source">source build guide</a> has more detail.</p>
@@ -180,11 +187,11 @@ open dist/Canopy.app</code></pre>
 
       <h2 id="first-task-voice">Speak instead</h2>
       <p>Voice typing is early. In <strong>Settings &gt; Voice</strong>, set <strong>Voice typing</strong> to <strong>Apple (on this Mac)</strong>. Use the microphone in the command panel, check the text, then send it yourself. Pip replies in writing.</p>
-      <aside><p>The v0.1.0 download doesn’t include the helper needed for Whisper, so Whisper, Hinglish voice typing and live listening aren’t available in it.</p></aside>
+      <aside><p>The v0.1.1 download doesn’t include the helper needed for Whisper, so Whisper, Hinglish voice typing and live listening aren’t available in it.</p></aside>
     </article>
     <article id="models">
       <h1>Choose a model</h1>
-      <p>To plan tasks beyond direct commands, Canopy needs a model on your Mac or an API key.</p>
+      <p>To plan tasks beyond direct commands, Canopy needs a model on your Mac, a ChatGPT or Gemini plan, or an API key.</p>
       <p>Direct commands like “open Safari” need no model. Canopy has no subscription of its own.</p>
 
       <h2 id="models-local">Use a model on your Mac</h2>
@@ -197,7 +204,7 @@ open dist/Canopy.app</code></pre>
       <p>Canopy can also connect to LM Studio and vLLM running on your Mac. Results depend on the model and your hardware. We haven’t verified the quality of local models on live tasks.</p>
 
       <h2 id="models-key">Use an API key</h2>
-      <p>Canopy accepts keys from OpenAI, Anthropic, Google and DeepSeek. You can also choose <strong>Custom provider</strong> for a compatible server.</p>
+      <p>Canopy accepts keys from OpenAI, Anthropic, Google, xAI and DeepSeek. You can also choose <strong>Custom provider</strong> for a compatible server.</p>
       <ol>
         <li>Create a key in your provider’s account.</li>
         <li>In <strong>Settings &gt; Intelligence</strong>, choose <strong>Connect an API key…</strong>.</li>
@@ -210,9 +217,19 @@ open dist/Canopy.app</code></pre>
       <h2 id="models-cost">Control the cost</h2>
       <p>Your provider bills you for API use. Set <strong>Spending limit per session</strong> in <strong>Settings &gt; Intelligence</strong>. It starts at $2. Canopy works from estimated prices, so your bill may differ. Set a limit with your provider too.</p>
 
-      <h2 id="models-plans">ChatGPT, Claude and other plans</h2>
-      <p>Don’t rely on a chat plan for this preview. Settings may list plans found on your Mac, but Canopy marks a plan <strong>Unavailable</strong> when it can’t verify the connection. Claude plan sign-in isn’t available. To use Claude, add an Anthropic API key.</p>
-      <aside><p>If Canopy does offer a plan, read the charge notice first. Canopy can’t check or cap extra plan charges.</p></aside>
+      <h2 id="models-plans">Use a ChatGPT or Gemini plan</h2>
+      <p>ChatGPT connects through Codex and Gemini through Antigravity. If the one you need isn’t installed, choose <strong>How to get it</strong> first.</p>
+      <ol>
+        <li>In <strong>Settings &gt; Intelligence</strong>, choose <strong>Sign in</strong> beside the plan and finish in your browser.</li>
+        <li>Return to Canopy and choose <strong>Use</strong>.</li>
+        <li>Read the charge notice and approve the model. Canopy sends a short test, and the plan is ready once the model replies.</li>
+      </ol>
+      <p>Canopy keeps a plan off when it can’t confirm the connection or, for Gemini, that you have usage left. We haven’t yet verified sign-in with real accounts.</p>
+      <aside><p>Your plan’s limits apply and the provider may charge extra. Canopy can’t check or cap those charges.</p></aside>
+
+      <h2 id="models-grok-claude">Use Grok or Claude</h2>
+      <p>Both need an API key, billed per use. Choose <strong>Connect API key</strong> beside Grok or Claude and add a key from xAI or Anthropic. Canopy can’t use a Grok or Claude plan as its model.</p>
+      <p>Under <strong>Sign in to other AI apps</strong>, you can sign in to Grok Build in your browser. That signs in xAI’s own app on your Mac. It doesn’t give Canopy a model.</p>
 
       <h2 id="models-change">Change, back up or remove</h2>
       <ul>
@@ -295,7 +312,7 @@ open dist/Canopy.app</code></pre>
         <li><strong>API keys:</strong> in <strong>Settings &gt; Permissions</strong>, choose <strong>Delete API keys…</strong>.</li>
       </ul>
       <p>To stop saving new tasks, turn off <strong>Save tasks in History</strong>. Watch and app notes need it on.</p>
-      <p>Deleting data in Canopy doesn’t remove anything a provider already received. For every feature and destination, read the <a href="https://github.com/Meraj-08/canopy/blob/v0.1.0/docs/privacy.md">full privacy guide</a>.</p>
+      <p>Deleting data in Canopy doesn’t remove anything a provider already received. For every feature and destination, read the <a href="https://github.com/Meraj-08/canopy/blob/v0.1.1/docs/privacy.md">full privacy guide</a>.</p>
     </article>
     <article id="troubleshooting">
       <h1>Troubleshooting</h1>
@@ -346,7 +363,7 @@ open dist/Canopy.app</code></pre>
       <p>Start the job first and bring its window to the front. Keep that window open, don’t minimize it and keep your Mac awake. Watch isn’t available in a private task or while another task is running. It also needs <strong>Save tasks in History</strong> turned on.</p>
 
       <h2 id="troubleshooting-voice">Voice typing doesn’t work</h2>
-      <p>In <strong>Settings &gt; Voice</strong>, choose <strong>Apple (on this Mac)</strong> and check the microphone. Allow <a href="#permissions-list">Microphone and Speech Recognition</a>. If Apple Speech isn’t available for your language on this Mac, type instead. Whisper and Hinglish voice typing <a href="#first-task-voice">aren’t available in the v0.1.0 download</a>.</p>
+      <p>In <strong>Settings &gt; Voice</strong>, choose <strong>Apple (on this Mac)</strong> and check the microphone. Allow <a href="#permissions-list">Microphone and Speech Recognition</a>. If Apple Speech isn’t available for your language on this Mac, type instead. Whisper and Hinglish voice typing <a href="#first-task-voice">aren’t available in the v0.1.1 download</a>.</p>
 
       <h2 id="troubleshooting-report">Report a problem</h2>
       <ol>
